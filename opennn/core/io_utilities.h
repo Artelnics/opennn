@@ -26,6 +26,12 @@ bool is_file_current(const filesystem::path& file,
                      const vector<filesystem::path>& sources,
                      uintmax_t expected_size = 0);
 
+// Throws before a long write that will not fit: without it the write fails part
+// way with a stream error. Does nothing when the free space cannot be read.
+void throw_if_not_enough_disk_space(const filesystem::path& directory,
+                                    uintmax_t required_bytes,
+                                    string_view purpose);
+
 class FileReader
 {
 public:

@@ -419,3 +419,23 @@ TEST(IoUtilitiesTest, FileMappingFailsOnMissing)
     FileMapping mapping;
     EXPECT_FALSE(mapping.map(path));
 }
+
+TEST(IoUtilitiesTest, DiskSpaceCheckSaysWhatDoesNotFitAndWhere)
+{
+    const filesystem::path directory = filesystem::temp_directory_path();
+
+    EXPECT_NO_THROW(throw_if_not_enough_disk_space(directory, 1, "the test file"));
+
+    try
+    {
+        throw_if_not_enough_disk_space(directory, numeric_limits<uintmax_t>::max(), "the test file");
+        FAIL() << "Expected 16 EB not to fit.";
+    }
+    catch (const runtime_error& error)
+    {
+        const string message = error.what();
+        EXPECT_NE(message.find("Not enough disk space for the test file in " + directory.string()), string::npos) << message;
+        EXPECT_NE(message.find("it needs 16.0 EB and only "), string::npos) << message;
+        EXPECT_NE(message.find(" are free."), string::npos) << message;
+    }
+}

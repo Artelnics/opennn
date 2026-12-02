@@ -159,6 +159,41 @@ bool is_file_current(const filesystem::path& file,
     return true;
 }
 
+namespace
+{
+
+string disk_size_text(const uintmax_t bytes)
+{
+    if (bytes < 1024) return format("{} bytes", bytes);
+
+    constexpr const char* units[] = {"KB", "MB", "GB", "TB", "PB", "EB"};
+    double value = double(bytes) / 1024.0;
+    size_t unit = 0;
+
+    while (value >= 1024.0 && unit + 1 < size(units))
+    {
+        value /= 1024.0;
+        ++unit;
+    }
+
+    return format("{:.1f} {}", value, units[unit]);
+}
+
+}
+
+void throw_if_not_enough_disk_space(const filesystem::path& directory,
+                                    const uintmax_t required_bytes,
+                                    const string_view purpose)
+{
+    error_code error;
+    const filesystem::space_info space = filesystem::space(directory, error);
+    if (error) return;
+
+    throw_if(space.available < required_bytes,
+             "Not enough disk space for {} in {}: it needs {} and only {} are free.",
+             purpose, directory.string(), disk_size_text(required_bytes), disk_size_text(space.available));
+}
+
 FileMapping::~FileMapping() { reset(); }
 
 FileMapping::FileMapping(FileMapping&& other) noexcept { *this = std::move(other); }

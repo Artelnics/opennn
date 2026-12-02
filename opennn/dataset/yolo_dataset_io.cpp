@@ -899,6 +899,25 @@ void YoloDataset::build_cache(const vector<array<float, 2>>& requested_anchors)
 
     filesystem::create_directories(image_cache_path.parent_path());
 
+    // The three files are written again whole: remove the old ones, and any left
+    // by a run killed while writing them, so their space counts as free.
+    for (const filesystem::path& old_cache : {image_cache_path, target_cache_path, boxes_cache_path})
+    {
+        error_code ignored;
+        filesystem::remove(old_cache, ignored);
+        filesystem::remove(old_cache.string() + ".tmp", ignored);
+    }
+
+    // Each image is stored uncompressed at the input size, often ten times the
+    // size of the image files, so check the cache fits before building it.
+    const uintmax_t samples = image_paths.size();
+    const uintmax_t target_floats = uintmax_t(grid_size * grid_size * boxes_per_cell)
+                                  * (5 + max<uintmax_t>(class_names.size(), 1));
+    throw_if_not_enough_disk_space(image_cache_path.parent_path(),
+                                   sizeof(YoloImageCacheHeader) + samples * uintmax_t(image_record_bytes)
+                                   + sizeof(YoloTargetCacheHeader) + samples * target_floats * sizeof(float),
+                                   "the image cache");
+
     const filesystem::path image_tmp_path = image_cache_path.string() + ".tmp";
     FileWriter image_writer;
     image_writer.open(image_tmp_path);

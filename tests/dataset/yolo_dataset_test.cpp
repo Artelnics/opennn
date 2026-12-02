@@ -625,6 +625,46 @@ TEST(YoloDataset, InfersClassesWhenClassesFileIsAbsent)
     EXPECT_EQ(dataset.get_classes_number(), 3);
 }
 
+TEST(YoloDataset, RefusesToBuildACacheThatDoesNotFitOnDisk)
+{
+    TempDir dir("opennn_yolo_cache_space_");
+    const filesystem::path images_dir = dir.path / "images";
+    const filesystem::path labels_dir = dir.path / "labels";
+    const filesystem::path cache_dir = images_dir / ".cache";
+    filesystem::create_directories(images_dir);
+    filesystem::create_directories(labels_dir);
+
+    write_bmp_24(images_dir / "sample.bmp", 8, 8, 200, 100, 50);
+    write_label(labels_dir / "sample.txt", 0, 0.5f, 0.5f, 0.4f, 0.4f);
+
+    // The cache of another input size, and the temporary file of a run killed
+    // while writing one: both go before the space is measured.
+    filesystem::create_directories(cache_dir);
+    ofstream(cache_dir / "yolo_images.bin") << "old";
+    ofstream(cache_dir / "yolo_images.bin.tmp") << "old";
+
+    // An input size whose one uncompressed image is larger than the free space.
+    const double free_bytes = double(filesystem::space(images_dir).available);
+    const Index side = Index(sqrt(free_bytes / 3.0)) + 2;
+
+    YoloDataset dataset;
+    dataset.set_display(false);
+
+    try
+    {
+        dataset.set(images_dir, labels_dir, Shape{side, side, 3}, 2, 1, {{0.2f, 0.2f}});
+        FAIL() << "Expected a cache larger than the free space to be refused.";
+    }
+    catch (const runtime_error& error)
+    {
+        const string message = error.what();
+        EXPECT_NE(message.find("Not enough disk space for the image cache in " + cache_dir.string()),
+                  string::npos) << message;
+    }
+
+    EXPECT_TRUE(filesystem::is_empty(cache_dir));
+}
+
 TEST(YoloDataset, RejectsOutOfRangeClassIdsFromExistingCache)
 {
     TempDir dir("opennn_yolo_cached_invalid_class_");
