@@ -147,6 +147,11 @@ non-padding targets. The shape gate checks both sequence lengths. Rerun
 older cells that used a shared vocabulary or different attention masks.
 Dense, CNN and Transformer training use file order and Adam epsilon 1e-8.
 CNN training warms up for two full epochs per launch on every engine.
+For dense CUDA inference with OpenNN graphs, set `OPENNN_DENSE_INFER_GRAPH=1`.
+The split is resident on the GPU. Each batch copies its contiguous input slice
+into the graph's fixed input buffer on the compute stream, inside the timed
+window. Require `batch_<size>_cuda_graph=captured` in every measured OpenNN
+launch for a graph comparison. Dense CUDA training enables graphs by default.
 
 ## 5. Define the timed region
 

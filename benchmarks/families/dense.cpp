@@ -347,12 +347,12 @@ int main(int argc, char* argv[])
             // OPENNN_DENSE_INFER_GATHER=1, is the training-style path on the
             // resident split: fill() stages a batch's row indices,
             // upload_to_device_batch_async() copies them and gathers the rows
-            // into the batch's fixed buffer, and a CUDA graph replays the
-            // forward pass on that buffer. Fixed addresses are what a graph
-            // needs and the only thing this pass gets from it: an index copy
-            // and a gather kernel per batch, for three launches that a 0.2 ms
-            // GEMM hides anyway.
-            forward_propagation.set_cuda_graph(per_batch_gather);
+            // into the batch's fixed buffer. OPENNN_DENSE_INFER_GRAPH also
+            // supports contiguous inputs: it copies each resident slice into
+            // the same device buffer before replaying the forward graph.
+            const bool graph = !on_cpu && getenv("OPENNN_NO_CUDA_GRAPH") == nullptr
+                               && (per_batch_gather || getenv("OPENNN_DENSE_INFER_GRAPH") != nullptr);
+            forward_propagation.set_cuda_graph(graph);
 
             Batch device_batch(batch, &dataset, network->get_config());
             vector<Index> indices(size_t(batch), Index(0));
@@ -362,9 +362,9 @@ int main(int argc, char* argv[])
             const Index row_bytes = inputs_number * type_bytes(input_type);
             Buffer resident(Device::CUDA);
 
+#ifdef OPENNN_HAS_CUDA
             if (!on_cpu)
             {
-#ifdef OPENNN_HAS_CUDA
                 iota(indices.begin(), indices.end(), Index(0));
                 device_batch.fill(indices, dataset.get_feature_selection(),
                                   FillMode::Inference);
@@ -378,7 +378,10 @@ int main(int argc, char* argv[])
                 network->upload_parameters_bf16_inference();
                 network->calculate_outputs_resident(device_batch.get_inputs(),
                                                     forward_propagation, true);
+            }
 
+            if (!on_cpu && !per_batch_gather)
+            {
                 const Index values = samples * inputs_number;
                 vector<uint16_t> inputs_bf16;
                 const void* source = inputs.data();
@@ -395,8 +398,8 @@ int main(int argc, char* argv[])
                 device::copy_async(resident.data(), source, samples * row_bytes,
                                    device::CopyKind::HostToDevice, stream);
                 device::synchronize(stream);
-#endif
             }
+#endif
 
             const auto run_pass = [&]
             {
@@ -414,6 +417,8 @@ int main(int argc, char* argv[])
 
                     if (per_batch_gather)
                     {
+                        // The CPU is about to reuse the previous upload's pinned index buffer.
+                        device_batch.wait_h2d_complete();
                         for (Index k = 0; k < batch; ++k) indices[size_t(k)] = i + k;
                         device_batch.fill(indices, dataset.get_feature_selection(),
                                           FillMode::Inference);
@@ -428,7 +433,17 @@ int main(int argc, char* argv[])
                     {
                         TensorView view(static_cast<char*>(resident.data()) + i * row_bytes,
                                         Shape{batch, inputs_number}, input_type, Device::CUDA);
-                        network->calculate_outputs_resident({view}, forward_propagation, false);
+                        if (graph)
+                        {
+                            // Copy the next slice into the graph's fixed input on its own stream.
+                            const auto& fixed_inputs = device_batch.get_inputs();
+                            device::copy_async(fixed_inputs.front().get_data(), view.get_data(),
+                                               batch * row_bytes, device::CopyKind::DeviceToDevice,
+                                               device::get_compute_stream());
+                            network->calculate_outputs_resident(fixed_inputs, forward_propagation, false);
+                        }
+                        else
+                            network->calculate_outputs_resident({view}, forward_propagation, false);
                     }
 
                     (void)forward_propagation.get_outputs();
@@ -476,7 +491,7 @@ int main(int argc, char* argv[])
             cout << "batch_" << batch << "_samples_per_sec=" << long(double(processed) / median_pass_s)
                  << " median_pass_s=" << median_pass_s << "\n"
                  << "batch_" << batch << "_cuda_graph="
-                 << (on_cpu || !per_batch_gather ? "off"
+                 << (!graph ? "off"
                      : forward_propagation.cuda_graph_failed ? "failed"
                      : forward_propagation.inference_graph_exec ? "captured" : "warming")
                  << "\n" << flush;
