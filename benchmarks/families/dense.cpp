@@ -120,6 +120,8 @@ Adam* configure(Training& training, Index batch)
 
     auto* adam = dynamic_cast<Adam*>(training.get_optimization_algorithm());
     adam->set_batch_size(batch);
+    adam->set_shuffle(false);
+    adam->set_epsilon(1.0e-8f);
     adam->set_display_period(1000000);
     adam->set_gradient_clip_norm(0.0f);
 

@@ -128,7 +128,7 @@ def train_like(argv: list[str], mode: str) -> int:
     warmup = 2 if mode == "train" else 0
 
     for batch in batches:
-        images, samples = dataset_for(argv[2], batch, opts["size"], shuffle=True)
+        images, samples = dataset_for(argv[2], batch, opts["size"], shuffle=False)
         print(f"samples={samples}")
 
         model = build(opts["size"])

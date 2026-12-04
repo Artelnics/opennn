@@ -140,6 +140,14 @@ The shape gate is mandatory. The quality gate is mandatory wherever the family
 reports a comparable quality metric. A speed figure from a failed gate may be
 useful for debugging, but it is not a valid comparison.
 
+The standard Transformer uses TextDataset's separate source and target
+vocabularies, their respective padded lengths, shifted decoder inputs,
+causal decoder attention, padding masks, zero dropout and cross-entropy over
+non-padding targets. The shape gate checks both sequence lengths. Rerun
+older cells that used a shared vocabulary or different attention masks.
+Dense, CNN and Transformer training use file order and Adam epsilon 1e-8.
+CNN training warms up for two full epochs per launch on every engine.
+
 ## 5. Define the timed region
 
 Timing boundaries must answer the named metric and must be identical in meaning

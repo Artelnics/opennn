@@ -168,6 +168,8 @@ Adam* configure(Training& training, Index batch)
 
     auto* adam = dynamic_cast<Adam*>(training.get_optimization_algorithm());
     adam->set_batch_size(batch);
+    adam->set_shuffle(false);
+    adam->set_epsilon(1.0e-8f);
     adam->set_display(false);
     adam->set_display_period(1000000);
     adam->set_learning_rate(0.0001f);
@@ -235,6 +237,7 @@ int main(int argc, char* argv[])
         const Index sequence = dataset.get_shape("Input")[0];
 
         cout << "samples=" << samples << " sequence=" << sequence
+             << " decoder_sequence=" << dataset.get_shape("Decoder")[0]
              << " input_vocab=" << dataset.get_vocabulary_size()
              << " target_vocab=" << dataset.get_vocabulary_size(VariableRole::Target)
              << " d_model=" << options.d_model << " heads=" << options.heads()
@@ -323,6 +326,7 @@ int main(int argc, char* argv[])
         const Index sequence = dataset.get_shape("Input")[0];
 
         cout << "samples=" << samples << " sequence=" << sequence
+             << " decoder_sequence=" << dataset.get_shape("Decoder")[0]
              << " input_vocab=" << dataset.get_vocabulary_size()
              << " target_vocab=" << dataset.get_vocabulary_size(VariableRole::Target) << "\n";
 

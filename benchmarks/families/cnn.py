@@ -214,7 +214,7 @@ def train_like(argv: list[str], mode: str) -> int:
     warmup = 2 if mode == "train" else 0
 
     for batch in batches:
-        loader = loader_for(argv[2], batch, opts, shuffle=True)
+        loader = loader_for(argv[2], batch, opts, shuffle=False)
         print(f"samples={len(loader) * batch}")
 
         model = build(opts)

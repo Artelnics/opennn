@@ -16,21 +16,13 @@ sinusoidal positions and a final projection to the vocabulary.
 Keras has no encoder or decoder layer of its own, so both are assembled from
 `keras.layers.MultiHeadAttention`, `LayerNormalization` and `Dense`, in the
 post-norm arrangement nn.TransformerEncoderLayer/DecoderLayer use, with no
-final stack norm (transformer.py passes norm=None) and no attention mask
-(transformer.py passes none). The parameter count is therefore identical.
-
-Dropout is 0, which is OpenNN's transformer and the default of the official
-Keras transformer blocks (KerasHub). transformer.py keeps nn.Transformer*'s
-default of 0.1. TF_DROPOUT=0.1 is the controlled variant that matches it.
-
-Tokenisation is transformer.py's: whitespace tokens ranked by frequency,
-capped at 20,000, with OpenNN's PAD/UNK/START/END ids, so the padded shape
-matches both other engines.
+final stack norm. The encoder and cross-attention mask source padding, and
+the decoder applies causal attention. Dropout defaults to zero. The shared
+corpus loader encodes both languages independently and shifts decoder inputs.
 """
 
 from __future__ import annotations
 
-import collections
 import math
 import os
 import sys
@@ -41,10 +33,10 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import tensorflow_engine as engine  # noqa: E402
+from translation_corpus import load_corpus  # noqa: E402
 
-VOCAB_CAP = 20_000
 DROPOUT = float(os.environ.get("TF_DROPOUT", "0"))
-LAYER_NORM_EPSILON = 1.0e-5     # nn.LayerNorm's; the Keras default is 1e-3
+LAYER_NORM_EPSILON = 1.0e-6
 
 def positional_table(length: int, d_model: int) -> np.ndarray:
     """transformer.py's PositionalEncoding, as a constant."""
@@ -109,14 +101,14 @@ def layer_classes():
             self.norm1.build(input_shape)
             self.norm2.build(input_shape)
 
-        def call(self, x, training=None):
-            attended = self.attention(x, x, training=training)
+        def call(self, x, source_mask, training=None):
+            attended = self.attention(x, x, attention_mask=source_mask, training=training)
             x = self.norm1(x + self.dropout1(attended, training=training))
             transformed = self.feed_forward(x, training=training)
             return self.norm2(x + self.dropout2(transformed, training=training))
 
     class DecoderLayer(layers.Layer):
-        """nn.TransformerDecoderLayer, norm_first=False, ReLU, no mask."""
+        """nn.TransformerDecoderLayer, norm_first=False, ReLU, causal self-attention."""
 
         def __init__(self, d_model: int, heads: int, width: int, **kwargs):
             super().__init__(**kwargs)
@@ -139,17 +131,17 @@ def layer_classes():
             for norm in (self.norm1, self.norm2, self.norm3):
                 norm.build(x_shape)
 
-        def call(self, x, memory, training=None):
-            attended = self.self_attention(x, x, training=training)
+        def call(self, x, memory, decoder_mask, source_mask, training=None):
+            attended = self.self_attention(x, x, attention_mask=decoder_mask, use_causal_mask=True, training=training)
             x = self.norm1(x + self.dropout1(attended, training=training))
-            attended = self.cross_attention(x, memory, training=training)
+            attended = self.cross_attention(x, memory, attention_mask=source_mask, training=training)
             x = self.norm2(x + self.dropout2(attended, training=training))
             transformed = self.feed_forward(x, training=training)
             return self.norm3(x + self.dropout3(transformed, training=training))
 
     return Embedding, EncoderLayer, DecoderLayer
 
-def build(vocab: int, sequence: int, opts: dict):
+def build(corpus, opts: dict):
     """The transformer family. Nothing else here constructs the network."""
     keras = engine.keras
     engine.seed()
@@ -158,59 +150,27 @@ def build(vocab: int, sequence: int, opts: dict):
     d_model, layers = opts["d_model"], opts["layers"]
     heads = max(1, d_model // 64)
 
-    source = keras.Input((sequence,), dtype="int32", name="source")
-    target = keras.Input((sequence,), dtype="int32", name="target")
+    source = keras.Input((corpus.source.shape[1],), dtype="int32", name="source")
+    target = keras.Input((corpus.decoder.shape[1],), dtype="int32", name="target")
 
-    memory = Embedding(vocab, d_model, sequence)(source)
+    source_mask = keras.ops.expand_dims(keras.ops.not_equal(source, 0), 1)
+    decoder_mask = keras.ops.expand_dims(keras.ops.not_equal(target, 0), 1)
+    memory = Embedding(corpus.source_vocabulary, d_model, corpus.source.shape[1])(source)
     for _ in range(layers):
-        memory = EncoderLayer(d_model, heads, 4 * d_model)(memory)
+        memory = EncoderLayer(d_model, heads, 4 * d_model)(memory, source_mask)
 
-    x = Embedding(vocab, d_model, sequence)(target)
+    x = Embedding(corpus.target_vocabulary, d_model, corpus.decoder.shape[1])(target)
     for _ in range(layers):
-        x = DecoderLayer(d_model, heads, 4 * d_model)(x, memory)
+        x = DecoderLayer(d_model, heads, 4 * d_model)(x, memory, decoder_mask, source_mask)
 
-    logits = keras.layers.Dense(vocab)(x)
+    logits = keras.layers.Dense(corpus.target_vocabulary)(x)
     return keras.Model([source, target], logits)
 
 def compile_for_training(model) -> None:
     keras = engine.keras
     # transformer.py's optimiser: Adam, lr 1e-4, torch's default epsilon.
     model.compile(optimizer=keras.optimizers.Adam(learning_rate=1.0e-4, epsilon=1.0e-8),
-                  loss=keras.losses.SparseCategoricalCrossentropy(from_logits=True))
-
-def load_corpus(path: str, sequence: int | None = None) -> tuple[np.ndarray, np.ndarray, int, int]:
-    """`source <TAB> target` to padded id arrays -- transformer.py's tokenisation."""
-    sources, targets = [], []
-    counter: collections.Counter = collections.Counter()
-
-    engine.report_opened(path)
-
-    with open(path, encoding="utf-8") as handle:
-        for line in handle:
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) != 2:
-                continue
-            source, target = parts[0].split(), parts[1].split()
-            counter.update(source)
-            counter.update(target)
-            sources.append(source)
-            targets.append(target)
-
-    PAD, UNK, START, END = 0, 1, 2, 3
-    vocabulary = {token: index + 4
-                  for index, (token, _) in enumerate(counter.most_common(VOCAB_CAP - 4))}
-
-    longest = max(max(len(s) for s in sources), max(len(t) for t in targets))
-    length = sequence or longest + 2
-
-    def encode(rows):
-        array = np.full((len(rows), length), PAD, dtype=np.int32)
-        for row_index, row in enumerate(rows):
-            ids = [START] + [vocabulary.get(t, UNK) for t in row[: length - 2]] + [END]
-            array[row_index, : len(ids)] = ids
-        return array
-
-    return encode(sources), encode(targets), VOCAB_CAP, length
+                  loss=keras.losses.SparseCategoricalCrossentropy(from_logits=True, ignore_class=0))
 
 def parse_opts(argv: list[str], first: int) -> dict:
     def at(index: int, default: str) -> str:
@@ -245,14 +205,13 @@ def train_like(argv: list[str], mode: str) -> int:
 
     header(mode, opts)
     print(f"dtype_policy={policy}")
-    source, target, vocab, sequence = load_corpus(argv[2])
-    print(f"samples={source.shape[0]} sequence={sequence} "
-          f"input_vocab={vocab} target_vocab={vocab} "
-          f"d_model={opts['d_model']} layers={opts['layers']}")
+    corpus = load_corpus(argv[2])
+    source, target = corpus.source, corpus.decoder
+    sequence = source.shape[1]
     warmup = 1 if mode == "train" else 0
 
     for batch in batches:
-        model = build(vocab, sequence, opts)
+        model = build(corpus, opts)
         if batch == batches[0]:
             print(f"parameters={engine.trainable_parameters(model)}", flush=True)
         compile_for_training(model)
@@ -260,7 +219,7 @@ def train_like(argv: list[str], mode: str) -> int:
         whole = (source.shape[0] // batch) * batch
         timer = engine.epoch_timer(warmup)
         with engine.tf.device(engine.device_name(opts["device"])):
-            model.fit([source[:whole], target[:whole]], target[:whole], batch_size=batch,
+            model.fit([source[:whole], target[:whole]], corpus.target[:whole], batch_size=batch,
                       epochs=warmup + epochs, shuffle=False, verbose=0, callbacks=[timer])
 
         print(f"batch_{batch}_mode={engine.execution(model)}")
@@ -278,12 +237,11 @@ def infer(argv: list[str]) -> int:
 
     header("infer", opts)
     print(f"dtype_policy={policy}")
-    source, target, vocab, sequence = load_corpus(argv[2])
-    print(f"samples={source.shape[0]} sequence={sequence} "
-          f"input_vocab={vocab} target_vocab={vocab}")
-
+    corpus = load_corpus(argv[2])
+    source, target = corpus.source, corpus.decoder
+    sequence = source.shape[1]
     for batch in batches:
-        model = build(vocab, sequence, opts)
+        model = build(corpus, opts)
         model.compile()
         if batch == batches[0]:
             print(f"parameters={engine.trainable_parameters(model)}", flush=True)
@@ -324,12 +282,13 @@ def capacity(argv: list[str]) -> int:
     print(f"batch={batch}")
 
     try:
-        source, target, vocab, sequence = load_corpus(argv[2])
-        model = build(vocab, sequence, opts)
+        corpus = load_corpus(argv[2])
+        source, target = corpus.source, corpus.decoder
+        model = build(corpus, opts)
         print(f"parameters={engine.trainable_parameters(model)}", flush=True)
         compile_for_training(model)
         with engine.tf.device(engine.device_name(opts["device"])):
-            model.train_on_batch([source[:batch], target[:batch]], target[:batch])
+            model.train_on_batch([source[:batch], target[:batch]], corpus.target[:batch])
         engine.sync()
     except Exception as error:      # noqa: BLE001 -- only allocation failures are OOM
         if not engine.is_oom(error):

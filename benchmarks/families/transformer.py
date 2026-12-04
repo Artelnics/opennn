@@ -13,19 +13,12 @@ projection to the vocabulary, which is what transformer.cpp builds.
   transformer.py infer    <corpus>          [reps]   [batch,...] [d_model] [layers] [dev] [prec]
   transformer.py capacity <corpus>          [batch]              [d_model] [layers] [dev] [prec]
 
-**On tokenisation.** The two engines do not share a tokeniser: OpenNN's
-TextDataset derives its own vocabulary and sequence length, and
-reimplementing that here would be a second thing to keep in step. What must
-match is the tensor *shape*, because that is what the arithmetic depends on --
-sequence length, vocabulary size and batch. Both are printed by both engines
-and recorded in the artifact, so a divergence shows up as data rather than
-hiding inside a throughput number. The token identities themselves are
-irrelevant to a speed measurement; their count is not.
+The corpus loader reproduces TextDataset's independent source and target
+vocabularies, padding and shifted decoder inputs on the prepared WMT pairs.
 """
 
 from __future__ import annotations
 
-import collections
 import contextlib
 import math
 import os
@@ -40,14 +33,10 @@ from torch import nn
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from common import report_anonymous_baseline  # noqa: E402
+from translation_corpus import load_corpus  # noqa: E402
 
 SEED = 42
-VOCAB_CAP = 20_000          # TextDataset's own cap, so both sides agree
-# nn.TransformerEncoderLayer/DecoderLayer default to dropout 0.1, and that is
-# what the published cell runs. OpenNN's Transformer has dropout 0 unless set,
-# so PT_DROPOUT=0 is the controlled variant that measures what the dropout
-# masks cost PyTorch's training step.
-DROPOUT = float(os.environ.get("PT_DROPOUT", "0.1"))
+DROPOUT = float(os.environ.get("PT_DROPOUT", "0"))
 INFER_CAST = os.environ.get("PT_INFER_CAST", "weights")
 
 class PositionalEncoding(nn.Module):
@@ -65,13 +54,13 @@ class PositionalEncoding(nn.Module):
         return x + self.encoding[:, : x.size(1)]
 
 class Seq2Seq(nn.Module):
-    def __init__(self, vocab: int, sequence: int, d_model: int, layers: int):
+    def __init__(self, corpus, d_model: int, layers: int):
         super().__init__()
         heads = max(1, d_model // 64)
         self.scale = math.sqrt(d_model)
-        self.source_embedding = nn.Embedding(vocab, d_model)
-        self.target_embedding = nn.Embedding(vocab, d_model)
-        self.positions = PositionalEncoding(d_model, sequence + 1)
+        self.source_embedding = nn.Embedding(corpus.source_vocabulary, d_model)
+        self.target_embedding = nn.Embedding(corpus.target_vocabulary, d_model)
+        self.positions = PositionalEncoding(d_model, max(corpus.source.shape[1], corpus.decoder.shape[1]))
         # Encoder and decoder built directly rather than through
         # nn.Transformer, which appends a final LayerNorm to each stack.
         # Those two norms are 2 * (512 weight + 512 bias) = 2,048 parameters
@@ -79,17 +68,22 @@ class Seq2Seq(nn.Module):
         # forward pass over every position. norm=None drops them, so the two
         # engines run the same graph rather than merely a similar one.
         encoder_layer = nn.TransformerEncoderLayer(d_model, heads, 4 * d_model,
-                                                   dropout=DROPOUT, batch_first=True)
+                                                   dropout=DROPOUT, batch_first=True, layer_norm_eps=1e-6)
         decoder_layer = nn.TransformerDecoderLayer(d_model, heads, 4 * d_model,
-                                                   dropout=DROPOUT, batch_first=True)
-        self.encoder = nn.TransformerEncoder(encoder_layer, layers, norm=None)
+                                                   dropout=DROPOUT, batch_first=True, layer_norm_eps=1e-6)
+        self.encoder = nn.TransformerEncoder(encoder_layer, layers, norm=None, enable_nested_tensor=False)
         self.decoder = nn.TransformerDecoder(decoder_layer, layers, norm=None)
-        self.output = nn.Linear(d_model, vocab)
+        self.output = nn.Linear(d_model, corpus.target_vocabulary)
 
     def forward(self, source, target):
         s = self.positions(self.source_embedding(source) * self.scale)
         t = self.positions(self.target_embedding(target) * self.scale)
-        return self.output(self.decoder(t, self.encoder(s)))
+        causal = torch.ones((t.size(1), t.size(1)), dtype=torch.bool, device=t.device).triu(1)
+        source_padding = source == 0
+        memory = self.encoder(s, src_key_padding_mask=source_padding)
+        decoded = self.decoder(t, memory, tgt_mask=causal, tgt_is_causal=True,
+                               tgt_key_padding_mask=target == 0, memory_key_padding_mask=source_padding)
+        return self.output(decoded)
 
 def report_blas() -> None:
     """Which BLAS this engine dispatches to, printed like OpenNN prints it.
@@ -104,53 +98,10 @@ def report_blas() -> None:
     print(f"blas={match.group(1) if match else 'unknown'}")
 
 
-def build(vocab: int, sequence: int, opts: dict) -> nn.Module:
-    """The transformer family. Nothing else here constructs the network."""
+def build(corpus, opts: dict) -> nn.Module:
     torch.manual_seed(SEED)
-    return Seq2Seq(vocab, sequence, opts["d_model"], opts["layers"]).to(opts["device"])
+    return Seq2Seq(corpus, opts["d_model"], opts["layers"]).to(opts["device"])
 
-def load_corpus(path: str, sequence: int | None = None) -> tuple[torch.Tensor, torch.Tensor, int, int]:
-    """`source <TAB> target` to padded id tensors, and the shapes derived.
-
-    Whitespace tokens, ranked by frequency and capped at VOCAB_CAP, with 0
-    reserved for padding. Sequence length is the longest pair unless one is
-    given, so the padded shape is a property of the corpus rather than a knob.
-    """
-    sources, targets = [], []
-    counter: collections.Counter = collections.Counter()
-
-    report_opened(path)
-
-    with open(path, encoding="utf-8") as handle:
-        for line in handle:
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) != 2:
-                continue
-            source, target = parts[0].split(), parts[1].split()
-            counter.update(source)
-            counter.update(target)
-            sources.append(source)
-            targets.append(target)
-
-    # OpenNN's WordLevelTokenizer reserves [PAD]=0, [UNK]=1, [START]=2,
-    # [END]=3, and brackets each sequence with START and END. Mirroring that
-    # is not cosmetic: those two positions are two more rows of attention per
-    # sequence, and without them the padded length differed by exactly 2.
-    PAD, UNK, START, END = 0, 1, 2, 3
-    vocabulary = {token: index + 4
-                  for index, (token, _) in enumerate(counter.most_common(VOCAB_CAP - 4))}
-
-    longest = max(max(len(s) for s in sources), max(len(t) for t in targets))
-    length = sequence or longest + 2
-
-    def encode(rows):
-        tensor = torch.full((len(rows), length), PAD, dtype=torch.long)
-        for row_index, row in enumerate(rows):
-            ids = [START] + [vocabulary.get(t, UNK) for t in row[: length - 2]] + [END]
-            tensor[row_index, : len(ids)] = torch.tensor(ids, dtype=torch.long)
-        return tensor
-
-    return encode(sources), encode(targets), VOCAB_CAP, length
 
 def resident_mib() -> float:
     """Read process resident memory in MiB from Linux procfs; return zero when unavailable.
@@ -160,10 +111,6 @@ def resident_mib() -> float:
             return int(handle.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / (1024.0 * 1024.0)
     except Exception:
         return 0.0
-
-def report_opened(path: str) -> None:
-    """Announce the file actually opened, not the one passed in."""
-    print(f"dataset_opened={Path(path).resolve()}", flush=True)
 
 def parse_opts(argv: list[str], first: int) -> dict:
     def at(index: int, default: str) -> str:
@@ -228,27 +175,25 @@ def train_like(argv: list[str], mode: str) -> int:
     report_anonymous_baseline()
     print(f"engine=pytorch\nmode={mode}\ndevice={opts['device']}")
     report_blas()
-    source, target, vocab, sequence = load_corpus(argv[2])
-    print(f"samples={source.shape[0]} sequence={sequence} "
-          f"input_vocab={vocab} target_vocab={vocab} "
-          f"d_model={opts['d_model']} layers={opts['layers']}")
-
-    source = source.to(opts["device"])
-    target = target.to(opts["device"])
+    corpus = load_corpus(argv[2])
+    source, decoder, target = (torch.from_numpy(a).long().to(opts["device"])
+                               for a in (corpus.source, corpus.decoder, corpus.target))
+    sequence = source.shape[1]
+    vocab = corpus.target_vocabulary
     warmup = 1 if mode == "train" else 0
 
     for batch in batches:
-        model = build(vocab, sequence, opts)
+        model = build(corpus, opts)
         if batch == batches[0]:
             print(f"parameters={sum(p.numel() for p in model.parameters())}", flush=True)
-        loss_fn = nn.CrossEntropyLoss()
+        loss_fn = nn.CrossEntropyLoss(ignore_index=0)
         optimizer = torch.optim.Adam(model.parameters(), lr=1.0e-4)
         ctx = autocast_ctx(opts)
 
-        def step(s, t):
+        def step(s, d, t):
             optimizer.zero_grad(set_to_none=True)
             with ctx:
-                logits = model(s, t)
+                logits = model(s, d)
                 loss = loss_fn(logits.reshape(-1, vocab), t.reshape(-1))
             loss.backward()
             optimizer.step()
@@ -259,7 +204,7 @@ def train_like(argv: list[str], mode: str) -> int:
         def run_epoch():
             model.train()
             for start in starts:
-                step_fn(source[start:start + batch], target[start:start + batch])
+                step_fn(source[start:start + batch], decoder[start:start + batch], target[start:start + batch])
             sync(opts)
 
         for _ in range(warmup):
@@ -288,15 +233,12 @@ def infer(argv: list[str]) -> int:
     report_anonymous_baseline()
     print(f"engine=pytorch\nmode=infer\ndevice={opts['device']}")
     report_blas()
-    source, target, vocab, sequence = load_corpus(argv[2])
-    print(f"samples={source.shape[0]} sequence={sequence} "
-          f"input_vocab={vocab} target_vocab={vocab}")
-
-    source = source.to(opts["device"])
-    target = target.to(opts["device"])
+    corpus = load_corpus(argv[2])
+    source, target = (torch.from_numpy(a).long().to(opts["device"]) for a in (corpus.source, corpus.decoder))
+    sequence = source.shape[1]
 
     for batch in batches:
-        model = build(vocab, sequence, opts).eval()
+        model = build(corpus, opts).eval()
         weights_bf16 = opts["autocast"] and INFER_CAST == "weights"
         if weights_bf16:
             model = model.to(torch.bfloat16)
@@ -339,17 +281,17 @@ def capacity(argv: list[str]) -> int:
     report_blas()
 
     try:
-        source, target, vocab, sequence = load_corpus(argv[2])
-        s = source[:batch].to(opts["device"])
-        t = target[:batch].to(opts["device"])
-
-        model = build(vocab, sequence, opts)
+        corpus = load_corpus(argv[2])
+        s, t, labels = (torch.from_numpy(a[:batch]).long().to(opts["device"])
+                        for a in (corpus.source, corpus.decoder, corpus.target))
+        vocab = corpus.target_vocabulary
+        model = build(corpus, opts)
         print(f"parameters={sum(p.numel() for p in model.parameters())}", flush=True)
-        loss_fn = nn.CrossEntropyLoss()
+        loss_fn = nn.CrossEntropyLoss(ignore_index=0)
         optimizer = torch.optim.Adam(model.parameters(), lr=1.0e-4)
 
         with autocast_ctx(opts):
-            loss = loss_fn(model(s, t).reshape(-1, vocab), t.reshape(-1))
+            loss = loss_fn(model(s, t).reshape(-1, vocab), labels.reshape(-1))
         loss.backward()
         optimizer.step()
         sync(opts)

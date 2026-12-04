@@ -409,11 +409,11 @@ def _is_number(text: str) -> bool:
 
 def measurement_gates(launches, family, mode, tolerance):
     """Compare like batches, checking every successful repetition."""
-    shape_keys = {"parameters", "samples", "sequence", "input_vocab", "target_vocab",
+    shape_keys = {"parameters", "samples", "sequence", "decoder_sequence", "input_vocab", "target_vocab",
                   "hidden", "inputs", "past"}
     required = {"parameters", "samples"}
     if family == "transformer":
-        required.update(("sequence", "input_vocab", "target_vocab"))
+        required.update(("sequence", "decoder_sequence", "input_vocab", "target_vocab"))
     quality_required = family == "dense" and mode == "train"
     shapes, reference, accuracies, rates = {}, {}, {}, {}
     shape_ok = True
