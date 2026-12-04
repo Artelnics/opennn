@@ -8,7 +8,7 @@
     "maximum_function_nloc": 297,
     "maximum_function_ccn": 47,
     "duplicate_percent": 0.61,
-    "physical_lines": 79034,
+    "physical_lines": 79032,
     "cuda_files": 46,
     "cuda_nloc": 6548,
     "cuda_functions": 353,

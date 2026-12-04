@@ -2064,13 +2064,11 @@ static void linear_backward_gpu(const TensorView& output_delta, const TensorView
         {output_columns, input_columns, total_rows,
          int(wgrad_epilogue), int(delta_dtype), int(input_dtype)});
 
-    // Tall, narrow BF16 weight gradients are faster with a BF16 store and
-    // cast than with the BGRADA FP32 epilogue. The recorded dense-training
-    // comparison was 10.78 versus 7.76 M samples/s across four interleaved runs.
-    // Retain this predicate until the tuner can compare different store paths;
-    // it currently compares algorithms for one matmul descriptor only.
+    // For compact BF16 gradients with a long reduction, stage the result in
+    // BF16 to avoid a slow FP32 BGRADA kernel. Compare the reduction length
+    // with both feature counts so a wide, shallow layer is not treated as square.
     const bool skinny_wgrad = Index(output_columns) * Index(input_columns) <= Index(64) * 1024
-                           && Index(total_rows) >= 4 * Index(max(output_columns, input_columns));
+                           && Index(total_rows) >= 2 * (Index(output_columns) + Index(input_columns));
 
     const bool direct_fp32_store = !output_delta.is_bf16()
         || (!store_declined && !force_staged && !skinny_wgrad);
