@@ -101,6 +101,7 @@ def train_like(argv: list[str], mode: str) -> int:
 
         # Whole batches only, the rule dense.cpp and dense.py apply.
         whole = (x.shape[0] // batch) * batch
+        print(f"samples={whole}")
         timer = engine.epoch_timer(warmup)
         with engine.tf.device(engine.device_name(opts["device"])):
             model.fit(x[:whole], y[:whole], batch_size=batch, epochs=warmup + epochs,
@@ -152,6 +153,7 @@ def infer(argv: list[str]) -> int:
             print(f"parameters={engine.trainable_parameters(model)}", flush=True)
         forward = engine.predict_step(model)
         processed = (samples // batch) * batch
+        print(f"samples={processed}")
 
         def run_pass():
             with tf.device(engine.device_name(opts["device"])):

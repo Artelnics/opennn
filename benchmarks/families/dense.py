@@ -207,6 +207,7 @@ def train_like(argv: list[str], mode: str) -> int:
         times.sort()
         median = times[len(times) // 2]
         samples_per_epoch = len(list(starts)) * batch
+        print(f"samples={samples_per_epoch}")
 
         metrics = evaluate(model, xt_np, yt_np, batch, opts)
 
@@ -260,6 +261,7 @@ def infer(argv: list[str]) -> int:
             print(f"parameters={sum(p.numel() for p in model.parameters())}", flush=True)
         forward, how = compiled(model, opts, "max-autotune-no-cudagraphs")
         processed = (samples // batch) * batch
+        print(f"samples={processed}")
 
         def run_pass():
             with torch.no_grad(), autocast_ctx(opts):

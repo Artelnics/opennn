@@ -260,6 +260,7 @@ int main(int argc, char* argv[])
 
             // Count only the full batches processed during the epoch.
             const Index samples_per_epoch = (samples / batch) * batch;
+            cout << "samples=" << samples_per_epoch << "\n";
 
             Evaluation analysis(network.get(), &test_dataset);
 
@@ -321,6 +322,7 @@ int main(int argc, char* argv[])
         for (const Index batch : batches)
         {
             const Index processed = (samples / batch) * batch;
+            cout << "samples=" << processed << "\n";
             ForwardPropagation forward_propagation(batch, network.get(),
                                                    ForwardPropagationMode::Inference);
 

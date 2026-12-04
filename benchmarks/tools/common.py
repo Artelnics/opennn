@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import bisect
 import ctypes
+import hashlib
 import math
 import os
 import platform
@@ -145,6 +146,20 @@ def file_info(path: Path) -> dict[str, Any]:
     if info["exists"]:
         stat = path.stat()
         info.update(bytes=stat.st_size, mtime=stat.st_mtime)
+        if path.is_file():
+            with path.open("rb") as stream:
+                info["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+        else:
+            # Match the ImageNet manifest's sorted class, name and content hash.
+            digest = hashlib.sha256()
+            files = sorted(path.glob("*/*.JPEG"))
+            total = 0
+            for image in files:
+                with image.open("rb") as stream:
+                    checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+                total += image.stat().st_size
+                digest.update(f"{image.parent.name}\t{image.name}\t{checksum}\n".encode())
+            info.update(bytes=total, files=len(files), manifest_rows_sha256=digest.hexdigest())
 
     return info
 
@@ -162,10 +177,10 @@ def session_id() -> str:
     return os.environ.get(SESSION_ENV) or f"adhoc-{os.getpid()}"
 
 def clocks_locked() -> bool:
-    """Read OPENNN_BENCH_CLOCKS_LOCKED on Windows or use Linux persistence mode as a clock-lock proxy.
+    """Read OPENNN_BENCH_CLOCKS_LOCKED on Windows/WSL, or use Linux persistence mode as a proxy.
     Persistence mode alone does not prove that clocks are locked.
     """
-    if os.name == "nt":
+    if os.name == "nt" or "microsoft" in platform.release().lower():
         return os.environ.get("OPENNN_BENCH_CLOCKS_LOCKED") == "1"
 
     return run_text(["nvidia-smi", "--query-gpu=persistence_mode",

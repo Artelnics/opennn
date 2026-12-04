@@ -124,6 +124,7 @@ def infer(argv: list[str]) -> int:
 
     for batch in batches:
         processed = (samples // batch) * batch
+        print(f"samples={processed}")
         output = ort.OrtValue.ortvalue_from_shape_and_type([batch, 1], np.float32, location, 0)
         binding = session.io_binding()
         binding.bind_ortvalue_output(output_name, output)

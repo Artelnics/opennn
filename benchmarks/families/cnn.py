@@ -211,7 +211,7 @@ def train_like(argv: list[str], mode: str) -> int:
     report_anonymous_baseline()
     print(f"engine=pytorch\nmode={mode}\ndevice={opts['device']}")
     report_blas()
-    warmup = 1 if mode == "train" else 0
+    warmup = 2 if mode == "train" else 0
 
     for batch in batches:
         loader = loader_for(argv[2], batch, opts, shuffle=True)

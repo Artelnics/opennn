@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
+import statistics
 import subprocess
 import sys
 import time
@@ -404,6 +406,46 @@ def _is_number(text: str) -> bool:
     except ValueError:
         return False
 
+
+def measurement_gates(launches, family, mode, tolerance):
+    """Compare like batches, checking every successful repetition."""
+    shape_keys = {"parameters", "samples", "sequence", "input_vocab", "target_vocab",
+                  "hidden", "inputs", "past"}
+    required = {"parameters", "samples"}
+    if family == "transformer":
+        required.update(("sequence", "input_vocab", "target_vocab"))
+    quality_required = family == "dense" and mode == "train"
+    shapes, reference, accuracies, rates = {}, {}, {}, {}
+    shape_ok = True
+    for item in launches:
+        if not item["fits"]:
+            continue
+        engine, batch = item["engine"], str(item["batch"])
+        shape = {k: v for k, v in item["fields"].items() if k in shape_keys}
+        shapes.setdefault(engine, shape)
+        expected = reference.setdefault(batch, shape)
+        if (shape != expected or any(not shape.get(key, "").isdigit()
+                                     or int(shape[key]) <= 0 for key in required)):
+            shape_ok = False
+        if quality_required:
+            value = item["quality"].get(f"batch_{batch}_test_accuracy")
+            accuracies.setdefault(batch, []).append(
+                value if value is not None and math.isfinite(value) else None)
+        rates.setdefault((engine, batch), []).append(item["samples_per_sec"])
+
+    quality_ok = all(None not in values and agrees(values, tolerance)
+                     for values in accuracies.values())
+    coefficients = {}
+    for (engine, batch), values in rates.items():
+        if len(values) >= 2 and min(values) > 0:
+            cv = statistics.stdev(values) / statistics.mean(values)
+            coefficients.setdefault(engine, {})[batch] = cv
+    stable = all(cv <= 0.03 for batches in coefficients.values() for cv in batches.values())
+    return ({"agrees": bool(reference) and shape_ok, "reported": shapes},
+            {"agrees": not quality_required or bool(accuracies) and quality_ok,
+             "applicable": quality_required, "tolerance": tolerance, "accuracies": accuracies},
+            {"agrees": stable, "cv_by_engine_and_batch": coefficients, "limit": 0.03})
+
 def main() -> int:
     from experiment import SPECIALIZED_FAMILIES, dispatch
     specialized = dispatch(sys.argv[1:])
@@ -460,6 +502,9 @@ def main() -> int:
 
     engines = [e.strip() for e in args.engines.split(",") if e.strip()]
     start_batch, to_oom = rungs(args.batch)
+    if (not engines or not start_batch or min(start_batch) < 1
+            or min(args.epochs, args.repeats, args.rounds) < 1 or args.warmup_rounds < 0):
+        parser.error("provide at least one engine, a positive batch and positive work counts")
     git = git_metadata()
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
@@ -479,6 +524,7 @@ def main() -> int:
         print(f"  machine not quiet: {busy_before:.1%} busy before launch "
               f"(threshold {BUSY_THRESHOLD:.1%}) -> results/scratch/")
 
+    dataset_info = {name: file_info(Path(path)) for name, path in data.items()}
     launches: list[dict] = []
     warmup_launches: list[dict] = []
 
@@ -573,47 +619,8 @@ def main() -> int:
             entry.update(capacity_summary([l for l in launches if l["engine"] == engine]))
         summary[engine] = entry
 
-    # The quality gate: a speed win bought by computing something different is
-    # not a speed win, so agreement is checked before any number is published.
-    #
-    # Compared per batch, across engines. Across batches it is not a gate at
-    # all -- training the same model at 8,192 and 16,384 legitimately reaches
-    # different accuracies, and lumping those together makes a single-engine
-    # sweep disagree with itself.
-    def accuracy_of(launch: dict) -> float:
-        return next((v for k, v in launch["quality"].items()
-                     if k.endswith("test_accuracy")), float("nan"))
-
-    per_batch: dict[int, list[float]] = {}
-    for launch_result in launches:
-        if launch_result["returncode"] == 0:
-            per_batch.setdefault(launch_result["batch"], []).append(accuracy_of(launch_result))
-
-    accuracies = {str(batch): values for batch, values in sorted(per_batch.items())}
-    gate = all(agrees(values, args.tolerance) for values in per_batch.values())
-
-    # A shape gate, alongside the quality gate. Two engines can only be
-    # compared on the same tensor shape: transformer.cpp derives sequence
-    # length from OpenNN's tokeniser and transformer.py from whitespace, and
-    # on WMT14 those give 158 against 128 -- 23% more positions per sequence
-    # for one engine. That is invisible in a throughput number and fatal to
-    # what it means, so it is checked rather than assumed.
-    shapes: dict[str, dict[str, str]] = {}
-    for launch_result in launches:
-        if launch_result["returncode"] != 0:
-            continue
-        # Dataset identity is recorded once from the runner's authoritative
-        # paths in artifact["datasets"].  It is not a tensor shape, and the
-        # key/value log parser intentionally stops at whitespace, so putting a
-        # Windows path here made two launches of the same file disagree at the
-        # first space in its resolved name.
-        reported = {k: v for k, v in launch_result["fields"].items()
-                    if k in ("sequence", "input_vocab", "target_vocab", "samples",
-                             "parameters", "hidden", "inputs", "past")}
-        if reported:
-            shapes.setdefault(launch_result["engine"], reported)
-
-    shape_agrees = len({tuple(sorted(v.items())) for v in shapes.values()}) <= 1
+    shape_gate, quality_gate, stability_gate = measurement_gates(
+        launches, args.family, args.mode, args.tolerance)
 
     busy_after = cpu_busy_fraction(cores=watched_cores)
     busy_during, busy_during_at = busiest_second(launches)
@@ -624,6 +631,23 @@ def main() -> int:
     machine_busy = (machine_busy or busy_after > BUSY_THRESHOLD
                     or busy_during > BUSY_THRESHOLD)
 
+    capacity_valid = not to_oom or all(stats["frontier_valid"] for stats in summary.values())
+    checks = {
+        "capacity": capacity_valid,
+        "launches": all(item["fits"] or (to_oom and item["failure_kind"] == "oom")
+                        for item in warmup_launches + launches),
+        "timing": all(item["samples_per_sec"] > 0
+                      and item["timed_window"]["start_unix"] is not None
+                      and item["timed_window"]["end_unix"] is not None
+                      and item["timed_window"]["end_unix"] > item["timed_window"]["start_unix"]
+                      for item in launches if item["fits"]),
+        "shape": shape_gate["agrees"], "quality": quality_gate["agrees"],
+        "stability": stability_gate["agrees"],
+        "unthrottled": not any(
+            item["instruments"].get("telemetry", {}).get(key)
+            for item in launches for key in ("thermal_throttled", "power_throttled")),
+    }
+    failed_checks = [name for name, passed in checks.items() if not passed]
     artifact = {
         "schema_version": 1,
         "benchmark_id": f"{args.device}-{args.family}-{args.mode}",
@@ -635,7 +659,7 @@ def main() -> int:
         "machine": gpu_state(),
         "cpu": cpu_state(),
         "frameworks": engine_frameworks(engines),
-        "datasets": {name: file_info(Path(path)) for name, path in data.items()},
+        "datasets": dataset_info,
         "clocks_locked": clocks_locked(),
         "machine_quiet": {"busy_before": round(busy_before, 4),
                           "busy_after": round(busy_after, 4),
@@ -643,17 +667,17 @@ def main() -> int:
                           "busy_during_at": busy_during_at,
                           "threshold": BUSY_THRESHOLD,
                           "quiet": not machine_busy},
-        "quality_gate": {"agrees": gate, "tolerance": args.tolerance,
-                         "accuracies": accuracies},
-        "shape_gate": {"agrees": shape_agrees, "reported": shapes},
+        "quality_gate": quality_gate,
+        "shape_gate": shape_gate,
+        "stability_gate": stability_gate,
+        "failed_checks": failed_checks,
         "summary": summary,
         "launches": launches,
         "warmup_launches": warmup_launches,
     }
 
     name = f"{artifact['benchmark_id']}{'-' + args.label if args.label else ''}-{run_id}.json"
-    capacity_valid = not to_oom or all(stats["frontier_valid"] for stats in summary.values())
-    path = result_destination(git.get("dirty"), args.device, machine_busy or not capacity_valid) / name
+    path = result_destination(git.get("dirty"), args.device, machine_busy or bool(failed_checks)) / name
     path.write_text(json.dumps(artifact, indent=2, default=str))
 
     print()
@@ -673,20 +697,20 @@ def main() -> int:
     # Every engine against the first one listed (OpenNN by default), so a
     # three-engine cell prints both ratios rather than none.
     measured = [name for name, stats in summary.items() if "median_samples_per_sec" in stats]
-    if len(measured) >= 2:
+    if len(measured) >= 2 and not failed_checks:
         reference = measured[0]
         for other in measured[1:]:
             ratio = (summary[reference]["median_samples_per_sec"]
                      / max(summary[other]["median_samples_per_sec"], 1))
             print(f"  {reference} / {other} = {ratio:.3f}x")
 
-    if not shape_agrees:
+    if not shape_gate["agrees"]:
         print("\n  SHAPE GATE FAILED: engines report different tensor shapes --")
-        for engine, reported in shapes.items():
+        for engine, reported in shape_gate["reported"].items():
             print(f"    {engine:<8} {reported}")
         print("    the throughput numbers above are not measuring the same work")
 
-    if not gate:
+    if not quality_gate["agrees"]:
         print(f"\n  QUALITY GATE FAILED: accuracies disagree beyond {args.tolerance:.0%}"
               f" -- the speed numbers above are not a like-for-like comparison")
     if git.get("dirty") is not False:
@@ -704,8 +728,12 @@ def main() -> int:
         print("\n  clocks unlocked -> results/scratch/. Provisional: margins under"
               "\n  ~2% are not resolvable while the clock floats.")
 
+    if failed_checks:
+        print("  failed checks: " + ", ".join(failed_checks))
     print(f"\nwrote {path}")
-    return 0 if capacity_valid else 3
+    if not capacity_valid:
+        return 3
+    return int(bool(failed_checks))
 
 if __name__ == "__main__":
     raise SystemExit(main())

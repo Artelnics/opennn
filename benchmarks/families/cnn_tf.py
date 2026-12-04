@@ -125,7 +125,7 @@ def train_like(argv: list[str], mode: str) -> int:
     header(mode, opts)
     print(f"dtype_policy={policy}")
     engine.report_opened(argv[2])
-    warmup = 1 if mode == "train" else 0
+    warmup = 2 if mode == "train" else 0
 
     for batch in batches:
         images, samples = dataset_for(argv[2], batch, opts["size"], shuffle=True)
