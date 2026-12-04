@@ -7,6 +7,8 @@
 #include "opennn/core/io_utilities.h"
 #include "opennn/network/operators/tokenizer_operator.h"
 
+#include <mutex>
+
 namespace opennn
 {
 
@@ -76,13 +78,16 @@ public:
 
     optional<Record> split_line(string_view line, bool with_id = true) const;
 
-    const TokenizerOperator* get_training_tokenizer() const override { return get_tokenizer(); }
-    const TokenizerOperator* get_training_tokenizer(VariableRole role) const override { return get_tokenizer(role); }
+    // The tokenizer the network keeps: words absent from the Training samples are
+    // renamed [unused_N], so that the network reads them as [UNK].
+    const TokenizerOperator* get_training_tokenizer() const override { return get_training_tokenizer(VariableRole::Input); }
+    const TokenizerOperator* get_training_tokenizer(VariableRole) const override;
     bool supports_bf16_inputs() const override { return options.input_layout == InputLayout::TokensAndMask; }
     VectorI calculate_target_distribution() const override;
 
     using Dataset::set_storage_mode;
     void set_storage_mode(StorageMode) override;
+    void enable_device_residency() override;
     void to_JSON(JsonWriter&) const override;
     void from_JSON(const JsonDocument&) override;
 
@@ -113,6 +118,14 @@ private:
         vector<string> ids;
     };
 
+    // Maps every token id to itself, or to [UNK] when the token occurs fewer than
+    // minimum_token_frequency times in the Training samples. Empty when nothing changes.
+    struct TrainingVocabulary
+    {
+        vector<Index> ids;
+        unique_ptr<TokenizerOperator> tokenizer;
+    };
+
     VariableRole token_role() const noexcept;
     void configure(Index samples, Index input_length, Index target_length);
     void load_documents(Documents&) const;
@@ -124,8 +137,13 @@ private:
     bool uses_cache() const noexcept;
     void store_matrix_record(Index, span<const int32_t>);
     void write_records(Index, const function<void(Index, span<int32_t>)>&);
+    void read_sequences(VariableRole, const vector<Index>&, const vector<Index>&,
+                        float*, ColumnContiguity) const;
     void fill_sequences(VariableRole, const vector<Index>&, const vector<Index>&,
                         float*, ColumnContiguity) const;
+    void on_sample_roles_changed() noexcept override;
+    TrainingVocabulary fit_training_vocabulary(const TokenizerOperator&, VariableRole) const;
+    const TrainingVocabulary& get_training_vocabulary(VariableRole) const;
     void write_configuration(JsonWriter&) const;
     void read_configuration(const Json*);
     bool load_cache(const filesystem::path&);
@@ -144,6 +162,11 @@ private:
     Index record_tokens = 0;
     filesystem::path cache_path;
     mutable FileReader cache_reader;
+
+    mutable std::mutex training_vocabulary_mutex;
+    mutable TrainingVocabulary input_training_vocabulary;
+    mutable TrainingVocabulary target_training_vocabulary;
+    mutable bool training_vocabulary_valid = false;
 };
 
 }

@@ -1242,8 +1242,7 @@ namespace
 {
 void check_resident_text_matrix(TextDataset& dataset)
 {
-    const vector<Index> samples{1, 0};
-    const MatrixR expected = dataset.get_data();
+    const vector<Index> samples{2, 0};
     for (const Type precision : {Type::FP32, Type::BF16})
     {
         if (precision == Type::BF16 && device::cuda_compute_capability() < 80) continue;
@@ -1266,9 +1265,12 @@ void check_resident_text_matrix(TextDataset& dataset)
             vector<float> actual(size_t(slot.shape.size()));
             copy_device_to_host_float(slot.buffer.data(), slot.type, slot.shape.size(), actual.data(), stream);
             device::synchronize(stream);
-            for (size_t row = 0; row < samples.size(); ++row)
-                for (size_t column = 0; column < features.size(); ++column)
-                    EXPECT_FLOAT_EQ(actual[row * features.size() + column], expected(samples[row], features[column]));
+            vector<float> expected(samples.size() * features.size());
+            if (role == VariableRole::Input) dataset.fill_inputs(samples, features, expected.data(), FillMode::Inference);
+            else if (role == VariableRole::Decoder) dataset.fill_decoder(samples, features, expected.data(), FillMode::Inference);
+            else dataset.fill_targets(samples, features, expected.data(), FillMode::Inference);
+            for (size_t i = 0; i < expected.size(); ++i)
+                EXPECT_FLOAT_EQ(actual[i], expected[i]);
         }
     }
 }
@@ -1284,6 +1286,9 @@ TEST(TextDataset, CudaResidentMatricesPreserveTokenAndMaskLayouts)
     next_token.set_storage_mode(Dataset::StorageMode::Matrix);
     next_token.read_txt(corpus);
     ASSERT_EQ(next_token.get_data().cols(), 6);
+    next_token.set_sample_roles("Training");
+    next_token.set_sample_role(2, SampleRole::Testing);
+    ASSERT_NE(next_token.get_training_tokenizer(), next_token.get_tokenizer());
     check_resident_text_matrix(next_token);
 
     const string vocabulary = write_lines("opennn_resident_wordpiece_vocab.txt", bert_vocabulary);
@@ -1293,4 +1298,137 @@ TEST(TextDataset, CudaResidentMatricesPreserveTokenAndMaskLayouts)
     check_resident_text_matrix(masked);
     remove_text_generation_files(corpus);
     clean_up(vocabulary, text, 8);
+}
+
+TEST(TextDatasetClassification, WordsOutsideTrainingAreReadAsUnknown)
+{
+    const string path = temp_language_file("opennn_text_training_vocabulary.txt",
+        "good phone good screen\tGood\n"
+        "bad phone bad screen\tBad\n"
+        "good battery\tGood\n"
+        "bad battery\tBad\n"
+        "zebra phone\tGood\n");
+    const ScopeExit cleanup([&] { remove_language_file(path); });
+    for (const auto storage : {Dataset::StorageMode::Matrix, Dataset::StorageMode::BinaryFile})
+    {
+        TextDataset dataset;
+        dataset.set_storage_mode(storage);
+        dataset.read_txt(path);
+        dataset.set_sample_roles("Training");
+        dataset.set_sample_role(4, SampleRole::Testing);
+
+        const TokenizerOperator* tokenizer = dataset.get_tokenizer();
+        const Index unknown = tokenizer->get_unk_id();
+        const Index zebra = tokenizer->token_to_id("zebra");
+        const Index phone = tokenizer->token_to_id("phone");
+        ASSERT_NE(zebra, unknown);
+
+        const vector<Index> features = dataset.get_feature_indices(VariableRole::Input);
+        vector<float> tokens(features.size());
+        dataset.fill_inputs({4}, features, tokens.data(), FillMode::Inference);
+        EXPECT_EQ(tokens[1], float(unknown));
+        EXPECT_EQ(tokens[2], float(phone));
+        EXPECT_EQ(dataset.encode_text(vector<string>{"zebra phone"})[1], unknown);
+        if (storage == Dataset::StorageMode::Matrix)
+            EXPECT_EQ(dataset.get_data()(4, 1), float(zebra));
+
+        const TokenizerOperator* training_tokenizer = dataset.get_training_tokenizer();
+        EXPECT_EQ(training_tokenizer->get_vocabulary_size(), tokenizer->get_vocabulary_size());
+        EXPECT_EQ(training_tokenizer->token_to_id("zebra"), unknown);
+        EXPECT_EQ(training_tokenizer->token_to_id("phone"), phone);
+
+        JsonWriter saved;
+        dataset.to_JSON(saved);
+        JsonDocument document;
+        document.set_root(Json::parse(saved.c_str()));
+        TextDataset restored;
+        restored.from_JSON(document);
+        vector<float> restored_tokens(features.size());
+        restored.fill_inputs({4}, features, restored_tokens.data(), FillMode::Inference);
+        EXPECT_EQ(restored_tokens, tokens);
+
+        dataset.set_sample_role(4, SampleRole::Training);
+        dataset.fill_inputs({4}, features, tokens.data(), FillMode::Inference);
+        EXPECT_EQ(tokens[1], float(zebra));
+        EXPECT_EQ(dataset.get_training_tokenizer(), tokenizer);
+    }
+}
+
+TEST(TextDatasetClassification, MinimumFrequencyCountsTrainingSamplesOnly)
+{
+    const string path = temp_language_file("opennn_text_training_frequency.txt",
+        "rare common\tGood\n"
+        "common\tBad\n"
+        "common\tGood\n"
+        "rare common\tBad\n");
+    const ScopeExit cleanup([&] { remove_language_file(path); });
+    TextDataset dataset(TextDataset::Options{.minimum_token_frequency = 2});
+    dataset.read_txt(path);
+    dataset.set_sample_roles("Training");
+    dataset.set_sample_role(3, SampleRole::Testing);
+
+    const TokenizerOperator* tokenizer = dataset.get_tokenizer();
+    const Index rare = tokenizer->token_to_id("rare");
+    ASSERT_NE(rare, tokenizer->get_unk_id());
+
+    const vector<Index> features = dataset.get_feature_indices(VariableRole::Input);
+    vector<float> tokens(features.size());
+    dataset.fill_inputs({0}, features, tokens.data(), FillMode::Inference);
+    EXPECT_EQ(tokens[1], float(tokenizer->get_unk_id()));
+    EXPECT_EQ(tokens[2], float(tokenizer->token_to_id("common")));
+
+    dataset.set_sample_role(3, SampleRole::Training);
+    dataset.fill_inputs({0}, features, tokens.data(), FillMode::Inference);
+    EXPECT_EQ(tokens[1], float(rare));
+}
+
+TEST(TextDatasetNextToken, WordsOutsideTrainingAreReadAsUnknown)
+{
+    const filesystem::path path = write_text_generation_file("opennn_text_generation_training_vocabulary.txt",
+        "alpha beta gamma delta alpha beta gamma delta alpha beta gamma omega");
+    const ScopeExit cleanup([&] { remove_text_generation_files(path); });
+    TextDataset dataset(TextDataset::Options{.task = TextDataset::Task::NextToken, .sequence_length = 3});
+    dataset.read_txt(path);
+    dataset.set_sample_roles("Training");
+    dataset.set_sample_role(2, SampleRole::Testing);
+
+    // "delta" only ever appears as the last target token of a Training sample.
+    const TokenizerOperator* tokenizer = dataset.get_tokenizer();
+    const vector<Index> features = dataset.get_feature_indices(VariableRole::Target);
+    vector<float> targets(features.size());
+    dataset.fill_targets({0}, features, targets.data(), FillMode::Inference);
+    EXPECT_EQ(targets.back(), float(tokenizer->token_to_id("delta")));
+    dataset.fill_targets({2}, features, targets.data(), FillMode::Inference);
+    EXPECT_EQ(targets.back(), float(tokenizer->get_unk_id()));
+    EXPECT_EQ(dataset.get_training_tokenizer(VariableRole::Target)->token_to_id("omega"), tokenizer->get_unk_id());
+}
+
+TEST(TextDatasetSequenceToSequence, WordsOutsideTrainingAreReadAsUnknown)
+{
+    const string path = temp_language_file("opennn_text_pairs_training_vocabulary.txt",
+        "hello world\tbonjour monde\n"
+        "hello\tbonjour\n"
+        "world\tmonde\n"
+        "hello friend\tbonjour ami\n");
+    const ScopeExit cleanup([&] { remove_language_file(path); });
+    TextDataset dataset(TextDataset::Options{.task = TextDataset::Task::SequenceToSequence});
+    dataset.read_txt(path);
+    dataset.set_sample_roles("Training");
+    dataset.set_sample_role(3, SampleRole::Testing);
+
+    const auto fill = [&](VariableRole role)
+    {
+        const vector<Index> features = dataset.get_feature_indices(role);
+        vector<float> tokens(features.size());
+        if (role == VariableRole::Input) dataset.fill_inputs({3}, features, tokens.data(), FillMode::Inference);
+        else if (role == VariableRole::Decoder) dataset.fill_decoder({3}, features, tokens.data(), FillMode::Inference);
+        else dataset.fill_targets({3}, features, tokens.data(), FillMode::Inference);
+        return tokens;
+    };
+    const TokenizerOperator* input_tokenizer = dataset.get_tokenizer();
+    const TokenizerOperator* target_tokenizer = dataset.get_tokenizer(VariableRole::Target);
+    EXPECT_EQ(fill(VariableRole::Input)[2], float(input_tokenizer->get_unk_id()));
+    EXPECT_EQ(fill(VariableRole::Decoder)[2], float(target_tokenizer->get_unk_id()));
+    EXPECT_EQ(fill(VariableRole::Target)[0], float(target_tokenizer->token_to_id("bonjour")));
+    EXPECT_EQ(fill(VariableRole::Target)[1], float(target_tokenizer->get_unk_id()));
 }

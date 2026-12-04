@@ -112,6 +112,13 @@ void fit_corpus_tokenizer(TokenizerOperator& tokenizer, const vector<string_view
                                               maximum_vocabulary_size, minimum_token_frequency));
 }
 
+template <typename T>
+void map_token_ids(span<const Index> ids, span<T> tokens)
+{
+    if (ids.empty()) return;
+    for (T& token : tokens) token = T(ids[size_t(token)]);
+}
+
 }
 
 TextDataset::TextDataset() : TextDataset(Options{}) {}
@@ -246,7 +253,9 @@ vector<Index> TextDataset::encode_text(span<const string> texts) const
         lengths.push_back(ssize(column));
         tokens.insert(tokens.end(), make_move_iterator(column.begin()), make_move_iterator(column.end()));
     }
-    return encode_input(tokens, lengths, get_sequence_length(VariableRole::Input));
+    vector<Index> ids = encode_input(tokens, lengths, get_sequence_length(VariableRole::Input));
+    map_token_ids(get_training_vocabulary(VariableRole::Input).ids, span(ids));
+    return ids;
 }
 
 void TextDataset::set_tokenizer(unique_ptr<TokenizerOperator> replacement, VariableRole role)
@@ -280,6 +289,22 @@ void TextDataset::set_storage_mode(StorageMode new_mode)
     throw_if(new_mode == StorageMode::Matrix && get_samples_number() > 0 && data.size() == 0,
              "TextDataset: select Matrix storage before reading the corpus.");
     Dataset::set_storage_mode(new_mode);
+}
+
+void TextDataset::enable_device_residency()
+{
+    if (!device::is_cuda_build() || data.size() == 0 || is_device_resident()) return;
+
+    MatrixR staged = data;
+    Index column = 0;
+    for (const Segment& segment : segments)
+    {
+        const vector<Index>& ids = get_training_vocabulary(segment.role).ids;
+        for (Index row = 0; row < staged.rows(); ++row)
+            map_token_ids(ids, span(staged.row(row).data() + column, size_t(segment.length)));
+        column += segment.length;
+    }
+    upload_device_matrix(staged);
 }
 
 void TextDataset::configure(Index samples, Index input_length, Index target_length)
@@ -851,7 +876,7 @@ void TextDataset::write_records(Index samples, const function<void(Index, span<i
     }
 }
 
-void TextDataset::fill_sequences(VariableRole role, const vector<Index>& samples,
+void TextDataset::read_sequences(VariableRole role, const vector<Index>& samples,
                                 const vector<Index>& features, float* destination,
                                 ColumnContiguity contiguity) const
 {
@@ -899,6 +924,14 @@ void TextDataset::fill_sequences(VariableRole role, const vector<Index>& samples
     }
 }
 
+void TextDataset::fill_sequences(VariableRole role, const vector<Index>& samples,
+                                const vector<Index>& features, float* destination,
+                                ColumnContiguity contiguity) const
+{
+    read_sequences(role, samples, features, destination, contiguity);
+    map_token_ids(get_training_vocabulary(role).ids, span(destination, samples.size() * features.size()));
+}
+
 void TextDataset::fill_batch(Batch& batch, const vector<Index>& samples,
                               const FeatureSelection& features, FillMode mode) const
 {
@@ -926,6 +959,8 @@ void TextDataset::fill_batch(Batch& batch, const vector<Index>& samples,
         ranges::copy(record | views::take(inputs), batch.input.host.as<float>() + i * inputs);
         ranges::copy(record | views::drop(record_tokens - targets), batch.target.host.as<float>() + i * targets);
     }
+    map_token_ids(get_training_vocabulary(VariableRole::Input).ids,
+                  span(batch.input.host.as<float>(), size_t(batch.batch_size * inputs)));
 }
 
 void TextDataset::fill_inputs(const vector<Index>& samples, const vector<Index>& features,
@@ -944,6 +979,86 @@ void TextDataset::fill_decoder(const vector<Index>& samples, const vector<Index>
                               float* output, FillMode, ColumnContiguity contiguity) const
 {
     fill_sequences(VariableRole::Decoder, samples, features, output, contiguity);
+}
+
+void TextDataset::on_sample_roles_changed() noexcept
+{
+    training_vocabulary_valid = false;
+    if (is_device_resident()) disable_device_residency();
+}
+
+// Like training scaling, this looks only at the Training samples, or at every used
+// sample when there are none. The vocabulary, and so its size, still comes from all
+// of them: this decides only which of its words the model may see.
+TextDataset::TrainingVocabulary TextDataset::fit_training_vocabulary(const TokenizerOperator& source,
+                                                                     VariableRole role) const
+{
+    vector<Index> samples = get_sample_indices(SampleRole::Training);
+    if (samples.empty()) samples = get_used_sample_indices();
+    if (samples.empty()) return {};
+
+    vector<Index> counts(size_t(source.get_vocabulary_size()), 0);
+    const auto count = [&](VariableRole counted_role, const vector<Index>& features)
+    {
+        constexpr Index chunk = 4096;
+        vector<float> tokens;
+        for (Index first = 0; first < ssize(samples); first += chunk)
+        {
+            const vector<Index> chunk_samples(samples.begin() + first,
+                                              samples.begin() + min(first + chunk, ssize(samples)));
+            tokens.resize(chunk_samples.size() * features.size());
+            read_sequences(counted_role, chunk_samples, features, tokens.data(), ColumnContiguity::Unknown);
+            for (const float token : tokens) ++counts[size_t(token)];
+        }
+    };
+    count(role, get_feature_indices(role));
+    // NextToken targets repeat the inputs shifted by one place; only their last token is new.
+    if (options.task == Task::NextToken)
+        count(VariableRole::Target, {get_feature_indices(VariableRole::Target).back()});
+
+    TrainingVocabulary fitted;
+    fitted.ids.resize(counts.size());
+    vector<string> vocabulary = source.get_vocabulary();
+    const Index reserved = ssize(source.get_reserved_tokens());
+    const Index minimum_frequency = max<Index>(1, options.minimum_token_frequency);
+    bool unseen = false;
+    for (Index id = 0; id < ssize(counts); ++id)
+    {
+        const bool seen = id < reserved || counts[size_t(id)] >= minimum_frequency;
+        fitted.ids[size_t(id)] = seen ? id : source.get_unk_id();
+        if (seen) continue;
+        vocabulary[size_t(id)] = format("[unused_{}]", id);
+        unseen = true;
+    }
+    if (!unseen) return {};
+    fitted.tokenizer = source.clone();
+    fitted.tokenizer->set_vocabulary(vocabulary);
+    return fitted;
+}
+
+const TextDataset::TrainingVocabulary& TextDataset::get_training_vocabulary(VariableRole role) const
+{
+    static const TrainingVocabulary unchanged;
+    const TokenizerOperator* selected = get_tokenizer(role);
+    if (!selected) return unchanged;
+
+    const std::lock_guard lock(training_vocabulary_mutex);
+    if (!training_vocabulary_valid)
+    {
+        input_training_vocabulary = fixed_vocabulary
+            ? TrainingVocabulary{} : fit_training_vocabulary(*tokenizer, token_role());
+        target_training_vocabulary = !target_tokenizer || fixed_target_vocabulary
+            ? TrainingVocabulary{} : fit_training_vocabulary(*target_tokenizer, VariableRole::Target);
+        training_vocabulary_valid = true;
+    }
+    return selected == tokenizer.get() ? input_training_vocabulary : target_training_vocabulary;
+}
+
+const TokenizerOperator* TextDataset::get_training_tokenizer(VariableRole role) const
+{
+    const TokenizerOperator* selected = get_tokenizer(role);
+    const TrainingVocabulary& fitted = get_training_vocabulary(role);
+    return fitted.tokenizer ? fitted.tokenizer.get() : selected;
 }
 
 VectorI TextDataset::calculate_target_distribution() const
