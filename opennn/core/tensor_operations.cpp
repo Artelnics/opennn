@@ -1996,6 +1996,26 @@ static bool& wgrad_direct_store_declined(const WgradStoreKey& key)
     return declined[key];
 }
 
+// Whether a BF16 weight gradient is stored in BF16 and cast, rather than
+// written in FP32 through the BGRADA epilogue. cuBLASLt's FP32-store BGRADA
+// kernels need 16-byte rows; when either feature count is not a multiple of
+// eight BF16 values it falls back to a SIMT GEMM and a separate bias
+// reduction, while the BF16 store keeps tensor cores. On an RTX 4080 a
+// 14,730-word vocabulary projection took 6.6 ms per step that way and 1.9 ms
+// staged. Compact gradients with a long reduction also stage; compare the
+// reduction with both feature counts so a wide, shallow layer is not treated
+// as square.
+static bool stage_bf16_weight_gradient(int output_columns, int input_columns, int total_rows)
+{
+    constexpr int bf16_per_vector = 8;
+
+    if (output_columns % bf16_per_vector != 0 || input_columns % bf16_per_vector != 0)
+        return true;
+
+    return Index(output_columns) * Index(input_columns) <= Index(64) * 1024
+        && Index(total_rows) >= 2 * (Index(output_columns) + Index(input_columns));
+}
+
 // The atomic bias reduction needs a zeroed destination. Use cuDNN's fill to
 // allow a kernel node on the compute stream during graph capture; whether it
 // avoids a memset node depends on the cuDNN version and requires trace checks.
@@ -2064,14 +2084,9 @@ static void linear_backward_gpu(const TensorView& output_delta, const TensorView
         {output_columns, input_columns, total_rows,
          int(wgrad_epilogue), int(delta_dtype), int(input_dtype)});
 
-    // For compact BF16 gradients with a long reduction, stage the result in
-    // BF16 to avoid a slow FP32 BGRADA kernel. Compare the reduction length
-    // with both feature counts so a wide, shallow layer is not treated as square.
-    const bool skinny_wgrad = Index(output_columns) * Index(input_columns) <= Index(64) * 1024
-                           && Index(total_rows) >= 2 * (Index(output_columns) + Index(input_columns));
-
     const bool direct_fp32_store = !output_delta.is_bf16()
-        || (!store_declined && !force_staged && !skinny_wgrad);
+        || (!store_declined && !force_staged
+            && !stage_bf16_weight_gradient(output_columns, input_columns, total_rows));
 
     bool stored = false;
     bool bias_stored = false;
