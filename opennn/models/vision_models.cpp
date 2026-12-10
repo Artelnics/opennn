@@ -214,7 +214,9 @@ ResNet::ResNet(const Shape& input_shape,
                            {last_index});
 
     add_layer(make_unique<Dense>(get_layer(last_index)->get_output_shape(),
-                                 output_shape, "Softmax", BatchNormalization::No, "classifier"),
+                                 output_shape,
+                                 output_shape[0] == 1 ? "Sigmoid" : "Softmax",
+                                 BatchNormalization::No, "classifier"),
               {last_index});
 
     compile();

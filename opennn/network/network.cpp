@@ -1054,8 +1054,18 @@ void Network::forward_propagate(const vector<TensorView>& input_view,
         if (Index(layer_i) >= first_layer_index)
             forward_propagation.inputs[layer_i][source_j] = pick_input(ext_idx);
 
+    // Frozen layers ahead of the first trainable one never back-propagate, so
+    // they run in inference mode: batch normalization keeps its running
+    // statistics instead of re-estimating them from every batch, which is what
+    // keeps a pretrained backbone pretrained while only the head trains.
+    const Index first_trainable_layer_index = is_training(pass)
+        ? get_first_trainable_layer_index() : 0;
+
     for (Index i = first_layer_index; i <= last_layer_index; ++i)
     {
+        const ForwardPropagationMode layer_pass =
+            i < first_trainable_layer_index ? ForwardPropagationMode::Inference : pass;
+
         const vector<Index>& sources = source_layers[i];
         auto& input_slot = forward_propagation.inputs[i];
 
@@ -1073,7 +1083,7 @@ void Network::forward_propagate(const vector<TensorView>& input_view,
             forward_propagation.gather_output_window();
 
         PROFILE_SCOPE("fwd:" + layers[i]->get_name());
-        layers[i]->forward_propagate(forward_propagation, i, pass);
+        layers[i]->forward_propagate(forward_propagation, i, layer_pass);
 
         forward_propagation.inherit_valid_lengths(size_t(i));
     }

@@ -113,6 +113,15 @@ public:
     void load_onnx_conv_bias(const float* bias, const float* kernel_nchw);
     void reinit_onnx_cls_out(float prior_bias);
 
+    // Loads a PyTorch convolution followed by its BatchNorm2d without folding:
+    // the kernel in OIHW layout and the four per-channel BN tensors, running
+    // statistics included, so a pretrained network keeps its inference output.
+    void load_conv_batch_normalization(const float* kernel_oihw,
+                                       const float* gamma,
+                                       const float* beta,
+                                       const float* running_mean,
+                                       const float* running_variance);
+
     void read_JSON_body(const Json*) override;
     void write_JSON_body(JsonWriter&) const override;
     void on_loaded() override { update_convolution_operator(); }

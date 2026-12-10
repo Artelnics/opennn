@@ -412,6 +412,33 @@ void Convolutional::load_onnx_folded_conv_bn(const float* kernel_nchw,
 #endif
 }
 
+void Convolutional::load_conv_batch_normalization(const float* kernel_oihw,
+                                                  const float* gamma,
+                                                  const float* beta,
+                                                  const float* running_mean,
+                                                  const float* running_variance)
+{
+    throw_if(!batch_norm.active(),
+             "Convolutional layer '{}': load_conv_batch_normalization requires batch normalization.",
+             label);
+
+    const Index O = convolution.kernels_number;
+
+    float* const weights = convolution.weights.as<float>();
+    for_each_kernel_weight(convolution, [&](Index ohwi, Index oihw, Index)
+                           { weights[ohwi] = kernel_oihw[oihw]; });
+
+    copy_n(gamma,            O, batch_norm.gamma.as<float>());
+    copy_n(beta,             O, batch_norm.beta.as<float>());
+    copy_n(running_mean,     O, batch_norm.running_mean.as<float>());
+    copy_n(running_variance, O, batch_norm.running_variance.as<float>());
+    batch_norm.invalidate_inference_cache();
+
+#ifdef OPENNN_HAS_CUDA
+    folded_dirty = true;
+#endif
+}
+
 void Convolutional::get_folded_parameters(vector<float>& kernel_oihw, vector<float>& bias) const
 {
     const Index O  = convolution.kernels_number;

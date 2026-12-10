@@ -436,6 +436,11 @@ Pooling::Pooling(const Shape& new_input_shape,
 
 Shape Pooling::get_output_shape() const
 {
+    throw_if(pool.input_height + 2 * pool.padding_height < pool.pool_height
+             || pool.input_width + 2 * pool.padding_width < pool.pool_width,
+             "Pooling layer '{}': pool size {}x{} does not fit an input of {}x{}.",
+             get_label(), pool.pool_height, pool.pool_width, pool.input_height, pool.input_width);
+
     return { get_output_height(), get_output_width(), pool.input_channels };
 }
 
@@ -550,10 +555,11 @@ void Pooling::apply_input_shape(const Shape& new_input_shape)
 {
     throw_if(new_input_shape.get_rank() != 3, "Input shape must be 3");
 
-    throw_if(new_input_shape[0] < pool.pool_height || new_input_shape[1] < pool.pool_width,
-             "Pooling layer '{}': pool size {}x{} does not fit an input of {}x{}.",
-             get_label(), pool.pool_height, pool.pool_width, new_input_shape[0], new_input_shape[1]);
-
+    // The input shape may arrive before the pool size: Layer::from_JSON applies
+    // the shape first and reads the body after it, so a global average pool
+    // over a 1x1 map met the default 2x2 pool here and the model could not be
+    // read back. set() and read_JSON_body validate the whole configuration,
+    // and a pool left larger than its input is caught at get_output_shape.
     pool.input_height = new_input_shape[0];
     pool.input_width = new_input_shape[1];
     pool.input_channels = new_input_shape[2];
