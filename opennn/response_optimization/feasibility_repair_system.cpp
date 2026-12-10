@@ -86,12 +86,15 @@ pair<FeasibilityRepairSystem::Vector, VectorR> FeasibilityRepairSystem::repair(V
     evaluated_point.resize(0);
     evaluated_output.resize(0);
     rounding_errors.resize(0);
+    held_columns.clear();
 
     Vector previous;
     Vector before_previous;
 
     for (Index i = 0; ; i++)
     {
+        const Vector unrounded = point;
+
         if (!point.allFinite() || !round_discrete(point)) return {};
 
         evaluate_constraints(point);
@@ -106,19 +109,25 @@ pair<FeasibilityRepairSystem::Vector, VectorR> FeasibilityRepairSystem::repair(V
 
         update_closest_failure();
 
-        if (i == feasibility_rounds) return {};
+        // A last round that ends unmet gets one more solve, with the inputs the rounding placed held as the
+        // categorical ones always are, unless that leaves nothing to move.
+        if (i == feasibility_rounds && feasibility_rounds > 0) held_columns = get_held_columns(point, unrounded);
 
-        if (previous.size() == point.size()
+        if (i > feasibility_rounds || (i == feasibility_rounds && held_columns.empty())) return {};
+
+        if (held_columns.empty() && previous.size() == point.size()
          && ((point - previous).cwiseAbs().array()
              <= double(numeric_tolerance)*spans.cwiseMax(double(EPSILON)).array()).all())
             return {};
 
-        if (before_previous.size() == point.size() && before_previous == point) return {};
+        if (held_columns.empty() && before_previous.size() == point.size() && before_previous == point) return {};
 
         before_previous.swap(previous);
         previous = point;
 
         Matrix jacobian = calculate_jacobian(point, row_values, evaluated_output);
+
+        if (!held_columns.empty() && (jacobian.array() == 0.0).all()) return {};
 
         row_scales = jacobian.rowwise().stableNorm();
         row_scales = (row_scales.array().isFinite() && row_scales.array() > double(EPSILON))
@@ -201,6 +210,23 @@ bool FeasibilityRepairSystem::round_discrete(Vector& point) const
     }
 
     return true;
+}
+
+
+// The inputs the rounding placed: the discrete ones and the members a cardinality budget switched off.
+vector<Index> FeasibilityRepairSystem::get_held_columns(const Vector& rounded, const Vector& unrounded) const
+{
+    vector<Index> held;
+
+    for (const Constraint& constraint : constraints)
+        if (const Index column = constraint.get_discrete_column(); column >= 0)
+            held.push_back(column);
+        else if (constraint.condition == Condition::Cardinality)
+            for (const auto& member : constraint.equation.symmetric_terms)
+                if (rounded(member.first) == 0.0 && unrounded(member.first) != 0.0)
+                    held.push_back(member.first);
+
+    return held;
 }
 
 
@@ -511,6 +537,9 @@ FeasibilityRepairSystem::Matrix FeasibilityRepairSystem::calculate_jacobian(cons
 
     for (const auto& [first_column, categories_number] : categorical_blocks)
         steps.segment(first_column, categories_number).setZero();
+
+    for (const Index column : held_columns)
+        steps(column) = 0.0;
 
     Matrix jacobian = Matrix::Zero(values.size(), point.size());
 

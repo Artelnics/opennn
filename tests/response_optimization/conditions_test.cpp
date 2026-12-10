@@ -899,6 +899,30 @@ TEST(Feasibility, RepairBudgetsControlNonlinearRepair)
 }
 
 
+TEST(Feasibility, LastRoundHoldsTheRoundedInputsAndSolvesTheRest)
+{
+    MinimalApproximation setup({"x1", "x2"}, {"y"});
+
+    for (const auto solver : {ResponseOptimization::FeasibilitySolver::LevenbergMarquardt,
+                              ResponseOptimization::FeasibilitySolver::GaussNewton,
+                              ResponseOptimization::FeasibilitySolver::Broyden})
+    {
+        RepairProbe probe(setup.network.get());
+        probe.add_constraint("x1", Condition::Integer);
+        probe.add_constraint("x1 + x2", Condition::Equal, {2.5f});
+        probe.set_feasibility_solver(solver);
+        probe.set_feasibility_rounds(1);
+        probe.calculate_domain();
+
+        const VectorR repaired = probe.get_feasible_points(VectorR::Constant(2, 0.4f)).first;
+
+        ASSERT_EQ(repaired.size(), 2);
+        EXPECT_EQ(repaired(0), round(repaired(0)));
+        EXPECT_NEAR(repaired(0) + repaired(1), 2.5f, 1e-4f);
+    }
+}
+
+
 TEST(Feasibility, FeasiblePointsPassThroughWithMinimalBudgets)
 {
     MinimalApproximation setup({"x1"}, {"y"});

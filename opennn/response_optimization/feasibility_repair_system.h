@@ -37,6 +37,7 @@ private:
 
     pair<Vector, VectorR> repair(Vector);
     bool round_discrete(Vector&) const;
+    vector<Index> get_held_columns(const Vector&, const Vector&) const;
     void set_rounding_errors(const Vector&, const Matrix&);
 
     const VectorR& evaluate_outputs(const Vector&);
@@ -85,6 +86,7 @@ private:
     Vector row_residuals;
     Vector evaluated_point;
     VectorR evaluated_output;
+    vector<Index> held_columns;
 
     pair<double, string> closest_failure{numeric_limits<double>::infinity(), {}};
 };
