@@ -4,6 +4,8 @@
 #include "opennn/core/pch.h"
 #include "opennn/response_optimization/expression_evaluator.h"
 #include "opennn/network/network.h"
+#include "opennn/network/layers/layer_registry.h"
+#include "opennn/network/layers/scaling_layer.h"
 #include "opennn/core/string_utilities.h"
 #include "opennn/core/variable.h"
 
@@ -22,6 +24,15 @@ using ExpressionNodePtr = unique_ptr<ExpressionNode>;
 constexpr Index max_nesting_depth = 256;
 
 constexpr Index max_operation_depth = 512;
+
+constexpr Index max_logic_nodes = Index(1) << 16;
+
+// What a Logic operation does, held in its index: conjoin two signed values, give the slope of that
+// conjunction in its first value, or end a comparison. One more marks the quadratic R-function for the first
+// two and a strict inequality for the last.
+constexpr int logic_conjunction = 0;
+constexpr int logic_slope = 2;
+constexpr int logic_comparison = 4;
 
 
 string abbreviate(const string& expression)
@@ -216,6 +227,31 @@ ExpressionNodePtr clone(const ExpressionNode& node)
 }
 
 
+Index count_nodes(const ExpressionNode& node)
+{
+    Index count = 1;
+
+    for (const ExpressionNodePtr& child : node.children)
+        count += count_nodes(*child);
+
+    return count;
+}
+
+
+ExpressionNodePtr make_logic(const int operation, ExpressionNodePtr first, ExpressionNodePtr second = {},
+                             const float constant = 0.0f)
+{
+    ExpressionNodePtr node = second ? make_binary(ExpressionOp::Kind::Logic, move(first), move(second))
+                                    : make_call(ExpressionOp::Kind::Logic, move(first));
+    node->index = operation;
+    node->constant = constant;
+
+    check_operation_depth(*node);
+
+    return node;
+}
+
+
 struct FunctionEntry
 {
     string_view name;
@@ -251,7 +287,7 @@ const FunctionEntry* find_function(const string& name)
 struct Token
 {
     enum class Kind { Number, Identifier, QuotedIdentifier, Operator, LeftParen, RightParen, LeftBracket, RightBracket,
-                      Comma, Semicolon, End };
+                      Comma, Semicolon, Comparison, Text, End };
 
     Kind kind = Kind::End;
     string text;
@@ -265,7 +301,8 @@ struct Lexer
     vector<Token> tokens;
     size_t cursor = 0;
 
-    explicit Lexer(const string& source)
+    // A logic formula also holds comparisons and, as in Excel, text in double quotes.
+    explicit Lexer(const string& source, const bool logic = false)
     {
         tokens.reserve(source.size() / 2 + 1);
 
@@ -284,29 +321,20 @@ struct Lexer
             Token token;
             token.position = position;
 
-            if (character == '`')
+            if (character == '`' || (logic && character == '"'))
             {
-                token.kind = Token::Kind::QuotedIdentifier;
-                ++position;
-                bool closed = false;
-                while (position < source.size())
-                {
-                    const char current = source[position++];
-                    if (current != '`')
-                        token.text += current;
-                    else if (position < source.size() && source[position] == '`')
-                    {
-                        token.text += '`';
-                        ++position;
-                    }
-                    else
-                    {
-                        closed = true;
-                        break;
-                    }
-                }
-                throw_if(!closed, format("ExpressionParser: unclosed quoted variable at position {}", token.position));
-                throw_if(token.text.empty(), "ExpressionParser: quoted variable names cannot be empty.");
+                token.kind = character == '`' ? Token::Kind::QuotedIdentifier : Token::Kind::Text;
+                token.text = read_quoted(source, position);
+                throw_if(token.kind == Token::Kind::QuotedIdentifier && token.text.empty(),
+                         "ExpressionParser: quoted variable names cannot be empty.");
+                tokens.push_back(move(token));
+                continue;
+            }
+
+            if (logic && string_view("<>=!").find(character) != string_view::npos)
+            {
+                token.kind = Token::Kind::Comparison;
+                token.text = read_comparison(source, position);
                 tokens.push_back(move(token));
                 continue;
             }
@@ -386,6 +414,43 @@ struct Lexer
         end_token.kind = Token::Kind::End;
         end_token.position = source.size();
         tokens.push_back(move(end_token));
+    }
+
+    // The text between the quote at position and the next one; a doubled quote stands for the quote itself.
+    static string read_quoted(const string& source, size_t& position)
+    {
+        const size_t start = position;
+        const char quote = source[position++];
+        string text;
+
+        while (position < source.size())
+        {
+            const char current = source[position++];
+
+            if (current != quote)
+                text += current;
+            else if (position < source.size() && source[position] == quote)
+                text += source[position++];
+            else
+                return text;
+        }
+
+        throw runtime_error(format("ExpressionParser: unclosed {} at position {}",
+                                   quote == '`' ? "quoted variable" : "text", start));
+    }
+
+    // A comparison symbol, with = read as == and <> as !=.
+    static string read_comparison(const string& source, size_t& position)
+    {
+        const size_t start = position;
+        string symbol(1, source[position++]);
+
+        if (position < source.size() && (source[position] == '=' || (symbol == "<" && source[position] == '>')))
+            symbol += source[position++];
+
+        throw_if(symbol == "!", format("ExpressionParser: unexpected character '!' at position {}", start));
+
+        return symbol == "=" ? "==" : symbol == "<>" ? "!=" : symbol;
     }
 
     const Token& peek() const { return tokens[cursor]; }
@@ -760,7 +825,7 @@ LinearForm analyze_linear(const ExpressionNode& node)
     }
 
     case Sqrt: case Exp: case Log: case Abs:
-    case Sin: case Cos: case Tan: case Min: case Max:
+    case Sin: case Cos: case Tan: case Min: case Max: case Logic:
         result.is_linear = false;
         return result;
     }
@@ -784,6 +849,9 @@ void collect_variable_references(const ExpressionNode& node,
 
 ExpressionNodePtr differentiate_call(const ExpressionNode& node, const Index wrt_index,
                                      const ExpressionOp::Kind variable_kind);
+
+ExpressionNodePtr differentiate_logic(const ExpressionNode& node, const Index wrt_index,
+                                      const ExpressionOp::Kind variable_kind);
 
 
 ExpressionNodePtr differentiate(const ExpressionNode& node, const Index wrt_index,
@@ -870,6 +938,9 @@ ExpressionNodePtr differentiate(const ExpressionNode& node, const Index wrt_inde
     case Sqrt: case Exp: case Log: case Abs:
     case Sin: case Cos: case Tan: case Min: case Max:
         return differentiate_call(node, wrt_index, variable_kind);
+
+    case Logic:
+        return differentiate_logic(node, wrt_index, variable_kind);
     }
 
     return make_const(0.0f);
@@ -936,11 +1007,41 @@ ExpressionNodePtr differentiate_call(const ExpressionNode& node, const Index wrt
                         make_pow(make_call(Cos, clone(argument)), make_const(2.0f)));
 
     case PushConst: case PushInput: case PushOutput:
-    case Add: case Sub: case Mul: case Div: case Pow: case Neg:
+    case Add: case Sub: case Mul: case Div: case Pow: case Neg: case Logic:
         break;
     }
 
     return make_const(numeric_limits<float>::quiet_NaN());
+}
+
+
+// A comparison scales the derivative of its difference. A conjunction f(a, b) has derivative
+// f_a(a, b) a' + f_a(b, a) b', since f is symmetric, with slopes built only for values that depend on the
+// variable. Slopes are not differentiated again.
+ExpressionNodePtr differentiate_logic(const ExpressionNode& node, const Index wrt_index,
+                                      const ExpressionOp::Kind variable_kind)
+{
+    if (node.index >= logic_comparison)
+        return make_mul(make_const(node.constant), differentiate(*node.children[0], wrt_index, variable_kind));
+
+    if (node.index >= logic_slope)
+        return make_const(numeric_limits<float>::quiet_NaN());
+
+    ExpressionNodePtr derivative = make_const(0.0f);
+
+    for (size_t i = 0; i < 2; i++)
+    {
+        ExpressionNodePtr value_derivative = differentiate(*node.children[i], wrt_index, variable_kind);
+
+        if (as_constant(*value_derivative) == 0.0f) continue;
+
+        ExpressionNodePtr slope = make_logic(logic_slope + int(node.index), clone(*node.children[i]),
+                                             clone(*node.children[1 - i]));
+
+        derivative = make_add(move(derivative), make_mul(move(slope), move(value_derivative)));
+    }
+
+    return derivative;
 }
 
 
@@ -967,10 +1068,85 @@ ExpressionProgram build_program(const ExpressionNode& node)
 }
 
 
+// The R-function conjunction of two signed values, negative exactly when both are. The classical one is
+// a + b + hypot(a, b); where a + b < 0 it is evaluated as 2ab/(a + b - hypot(a, b)), the same value without
+// cancellation, so its sign is exact. The quadratic one multiplies it by hypot(a, b), which makes it
+// continuously differentiable. Infinite values are taken at their limits: plus infinity fails the
+// conjunction, and minus infinity leaves the other value, multiplied without bound by the quadratic one.
+template<typename Scalar>
+Scalar conjoin_values(const Scalar a, const Scalar b, const bool quadratic)
+{
+    constexpr Scalar infinity = numeric_limits<Scalar>::infinity();
+
+    if (isinf(a) || isinf(b))
+    {
+        if (a == infinity || b == infinity) return infinity;
+
+        const Scalar other = isinf(a) ? b : a;
+
+        return quadratic && other != Scalar(0) ? other*infinity : other;
+    }
+
+    const Scalar norm = hypot(a, b);
+    const Scalar sum = a + b;
+    const Scalar classical = sum >= Scalar(0) ? sum + norm : Scalar(2)*a*(b/(sum - norm));
+
+    return quadratic ? norm*classical : classical;
+}
+
+
+// The slope of the conjunction in its first value, 1 + a/hypot(a, b) for the classical R-function, evaluated
+// as b^2/(hypot(a, b)(hypot(a, b) - a)) when a < 0. Where a = b = 0 the classical R-function has no derivative:
+// its generalized gradient there is the unit disk centred on (1, 1), and the slope used is that centre, 1.
+// The quadratic R-function has zero gradient there.
+template<typename Scalar>
+Scalar conjunction_slope(const Scalar a, const Scalar b, const bool quadratic)
+{
+    const Scalar norm = hypot(a, b);
+
+    if (norm == Scalar(0)) return quadratic ? Scalar(0) : Scalar(1);
+
+    const Scalar classical = a >= Scalar(0) ? Scalar(1) + a/norm : (b/norm)*(b/(norm - a));
+
+    return quadratic ? a/norm*conjoin_values(a, b, false) + norm*classical : classical;
+}
+
+
+// As truth values a comparison gives -1 when it holds and 1 when it fails, and a conjunction the larger of
+// two, so a formula evaluates to -1 exactly when it is true. A comparison of an undefined value, as
+// log(x1) <= 2 at x1 < 0, fails, so IF x1 > 0 THEN log(x1) <= 2 holds there, as in Excel.
+template<typename Scalar>
+int evaluate_logic(const ExpressionOp& operation, Scalar* const stack, int top, const bool truth)
+{
+    const bool marked = (operation.index & 1) != 0;
+
+    if (operation.index >= logic_comparison)
+    {
+        const Scalar difference = stack[top];
+        const bool holds = marked ? difference < Scalar(0) : difference <= Scalar(0);
+
+        stack[top] = truth ? Scalar(holds ? -1 : 1)
+                   : isnan(difference) ? numeric_limits<Scalar>::infinity()
+                                       : difference*Scalar(operation.constant);
+
+        return top;
+    }
+
+    --top;
+
+    stack[top] = operation.index >= logic_slope ? conjunction_slope(stack[top], stack[top + 1], marked)
+               : truth ? max(stack[top], stack[top + 1])
+                       : conjoin_values(stack[top], stack[top + 1], marked);
+
+    return top;
+}
+
+
 template<typename Vector>
 typename Vector::Scalar evaluate_program(const ExpressionProgram& program,
                                          const Vector& inputs_row,
-                                         const Vector& outputs_row)
+                                         const Vector& outputs_row,
+                                         const bool truth = false)
 {
     using Scalar = typename Vector::Scalar;
 
@@ -1010,10 +1186,33 @@ typename Vector::Scalar evaluate_program(const ExpressionProgram& program,
         case Pow: --top; stack[top] = pow(stack[top], stack[top + 1]); break;
         case Min: --top; stack[top] = min(stack[top], stack[top + 1]); break;
         case Max: --top; stack[top] = max(stack[top], stack[top + 1]); break;
+
+        case Logic: top = evaluate_logic(operation, stack, top, truth); break;
         }
     }
 
     return stack[top];
+}
+
+
+// A logic formula is below zero only when true and above zero only when false, but zero can be either: a
+// comparison met with equality, as x1 <= 10 at x1 = 10, or failed there, as x1 < 10. Such a zero is settled
+// by evaluating the formula as truth values, and a false one becomes the smallest positive number, so that a
+// logic formula is satisfied exactly when its value is at most zero. A logic program ends with a comparison.
+template<typename Vector>
+typename Vector::Scalar settle_logic_zero(const ExpressionProgram& program,
+                                          const Vector& inputs_row,
+                                          const Vector& outputs_row)
+{
+    using Scalar = typename Vector::Scalar;
+
+    if (program.operations.empty()
+     || program.operations.back().kind != ExpressionOp::Kind::Logic
+     || program.operations.back().index < logic_comparison
+     || evaluate_program(program, inputs_row, outputs_row, true) < Scalar(0))
+        return Scalar(0);
+
+    return numeric_limits<Scalar>::min();
 }
 
 
@@ -1217,7 +1416,11 @@ typename Vector::Scalar evaluate_compiled(const CompiledExpression& expression,
         return Scalar(expression.symmetric_scale*sqrt(evaluate_symmetric_polynomial(expression, inputs_row)));
 
     if (expression.linearity == ExpressionLinearity::Nonlinear)
-        return evaluate_program(expression.program, inputs_row, outputs_row);
+    {
+        const Scalar value = evaluate_program(expression.program, inputs_row, outputs_row);
+
+        return value == Scalar(0) ? settle_logic_zero(expression.program, inputs_row, outputs_row) : value;
+    }
 
     Scalar result = Scalar(expression.linear_constant);
 
@@ -1330,6 +1533,785 @@ CompiledExpression compile_membership(const string& expression,
                                     make_const(span)));
 
     return compile_ast(*product);
+}
+
+
+namespace
+{
+
+bool is_keyword(const Token& token, const string_view keyword)
+{
+    return token.kind == Token::Kind::Identifier
+        && ranges::equal(token.text, keyword, [](const char letter, const char upper)
+                         { return toupper(static_cast<unsigned char>(letter)) == upper; });
+}
+
+
+bool is_logic_keyword(const Token& token)
+{
+    static constexpr string_view keywords[] = {"AND", "OR", "XOR", "NOT", "IMPLIES", "IFF",
+                                               "IF", "THEN", "ELSE", "TRUE", "FALSE"};
+
+    return ranges::any_of(keywords, [&](const string_view keyword) { return is_keyword(token, keyword); });
+}
+
+
+// TRUE and FALSE are the constants -1 and 1.
+ExpressionNodePtr make_truth(const bool value)
+{
+    return make_const(value ? -1.0f : 1.0f);
+}
+
+
+// One side of a comparison: a value, text in double quotes, or a categorical input named alone.
+struct Operand
+{
+    ExpressionNodePtr value;
+    optional<string> text;
+    const Variable* categorical = nullptr;
+    Index first_column = -1;
+};
+
+
+enum class Relation { Less, LessEqual, Equal };
+
+enum class Connective { And, Or, Xor, Implies, Iff };
+
+
+// The values of a discrete input that meet a comparison, from low to high, with the values next to them,
+// infinite where there are none.
+struct Run
+{
+    double below = -numeric_limits<double>::infinity();
+    double low = 0.0;
+    double high = 0.0;
+    double above = numeric_limits<double>::infinity();
+    bool empty = false;
+};
+
+
+// Reads a logic formula, leaving its values to the arithmetic parser, and builds its R-function. Precedence
+// rises from IFF through IMPLIES (right associative), OR, XOR and AND to NOT. Excel's AND(...), OR(...),
+// XOR(...), NOT(...) and IF(...) are read too, as are IMPLIES(a, b), IFF(a, b) and IF ... THEN ... ELSE ....
+// Keywords ignore case; a variable named like one is written in backticks.
+struct FormulaParser
+{
+    Lexer& lexer;
+    Parser arithmetic;
+
+    const vector<Variable>& variables;
+    vector<pair<Index, vector<float>>> discrete_columns;
+    vector<pair<Index, Index>> blocks;
+
+    Eigen::VectorXd input_center;
+    Eigen::VectorXd input_span;
+    Eigen::VectorXd output_center;
+    Eigen::VectorXd output_span;
+
+    bool quadratic = false;
+    float numeric_tolerance = 1e-6f;
+
+    struct Group
+    {
+        bool separated = false;
+        bool logical = false;
+    };
+
+    bool accept_keyword(const string_view keyword)
+    {
+        if (!is_keyword(lexer.peek(), keyword)) return false;
+
+        lexer.consume();
+
+        return true;
+    }
+
+    const Token& peek_next() const
+    {
+        return lexer.tokens[min(lexer.cursor + 1, lexer.tokens.size() - 1)];
+    }
+
+    ExpressionNodePtr parse_formula()
+    {
+        const Parser::NestingGuard guard(arithmetic.nesting);
+
+        ExpressionNodePtr formula = parse_implication();
+
+        while (accept_keyword("IFF"))
+            formula = combine(Connective::Iff, move(formula), parse_implication());
+
+        return formula;
+    }
+
+    ExpressionNodePtr parse_implication()
+    {
+        ExpressionNodePtr premise = parse_chain(0);
+
+        if (!accept_keyword("IMPLIES")) return premise;
+
+        const Parser::NestingGuard guard(arithmetic.nesting);
+
+        return combine(Connective::Implies, move(premise), parse_implication());
+    }
+
+    ExpressionNodePtr parse_chain(const size_t level)
+    {
+        static constexpr pair<string_view, Connective> levels[] =
+            {{"OR", Connective::Or}, {"XOR", Connective::Xor}, {"AND", Connective::And}};
+
+        if (level == size(levels)) return parse_negation();
+
+        ExpressionNodePtr chain = parse_chain(level + 1);
+
+        while (accept_keyword(levels[level].first))
+            chain = combine(levels[level].second, move(chain), parse_chain(level + 1));
+
+        return chain;
+    }
+
+    ExpressionNodePtr parse_negation()
+    {
+        if (!accept_keyword("NOT")) return parse_primary();
+
+        const Parser::NestingGuard guard(arithmetic.nesting);
+
+        return negate(parse_negation());
+    }
+
+    ExpressionNodePtr parse_primary()
+    {
+        const Token& token = lexer.peek();
+
+        if (is_keyword(token, "TRUE") || is_keyword(token, "FALSE"))
+        {
+            lexer.consume();
+            return make_truth(is_keyword(token, "TRUE"));
+        }
+
+        if (is_keyword(token, "IF")) return parse_if();
+
+        if (peek_next().kind == Token::Kind::LeftParen)
+            if (const optional<Connective> connective = find_connective(token))
+                return parse_call(*connective);
+
+        if (token.kind != Token::Kind::LeftParen || !scan_group().logical) return parse_comparison();
+
+        lexer.consume();
+
+        ExpressionNodePtr condition = parse_formula();
+
+        throw_if(lexer.consume().kind != Token::Kind::RightParen,
+                 format("ExpressionParser: expected ')' to close the condition opened at position {}", token.position));
+
+        return condition;
+    }
+
+    static optional<Connective> find_connective(const Token& token)
+    {
+        static constexpr pair<string_view, Connective> functions[] =
+            {{"AND", Connective::And}, {"OR", Connective::Or}, {"XOR", Connective::Xor},
+             {"IMPLIES", Connective::Implies}, {"IFF", Connective::Iff}};
+
+        for (const auto& [name, connective] : functions)
+            if (is_keyword(token, name)) return connective;
+
+        return nullopt;
+    }
+
+    // What the parenthesis at the cursor holds: a comma or semicolon right inside it separates arguments, and
+    // a comparison or a logic keyword anywhere inside it makes it a condition rather than a value.
+    Group scan_group() const
+    {
+        Group group;
+        Index depth = 0;
+
+        for (size_t i = lexer.cursor; i < lexer.tokens.size(); i++)
+        {
+            const Token::Kind kind = lexer.tokens[i].kind;
+
+            depth += kind == Token::Kind::LeftParen ? 1 : kind == Token::Kind::RightParen ? -1 : 0;
+
+            if (depth == 0) break;
+
+            group.separated = group.separated
+                           || (depth == 1 && (kind == Token::Kind::Comma || kind == Token::Kind::Semicolon));
+
+            group.logical = group.logical || kind == Token::Kind::Comparison || is_logic_keyword(lexer.tokens[i]);
+        }
+
+        return group;
+    }
+
+    vector<ExpressionNodePtr> parse_arguments(const string& name)
+    {
+        lexer.consume();
+
+        vector<ExpressionNodePtr> arguments;
+
+        arguments.push_back(parse_formula());
+
+        while (lexer.peek().kind == Token::Kind::Comma || lexer.peek().kind == Token::Kind::Semicolon)
+        {
+            lexer.consume();
+            arguments.push_back(parse_formula());
+        }
+
+        throw_if(lexer.consume().kind != Token::Kind::RightParen,
+                 format("ExpressionParser: expected ')' in call to '{}'", name));
+
+        return arguments;
+    }
+
+    // AND(...), OR(...) and XOR(...) take one or more conditions, IMPLIES(...) and IFF(...) two.
+    ExpressionNodePtr parse_call(const Connective connective)
+    {
+        const string name = lexer.consume().text;
+
+        vector<ExpressionNodePtr> arguments = parse_arguments(name);
+
+        throw_if((connective == Connective::Implies || connective == Connective::Iff) && arguments.size() != 2,
+                 format("ExpressionParser: {} takes two conditions", name));
+
+        ExpressionNodePtr result = move(arguments.front());
+
+        for (size_t i = 1; i < arguments.size(); i++)
+            result = combine(connective, move(result), move(arguments[i]));
+
+        return result;
+    }
+
+    // IF(condition, consequence[, alternative]) as in Excel, or IF condition THEN consequence [ELSE alternative].
+    ExpressionNodePtr parse_if()
+    {
+        lexer.consume();
+
+        if (lexer.peek().kind == Token::Kind::LeftParen && scan_group().separated)
+        {
+            vector<ExpressionNodePtr> arguments = parse_arguments("IF");
+
+            throw_if(arguments.size() > 3,
+                     "ExpressionParser: IF takes a condition, a consequence and an optional alternative");
+
+            return make_if(move(arguments[0]), move(arguments[1]),
+                           arguments.size() == 3 ? move(arguments[2]) : ExpressionNodePtr{});
+        }
+
+        ExpressionNodePtr condition = parse_formula();
+
+        throw_if(!accept_keyword("THEN"), "ExpressionParser: IF needs THEN, as in IF x1 > 0 THEN y1 <= 5");
+
+        ExpressionNodePtr consequence = parse_formula();
+
+        return make_if(move(condition), move(consequence), accept_keyword("ELSE") ? parse_formula() : ExpressionNodePtr{});
+    }
+
+    ExpressionNodePtr parse_comparison()
+    {
+        Operand left = parse_operand();
+
+        const Token& symbol = lexer.consume();
+
+        throw_if(symbol.kind != Token::Kind::Comparison,
+                 format("ExpressionParser: expected a comparison, as in x1 <= 10, at position {}", symbol.position));
+
+        Operand right = parse_operand();
+
+        throw_if(lexer.peek().kind == Token::Kind::Comparison,
+                 "ExpressionParser: chained comparisons are not supported. Write 1 < x1 AND x1 < 2 for 1 < x1 < 2.");
+
+        return compare_operands(move(left), symbol.text, move(right));
+    }
+
+    Operand parse_operand()
+    {
+        Operand operand;
+
+        const Token& token = lexer.peek();
+
+        if (token.kind == Token::Kind::Text)
+        {
+            operand.text = lexer.consume().text;
+            return operand;
+        }
+
+        // A categorical input has a column per category, none under its own name.
+        if ((token.kind == Token::Kind::Identifier || token.kind == Token::Kind::QuotedIdentifier)
+         && !has_column(arithmetic.input_columns, token.text))
+            tie(operand.categorical, operand.first_column) = find_input([&](const Variable& variable, Index)
+                { return variable.is_categorical() && variable.get_feature_count() > 1 && variable.name == token.text; });
+
+        if (operand.categorical)
+            lexer.consume();
+        else
+            operand.value = arithmetic.parse_expression();
+
+        return operand;
+    }
+
+    // The input variable that matches, with the column its features start at.
+    template<typename Predicate>
+    pair<const Variable*, Index> find_input(const Predicate& matches) const
+    {
+        Index first_column = 0;
+
+        for (const Variable& variable : variables)
+        {
+            if (matches(variable, first_column)) return {&variable, first_column};
+
+            first_column += variable.get_feature_count();
+        }
+
+        return {nullptr, -1};
+    }
+
+    // A comparison becomes difference <= 0, < 0 or == 0: x > y is y - x < 0, and x != y is NOT x == y.
+    ExpressionNodePtr compare_operands(Operand left, string symbol, Operand right)
+    {
+        if (symbol == "!=") return negate(compare_operands(move(left), "==", move(right)));
+
+        if (left.text || left.categorical || right.text || right.categorical)
+            return compare_category(move(left), symbol, move(right));
+
+        if (symbol[0] == '>')
+        {
+            swap(left, right);
+            symbol[0] = '<';
+        }
+
+        const Relation relation = symbol == "<" ? Relation::Less
+                                : symbol == "<=" ? Relation::LessEqual
+                                : Relation::Equal;
+
+        const float reference = equality_reference(*left.value, *right.value);
+
+        return compare(make_sub(move(left.value), move(right.value)), relation, reference);
+    }
+
+    // A categorical input against one of its categories, as in material = "steel", compares the column of that
+    // category with 1. A binary input against one of its two categories compares it with 0 or 1, in the order
+    // of its categories. Outputs are compared through their values, such as a probability.
+    ExpressionNodePtr compare_category(Operand left, const string& symbol, Operand right) const
+    {
+        if (left.text) swap(left, right);
+
+        throw_if(symbol != "==" || !right.text || left.text,
+                 "ExpressionParser: a category is compared with = or <> against its name in double quotes, "
+                 "as in material = \"steel\"");
+
+        const Index column = left.categorical ? left.first_column
+                           : left.value->kind == ExpressionOp::Kind::PushInput ? left.value->index : -1;
+
+        const Variable* variable = left.categorical
+            ? left.categorical
+            : find_input([&](const Variable& candidate, const Index first)
+                         { return candidate.is_binary() && candidate.get_feature_count() == 1 && first == column; }).first;
+
+        throw_if(!variable, "ExpressionParser: text in double quotes is compared with a categorical or binary input. "
+                            "Compare an output through its value, as in a probability >= 0.5");
+
+        const auto found = ranges::find(variable->categories, *right.text);
+
+        throw_if(found == variable->categories.end(),
+                 format("ExpressionParser: '{}' has no category \"{}\". Its categories are {}",
+                        variable->name, *right.text, join_strings(variable->categories, ", ")));
+
+        const Index category = Index(found - variable->categories.begin());
+
+        if (left.categorical)
+            return compare(make_sub(make_variable(ExpressionOp::Kind::PushInput, column + category), make_const(1.0f)),
+                           Relation::Equal, 1.0f);
+
+        return compare(make_sub(move(left.value), make_const(float(category))), Relation::Equal, float(category));
+    }
+
+    // The value an equality is checked against, which scales its tolerance as in the Equal condition: the
+    // constant side, or else the constant left once the variables are moved to one side.
+    static float equality_reference(const ExpressionNode& left, const ExpressionNode& right)
+    {
+        const LinearForm left_form = analyze_linear(left);
+        const LinearForm right_form = analyze_linear(right);
+
+        if (right_form.is_linear && right_form.is_constant()) return abs(right_form.constant);
+
+        if (left_form.is_linear && left_form.is_constant()) return abs(left_form.constant);
+
+        return left_form.is_linear && right_form.is_linear ? abs(left_form.constant - right_form.constant) : 0.0f;
+    }
+
+    static bool holds(const double difference, const Relation relation, const double tolerance)
+    {
+        return relation == Relation::Less ? difference < 0.0
+             : relation == Relation::LessEqual ? difference <= 0.0
+             : abs(difference) <= tolerance;
+    }
+
+    // The leaf of difference <= 0, < 0 or == 0, an equality held within the equality tolerance. A comparison of
+    // constants folds to TRUE or FALSE. One of a single discrete input is decided on the values that input
+    // takes, and one of whole-valued inputs with whole coefficients, being whole itself, half a unit inside,
+    // so that both are exact, and never zero, wherever the inputs are discrete.
+    ExpressionNodePtr compare(ExpressionNodePtr difference, const Relation relation, const float reference) const
+    {
+        LinearForm form = analyze_linear(*difference);
+
+        erase_if(form.input_terms, [](const pair<const Index, float>& term) { return term.second == 0.0f; });
+        erase_if(form.output_terms, [](const pair<const Index, float>& term) { return term.second == 0.0f; });
+
+        const double tolerance = max(double(EPSILON), double(reference)*double(numeric_tolerance));
+
+        if (form.is_linear && form.is_constant())
+            return make_truth(holds(form.constant, relation, tolerance));
+
+        if (form.is_linear && form.output_terms.empty() && form.input_terms.size() == 1)
+            if (const optional<vector<float>> lattice = get_lattice(form.input_terms.begin()->first))
+                if (ExpressionNodePtr leaf = compare_on_lattice(form, relation, tolerance, *lattice))
+                    return leaf;
+
+        if (form.is_linear && is_integral(form))
+            return make_leaf(relation == Relation::Equal
+                             ? make_sub(make_call(ExpressionOp::Kind::Abs, move(difference)), make_const(0.5f))
+                             : make_add(move(difference), make_const(relation == Relation::Less ? 0.5f : -0.5f)),
+                             false);
+
+        if (relation == Relation::Equal)
+            return make_leaf(make_sub(make_call(ExpressionOp::Kind::Abs, move(difference)), make_const(float(tolerance))),
+                             false);
+
+        return make_leaf(move(difference), relation == Relation::Less);
+    }
+
+    // The values a discrete input takes: 0 and 1 in a categorical block, the values of an AllowedSet, and any
+    // whole number, an empty list, for an Integer constraint. None for a continuous input.
+    optional<vector<float>> get_lattice(const Index column) const
+    {
+        if (ranges::any_of(blocks, [&](const pair<Index, Index>& block)
+                           { return column >= block.first && column < block.first + block.second; }))
+            return vector<float>{0.0f, 1.0f};
+
+        optional<vector<float>> lattice;
+
+        for (const auto& [discrete_column, values] : discrete_columns)
+            if (discrete_column == column && (!lattice || !values.empty()))
+                lattice = values;
+
+        return lattice;
+    }
+
+    bool is_integral(const LinearForm& form) const
+    {
+        const auto whole = [](const float value) { return value == round(value); };
+
+        return form.output_terms.empty() && whole(form.constant)
+            && ranges::all_of(form.input_terms, [&](const pair<const Index, float>& term)
+               {
+                   const optional<vector<float>> lattice = get_lattice(term.first);
+
+                   return whole(term.second) && lattice && ranges::all_of(*lattice, whole);
+               });
+    }
+
+    // The listed values that meet the comparison form one run, since a x + c is monotone in x.
+    template<typename Meets>
+    static Run find_listed_run(const Meets& meets, const vector<float>& values)
+    {
+        Run run;
+        size_t first = values.size();
+        size_t last = 0;
+
+        for (size_t i = 0; i < values.size(); i++)
+            if (meets(double(values[i])))
+            {
+                first = min(first, i);
+                last = i;
+            }
+
+        if (first == values.size()) return Run{.empty = true};
+
+        run.low = values[first];
+        run.high = values[last];
+
+        if (first > 0) run.below = values[first - 1];
+        if (last + 1 < values.size()) run.above = values[last + 1];
+
+        return run;
+    }
+
+    // The whole numbers that meet the comparison: one at most for an equality, and otherwise every one up to,
+    // or from, the threshold -c/a, found next to it. None if rounding hides where the run ends.
+    template<typename Meets>
+    static optional<Run> find_whole_run(const Meets& meets, const double threshold, const bool increasing,
+                                        const Relation relation)
+    {
+        if (relation == Relation::Equal)
+        {
+            const double value = round(threshold);
+
+            return meets(value) ? Run{value - 1.0, value, value, value + 1.0} : Run{.empty = true};
+        }
+
+        const double outward = increasing ? 1.0 : -1.0;
+        double end = increasing ? floor(threshold) : ceil(threshold);
+
+        if (meets(end + outward)) end += outward;
+        if (!meets(end)) end -= outward;
+        if (!meets(end) || meets(end + outward)) return nullopt;
+
+        Run run;
+
+        (increasing ? run.high : run.low) = end;
+        (increasing ? run.above : run.below) = end + outward;
+
+        return run;
+    }
+
+    // A comparison a x + c of a single discrete input x compares x with the midpoints between the ends of the
+    // run of values that meet it and the values next to them: FALSE without a run, TRUE for a run of them all.
+    ExpressionNodePtr compare_on_lattice(const LinearForm& form, const Relation relation, const double tolerance,
+                                         const vector<float>& lattice) const
+    {
+        const Index column = form.input_terms.begin()->first;
+        const float coefficient = form.input_terms.begin()->second;
+
+        const auto meets = [&](const double value)
+            { return holds(double(coefficient)*value + double(form.constant), relation, tolerance); };
+
+        const optional<Run> run = lattice.empty()
+            ? find_whole_run(meets, -double(form.constant)/double(coefficient), coefficient > 0.0f, relation)
+            : optional<Run>(find_listed_run(meets, lattice));
+
+        if (!run) return nullptr;
+
+        const bool bounded_below = isfinite(run->below);
+        const bool bounded_above = isfinite(run->above);
+
+        if (run->empty || (!bounded_below && !bounded_above)) return make_truth(!run->empty);
+
+        const auto input = [&] { return make_variable(ExpressionOp::Kind::PushInput, column); };
+
+        if (bounded_below && bounded_above && run->low == run->high)
+            return make_leaf(make_sub(make_call(ExpressionOp::Kind::Abs, make_sub(input(), make_const(float(run->low)))),
+                                      make_const(float(0.5*min(run->low - run->below, run->above - run->high)))),
+                             false);
+
+        ExpressionNodePtr lower = bounded_below
+            ? make_leaf(make_sub(make_const(float(0.5*(run->below + run->low))), input()), false) : nullptr;
+
+        ExpressionNodePtr upper = bounded_above
+            ? make_leaf(make_sub(input(), make_const(float(0.5*(run->high + run->above)))), false) : nullptr;
+
+        if (lower && upper) return conjoin(move(lower), move(upper));
+
+        return lower ? move(lower) : move(upper);
+    }
+
+    // A leaf ends a comparison. Its difference is divided by the range it spans over the domain, so that the
+    // R-functions combine values of comparable size, and is at most zero, or below zero for a strict
+    // comparison, exactly when the comparison holds.
+    ExpressionNodePtr make_leaf(ExpressionNodePtr difference, const bool strict) const
+    {
+        const float inverse_range = float(1.0/calculate_range(*difference));
+
+        return make_logic(logic_comparison + int(strict), move(difference), {},
+                          isnormal(inverse_range) ? inverse_range : 1.0f);
+    }
+
+    // About how far a difference moves over the domain: the sum of its slopes at the centre of the domain
+    // times the spans of their variables, or 1 if that is not a positive number.
+    double calculate_range(const ExpressionNode& difference) const
+    {
+        set<Index> inputs;
+        set<Index> outputs;
+        collect_variable_references(difference, inputs, outputs);
+
+        double range = 0.0;
+
+        const auto add = [&](const set<Index>& columns, const ExpressionOp::Kind kind, const Eigen::VectorXd& spans)
+        {
+            for (const Index column : columns)
+                range += abs(evaluate_program(build_program(*differentiate(difference, column, kind)),
+                                              input_center, output_center))*spans(column);
+        };
+
+        add(inputs, ExpressionOp::Kind::PushInput, input_span);
+        add(outputs, ExpressionOp::Kind::PushOutput, output_span);
+
+        return isfinite(range) && range > 0.0 ? range : 1.0;
+    }
+
+    // NOT changes the sign, two of them cancel, and TRUE and FALSE swap.
+    static ExpressionNodePtr negate(ExpressionNodePtr operand)
+    {
+        if (operand->kind == ExpressionOp::Kind::Neg) return move(operand->children[0]);
+
+        return make_neg(move(operand));
+    }
+
+    ExpressionNodePtr conjoin(ExpressionNodePtr first, ExpressionNodePtr second) const
+    {
+        if (as_constant(*second)) swap(first, second);
+
+        if (const optional<float> constant = as_constant(*first))
+            return *constant < 0.0f ? move(second) : move(first);
+
+        return make_logic(logic_conjunction + int(quadratic), move(first), move(second));
+    }
+
+    static void check_copies(const Index nodes)
+    {
+        throw_if(nodes > max_logic_nodes/2,
+                 format("ExpressionParser: the formula grows past {} operations once XOR, IFF and IF ... ELSE are "
+                        "written with AND, OR and NOT. Split it into several constraints.", max_logic_nodes));
+    }
+
+    // OR, IMPLIES and IFF follow from AND and NOT. XOR, which repeats its operands, is
+    // (a AND NOT b) OR (NOT a AND b).
+    ExpressionNodePtr combine(const Connective connective, ExpressionNodePtr first, ExpressionNodePtr second) const
+    {
+        switch (connective)
+        {
+        case Connective::And:     return conjoin(move(first), move(second));
+        case Connective::Or:      return negate(conjoin(negate(move(first)), negate(move(second))));
+        case Connective::Implies: return combine(Connective::Or, negate(move(first)), move(second));
+        case Connective::Iff:     return negate(combine(Connective::Xor, move(first), move(second)));
+        case Connective::Xor:     break;
+        }
+
+        check_copies(count_nodes(*first) + count_nodes(*second));
+
+        ExpressionNodePtr first_copy = clone(*first);
+        ExpressionNodePtr second_copy = clone(*second);
+
+        return combine(Connective::Or,
+                       conjoin(move(first), negate(move(second_copy))),
+                       conjoin(negate(move(first_copy)), move(second)));
+    }
+
+    // IF c THEN t is c => t. With ELSE e it is (c AND t) OR (NOT c AND e), not the equivalent (c => t) AND
+    // (c OR e): on the boundary of c that one is zero wherever both branches are false, a valley of zeros at
+    // infeasible points where repair stalls, whereas this one stays positive there.
+    ExpressionNodePtr make_if(ExpressionNodePtr condition, ExpressionNodePtr consequence,
+                              ExpressionNodePtr alternative) const
+    {
+        if (!alternative) return combine(Connective::Implies, move(condition), move(consequence));
+
+        check_copies(count_nodes(*condition));
+
+        ExpressionNodePtr condition_copy = clone(*condition);
+
+        return combine(Connective::Or, conjoin(move(condition), move(consequence)),
+                       conjoin(negate(move(condition_copy)), move(alternative)));
+    }
+};
+
+
+// The range of each output from the unscaling layer, or [0, 1], as for probabilities, without one.
+pair<Eigen::VectorXd, Eigen::VectorXd> get_output_range(const Network& network)
+{
+    const Index outputs_number = network.get_outputs_number();
+
+    pair<Eigen::VectorXd, Eigen::VectorXd> range{Eigen::VectorXd::Zero(outputs_number),
+                                                 Eigen::VectorXd::Ones(outputs_number)};
+
+    const auto* unscaling = static_cast<const Scaling*>(network.get_first(LayerType::Unscaling));
+
+    if (unscaling && unscaling->get_minimums().size() == outputs_number)
+        range = {unscaling->get_minimums().cast<double>(), unscaling->get_maximums().cast<double>()};
+
+    return range;
+}
+
+
+// The formula as a constant, TRUE (-1) or FALSE (1), or as an R-function that ends with a comparison, which
+// marks it as a logic formula. An Excel formula may start with =.
+ExpressionNodePtr parse_logic(const string& formula,
+                              const Network& network,
+                              const pair<VectorR, VectorR>& input_domain,
+                              vector<pair<Index, vector<float>>> discrete_columns,
+                              const LogicFormulation formulation,
+                              const float numeric_tolerance)
+{
+    throw_if(trim_view(formula).empty(), "ExpressionParser: empty formula");
+
+    for (auto& [column, values] : discrete_columns)
+    {
+        ranges::sort(values);
+        values.erase(ranges::unique(values).begin(), values.end());
+    }
+
+    const vector<Variable>& input_variables = network.get_input_variables();
+    const vector<pair<string, Index>> inputs = get_variable_columns(input_variables);
+    const vector<pair<string, Index>> outputs = get_variable_columns(network.get_output_variables());
+
+    const Eigen::VectorXd lower = input_domain.first.cast<double>();
+    const Eigen::VectorXd upper = input_domain.second.cast<double>();
+    const auto [output_lower, output_upper] = get_output_range(network);
+
+    Lexer lexer(formula, true);
+
+    FormulaParser parser{.lexer = lexer,
+                         .arithmetic = {lexer, inputs, outputs},
+                         .variables = input_variables,
+                         .discrete_columns = move(discrete_columns),
+                         .blocks = get_categorical_blocks(input_variables),
+                         .input_center = 0.5*(lower + upper),
+                         .input_span = upper - lower,
+                         .output_center = 0.5*(output_lower + output_upper),
+                         .output_span = output_upper - output_lower,
+                         .quadratic = formulation == LogicFormulation::Quadratic,
+                         .numeric_tolerance = numeric_tolerance};
+
+    if (lexer.peek().kind == Token::Kind::Comparison && lexer.peek().text == "==") lexer.consume();
+
+    ExpressionNodePtr root = parser.parse_formula();
+
+    throw_if(lexer.peek().kind != Token::Kind::End,
+             format("ExpressionParser: unexpected '{}' at position {}", lexer.peek().text, lexer.peek().position));
+
+    if (as_constant(*root) || (root->kind == ExpressionOp::Kind::Logic && root->index >= logic_comparison))
+        return root;
+
+    return make_logic(logic_comparison, move(root), {}, 1.0f);
+}
+
+}
+
+
+CompiledExpression compile_logic(const string& formula,
+                                 const Network* network,
+                                 const pair<VectorR, VectorR>& input_domain,
+                                 const vector<pair<Index, vector<float>>>& discrete_columns,
+                                 const LogicFormulation formulation,
+                                 const float numeric_tolerance)
+{
+    throw_if(!network, "The neural network has not been set.");
+
+    throw_if(input_domain.first.size() != network->get_inputs_number()
+          || input_domain.second.size() != input_domain.first.size(),
+             "Logic constraint '" + abbreviate(formula) + "' needs an input domain matching the network.");
+
+    throw_if(!isfinite(numeric_tolerance) || !(numeric_tolerance > 0.0f),
+             "Logic constraint '" + abbreviate(formula) + "' needs a positive numeric tolerance.");
+
+    ExpressionNodePtr root;
+
+    try
+    {
+        root = parse_logic(formula, *network, input_domain, discrete_columns, formulation, numeric_tolerance);
+    }
+    catch (const exception& e)
+    {
+        throw runtime_error("Logic constraint '" + abbreviate(formula) + "' cannot be read. " + e.what());
+    }
+
+    const optional<float> constant = as_constant(*root);
+
+    throw_if(constant > 0.0f, "Logic constraint '" + abbreviate(formula) + "' can never be true.");
+
+    // A formula that is always true compiles to no operations, which evaluate to zero.
+    CompiledExpression compiled = constant ? CompiledExpression{} : compile_ast(*root);
+
+    compiled.text = formula;
+
+    return compiled;
 }
 
 

@@ -111,10 +111,11 @@ float ResponseOptimization::Objective::evaluate_score(const VectorR& input, cons
 
 void ResponseOptimization::Constraint::validate() const
 {
-    throw_if(condition < Condition::Equal || condition > Condition::Cardinality, "Invalid constraint condition.");
+    throw_if(condition < Condition::Equal || condition > Condition::Logic, "Invalid constraint condition.");
     throw_if(ranges::any_of(values, [](const float value) { return !isfinite(value); }),
              "Constraint on '" + equation.text + "' has a value that is not a finite number.");
-    const size_t required = condition == Condition::Integer ? 0 : condition == Condition::Between ? 2 : 1;
+    const size_t required = is_one_of(condition, Condition::Integer, Condition::Logic) ? 0
+                          : condition == Condition::Between ? 2 : 1;
     throw_if(values.size() < required,
              "Constraint on '" + equation.text + "' needs " + to_string(required) + " value(s).");
     if (condition == Condition::Integer || condition == Condition::AllowedSet)
@@ -166,6 +167,10 @@ pair<float, float> ResponseOptimization::Constraint::get_bounds(const float nume
     case Condition::AllowedSet:   return {-constraint_tolerance, constraint_tolerance};
 
     case Condition::Cardinality:  return {-1.0f, 1.0f};
+
+    // A logic formula holds where its value is at most zero: the bound -EPSILON with its tolerance EPSILON
+    // accepts exactly that, and repair aims a little inside, below -EPSILON.
+    case Condition::Logic:        return {-unbounded, -EPSILON};
     }
 
     return {-unbounded, unbounded};
@@ -405,6 +410,69 @@ void ResponseOptimization::set_feasibility_solver(const FeasibilitySolver new_so
 }
 
 
+void ResponseOptimization::set_logic_formulation(const LogicFormulation new_formulation)
+{
+    throw_if(!is_one_of(new_formulation, LogicFormulation::Classical, LogicFormulation::Quadratic),
+             "Invalid logic formulation.");
+    compile_logic_constraints(new_formulation);
+    logic_formulation = new_formulation;
+}
+
+
+// A logic constraint decides comparisons of a discrete input on the values the input takes, which the
+// Integer and AllowedSet conditions on that input give; an empty list stands for the whole numbers.
+CompiledExpression ResponseOptimization::compile_logic_constraint(const string& formula,
+                                                                  const LogicFormulation formulation) const
+{
+    vector<pair<Index, vector<float>>> discrete_columns;
+
+    for (const Constraint& constraint : constraints)
+        if (const Index column = constraint.get_discrete_column(); column >= 0)
+            discrete_columns.emplace_back(column, constraint.condition == Condition::AllowedSet
+                                                  ? constraint.values : vector<float>{});
+
+    return compile_logic(formula, network, get_unconstrained_domain(), discrete_columns, formulation,
+                         numeric_tolerance);
+}
+
+
+// The logic constraints compile again when the formulation or the discrete inputs change. If one of them no
+// longer compiles, all of them stay as they were.
+void ResponseOptimization::compile_logic_constraints(const LogicFormulation formulation)
+{
+    vector<CompiledExpression> compiled;
+
+    for (const Constraint& constraint : constraints)
+        if (constraint.condition == Condition::Logic)
+            compiled.push_back(compile_logic_constraint(constraint.equation.text, formulation));
+
+    auto next = compiled.begin();
+
+    for (Constraint& constraint : constraints)
+        if (constraint.condition == Condition::Logic)
+            constraint.equation = move(*next++);
+}
+
+
+void ResponseOptimization::add_logic_constraint(const string& formula, const vector<float>& values)
+{
+    Constraint constraint{compile_logic_constraint(formula, logic_formulation), Condition::Logic, {}};
+
+    constraint.validate();
+
+    if (!values.empty())
+        logging::warning() << "Warning: logic constraint '" << formula << "' does not use the values given.\n";
+
+    if (constraint.equation.program.operations.empty())
+    {
+        logging::warning() << "Warning: logic constraint '" << formula << "' is always true, so it restricts nothing.\n";
+        return;
+    }
+
+    constraints.push_back(move(constraint));
+}
+
+
 pair<VectorR, VectorR> ResponseOptimization::get_unconstrained_domain() const
 {
     throw_if(!network, "The neural network has not been set.");
@@ -482,6 +550,12 @@ void ResponseOptimization::add_constraint(const string& expression,
         return;
     }
 
+    if (condition == Condition::Logic)
+    {
+        add_logic_constraint(expression, values);
+        return;
+    }
+
     if (const vector<string> steps = expand_forecast_steps(expression, network); !steps.empty())
     {
         for (const string& step : steps)
@@ -519,6 +593,18 @@ void ResponseOptimization::add_constraint(const string& expression,
     }
 
     constraints.push_back(move(constraint));
+
+    if (constraints.back().get_discrete_column() < 0) return;
+
+    try
+    {
+        compile_logic_constraints(logic_formulation);
+    }
+    catch (const exception&)
+    {
+        constraints.pop_back();
+        throw;
+    }
 }
 
 

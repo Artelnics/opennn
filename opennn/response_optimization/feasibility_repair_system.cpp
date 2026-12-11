@@ -8,6 +8,7 @@
 #include "opennn/network/layers/dense_layer.h"
 #include "opennn/network/layers/layer_registry.h"
 #include "opennn/network/layers/scaling_layer.h"
+#include "opennn/core/profiler.h"
 #include "opennn/core/tensor_operations.h"
 
 namespace opennn
@@ -93,6 +94,8 @@ pair<FeasibilityRepairSystem::Vector, VectorR> FeasibilityRepairSystem::repair(V
 
     for (Index i = 0; ; i++)
     {
+        PROFILE_SCOPE_HOST("repair:round");
+
         const Vector unrounded = point;
 
         if (!point.allFinite() || !round_discrete(point)) return {};
@@ -262,6 +265,8 @@ const VectorR& FeasibilityRepairSystem::evaluate_outputs(const Vector& point)
 
 void FeasibilityRepairSystem::evaluate_constraints(const Vector& point)
 {
+    PROFILE_SCOPE_HOST("repair:evaluate");
+
     if (constraints_read_output) evaluate_outputs(point);
 
     const Vector input = float_points ? Vector(point.cast<float>().cast<double>()) : point;
@@ -341,7 +346,7 @@ void FeasibilityRepairSystem::update_closest_failure()
 
     const Constraint& constraint = constraints[size_t(worst)];
     static constexpr const char* names[] = {"Equal", "Between", "GreaterEqual", "LessEqual", "Greater", "Less",
-                                           "AllowedSet", "Integer", "Cardinality"};
+                                           "AllowedSet", "Integer", "Cardinality", "Logic"};
     const double value = row_values(worst);
     ostringstream message;
     message << setprecision(numeric_limits<double>::max_digits10)
@@ -352,6 +357,7 @@ void FeasibilityRepairSystem::update_closest_failure()
     else if (constraint.condition == Condition::AllowedSet)
         message << ", nearest allowed value " << *ranges::min_element(constraint.values, {},
             [&](const float allowed) { return abs(value - allowed); });
+    else if (constraint.condition == Condition::Logic) message << ", required at most 0: the formula is false";
     else message << ", required " << (constraint.condition == Condition::Equal ? "value " : "bound ") << worst_bound;
     message << ", absolute miss " << worst_gap << " against tolerance " << worst_tolerance
             << " (" << worst_ratio << " times tolerance). ";
@@ -531,6 +537,8 @@ FeasibilityRepairSystem::Matrix FeasibilityRepairSystem::calculate_jacobian(cons
                                                                             const VectorR& output,
                                                                             const Vector& rows) const
 {
+    PROFILE_SCOPE_HOST("repair:jacobian");
+
     const bool every_row = rows.size() != values.size();
 
     Vector steps = spans;

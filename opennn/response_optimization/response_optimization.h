@@ -37,7 +37,7 @@ public:
     {
         enum class Condition
         {
-            Equal, Between, GreaterEqual, LessEqual, Greater, Less, AllowedSet, Integer, Cardinality
+            Equal, Between, GreaterEqual, LessEqual, Greater, Less, AllowedSet, Integer, Cardinality, Logic
         };
 
         CompiledExpression equation;
@@ -73,6 +73,8 @@ public:
     void set_feasibility_evaluations(Index);
     void set_feasibility_margin_factor(float);
     void set_feasibility_solver(FeasibilitySolver);
+
+    void set_logic_formulation(LogicFormulation);
 
     MatrixR perform_response_optimization();
 
@@ -124,6 +126,12 @@ private:
 
     pair<VectorR, VectorR> get_unconstrained_domain() const;
 
+    void add_logic_constraint(const string&, const vector<float>&);
+
+    CompiledExpression compile_logic_constraint(const string&, LogicFormulation) const;
+
+    void compile_logic_constraints(LogicFormulation);
+
     string get_input_column_name(Index) const;
 
     float get_bound_tolerance(float) const;
@@ -147,6 +155,8 @@ private:
     Index feasibility_evaluations = 50;
 
     FeasibilitySolver feasibility_solver = FeasibilitySolver::LevenbergMarquardt;
+
+    LogicFormulation logic_formulation = LogicFormulation::Classical;
 
     float diversity_factor = 0.2f;
 };
