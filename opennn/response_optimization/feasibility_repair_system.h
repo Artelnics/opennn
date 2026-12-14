@@ -63,7 +63,7 @@ private:
     void update_jacobian(Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout>&,
                          const Eigen::VectorXd& step, const Eigen::VectorXd& value_change) const;
 
-    Model model;
+    shared_ptr<const Model> model;
     span<const Constraint> constraints;
     pair<Eigen::VectorXd, Eigen::VectorXd> bounds;
     Eigen::VectorXd spans;

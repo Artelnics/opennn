@@ -179,7 +179,7 @@ double ResponseOptimization::Constraint::get_bounded_value(const double value) c
 
 pair<VectorR, VectorR> ResponseOptimization::calculate_domain()
 {
-    const pair<VectorR, VectorR> unconstrained_domain = model.get_domain();
+    const pair<VectorR, VectorR> unconstrained_domain = model->get_domain();
 
     pair<VectorR, VectorR> domain = unconstrained_domain;
 
@@ -223,18 +223,18 @@ pair<VectorR, VectorR> ResponseOptimization::calculate_domain()
         domain.second(column) = min(domain.second(column), upper);
 
         throw_if(domain.first(column) > domain.second(column),
-                 "The constraints leave '" + model.get_input_column_name(column) + "' with an empty range ["
+                 "The constraints leave '" + model->get_input_column_name(column) + "' with an empty range ["
                  + to_string(domain.first(column)) + ", " + to_string(domain.second(column)) + "].");
     }
 
-    for (const auto& [first, size] : model.get_categorical_blocks())
+    for (const auto& [first, size] : model->get_categorical_blocks())
     {
         auto lower = domain.first.segment(first, size);
         auto upper = domain.second.segment(first, size);
         lower = lower.array().max(0.0f).ceil();
         upper = upper.array().min(1.0f).floor();
         throw_if((lower.array() > upper.array()).any() || lower.sum() > 1.0f || upper.sum() < 1.0f,
-                 "The constraints leave categorical input '" + model.get_input_column_name(first) + "' with no valid category.");
+                 "The constraints leave categorical input '" + model->get_input_column_name(first) + "' with no valid category.");
         if (lower.sum() == 1.0f) upper = lower;
     }
 
@@ -245,7 +245,7 @@ pair<VectorR, VectorR> ResponseOptimization::calculate_domain()
                 throw_if(domain.first(counted) > get_bound_tolerance(domain.first(counted))
                       || domain.second(counted) < -get_bound_tolerance(domain.second(counted)),
                          "Constraint on '" + constraint.equation.text + "' counts '"
-                         + model.get_input_column_name(counted) + "', whose range ["
+                         + model->get_input_column_name(counted) + "', whose range ["
                          + to_string(domain.first(counted)) + ", "
                          + to_string(domain.second(counted)) + "] excludes zero, so it can never be switched off.");
 
@@ -276,7 +276,7 @@ pair<VectorR, VectorR> ResponseOptimization::calculate_domain()
 
 FeasibilityRepairSystem ResponseOptimization::make_feasibility_system(const pair<VectorR, VectorR>& domain) const
 {
-    FeasibilityRepairSystem feasibility_system(model, constraints, domain,
+    FeasibilityRepairSystem feasibility_system(*model, constraints, domain,
                                                feasibility_rounds, feasibility_evaluations,
                                                numeric_tolerance, feasibility_margin_factor, constraint_tolerance);
     feasibility_system.set_solver(feasibility_solver);
@@ -315,13 +315,13 @@ pair<VectorR, VectorR> ResponseOptimization::get_feasible_points(VectorR point,
 
 void ResponseOptimization::set(Network* new_network)
 {
-    set(Model(new_network));
+    set(NetworkModel(new_network));
 }
 
 
 void ResponseOptimization::set(const Model& new_model)
 {
-    model = new_model;
+    model = new_model.clone();
     objectives.clear();
     constraints.clear();
     input_bounds = {};
@@ -405,7 +405,7 @@ CompiledExpression ResponseOptimization::compile_logic_constraint(const string& 
             discrete_columns.emplace_back(column, constraint.condition == Condition::AllowedSet
                                                   ? constraint.values : vector<float>{});
 
-    return compile_logic(formula, model, model.get_domain(), discrete_columns, numeric_tolerance);
+    return compile_logic(formula, *model, model->get_domain(), discrete_columns, numeric_tolerance);
 }
 
 
@@ -447,7 +447,7 @@ void ResponseOptimization::add_logic_constraint(const string& formula, const vec
 void ResponseOptimization::add_objective(const string& expression, const Objective::Sense sense, const float value)
 {
     throw_if(!isfinite(value), "The objective target must be finite.");
-    objectives.push_back(Objective{compile_expression(expression, model, "Objective"), sense, value});
+    objectives.push_back(Objective{compile_expression(expression, *model, "Objective"), sense, value});
 }
 
 
@@ -459,7 +459,7 @@ void ResponseOptimization::add_constraint(const string& expression,
 
     if (condition == Condition::Cardinality)
     {
-        const vector<Index> counted = get_group_members(expression, model);
+        const vector<Index> counted = get_group_members(expression, *model);
         const Index counted_number = Index(counted.size());
         constraint.equation.text = expression;
         constraint.equation.input_indices = counted;
@@ -473,7 +473,7 @@ void ResponseOptimization::add_constraint(const string& expression,
             return;
         }
 
-        const auto [minimums, maximums] = model.get_domain();
+        const auto [minimums, maximums] = model->get_domain();
 
         vector<float> counted_spans;
 
@@ -495,7 +495,7 @@ void ResponseOptimization::add_constraint(const string& expression,
         return;
     }
 
-    if (const vector<string> steps = expand_forecast_steps(expression, model); !steps.empty())
+    if (const vector<string> steps = expand_forecast_steps(expression, *model); !steps.empty())
     {
         for (const string& step : steps)
             add_constraint(step, condition, values);
@@ -503,7 +503,7 @@ void ResponseOptimization::add_constraint(const string& expression,
         return;
     }
 
-    constraint.equation = compile_expression(expression, model, "Constraint");
+    constraint.equation = compile_expression(expression, *model, "Constraint");
     constraint.validate();
 
     if (condition == Condition::AllowedSet)
@@ -549,7 +549,9 @@ void ResponseOptimization::add_constraint(const string& expression,
 
 void ResponseOptimization::set_past_inputs(const MatrixR& new_past_inputs)
 {
-    model.set_past_inputs(new_past_inputs);
+    unique_ptr<Model> new_model = model->clone();
+    new_model->set_past_inputs(new_past_inputs);
+    model = move(new_model);
 }
 
 
@@ -557,7 +559,7 @@ MatrixR ResponseOptimization::perform_response_optimization()
 {
     invalid_objective = -1;
     closest_failure = {numeric_limits<double>::infinity(), {}};
-    throw_if(!model.is_set(), "The model has not been set.");
+    throw_if(!model->is_set(), "The model has not been set.");
     throw_if(objectives.empty(), "No objective has been set.");
     throw_if(get_sampling_budget_multiplier() > numeric_limits<Index>::max()/points_number,
              "The sampling budget is too large.");
@@ -568,8 +570,8 @@ MatrixR ResponseOptimization::perform_response_optimization()
 
 VectorB ResponseOptimization::calculate_feasibility(const MatrixR& inputs, const MatrixR& outputs) const
 {
-    throw_if(!model.is_set(), "The model has not been set.");
-    throw_if(inputs.cols() != model.get_inputs_number() || outputs.cols() != model.get_outputs_number()
+    throw_if(!model->is_set(), "The model has not been set.");
+    throw_if(inputs.cols() != model->get_inputs_number() || outputs.cols() != model->get_outputs_number()
           || outputs.rows() != inputs.rows(), "The inputs and outputs to check have incompatible dimensions.");
 
     VectorB feasible = VectorB::Constant(inputs.rows(), true);
@@ -621,7 +623,7 @@ void ResponseOptimization::assign_random_categories(VectorR& point, const pair<V
     vector<char> closed_categories;
     vector<float> block;
 
-    for (const auto& [first_column, categories_number] : model.get_categorical_blocks())
+    for (const auto& [first_column, categories_number] : model->get_categorical_blocks())
     {
         if (probability < 1.0f && random_uniform(0.0f, 1.0f) >= probability) continue;
 
@@ -741,7 +743,7 @@ pair<Index, VectorR> ResponseOptimization::get_advised_point(const MatrixR& resu
     if (results.rows() == 0 || objectives.empty())
         return {-1, VectorR{}};
 
-    const Index inputs_number = model.get_inputs_number();
+    const Index inputs_number = model->get_inputs_number();
     const MatrixR objective_values = evaluate_objectives(results.leftCols(inputs_number),
                                                         results.rightCols(results.cols() - inputs_number));
     const VectorR utopian = objective_values.colwise().maxCoeff().transpose();

@@ -78,7 +78,7 @@ pair<MatrixR, MatrixR> GeneticResponse::sample_population(const pair<VectorR, Ve
     FeasibilityRepairSystem feasibility_system = make_feasibility_system(domain);
 
     MatrixR inputs(points_number, domain.first.size());
-    MatrixR outputs(points_number, model.get_outputs_number());
+    MatrixR outputs(points_number, model->get_outputs_number());
 
     Index feasible_number = 0;
     Index attempts = 0;
@@ -266,7 +266,7 @@ void GeneticResponse::simulated_binary_crossover(VectorR& first_child,
 
 void GeneticResponse::mutate(VectorR& candidate, const pair<VectorR, VectorR>& domain) const
 {
-    const vector<pair<Index, Index>> categorical_blocks = model.get_categorical_blocks();
+    const vector<pair<Index, Index>> categorical_blocks = model->get_categorical_blocks();
 
     vector<char> categorical_columns(size_t(candidate.size()), 0);
 

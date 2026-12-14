@@ -29,11 +29,11 @@ string driver_name(const testing::TestParamInfo<Driver>& info)
 }
 
 
-Model scripted_model(const vector<float>& scores, Index& evaluations)
+ExternalModel scripted_model(const vector<float>& scores, Index& evaluations)
 {
-    Model model(ModelType::ExternalSoftware, {Variable("x", "Input")}, {Variable("score", "Target")},
-                {VectorR::Zero(1), VectorR::Ones(1)});
-    model.set_external_function([scores, &evaluations](const MatrixR& inputs)
+    ExternalModel model({Variable("x", "Input")}, {Variable("score", "Target")},
+                        {VectorR::Zero(1), VectorR::Ones(1)});
+    model.set_function([scores, &evaluations](const MatrixR& inputs)
     {
         MatrixR outputs(inputs.rows(), 1);
         for (Index i = 0; i < inputs.rows(); i++)

@@ -19,11 +19,11 @@ FeasibilityRepairSystem::FeasibilityRepairSystem(const Model& new_model, span<co
                                                pair<VectorR, VectorR> domain, const Index rounds,
                                                const Index evaluations, const float tolerance, const float margin,
                                                const float new_constraint_tolerance)
-    : model(new_model), constraints(new_constraints), feasibility_rounds(rounds),
+    : model(new_model.clone()), constraints(new_constraints), feasibility_rounds(rounds),
       feasibility_evaluations(evaluations), numeric_tolerance(tolerance), feasibility_margin_factor(margin),
       constraint_tolerance(new_constraint_tolerance)
 {
-    throw_if(!model.is_set(), "Feasibility repair requires a model.");
+    throw_if(!model->is_set(), "Feasibility repair requires a model.");
     throw_if(rounds < 0 || evaluations < 1 || !isfinite(tolerance) || tolerance <= 0.0f
              || !isfinite(margin) || margin < 0.0f
              || !isfinite(constraint_tolerance) || constraint_tolerance <= 0.0f, "Invalid feasibility repair settings.");
@@ -37,7 +37,7 @@ FeasibilityRepairSystem::FeasibilityRepairSystem(const Model& new_model, span<co
                  && constraint.equation.symmetric_order != Index(constraint.values[0]) + 1,
                  "Cardinality repair requires an equation compiled for its budget.");
     }
-    categorical_blocks = model.get_categorical_blocks();
+    categorical_blocks = model->get_categorical_blocks();
     constraints_read_output = ranges::any_of(constraints, [](const Constraint& constraint)
         { return is_output_coupled(constraint.equation); });
     set_domain(move(domain));
@@ -48,7 +48,7 @@ FeasibilityRepairSystem::FeasibilityRepairSystem(Network* new_network, span<cons
                                                pair<VectorR, VectorR> domain, const Index rounds,
                                                const Index evaluations, const float tolerance, const float margin,
                                                const float new_constraint_tolerance)
-    : FeasibilityRepairSystem(Model(new_network), new_constraints, move(domain), rounds, evaluations, tolerance,
+    : FeasibilityRepairSystem(NetworkModel(new_network), new_constraints, move(domain), rounds, evaluations, tolerance,
                               margin, new_constraint_tolerance)
 {
 }
@@ -56,7 +56,7 @@ FeasibilityRepairSystem::FeasibilityRepairSystem(Network* new_network, span<cons
 
 void FeasibilityRepairSystem::set_domain(pair<VectorR, VectorR> domain)
 {
-    throw_if(domain.first.size() == 0 || domain.first.size() != model.get_inputs_number()
+    throw_if(domain.first.size() == 0 || domain.first.size() != model->get_inputs_number()
              || domain.second.size() != domain.first.size()
              || !domain.first.allFinite() || !domain.second.allFinite(),
              "Feasibility repair requires finite input bounds matching the model.");
@@ -265,7 +265,7 @@ const VectorR& FeasibilityRepairSystem::evaluate_outputs(const Eigen::VectorXd& 
 {
     if (evaluated_output.size() == 0 || evaluated_point.size() != point.size() || evaluated_point != point)
     {
-        evaluated_output = model.calculate_output(VectorR(point.cast<float>()));
+        evaluated_output = model->calculate_output(VectorR(point.cast<float>()));
         evaluated_point = point;
     }
 
@@ -412,7 +412,7 @@ Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout> FeasibilityRepairS
         const bool reads_output = is_output_coupled(expression);
         if (reads_output && !model_jacobian_evaluated)
         {
-            model_jacobian = model.calculate_jacobian(VectorR(point.cast<float>()), output);
+            model_jacobian = model->calculate_jacobian(VectorR(point.cast<float>()), output);
             model_jacobian_evaluated = true;
         }
         if (!reads_output || model_jacobian.size() != 0)
@@ -486,7 +486,7 @@ void FeasibilityRepairSystem::calculate_numerical_jacobian(
             if (step == 0.0) continue;
 
             if (reads_output)
-                probe_output = model.calculate_output(VectorR(probe.cast<float>()));
+                probe_output = model->calculate_output(VectorR(probe.cast<float>()));
 
             const Eigen::VectorXd input = float_points ? Eigen::VectorXd(probe.cast<float>().cast<double>()) : probe;
             const Eigen::VectorXd output = probe_output.cast<double>();

@@ -22,7 +22,7 @@ public:
     void set(Network* = nullptr);
     void set(const Model&);
 
-    const Model& get_model() const noexcept { return model; }
+    const Model& get_model() const noexcept { return *model; }
 
     struct Objective
     {
@@ -85,7 +85,7 @@ public:
 
 protected:
 
-    Model model;
+    shared_ptr<const Model> model;
 
     vector<Objective> objectives;
     vector<Constraint> constraints;
