@@ -5,6 +5,7 @@
 
 #include "opennn/core/pch.h"
 #include "opennn/response_optimization/expression_evaluator.h"
+#include "opennn/response_optimization/model.h"
 
 namespace opennn
 {
@@ -19,6 +20,9 @@ public:
     enum class FeasibilitySolver { LevenbergMarquardt, GaussNewton = 2, Broyden };
 
     void set(Network* = nullptr);
+    void set(const Model&);
+
+    const Model& get_model() const noexcept { return model; }
 
     struct Objective
     {
@@ -53,6 +57,7 @@ public:
     };
 
     explicit ResponseOptimization(Network* = nullptr);
+    explicit ResponseOptimization(const Model&);
 
     virtual ~ResponseOptimization();
 
@@ -82,7 +87,7 @@ public:
 
 protected:
 
-    Network* network = nullptr;
+    Model model;
 
     vector<Objective> objectives;
     vector<Constraint> constraints;
@@ -124,21 +129,13 @@ protected:
 
 private:
 
-    pair<VectorR, VectorR> get_unconstrained_domain() const;
-
     void add_logic_constraint(const string&, const vector<float>&);
 
     CompiledExpression compile_logic_constraint(const string&, LogicFormulation) const;
 
     void compile_logic_constraints(LogicFormulation);
 
-    string get_input_column_name(Index) const;
-
     float get_bound_tolerance(float) const;
-
-    bool is_within_bounds(const pair<float, float>&, double) const;
-
-    VectorR past_inputs;
 
     float numeric_tolerance = 1e-6f;
 

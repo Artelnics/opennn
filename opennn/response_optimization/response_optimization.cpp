@@ -5,9 +5,6 @@
 
 #include "opennn/response_optimization/feasibility_repair_system.h"
 
-#include "opennn/network/layers/layer_registry.h"
-#include "opennn/network/network.h"
-#include "opennn/network/layers/scaling_layer.h"
 #include "opennn/response_optimization/expression_evaluator.h"
 #include "opennn/core/random_utilities.h"
 #include "opennn/core/statistics.h"
@@ -24,7 +21,7 @@ using Constraint = ResponseOptimization::Constraint;
 using Condition = Constraint::Condition;
 
 
-vector<Index> get_group_members(const string& expression, const Network* network)
+vector<Index> get_group_members(const string& expression, const Model& model)
 {
     vector<Index> members;
 
@@ -34,7 +31,7 @@ vector<Index> get_group_members(const string& expression, const Network* network
 
         throw_if(name.empty(), "Constraint on '" + expression + "' leaves an empty entry in its list of variables.");
 
-        const CompiledExpression member = compile_expression(name, network, "Constraint");
+        const CompiledExpression member = compile_expression(name, model, "Constraint");
 
         throw_if(is_output_coupled(member) || !is_bare_variable(member),
                  "Constraint on '" + expression + "' lists '" + name + "', which is not a single input variable. "
@@ -56,8 +53,6 @@ vector<Index> get_group_members(const string& expression, const Network* network
 }
 
 
-// In a linear expression of several inputs, the inputs the domain fixes, such as the past steps of a
-// forecasting window, count as constants, so a rate limit like x[t] - x[t-1] bounds x[t].
 pair<vector<pair<Index, float>>, float> fold_fixed_inputs(const CompiledExpression& expression,
                                                           const pair<VectorR, VectorR>& domain)
 {
@@ -82,23 +77,18 @@ ResponseOptimization::ResponseOptimization(Network* new_network)
 }
 
 
+ResponseOptimization::ResponseOptimization(const Model& new_model)
+{
+    set(new_model);
+}
+
+
 ResponseOptimization::~ResponseOptimization() = default;
 
 
 float ResponseOptimization::get_bound_tolerance(const float bound) const
 {
     return max(EPSILON, abs(bound)*numeric_tolerance);
-}
-
-
-string ResponseOptimization::get_input_column_name(const Index column) const
-{
-    if (network)
-        for (const auto& [name, index] : get_variable_columns(network->get_input_variables()))
-            if (index == column)
-                return name;
-
-    return "input column " + to_string(column);
 }
 
 
@@ -168,8 +158,6 @@ pair<float, float> ResponseOptimization::Constraint::get_bounds(const float nume
 
     case Condition::Cardinality:  return {-1.0f, 1.0f};
 
-    // A logic formula holds where its value is at most zero: the bound -EPSILON with its tolerance EPSILON
-    // accepts exactly that, and repair aims a little inside, below -EPSILON.
     case Condition::Logic:        return {-unbounded, -EPSILON};
     }
 
@@ -189,16 +177,9 @@ double ResponseOptimization::Constraint::get_bounded_value(const double value) c
 }
 
 
-bool ResponseOptimization::is_within_bounds(const pair<float, float>& bounds, const double value) const
-{
-    return value >= double(bounds.first) - double(get_bound_tolerance(bounds.first))
-        && value <= double(bounds.second) + double(get_bound_tolerance(bounds.second));
-}
-
-
 pair<VectorR, VectorR> ResponseOptimization::calculate_domain()
 {
-    const pair<VectorR, VectorR> unconstrained_domain = get_unconstrained_domain();
+    const pair<VectorR, VectorR> unconstrained_domain = model.get_domain();
 
     pair<VectorR, VectorR> domain = unconstrained_domain;
 
@@ -242,18 +223,18 @@ pair<VectorR, VectorR> ResponseOptimization::calculate_domain()
         domain.second(column) = min(domain.second(column), upper);
 
         throw_if(domain.first(column) > domain.second(column),
-                 "The constraints leave '" + get_input_column_name(column) + "' with an empty range ["
+                 "The constraints leave '" + model.get_input_column_name(column) + "' with an empty range ["
                  + to_string(domain.first(column)) + ", " + to_string(domain.second(column)) + "].");
     }
 
-    for (const auto& [first, size] : get_categorical_blocks(network->get_input_variables()))
+    for (const auto& [first, size] : model.get_categorical_blocks())
     {
         auto lower = domain.first.segment(first, size);
         auto upper = domain.second.segment(first, size);
         lower = lower.array().max(0.0f).ceil();
         upper = upper.array().min(1.0f).floor();
         throw_if((lower.array() > upper.array()).any() || lower.sum() > 1.0f || upper.sum() < 1.0f,
-                 "The constraints leave categorical input '" + get_input_column_name(first) + "' with no valid category.");
+                 "The constraints leave categorical input '" + model.get_input_column_name(first) + "' with no valid category.");
         if (lower.sum() == 1.0f) upper = lower;
     }
 
@@ -264,7 +245,7 @@ pair<VectorR, VectorR> ResponseOptimization::calculate_domain()
                 throw_if(domain.first(counted) > get_bound_tolerance(domain.first(counted))
                       || domain.second(counted) < -get_bound_tolerance(domain.second(counted)),
                          "Constraint on '" + constraint.equation.text + "' counts '"
-                         + get_input_column_name(counted) + "', whose range ["
+                         + model.get_input_column_name(counted) + "', whose range ["
                          + to_string(domain.first(counted)) + ", "
                          + to_string(domain.second(counted)) + "] excludes zero, so it can never be switched off.");
 
@@ -295,7 +276,7 @@ pair<VectorR, VectorR> ResponseOptimization::calculate_domain()
 
 FeasibilityRepairSystem ResponseOptimization::make_feasibility_system(const pair<VectorR, VectorR>& domain) const
 {
-    FeasibilityRepairSystem feasibility_system(network, constraints, domain,
+    FeasibilityRepairSystem feasibility_system(model, constraints, domain,
                                                feasibility_rounds, feasibility_evaluations,
                                                numeric_tolerance, feasibility_margin_factor, constraint_tolerance);
     feasibility_system.set_solver(feasibility_solver);
@@ -334,10 +315,15 @@ pair<VectorR, VectorR> ResponseOptimization::get_feasible_points(VectorR point,
 
 void ResponseOptimization::set(Network* new_network)
 {
-    network = new_network;
+    set(Model(new_network));
+}
+
+
+void ResponseOptimization::set(const Model& new_model)
+{
+    model = new_model;
     objectives.clear();
     constraints.clear();
-    past_inputs.resize(0);
     input_bounds = {};
     invalid_objective = -1;
     closest_failure = {numeric_limits<double>::infinity(), {}};
@@ -419,8 +405,6 @@ void ResponseOptimization::set_logic_formulation(const LogicFormulation new_form
 }
 
 
-// A logic constraint decides comparisons of a discrete input on the values the input takes, which the
-// Integer and AllowedSet conditions on that input give; an empty list stands for the whole numbers.
 CompiledExpression ResponseOptimization::compile_logic_constraint(const string& formula,
                                                                   const LogicFormulation formulation) const
 {
@@ -431,13 +415,11 @@ CompiledExpression ResponseOptimization::compile_logic_constraint(const string& 
             discrete_columns.emplace_back(column, constraint.condition == Condition::AllowedSet
                                                   ? constraint.values : vector<float>{});
 
-    return compile_logic(formula, network, get_unconstrained_domain(), discrete_columns, formulation,
+    return compile_logic(formula, model, model.get_domain(), discrete_columns, formulation,
                          numeric_tolerance);
 }
 
 
-// The logic constraints compile again when the formulation or the discrete inputs change. If one of them no
-// longer compiles, all of them stay as they were.
 void ResponseOptimization::compile_logic_constraints(const LogicFormulation formulation)
 {
     vector<CompiledExpression> compiled;
@@ -473,42 +455,10 @@ void ResponseOptimization::add_logic_constraint(const string& formula, const vec
 }
 
 
-pair<VectorR, VectorR> ResponseOptimization::get_unconstrained_domain() const
-{
-    throw_if(!network, "The neural network has not been set.");
-
-    const Scaling* scaling_layer = static_cast<const Scaling*>(network->get_first(LayerType::Scaling));
-
-    throw_if(!scaling_layer, "The neural network has no scaling layer to take the input domain from.");
-
-    pair<VectorR, VectorR> domain{scaling_layer->get_minimums(), scaling_layer->get_maximums()};
-
-    const Shape window = scaling_layer->get_input_shape();
-
-    if (window.get_rank() == 2 && window[0] > 1)
-    {
-        throw_if(past_inputs.size() != (window[0] - 1)*window[1],
-                 "The network reads a window of " + to_string(window[0]) + " time steps. Set the "
-                 + to_string(window[0] - 1) + " steps before the present with set_past_inputs: "
-                 "the optimization changes only the present step.");
-
-        for (VectorR* bound : {&domain.first, &domain.second})
-            *bound = (VectorR(past_inputs.size() + bound->size()) << past_inputs, *bound).finished();
-    }
-
-    throw_if(domain.first.size() != network->get_inputs_number() || domain.first.size() == 0
-          || domain.second.size() != domain.first.size(), "The input domain has incompatible dimensions.");
-    throw_if(!domain.first.allFinite() || !domain.second.allFinite()
-          || !(domain.second - domain.first).allFinite()
-          || (domain.first.array() > domain.second.array()).any(), "The input domain must have finite, ordered bounds.");
-    return domain;
-}
-
-
 void ResponseOptimization::add_objective(const string& expression, const Objective::Sense sense, const float value)
 {
     throw_if(!isfinite(value), "The objective target must be finite.");
-    objectives.push_back(Objective{compile_expression(expression, network, "Objective"), sense, value});
+    objectives.push_back(Objective{compile_expression(expression, model, "Objective"), sense, value});
 }
 
 
@@ -520,7 +470,7 @@ void ResponseOptimization::add_constraint(const string& expression,
 
     if (condition == Condition::Cardinality)
     {
-        const vector<Index> counted = get_group_members(expression, network);
+        const vector<Index> counted = get_group_members(expression, model);
         const Index counted_number = Index(counted.size());
         constraint.equation.text = expression;
         constraint.equation.input_indices = counted;
@@ -534,7 +484,7 @@ void ResponseOptimization::add_constraint(const string& expression,
             return;
         }
 
-        const auto [minimums, maximums] = get_unconstrained_domain();
+        const auto [minimums, maximums] = model.get_domain();
 
         vector<float> counted_spans;
 
@@ -556,7 +506,7 @@ void ResponseOptimization::add_constraint(const string& expression,
         return;
     }
 
-    if (const vector<string> steps = expand_forecast_steps(expression, network); !steps.empty())
+    if (const vector<string> steps = expand_forecast_steps(expression, model); !steps.empty())
     {
         for (const string& step : steps)
             add_constraint(step, condition, values);
@@ -564,7 +514,7 @@ void ResponseOptimization::add_constraint(const string& expression,
         return;
     }
 
-    constraint.equation = compile_expression(expression, network, "Constraint");
+    constraint.equation = compile_expression(expression, model, "Constraint");
     constraint.validate();
 
     if (condition == Condition::AllowedSet)
@@ -610,21 +560,7 @@ void ResponseOptimization::add_constraint(const string& expression,
 
 void ResponseOptimization::set_past_inputs(const MatrixR& new_past_inputs)
 {
-    throw_if(!network, "The neural network has not been set.");
-
-    const Layer* scaling_layer = network->get_first(LayerType::Scaling);
-    const Shape window = scaling_layer ? scaling_layer->get_input_shape() : Shape{};
-
-    throw_if(window.get_rank() != 2, "Past inputs apply to networks that read a window of time steps.");
-
-    throw_if(new_past_inputs.rows() != window[0] - 1 || new_past_inputs.cols() != window[1],
-             "The network reads " + to_string(window[0]) + " time steps of " + to_string(window[1])
-             + " inputs. The past inputs are the " + to_string(window[0] - 1)
-             + " steps before the present, oldest first: one row per step and one column per input.");
-
-    throw_if(!new_past_inputs.allFinite(), "The past inputs must be finite.");
-
-    past_inputs = Eigen::Map<const VectorR>(new_past_inputs.data(), new_past_inputs.size());
+    model.set_past_inputs(new_past_inputs);
 }
 
 
@@ -632,7 +568,7 @@ MatrixR ResponseOptimization::perform_response_optimization()
 {
     invalid_objective = -1;
     closest_failure = {numeric_limits<double>::infinity(), {}};
-    throw_if(!network, "The neural network has not been set.");
+    throw_if(!model.is_set(), "The model has not been set.");
     throw_if(objectives.empty(), "No objective has been set.");
     throw_if(get_sampling_budget_multiplier() > numeric_limits<Index>::max()/points_number,
              "The sampling budget is too large.");
@@ -643,8 +579,8 @@ MatrixR ResponseOptimization::perform_response_optimization()
 
 VectorB ResponseOptimization::calculate_feasibility(const MatrixR& inputs, const MatrixR& outputs) const
 {
-    throw_if(!network, "The neural network has not been set.");
-    throw_if(inputs.cols() != network->get_inputs_number() || outputs.cols() != network->get_outputs_number()
+    throw_if(!model.is_set(), "The model has not been set.");
+    throw_if(inputs.cols() != model.get_inputs_number() || outputs.cols() != model.get_outputs_number()
           || outputs.rows() != inputs.rows(), "The inputs and outputs to check have incompatible dimensions.");
 
     VectorB feasible = VectorB::Constant(inputs.rows(), true);
@@ -658,9 +594,13 @@ VectorB ResponseOptimization::calculate_feasibility(const MatrixR& inputs, const
         output = outputs.row(i).transpose().cast<double>();
 
         for (const Constraint& constraint : constraints)
-            feasible(i) = feasible(i)
-                && is_within_bounds(constraint.get_bounds(numeric_tolerance, constraint_tolerance),
-                                    constraint.get_bounded_value(constraint.equation.evaluate_double(input, output)));
+        {
+            const auto [lower, upper] = constraint.get_bounds(numeric_tolerance, constraint_tolerance);
+            const double value = constraint.get_bounded_value(constraint.equation.evaluate_double(input, output));
+            feasible(i) = value >= double(lower) - double(get_bound_tolerance(lower))
+                       && value <= double(upper) + double(get_bound_tolerance(upper));
+            if (!feasible(i)) break;
+        }
     }
 
     return feasible;
@@ -692,8 +632,7 @@ void ResponseOptimization::assign_random_categories(VectorR& point, const pair<V
     vector<char> closed_categories;
     vector<float> block;
 
-    for (const auto& [first_column, categories_number] :
-         get_categorical_blocks(network->get_input_variables()))
+    for (const auto& [first_column, categories_number] : model.get_categorical_blocks())
     {
         if (probability < 1.0f && random_uniform(0.0f, 1.0f) >= probability) continue;
 
@@ -813,7 +752,7 @@ pair<Index, VectorR> ResponseOptimization::get_advised_point(const MatrixR& resu
     if (results.rows() == 0 || objectives.empty())
         return {-1, VectorR{}};
 
-    const Index inputs_number = network->get_inputs_number();
+    const Index inputs_number = model.get_inputs_number();
     const MatrixR objective_values = evaluate_objectives(results.leftCols(inputs_number),
                                                         results.rightCols(results.cols() - inputs_number));
     const VectorR utopian = objective_values.colwise().maxCoeff().transpose();

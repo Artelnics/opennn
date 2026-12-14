@@ -11,16 +11,17 @@ namespace opennn
 
 struct FeasibilityRepairSystem::LevenbergMarquardtFunctor : Eigen::DenseFunctor<double>
 {
-    LevenbergMarquardtFunctor(FeasibilityRepairSystem& new_system, Matrix jacobian)
+    LevenbergMarquardtFunctor(FeasibilityRepairSystem& new_system,
+                              Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout> jacobian)
         : Eigen::DenseFunctor<double>(int(new_system.spans.size()),
                                       int(new_system.constraints.size() + new_system.spans.size())),
           system(new_system), initial_jacobian(move(jacobian)) {}
 
-    int operator()(const Vector& point, Vector& violations)
+    int operator()(const Eigen::VectorXd& point, Eigen::VectorXd& violations)
     {
         system.evaluate_constraints(point);
 
-        const Vector& values = system.row_values;
+        const Eigen::VectorXd& values = system.row_values;
         const auto& [lower, upper] = system.bounds;
 
         violations.resize(values.size() + point.size());
@@ -32,16 +33,16 @@ struct FeasibilityRepairSystem::LevenbergMarquardtFunctor : Eigen::DenseFunctor<
         return 0;
     }
 
-    int df(const Vector& point, JacobianType& jacobian)
+    int df(const Eigen::VectorXd& point, JacobianType& jacobian)
     {
         system.evaluate_constraints(point);
 
-        const Vector& values = system.row_values;
-        const Vector& residuals = system.row_residuals;
+        const Eigen::VectorXd& values = system.row_values;
+        const Eigen::VectorXd& residuals = system.row_residuals;
         const auto& [lower, upper] = system.bounds;
 
-        const Matrix value_jacobian = initial_jacobian.size() != 0
-            ? exchange(initial_jacobian, Matrix{})
+        const Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout> value_jacobian = initial_jacobian.size() != 0
+            ? exchange(initial_jacobian, Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout>{})
             : system.calculate_jacobian(point, values, system.evaluated_output, residuals);
 
         jacobian.setZero(values.size() + point.size(), point.size());
@@ -59,11 +60,12 @@ struct FeasibilityRepairSystem::LevenbergMarquardtFunctor : Eigen::DenseFunctor<
     }
 
     FeasibilityRepairSystem& system;
-    Matrix initial_jacobian;
+    Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout> initial_jacobian;
 };
 
 
-void FeasibilityRepairSystem::solve_levenberg_marquardt(Vector& point, Matrix initial_jacobian)
+void FeasibilityRepairSystem::solve_levenberg_marquardt(
+    Eigen::VectorXd& point, Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout> initial_jacobian)
 {
     LevenbergMarquardtFunctor functor(*this, move(initial_jacobian));
     Eigen::LevenbergMarquardt<LevenbergMarquardtFunctor> levenberg_marquardt(functor);
@@ -81,12 +83,12 @@ double FeasibilityRepairSystem::calculate_error() const
 }
 
 
-FeasibilityRepairSystem::Vector FeasibilityRepairSystem::calculate_step(const Matrix& jacobian,
-                                                                        const bool hold_equalities,
-                                                                        Vector& step_rows) const
+Eigen::VectorXd FeasibilityRepairSystem::calculate_step(
+    const Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout>& jacobian,
+    const bool hold_equalities, Eigen::VectorXd& step_rows) const
 {
-    Matrix system(jacobian.rows(), jacobian.cols());
-    Vector residuals(jacobian.rows());
+    Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout> system(jacobian.rows(), jacobian.cols());
+    Eigen::VectorXd residuals(jacobian.rows());
     Index count = 0;
 
     for (Index i = 0; i < jacobian.rows(); i++)
@@ -106,7 +108,7 @@ FeasibilityRepairSystem::Vector FeasibilityRepairSystem::calculate_step(const Ma
     rows.array().rowwise() *= spans.transpose().array();
 
     if (!rows.allFinite() || !residuals.head(count).allFinite())
-        return Vector::Constant(jacobian.cols(), numeric_limits<double>::quiet_NaN());
+        return Eigen::VectorXd::Constant(jacobian.cols(), numeric_limits<double>::quiet_NaN());
 
     const double scale = max(1.0, rows.cwiseAbs().maxCoeff());
     rows /= scale;
@@ -116,8 +118,8 @@ FeasibilityRepairSystem::Vector FeasibilityRepairSystem::calculate_step(const Ma
 }
 
 
-bool FeasibilityRepairSystem::try_step(const Vector& point, const Vector& step, const Index trials,
-                                       Index& evaluations, Vector& candidate)
+bool FeasibilityRepairSystem::try_step(const Eigen::VectorXd& point, const Eigen::VectorXd& step, const Index trials,
+                                       Index& evaluations, Eigen::VectorXd& candidate)
 {
     const auto& [lower, upper] = bounds;
     const tuple start(row_values, row_residuals, evaluated_point, evaluated_output);
@@ -140,24 +142,27 @@ bool FeasibilityRepairSystem::try_step(const Vector& point, const Vector& step, 
 }
 
 
-void FeasibilityRepairSystem::update_jacobian(Matrix& jacobian, const Vector& step, const Vector& value_change) const
+void FeasibilityRepairSystem::update_jacobian(
+    Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout>& jacobian,
+    const Eigen::VectorXd& step, const Eigen::VectorXd& value_change) const
 {
     const Eigen::Array<bool, Eigen::Dynamic, 1> movable = spans.array() > 0.0;
-    const Vector span_step = movable.select(step.array()/spans.array(), 0.0);
+    const Eigen::VectorXd span_step = movable.select(step.array()/spans.array(), 0.0);
     const double length = span_step.squaredNorm();
 
     if (!(length > 0.0) || !isfinite(length)) return;
 
-    const Vector correction = (value_change - jacobian*step)/length;
-    const Vector weights = movable.select(span_step.array()/spans.array(), 0.0);
+    const Eigen::VectorXd correction = (value_change - jacobian*step)/length;
+    const Eigen::VectorXd weights = movable.select(span_step.array()/spans.array(), 0.0);
 
     if (correction.allFinite()) jacobian += correction*weights.transpose();
 }
 
 
-void FeasibilityRepairSystem::solve_gauss_newton(Vector& point, Matrix jacobian, const bool broyden)
+void FeasibilityRepairSystem::solve_gauss_newton(
+    Eigen::VectorXd& point, Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout> jacobian, const bool broyden)
 {
-    Vector step_rows(row_values.size());
+    Eigen::VectorXd step_rows(row_values.size());
     bool updated = false;
 
     for (Index i = 0; i < feasibility_evaluations;)
@@ -173,9 +178,9 @@ void FeasibilityRepairSystem::solve_gauss_newton(Vector& point, Matrix jacobian,
         if (i > 0 && !broyden)
             jacobian = calculate_jacobian(point, row_values, evaluated_output, row_residuals);
 
-        const Vector step = calculate_step(jacobian, broyden, step_rows);
-        const Vector values = row_values;
-        Vector candidate;
+        const Eigen::VectorXd step = calculate_step(jacobian, broyden, step_rows);
+        const Eigen::VectorXd values = row_values;
+        Eigen::VectorXd candidate;
 
         if (step.allFinite() && try_step(point, step, updated ? 1 : 8, i, candidate))
         {
@@ -191,7 +196,8 @@ void FeasibilityRepairSystem::solve_gauss_newton(Vector& point, Matrix jacobian,
             return;
         }
 
-        const Matrix evaluated = calculate_jacobian(point, row_values, evaluated_output, step_rows);
+        const Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout> evaluated =
+            calculate_jacobian(point, row_values, evaluated_output, step_rows);
 
         for (Index j = 0; j < step_rows.size(); j++)
             if (step_rows(j) != 0.0) jacobian.row(j) = evaluated.row(j);

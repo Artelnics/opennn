@@ -15,6 +15,10 @@ public:
     using Constraint = ResponseOptimization::Constraint;
     using Solver = ResponseOptimization::FeasibilitySolver;
 
+    FeasibilityRepairSystem(const Model&, span<const Constraint>, pair<VectorR, VectorR> domain,
+                            Index rounds = 1, Index evaluations = 50,
+                            float tolerance = 1e-6f, float margin = 0.1f, float constraint_tolerance = 1e-3f);
+
     FeasibilityRepairSystem(Network*, span<const Constraint>, pair<VectorR, VectorR> domain,
                             Index rounds = 1, Index evaluations = 50,
                             float tolerance = 1e-6f, float margin = 0.1f, float constraint_tolerance = 1e-3f);
@@ -30,38 +34,39 @@ public:
 private:
 
     using Condition = Constraint::Condition;
-    using Vector = Eigen::VectorXd;
-    using Matrix = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout>;
 
     struct LevenbergMarquardtFunctor;
 
-    pair<Vector, VectorR> repair(Vector);
-    bool round_discrete(Vector&) const;
-    vector<Index> get_held_columns(const Vector&, const Vector&) const;
-    void set_rounding_errors(const Vector&, const Matrix&);
+    pair<Eigen::VectorXd, VectorR> repair(Eigen::VectorXd);
+    bool round_discrete(Eigen::VectorXd&) const;
+    vector<Index> get_held_columns(const Eigen::VectorXd&, const Eigen::VectorXd&) const;
+    void set_rounding_errors(const Eigen::VectorXd&, const Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout>&);
 
-    const VectorR& evaluate_outputs(const Vector&);
-    void evaluate_constraints(const Vector&);
+    const VectorR& evaluate_outputs(const Eigen::VectorXd&);
+    void evaluate_constraints(const Eigen::VectorXd&);
     pair<double, double> calculate_constraint_residual(Index) const;
     float get_bound_tolerance(float) const;
     void update_closest_failure();
 
-    MatrixR calculate_network_jacobian(const VectorR&, const VectorR&) const;
-    Matrix calculate_jacobian(const Vector&, const Vector&, const VectorR&, const Vector& = {}) const;
-    void calculate_numerical_jacobian(const Vector&, const Vector&, const Vector&, const vector<Index>&,
-                                      Matrix&) const;
+    Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout>
+        calculate_jacobian(const Eigen::VectorXd&, const Eigen::VectorXd&, const VectorR&, const Eigen::VectorXd& = {}) const;
+    void calculate_numerical_jacobian(const Eigen::VectorXd&, const Eigen::VectorXd&, const Eigen::VectorXd&,
+                                      const vector<Index>&,
+                                      Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout>&) const;
 
-    void solve_levenberg_marquardt(Vector&, Matrix);
-    void solve_gauss_newton(Vector&, Matrix, bool broyden);
+    void solve_levenberg_marquardt(Eigen::VectorXd&, Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout>);
+    void solve_gauss_newton(Eigen::VectorXd&, Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout>, bool broyden);
     double calculate_error() const;
-    Vector calculate_step(const Matrix&, bool hold_equalities, Vector& step_rows) const;
-    bool try_step(const Vector&, const Vector&, Index trials, Index& evaluations, Vector&);
-    void update_jacobian(Matrix&, const Vector& step, const Vector& value_change) const;
+    Eigen::VectorXd calculate_step(const Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout>&,
+                                   bool hold_equalities, Eigen::VectorXd& step_rows) const;
+    bool try_step(const Eigen::VectorXd&, const Eigen::VectorXd&, Index trials, Index& evaluations, Eigen::VectorXd&);
+    void update_jacobian(Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout>&,
+                         const Eigen::VectorXd& step, const Eigen::VectorXd& value_change) const;
 
-    Network* network;
+    Model model;
     span<const Constraint> constraints;
-    pair<Vector, Vector> bounds;
-    Vector spans;
+    pair<Eigen::VectorXd, Eigen::VectorXd> bounds;
+    Eigen::VectorXd spans;
     vector<pair<Index, Index>> categorical_blocks;
     bool constraints_read_output = false;
 
@@ -79,12 +84,12 @@ private:
 
     bool float_points = false;
 
-    Vector box_scales;
-    Vector row_scales;
-    Vector rounding_errors;
-    Vector row_values;
-    Vector row_residuals;
-    Vector evaluated_point;
+    Eigen::VectorXd box_scales;
+    Eigen::VectorXd row_scales;
+    Eigen::VectorXd rounding_errors;
+    Eigen::VectorXd row_values;
+    Eigen::VectorXd row_residuals;
+    Eigen::VectorXd evaluated_point;
     VectorR evaluated_output;
     vector<Index> held_columns;
 

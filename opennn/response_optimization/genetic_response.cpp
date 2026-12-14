@@ -3,7 +3,6 @@
 
 #include "opennn/response_optimization/genetic_response.h"
 #include "opennn/response_optimization/feasibility_repair_system.h"
-#include "opennn/network/network.h"
 #include "opennn/core/random_utilities.h"
 #include "opennn/core/statistics.h"
 #include "opennn/core/tensor_operations.h"
@@ -66,21 +65,17 @@ Index select_parent(const vector<Index>& ranking)
 }
 
 
-VectorR calculate_crowding_distances(const MatrixR& front_values)
-{
-    const Index points_number = front_values.rows();
-
-    if (points_number < 3)
-        return VectorR::Constant(points_number, MAX);
-
-    return neighbor_distances(front_values, Index(sqrt(float(points_number))));
-}
-
 }
 
 
 GeneticResponse::GeneticResponse(Network* new_network)
     : ResponseOptimization(new_network)
+{
+}
+
+
+GeneticResponse::GeneticResponse(const Model& new_model)
+    : ResponseOptimization(new_model)
 {
 }
 
@@ -94,7 +89,7 @@ pair<MatrixR, MatrixR> GeneticResponse::sample_population(const pair<VectorR, Ve
     FeasibilityRepairSystem feasibility_system = make_feasibility_system(domain);
 
     MatrixR inputs(points_number, domain.first.size());
-    MatrixR outputs(points_number, network->get_outputs_number());
+    MatrixR outputs(points_number, model.get_outputs_number());
 
     Index feasible_number = 0;
     Index attempts = 0;
@@ -143,16 +138,10 @@ pair<MatrixR, MatrixR> GeneticResponse::sample_population(const pair<VectorR, Ve
 }
 
 
-pair<MatrixR, MatrixR> GeneticResponse::initialize_population(const pair<VectorR, VectorR>& domain) const
-{
-    return sample_population(domain, [&] { return calculate_random_input(domain); },
-                             "individuals", "could be made feasible", true);
-}
-
-
 pair<MatrixR, MatrixR> GeneticResponse::evolve_population(const pair<VectorR, VectorR>& domain) const
 {
-    pair<MatrixR, MatrixR> population = initialize_population(domain);
+    pair<MatrixR, MatrixR> population = sample_population(domain, [&] { return calculate_random_input(domain); },
+                                                         "individuals", "could be made feasible", true);
 
     for (Index i = 0; i < iterations_number; i++)
     {
@@ -237,7 +226,8 @@ vector<Index> GeneticResponse::calculate_fitness(const MatrixR& inputs, const Ma
     {
         const MatrixR front_values = minmax_score(slice_rows(objective_values, front));
 
-        VectorR crowding_distances = calculate_crowding_distances(front_values);
+        VectorR crowding_distances = neighbor_distances(front_values,
+            front_values.rows() < 3 ? 0 : Index(sqrt(float(front_values.rows()))));
 
         for (const Index extreme : extreme_indices(front_values))
             crowding_distances(extreme) = MAX;
@@ -316,7 +306,7 @@ void GeneticResponse::crossover(VectorR& first_child,
 
 void GeneticResponse::mutate_individual(VectorR& candidate, const pair<VectorR, VectorR>& domain) const
 {
-    const vector<pair<Index, Index>> categorical_blocks = get_categorical_blocks(network->get_input_variables());
+    const vector<pair<Index, Index>> categorical_blocks = model.get_categorical_blocks();
 
     vector<char> categorical_columns(size_t(candidate.size()), 0);
 

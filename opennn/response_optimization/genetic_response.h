@@ -13,6 +13,7 @@ class GeneticResponse : public ResponseOptimization
 public:
 
     explicit GeneticResponse(Network* = nullptr);
+    explicit GeneticResponse(const Model&);
 
 private:
 
@@ -23,7 +24,6 @@ private:
                                              const string& members, const string& outcome,
                                              bool required = false) const;
 
-    pair<MatrixR, MatrixR> initialize_population(const pair<VectorR, VectorR>&) const;
     pair<MatrixR, MatrixR> evolve_population(const pair<VectorR, VectorR>&) const;
 
     vector<Index> calculate_fitness(const MatrixR&, const MatrixR&) const;

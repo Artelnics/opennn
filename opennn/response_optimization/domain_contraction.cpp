@@ -3,7 +3,6 @@
 
 #include "opennn/response_optimization/domain_contraction.h"
 #include "opennn/response_optimization/feasibility_repair_system.h"
-#include "opennn/network/network.h"
 #include "opennn/core/tensor_operations.h"
 
 namespace opennn
@@ -54,6 +53,12 @@ DomainContraction::DomainContraction(Network* new_network)
 }
 
 
+DomainContraction::DomainContraction(const Model& new_model)
+    : ResponseOptimization(new_model)
+{
+}
+
+
 void DomainContraction::set_contraction_factor(const float new_contraction_factor)
 {
     throw_if(!isfinite(new_contraction_factor), "The contraction factor must be finite.");
@@ -99,7 +104,7 @@ pair<MatrixR, MatrixR> DomainContraction::sample_local_domains(
     const Index capacity = sample_size*Index(local_domains.size());
 
     pair<MatrixR, MatrixR> points{MatrixR(capacity, local_domains.front().first.size()),
-                                 MatrixR(capacity, network->get_outputs_number())};
+                                 MatrixR(capacity, model.get_outputs_number())};
     FeasibilityRepairSystem feasibility_system = make_feasibility_system(local_domains.front());
 
     Index total_sampled = 0;
@@ -171,8 +176,7 @@ pair<MatrixR, MatrixR> DomainContraction::sample_local_domains(
 
 MatrixR DomainContraction::single_optimization()
 {
-    const vector<pair<Index, Index>> blocks =
-        get_categorical_blocks(network->get_input_variables());
+    const vector<pair<Index, Index>> blocks = model.get_categorical_blocks();
 
     pair<VectorR, VectorR> allowed_domain = calculate_domain();
 
@@ -232,8 +236,7 @@ MatrixR DomainContraction::single_optimization()
 
 MatrixR DomainContraction::multi_optimization()
 {
-    const vector<pair<Index, Index>> blocks =
-        get_categorical_blocks(network->get_input_variables());
+    const vector<pair<Index, Index>> blocks = model.get_categorical_blocks();
 
     pair<VectorR, VectorR> allowed_domain = calculate_domain();
 

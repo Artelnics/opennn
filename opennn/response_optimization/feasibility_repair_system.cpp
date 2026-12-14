@@ -3,26 +3,21 @@
 
 #include "opennn/response_optimization/feasibility_repair_system.h"
 
-#include "opennn/network/network.h"
-#include "opennn/network/layers/clamping_layer.h"
-#include "opennn/network/layers/dense_layer.h"
-#include "opennn/network/layers/layer_registry.h"
-#include "opennn/network/layers/scaling_layer.h"
 #include "opennn/core/profiler.h"
 #include "opennn/core/tensor_operations.h"
 
 namespace opennn
 {
 
-FeasibilityRepairSystem::FeasibilityRepairSystem(Network* new_network, span<const Constraint> new_constraints,
+FeasibilityRepairSystem::FeasibilityRepairSystem(const Model& new_model, span<const Constraint> new_constraints,
                                                pair<VectorR, VectorR> domain, const Index rounds,
                                                const Index evaluations, const float tolerance, const float margin,
                                                const float new_constraint_tolerance)
-    : network(new_network), constraints(new_constraints), feasibility_rounds(rounds),
+    : model(new_model), constraints(new_constraints), feasibility_rounds(rounds),
       feasibility_evaluations(evaluations), numeric_tolerance(tolerance), feasibility_margin_factor(margin),
       constraint_tolerance(new_constraint_tolerance)
 {
-    throw_if(!network, "Feasibility repair requires a network.");
+    throw_if(!model.is_set(), "Feasibility repair requires a model.");
     throw_if(rounds < 0 || evaluations < 1 || !isfinite(tolerance) || tolerance <= 0.0f
              || !isfinite(margin) || margin < 0.0f
              || !isfinite(constraint_tolerance) || constraint_tolerance <= 0.0f, "Invalid feasibility repair settings.");
@@ -36,19 +31,29 @@ FeasibilityRepairSystem::FeasibilityRepairSystem(Network* new_network, span<cons
                  && constraint.equation.symmetric_order != Index(constraint.values[0]) + 1,
                  "Cardinality repair requires an equation compiled for its budget.");
     }
-    categorical_blocks = get_categorical_blocks(network->get_input_variables());
+    categorical_blocks = model.get_categorical_blocks();
     constraints_read_output = ranges::any_of(constraints, [](const Constraint& constraint)
         { return is_output_coupled(constraint.equation); });
     set_domain(move(domain));
 }
 
 
+FeasibilityRepairSystem::FeasibilityRepairSystem(Network* new_network, span<const Constraint> new_constraints,
+                                               pair<VectorR, VectorR> domain, const Index rounds,
+                                               const Index evaluations, const float tolerance, const float margin,
+                                               const float new_constraint_tolerance)
+    : FeasibilityRepairSystem(Model(new_network), new_constraints, move(domain), rounds, evaluations, tolerance,
+                              margin, new_constraint_tolerance)
+{
+}
+
+
 void FeasibilityRepairSystem::set_domain(pair<VectorR, VectorR> domain)
 {
-    throw_if(domain.first.size() == 0 || domain.first.size() != network->get_inputs_number()
+    throw_if(domain.first.size() == 0 || domain.first.size() != model.get_inputs_number()
              || domain.second.size() != domain.first.size()
              || !domain.first.allFinite() || !domain.second.allFinite(),
-             "Feasibility repair requires finite input bounds matching the network.");
+             "Feasibility repair requires finite input bounds matching the model.");
     throw_if(!(domain.second - domain.first).allFinite() || (domain.first.array() > domain.second.array()).any(),
              "Feasibility repair domain must have finite, ordered bounds.");
     bounds = {domain.first.cast<double>(), domain.second.cast<double>()};
@@ -80,7 +85,7 @@ pair<Eigen::VectorXd, VectorR> FeasibilityRepairSystem::solve_double(Eigen::Vect
 }
 
 
-pair<FeasibilityRepairSystem::Vector, VectorR> FeasibilityRepairSystem::repair(Vector point)
+pair<Eigen::VectorXd, VectorR> FeasibilityRepairSystem::repair(Eigen::VectorXd point)
 {
     throw_if(point.size() != spans.size(), "Feasibility repair point has the wrong size.");
 
@@ -89,14 +94,14 @@ pair<FeasibilityRepairSystem::Vector, VectorR> FeasibilityRepairSystem::repair(V
     rounding_errors.resize(0);
     held_columns.clear();
 
-    Vector previous;
-    Vector before_previous;
+    Eigen::VectorXd previous;
+    Eigen::VectorXd before_previous;
 
     for (Index i = 0; ; i++)
     {
         PROFILE_SCOPE_HOST("repair:round");
 
-        const Vector unrounded = point;
+        const Eigen::VectorXd unrounded = point;
 
         if (!point.allFinite() || !round_discrete(point)) return {};
 
@@ -112,8 +117,6 @@ pair<FeasibilityRepairSystem::Vector, VectorR> FeasibilityRepairSystem::repair(V
 
         update_closest_failure();
 
-        // A last round that ends unmet gets one more solve, with the inputs the rounding placed held as the
-        // categorical ones always are, unless that leaves nothing to move.
         if (i == feasibility_rounds && feasibility_rounds > 0) held_columns = get_held_columns(point, unrounded);
 
         if (i > feasibility_rounds || (i == feasibility_rounds && held_columns.empty())) return {};
@@ -128,7 +131,8 @@ pair<FeasibilityRepairSystem::Vector, VectorR> FeasibilityRepairSystem::repair(V
         before_previous.swap(previous);
         previous = point;
 
-        Matrix jacobian = calculate_jacobian(point, row_values, evaluated_output);
+        Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout> jacobian =
+            calculate_jacobian(point, row_values, evaluated_output);
 
         if (!held_columns.empty() && (jacobian.array() == 0.0).all()) return {};
 
@@ -144,7 +148,7 @@ pair<FeasibilityRepairSystem::Vector, VectorR> FeasibilityRepairSystem::repair(V
 }
 
 
-bool FeasibilityRepairSystem::round_discrete(Vector& point) const
+bool FeasibilityRepairSystem::round_discrete(Eigen::VectorXd& point) const
 {
     const auto& lower_bounds = bounds.first;
     const auto& upper_bounds = bounds.second;
@@ -216,8 +220,7 @@ bool FeasibilityRepairSystem::round_discrete(Vector& point) const
 }
 
 
-// The inputs the rounding placed: the discrete ones and the members a cardinality budget switched off.
-vector<Index> FeasibilityRepairSystem::get_held_columns(const Vector& rounded, const Vector& unrounded) const
+vector<Index> FeasibilityRepairSystem::get_held_columns(const Eigen::VectorXd& rounded, const Eigen::VectorXd& unrounded) const
 {
     vector<Index> held;
 
@@ -233,9 +236,10 @@ vector<Index> FeasibilityRepairSystem::get_held_columns(const Vector& rounded, c
 }
 
 
-void FeasibilityRepairSystem::set_rounding_errors(const Vector& point, const Matrix& jacobian)
+void FeasibilityRepairSystem::set_rounding_errors(
+    const Eigen::VectorXd& point, const Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout>& jacobian)
 {
-    rounding_errors = Vector::Zero(row_values.size());
+    rounding_errors = Eigen::VectorXd::Zero(row_values.size());
 
     for (Index j = 0; j < point.size(); j++)
     {
@@ -251,11 +255,11 @@ void FeasibilityRepairSystem::set_rounding_errors(const Vector& point, const Mat
 }
 
 
-const VectorR& FeasibilityRepairSystem::evaluate_outputs(const Vector& point)
+const VectorR& FeasibilityRepairSystem::evaluate_outputs(const Eigen::VectorXd& point)
 {
     if (evaluated_output.size() == 0 || evaluated_point.size() != point.size() || evaluated_point != point)
     {
-        evaluated_output = network->calculate_outputs(VectorR(point.cast<float>()).transpose()).row(0).transpose();
+        evaluated_output = model.calculate_output(VectorR(point.cast<float>()));
         evaluated_point = point;
     }
 
@@ -263,14 +267,14 @@ const VectorR& FeasibilityRepairSystem::evaluate_outputs(const Vector& point)
 }
 
 
-void FeasibilityRepairSystem::evaluate_constraints(const Vector& point)
+void FeasibilityRepairSystem::evaluate_constraints(const Eigen::VectorXd& point)
 {
     PROFILE_SCOPE_HOST("repair:evaluate");
 
     if (constraints_read_output) evaluate_outputs(point);
 
-    const Vector input = float_points ? Vector(point.cast<float>().cast<double>()) : point;
-    const Vector output = evaluated_output.cast<double>();
+    const Eigen::VectorXd input = float_points ? Eigen::VectorXd(point.cast<float>().cast<double>()) : point;
+    const Eigen::VectorXd output = evaluated_output.cast<double>();
 
     row_values.resize(Index(constraints.size()));
     row_residuals.resize(row_values.size());
@@ -367,181 +371,14 @@ void FeasibilityRepairSystem::update_closest_failure()
 }
 
 
-static bool calculate_activation_derivatives(const ActivationFunction activation, VectorR& values, VectorR& derivatives)
-{
-    if (activation == ActivationFunction::Softmax)
-    {
-        values = (values.array() - values.maxCoeff()).exp();
-        values /= values.sum();
-        derivatives = values;
-        return true;
-    }
-
-    derivatives.resize(values.size());
-    for (Index i = 0; i < values.size(); i++)
-    {
-        const float input = values(i);
-        if (input == 0.0f && is_one_of(activation, ActivationFunction::ReLU, ActivationFunction::LeakyReLU))
-            return false;
-        values(i) = activation_forward_value(activation, input);
-        if (activation == ActivationFunction::GELU) derivatives(i) = gelu_derivative(input);
-        else if (activation == ActivationFunction::GELUTanh) derivatives(i) = gelu_tanh_derivative(input);
-        else if (activation == ActivationFunction::SiLU) derivatives(i) = silu_derivative(input);
-        else derivatives(i) = activation_derivative_from_output_value(activation, values(i));
-    }
-    return true;
-}
-
-
-static const CombinationOperator* get_dense_combination(const Dense& dense)
-{
-    if (dense.get_gated() || dense.get_batch_normalization() || dense.get_tied_weight().source
-     || dense.get_operators().empty()) return nullptr;
-    const auto* combination = dynamic_cast<const CombinationOperator*>(dense.get_operators().front());
-    if (!combination || combination->transposed_inference_active || combination->tied_transposed) return nullptr;
-    const TensorView& weights = combination->weights;
-    if (!weights.get_data() || !weights.is_fp32() || weights.get_device() != Device::CPU
-     || weights.get_shape() != Shape{dense.get_inputs_number(), dense.get_outputs_number()}) return nullptr;
-    const TensorView& bias = combination->bias;
-    if (combination->use_bias && (!bias.get_data() || !bias.is_fp32() || bias.get_device() != Device::CPU
-                              || bias.size() != dense.get_outputs_number())) return nullptr;
-    return combination;
-}
-
-
-static bool calculate_scaling_derivatives(const Scaling& layer, VectorR& values, VectorR& derivatives)
-{
-    const auto& scalers = layer.get_scalers();
-    const auto& descriptives = layer.get_descriptives();
-    if (Index(scalers.size()) != values.size() || scalers.size() != descriptives.size()
-     || layer.get_operators().empty()) return false;
-    const auto* operation = dynamic_cast<const ScaleOperator*>(layer.get_operators().front());
-    if (!operation) return false;
-    derivatives.resize(values.size());
-    for (Index i = 0; i < values.size(); i++)
-    {
-        const ScalerMethod scaler = scalers[size_t(i)];
-        if (scaler == ScalerMethod::Logarithm) return false;
-        const Descriptives& descriptive = descriptives[size_t(i)];
-        derivatives(i) = (layer.is_inverse() ? unscaling_affine : scaling_affine)
-            (scaler, descriptive, layer.get_min_range(), layer.get_max_range()).slope;
-        if (layer.is_inverse() && scaler == ScalerMethod::StandardDeviation
-         && descriptive.standard_deviation <= EPSILON) derivatives(i) = 0.0f;
-    }
-    TensorView buffer(values.data(), {1, values.size()}, Type::FP32, Device::CPU);
-    (layer.is_inverse() ? unscale : scale)(buffer, operation->minimums, operation->maximums,
-        operation->means, operation->standard_deviations, operation->scalers,
-        operation->min_range, operation->max_range, buffer);
-    return true;
-}
-
-
-static bool calculate_clamping_derivatives(const Clamping& layer, VectorR& values, VectorR& derivatives)
-{
-    derivatives.setOnes(values.size());
-    if (layer.get_clamping_method() == Clamping::ClampingMethod::NoClamping) return true;
-    const VectorR lower = layer.get_lower_bounds();
-    const VectorR upper = layer.get_upper_bounds();
-    if (lower.size() != values.size() || upper.size() != values.size() || !lower.allFinite() || !upper.allFinite()
-     || (lower.array() > upper.array()).any())
-        return false;
-    for (Index i = 0; i < values.size(); i++)
-    {
-        if (lower(i) != upper(i) && (values(i) == lower(i) || values(i) == upper(i))) return false;
-        derivatives(i) = values(i) > lower(i) && values(i) < upper(i) ? 1.0f : 0.0f;
-    }
-    values = values.cwiseMax(lower).cwiseMin(upper);
-    return true;
-}
-
-
-static bool is_sequential_cpu_network(const Network& network)
-{
-    if (network.get_device() != Device::CPU || network.get_activation_type() != Type::FP32) return false;
-    const auto& layers = network.get_layers();
-    const auto& sources = network.get_source_layers();
-    if (layers.empty() || sources.size() != layers.size()) return false;
-    Index inputs = network.get_inputs_number();
-    for (size_t i = 0; i < layers.size(); i++)
-    {
-        const Layer& layer = *layers[i];
-        if (sources[i].size() != 1 || sources[i][0] != Index(i) - 1
-         || layer.get_input_shape().get_rank() != 1 || layer.get_output_shape().get_rank() != 1
-         || layer.get_inputs_number() != inputs
-         || layer.get_compute_device() != Device::CPU || layer.get_compute_dtype() != Type::FP32) return false;
-        inputs = layer.get_outputs_number();
-    }
-    return true;
-}
-
-
-MatrixR FeasibilityRepairSystem::calculate_network_jacobian(const VectorR& point, const VectorR& output) const
-{
-    if (!is_sequential_cpu_network(*network)) return {};
-    const auto& layers = network->get_layers();
-    vector<VectorR> derivatives(layers.size());
-    vector<const CombinationOperator*> combinations(layers.size(), nullptr);
-    vector<char> softmax_layers(layers.size(), 0);
-    VectorR values = point;
-
-    for (size_t i = 0; i < layers.size(); i++)
-    {
-        const Layer& layer = *layers[i];
-        const LayerType type = layer.get_type();
-        if (is_one_of(type, LayerType::Dense, LayerType::Activation))
-        {
-            if (type == LayerType::Dense)
-            {
-                combinations[i] = get_dense_combination(static_cast<const Dense&>(layer));
-                if (!combinations[i]) return {};
-                values = (combinations[i]->weights.as_matrix().transpose()*values).eval();
-                if (combinations[i]->use_bias) values += combinations[i]->bias.as_vector();
-            }
-            softmax_layers[i] = layer.get_output_activation() == ActivationFunction::Softmax;
-            if (!calculate_activation_derivatives(layer.get_output_activation(), values, derivatives[i])) return {};
-        }
-        else if (is_one_of(type, LayerType::Scaling, LayerType::Unscaling))
-        {
-            if (!calculate_scaling_derivatives(static_cast<const Scaling&>(layer), values, derivatives[i])) return {};
-        }
-        else if (type == LayerType::Clamping)
-        {
-            if (!calculate_clamping_derivatives(static_cast<const Clamping&>(layer), values, derivatives[i])) return {};
-        }
-        else return {};
-        if (!values.allFinite() || !derivatives[i].allFinite()) return {};
-    }
-    if (values.size() != output.size() || !output.allFinite()
-     || ((values - output).cwiseAbs().array() > 32.0f*numeric_limits<float>::epsilon()
-           *output.cwiseAbs().cwiseMax(1.0f).array()).any()) return {};
-
-    MatrixR jacobian = MatrixR::Identity(output.size(), output.size());
-    for (size_t i = layers.size(); i-- > 0;)
-    {
-        if (softmax_layers[i])
-        {
-            const VectorR& probabilities = derivatives[i];
-            const VectorR weighted = jacobian*probabilities;
-            jacobian.array().rowwise() *= probabilities.transpose().array();
-            jacobian.noalias() -= weighted*probabilities.transpose();
-        }
-        else
-            jacobian.array().rowwise() *= derivatives[i].transpose().array();
-        if (combinations[i]) jacobian = (jacobian*combinations[i]->weights.as_matrix().transpose()).eval();
-    }
-    return jacobian.allFinite() ? jacobian : MatrixR{};
-}
-
-
-FeasibilityRepairSystem::Matrix FeasibilityRepairSystem::calculate_jacobian(const Vector& point, const Vector& values,
-                                                                            const VectorR& output,
-                                                                            const Vector& rows) const
+Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout> FeasibilityRepairSystem::calculate_jacobian(
+    const Eigen::VectorXd& point, const Eigen::VectorXd& values, const VectorR& output, const Eigen::VectorXd& rows) const
 {
     PROFILE_SCOPE_HOST("repair:jacobian");
 
     const bool every_row = rows.size() != values.size();
 
-    Vector steps = spans;
+    Eigen::VectorXd steps = spans;
 
     for (const auto& [first_column, categories_number] : categorical_blocks)
         steps.segment(first_column, categories_number).setZero();
@@ -549,15 +386,16 @@ FeasibilityRepairSystem::Matrix FeasibilityRepairSystem::calculate_jacobian(cons
     for (const Index column : held_columns)
         steps(column) = 0.0;
 
-    Matrix jacobian = Matrix::Zero(values.size(), point.size());
+    Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout> jacobian(values.size(), point.size());
+    jacobian.setZero();
 
     vector<Index> probed_rows;
 
-    const Vector double_output = output.cast<double>();
-    Vector gradient(point.size());
-    Vector output_gradient;
-    MatrixR network_jacobian;
-    bool network_jacobian_evaluated = false;
+    const Eigen::VectorXd double_output = output.cast<double>();
+    Eigen::VectorXd gradient(point.size());
+    Eigen::VectorXd output_gradient;
+    MatrixR model_jacobian;
+    bool model_jacobian_evaluated = false;
 
     for (Index i = 0; i < values.size(); i++)
     {
@@ -566,18 +404,18 @@ FeasibilityRepairSystem::Matrix FeasibilityRepairSystem::calculate_jacobian(cons
         const CompiledExpression& expression = constraints[size_t(i)].equation;
 
         const bool reads_output = is_output_coupled(expression);
-        if (reads_output && !network_jacobian_evaluated)
+        if (reads_output && !model_jacobian_evaluated)
         {
-            network_jacobian = calculate_network_jacobian(VectorR(point.cast<float>()), output);
-            network_jacobian_evaluated = true;
+            model_jacobian = model.calculate_jacobian(VectorR(point.cast<float>()), output);
+            model_jacobian_evaluated = true;
         }
-        if (!reads_output || network_jacobian.size() != 0)
+        if (!reads_output || model_jacobian.size() != 0)
         {
             evaluate_input_gradient(expression, point, double_output, gradient);
             if (reads_output)
             {
                 evaluate_output_gradient(expression, point, double_output, output_gradient);
-                gradient += network_jacobian.transpose().cast<double>()*output_gradient;
+                gradient += model_jacobian.transpose().cast<double>()*output_gradient;
             }
 
             if (gradient.allFinite())
@@ -611,16 +449,16 @@ FeasibilityRepairSystem::Matrix FeasibilityRepairSystem::calculate_jacobian(cons
 }
 
 
-void FeasibilityRepairSystem::calculate_numerical_jacobian(const Vector& point, const Vector& values,
-                                                          const Vector& steps, const vector<Index>& rows,
-                                                          Matrix& jacobian) const
+void FeasibilityRepairSystem::calculate_numerical_jacobian(
+    const Eigen::VectorXd& point, const Eigen::VectorXd& values, const Eigen::VectorXd& steps,
+    const vector<Index>& rows, Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout>& jacobian) const
 {
     const auto& [lower_bounds, upper_bounds] = bounds;
 
     const bool reads_output = ranges::any_of(rows, [&](const Index i)
         { return is_output_coupled(constraints[size_t(i)].equation); });
 
-    Vector probe = point;
+    Eigen::VectorXd probe = point;
     VectorR probe_output;
 
     for (Index j = 0; j < point.size(); j++)
@@ -642,10 +480,10 @@ void FeasibilityRepairSystem::calculate_numerical_jacobian(const Vector& point, 
             if (step == 0.0) continue;
 
             if (reads_output)
-                probe_output = network->calculate_outputs(VectorR(probe.cast<float>()).transpose()).row(0).transpose();
+                probe_output = model.calculate_output(VectorR(probe.cast<float>()));
 
-            const Vector input = float_points ? Vector(probe.cast<float>().cast<double>()) : probe;
-            const Vector output = probe_output.cast<double>();
+            const Eigen::VectorXd input = float_points ? Eigen::VectorXd(probe.cast<float>().cast<double>()) : probe;
+            const Eigen::VectorXd output = probe_output.cast<double>();
 
             bool complete = true;
 

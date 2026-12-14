@@ -8,6 +8,7 @@
 namespace opennn
 {
 
+class Model;
 class Network;
 
 enum class ExpressionLinearity { Linear, Nonlinear };
@@ -73,12 +74,14 @@ struct CompiledExpression
 vector<string> split_expression_list(const string&);
 
 vector<string> expand_forecast_steps(const string&, const Network*);
+vector<string> expand_forecast_steps(const string&, const Model&);
 
 CompiledExpression compile_expression(const string&,
                                       const vector<pair<string, Index>>&,
                                       const vector<pair<string, Index>>&);
 
 CompiledExpression compile_expression(const string&, const Network*, const string& role = "Expression");
+CompiledExpression compile_expression(const string&, const Model&, const string& role = "Expression");
 
 CompiledExpression compile_elementary_symmetric(const vector<Index>& variables,
                                                 const vector<float>& spans,
@@ -89,11 +92,15 @@ CompiledExpression compile_integrality(const string&, const Network*);
 
 CompiledExpression compile_membership(const string&, const Network*, const vector<float>& allowed);
 
-// A logical formula of comparisons, as (x1 >= 10 AND x2 <= 20) OR y1 >= 50, IF material = "steel" THEN
-// temperature <= 800, or Excel's IF(...), AND(...), OR(...), NOT(...), compiled into one R-function that is
-// at most zero exactly when the formula is true.
 CompiledExpression compile_logic(const string&,
                                  const Network*,
+                                 const pair<VectorR, VectorR>& input_domain,
+                                 const vector<pair<Index, vector<float>>>& discrete_columns = {},
+                                 LogicFormulation = LogicFormulation::Classical,
+                                 float numeric_tolerance = 1e-6f);
+
+CompiledExpression compile_logic(const string&,
+                                 const Model&,
                                  const pair<VectorR, VectorR>& input_domain,
                                  const vector<pair<Index, vector<float>>>& discrete_columns = {},
                                  LogicFormulation = LogicFormulation::Classical,
