@@ -20,22 +20,21 @@ private:
     MatrixR single_optimization() override;
     MatrixR multi_optimization() override;
 
-    pair<MatrixR, MatrixR> sample_population(const pair<VectorR, VectorR>&,
-                                             const function<VectorR()>& next_candidate) const;
+    pair<MatrixR, MatrixR> sample_population(const pair<VectorR, VectorR>& domain,
+                                             const MatrixR& ranked_parents = {}) const;
 
     pair<MatrixR, MatrixR> evolve_population(const pair<VectorR, VectorR>&) const;
 
-    vector<Index> calculate_fitness(const MatrixR&, const MatrixR&) const;
+    vector<Index> rank_population(const MatrixR& inputs, const MatrixR& outputs) const;
 
-    MatrixR recombinate_population(const MatrixR&,
-                                   const vector<Index>&,
-                                   const pair<VectorR, VectorR>&) const;
+    static vector<vector<Index>> fast_non_dominated_sort(const MatrixR& objective_values);
 
-    pair<MatrixR, MatrixR> mutate_population(const MatrixR&, const pair<VectorR, VectorR>&) const;
+    static Index binary_tournament_selection(Index parents_number);
 
-    void crossover(VectorR&, VectorR&, const pair<VectorR, VectorR>&) const;
+    void simulated_binary_crossover(VectorR& first_child, VectorR& second_child,
+                                    const pair<VectorR, VectorR>& domain) const;
 
-    void mutate_individual(VectorR&, const pair<VectorR, VectorR>&) const;
+    void mutate(VectorR& candidate, const pair<VectorR, VectorR>& domain) const;
 
     float crossover_probability = 0.9f;
     float crossover_distribution_index = 20.0f;

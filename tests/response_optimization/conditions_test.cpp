@@ -2115,10 +2115,10 @@ INSTANTIATE_TEST_SUITE_P(Drivers,
                          driver_name);
 
 
-TEST(GeneticResponse, KeepsUsefulPartialMutationBatch)
+TEST(GeneticResponse, KeepsUsefulPartialOffspringBatch)
 {
     Index evaluations = 0;
-    GeneticResponse optimization(scripted_model({0.0f, 0.0f, 0.0f, 0.0f, 1.0f, QUIET_NAN}, evaluations));
+    GeneticResponse optimization(scripted_model({0.0f, 0.0f, 1.0f, QUIET_NAN}, evaluations));
     optimization.add_objective("score", Sense::Maximize);
     optimization.set_points_number(2);
     optimization.set_iterations_number(1);
@@ -2126,7 +2126,7 @@ TEST(GeneticResponse, KeepsUsefulPartialMutationBatch)
     optimization.set_maximum_consecutive_failures(1);
 
     const MatrixR results = optimization.perform_response_optimization();
-    EXPECT_EQ(evaluations, 6);
+    EXPECT_EQ(evaluations, 4);
     ASSERT_EQ(results.rows(), 1);
     ASSERT_EQ(results.cols(), 2);
     EXPECT_TRUE(results.allFinite());
@@ -2136,18 +2136,17 @@ TEST(GeneticResponse, KeepsUsefulPartialMutationBatch)
 }
 
 
-TEST(GeneticResponse, ContinuesFromPartialRecombinationBatch)
+TEST(GeneticResponse, RetriesRejectedOffspring)
 {
     Index evaluations = 0;
-    GeneticResponse optimization(scripted_model({0.0f, 0.0f, 0.0f, QUIET_NAN, 1.0f, 2.0f}, evaluations));
+    GeneticResponse optimization(scripted_model({0.0f, 0.0f, QUIET_NAN, 1.0f, 2.0f}, evaluations));
     optimization.add_objective("score", Sense::Maximize);
     optimization.set_points_number(2);
     optimization.set_iterations_number(1);
-    optimization.set_sampling_budget_multiplier(1);
-    optimization.set_maximum_consecutive_failures(1);
+    optimization.set_sampling_budget_multiplier(2);
 
     const MatrixR results = optimization.perform_response_optimization();
-    EXPECT_EQ(evaluations, 6);
+    EXPECT_EQ(evaluations, 5);
     ASSERT_EQ(results.rows(), 1);
     ASSERT_EQ(results.cols(), 2);
     EXPECT_TRUE(results.allFinite());
@@ -2157,7 +2156,7 @@ TEST(GeneticResponse, ContinuesFromPartialRecombinationBatch)
 }
 
 
-TEST(GeneticResponse, KeepsParentsWhenRecombinationFindsNoFeasibleChild)
+TEST(GeneticResponse, KeepsParentsWhenNoOffspringIsFeasible)
 {
     Index evaluations = 0;
     GeneticResponse optimization(scripted_model({0.0f, 1.0f, QUIET_NAN}, evaluations));
@@ -2184,6 +2183,47 @@ TEST(GeneticResponse, RequiresAFeasibleInitialPopulation)
 
     EXPECT_THROW(optimization.perform_response_optimization(), runtime_error);
     EXPECT_EQ(evaluations, 1);
+}
+
+
+TEST(GeneticResponse, EvaluatesOffspringOncePerGeneration)
+{
+    for (const Index points : {1, 7})
+    {
+        SCOPED_TRACE(points);
+        set_seed(1234);
+        Index evaluations = 0;
+        GeneticResponse optimization(scripted_model(vector<float>(64, 1.0f), evaluations));
+        optimization.add_objective("score", Sense::Maximize);
+        optimization.set_points_number(points);
+        optimization.set_iterations_number(4);
+
+        const MatrixR results = optimization.perform_response_optimization();
+        EXPECT_EQ(evaluations, 5*points);
+        ASSERT_EQ(results.rows(), 1);
+        EXPECT_TRUE(results.allFinite());
+        EXPECT_FLOAT_EQ(results(0, 1), 1.0f);
+    }
+}
+
+
+TEST(GeneticResponse, EvaluatesOffspringOnceWhenExtendingTheParetoFront)
+{
+    set_seed(1234);
+    Index evaluations = 0;
+    GeneticResponse optimization(scripted_model(vector<float>(128, 1.0f), evaluations));
+    optimization.add_objective("x", Sense::Maximize);
+    optimization.add_objective("-x", Sense::Maximize);
+    optimization.set_points_number(7);
+    optimization.set_iterations_number(3);
+
+    const MatrixR results = optimization.perform_response_optimization();
+    EXPECT_EQ(evaluations, 49);
+    EXPECT_GT(results.rows(), 1);
+    EXPECT_TRUE(results.allFinite());
+    EXPECT_TRUE((results.col(0).array() >= 0.0f).all());
+    EXPECT_TRUE((results.col(0).array() <= 1.0f).all());
+    EXPECT_TRUE((results.col(1).array() == 1.0f).all());
 }
 
 
