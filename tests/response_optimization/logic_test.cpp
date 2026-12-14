@@ -20,14 +20,6 @@ using Constraint = ResponseOptimization::Constraint;
 using Repair = FeasibilityRepairSystem;
 using Truth = function<bool(bool, bool, bool)>;
 
-constexpr LogicFormulation FORMULATIONS[] = {LogicFormulation::Classical, LogicFormulation::Quadratic};
-
-
-string formulation_name(const LogicFormulation formulation)
-{
-    return formulation == LogicFormulation::Quadratic ? "quadratic" : "classical";
-}
-
 
 Eigen::VectorXd point(const double x1, const double x2, const double x3)
 {
@@ -45,11 +37,9 @@ struct LogicCase
         return {VectorR::Zero(3), VectorR::Constant(3, 10.0f)};
     }
 
-    CompiledExpression compile(const string& formula,
-                               const LogicFormulation formulation = LogicFormulation::Classical,
-                               const vector<pair<Index, vector<float>>>& discrete = {}) const
+    CompiledExpression compile(const string& formula, const vector<pair<Index, vector<float>>>& discrete = {}) const
     {
-        return compile_logic(formula, setup.network.get(), domain(), discrete, formulation);
+        return compile_logic(formula, setup.network.get(), domain(), discrete);
     }
 };
 
@@ -121,27 +111,26 @@ TEST(LogicConstraint, MatchesTheTruthTablesOfItsConnectives)
         {"IF(x1 <= 5, x2 <= 5)",                 [](bool a, bool b, bool) { return !a || b; }},
         {"IF(x1 <= 5, x2 <= 5, x3 <= 5)",        [](bool a, bool b, bool c) { return a ? b : c; }}};
 
-    for (const LogicFormulation formulation : FORMULATIONS)
-        for (const auto& [formula, truth] : formulas)
+    for (const auto& [formula, truth] : formulas)
+    {
+        SCOPED_TRACE(formula);
+
+        const CompiledExpression expression = logic.compile(formula);
+
+        for (int mask = 0; mask < 8; mask++)
         {
-            SCOPED_TRACE(formulation_name(formulation) + ": " + formula);
+            const bool a = (mask & 1) != 0;
+            const bool b = (mask & 2) != 0;
+            const bool c = (mask & 4) != 0;
 
-            const CompiledExpression expression = logic.compile(formula, formulation);
+            const double value = evaluate(expression, point(a ? 2.0 : 8.0, b ? 2.0 : 8.0, c ? 2.0 : 8.0));
 
-            for (int mask = 0; mask < 8; mask++)
-            {
-                const bool a = (mask & 1) != 0;
-                const bool b = (mask & 2) != 0;
-                const bool c = (mask & 4) != 0;
-
-                const double value = evaluate(expression, point(a ? 2.0 : 8.0, b ? 2.0 : 8.0, c ? 2.0 : 8.0));
-
-                if (truth(a, b, c))
-                    EXPECT_LT(value, 0.0) << "a=" << a << " b=" << b << " c=" << c;
-                else
-                    EXPECT_GT(value, 0.0) << "a=" << a << " b=" << b << " c=" << c;
-            }
+            if (truth(a, b, c))
+                EXPECT_LT(value, 0.0) << "a=" << a << " b=" << b << " c=" << c;
+            else
+                EXPECT_GT(value, 0.0) << "a=" << a << " b=" << b << " c=" << c;
         }
+    }
 }
 
 
@@ -156,15 +145,14 @@ TEST(LogicConstraint, SettlesBoundaryZerosByTheExactPredicate)
         {"x1 >= 5 AND x2 <= 5", true}, {"x1 > 5 OR x2 < 5", false}, {"NOT (x1 > 5 OR x2 < 5)", true},
         {"x1 <= 5 IMPLIES x2 < 5", false}, {"x1 <= 5 XOR x2 <= 5", false}, {"x1 < 5 IFF x2 > 5", true}};
 
-    for (const LogicFormulation formulation : FORMULATIONS)
-        for (const auto& [formula, holds] : formulas)
-        {
-            SCOPED_TRACE(formulation_name(formulation) + ": " + formula);
+    for (const auto& [formula, holds] : formulas)
+    {
+        SCOPED_TRACE(formula);
 
-            const double value = evaluate(logic.compile(formula, formulation), point(5.0, 5.0, 5.0));
+        const double value = evaluate(logic.compile(formula), point(5.0, 5.0, 5.0));
 
-            EXPECT_EQ(value <= 0.0, holds) << "value " << value;
-        }
+        EXPECT_EQ(value <= 0.0, holds) << "value " << value;
+    }
 }
 
 
@@ -174,16 +162,15 @@ TEST(LogicConstraint, StaysPositiveOnTheConditionBoundaryWhereBothBranchesFail)
 {
     const LogicCase logic;
 
-    for (const LogicFormulation formulation : FORMULATIONS)
-        for (const string formula : {"IF x1 > 5 THEN x2 <= 2 ELSE x3 <= 2", "IF(x1 > 5, x2 <= 2, x3 <= 2)"})
-        {
-            SCOPED_TRACE(formulation_name(formulation) + ": " + formula);
+    for (const string formula : {"IF x1 > 5 THEN x2 <= 2 ELSE x3 <= 2", "IF(x1 > 5, x2 <= 2, x3 <= 2)"})
+    {
+        SCOPED_TRACE(formula);
 
-            const CompiledExpression expression = logic.compile(formula, formulation);
+        const CompiledExpression expression = logic.compile(formula);
 
-            for (const double x1 : {4.99, 5.0, 5.01})
-                EXPECT_GT(evaluate(expression, point(x1, 6.0, 6.0)), 0.01) << "x1 = " << x1;
-        }
+        for (const double x1 : {4.99, 5.0, 5.01})
+            EXPECT_GT(evaluate(expression, point(x1, 6.0, 6.0)), 0.01) << "x1 = " << x1;
+    }
 }
 
 
@@ -202,16 +189,15 @@ TEST(LogicConstraint, FailsUndefinedComparisonsAndTakesInfinitiesAtTheirLimits)
         {"log(x1) >= 0 OR x2 <= 5", point(0.0, 2.0, 0.0), true},
         {"log(x1) >= 0 OR x2 <= 5", point(0.0, 8.0, 0.0), false}};
 
-    for (const LogicFormulation formulation : FORMULATIONS)
-        for (const auto& [formula, at, holds] : cases)
-        {
-            SCOPED_TRACE(formulation_name(formulation) + ": " + formula + " at x1 = " + to_string(at(0)));
+    for (const auto& [formula, at, holds] : cases)
+    {
+        SCOPED_TRACE(formula + " at x1 = " + to_string(at(0)));
 
-            const double value = evaluate(logic.compile(formula, formulation), at);
+        const double value = evaluate(logic.compile(formula), at);
 
-            EXPECT_FALSE(isnan(value));
-            EXPECT_EQ(value <= 0.0, holds) << "value " << value;
-        }
+        EXPECT_FALSE(isnan(value));
+        EXPECT_EQ(value <= 0.0, holds) << "value " << value;
+    }
 }
 
 
@@ -278,33 +264,27 @@ TEST(LogicConstraint, ReadsPrecedenceNestingAndExcelForms)
     const auto nested = [](const double x1, const double x2, const double x3)
         { return (x1 >= 2.0 && x2 <= 8.0) || !((x3 > 5.0) != (x1 < 1.0)); };
 
-    for (const LogicFormulation formulation : FORMULATIONS)
-    {
-        SCOPED_TRACE(formulation_name(formulation));
+    const CompiledExpression nested_formula = logic.compile("(x1 >= 2 AND x2 <= 8) OR NOT (x3 > 5 XOR x1 < 1)");
 
-        const CompiledExpression nested_formula =
-            logic.compile("(x1 >= 2 AND x2 <= 8) OR NOT (x3 > 5 XOR x1 < 1)", formulation);
+    for (const double x1 : grid)
+        for (const double x2 : grid)
+            for (const double x3 : grid)
+                EXPECT_EQ(evaluate(nested_formula, point(x1, x2, x3)) <= 0.0, nested(x1, x2, x3))
+                    << x1 << " " << x2 << " " << x3;
+
+    for (const auto& [first, second] : equivalent)
+    {
+        SCOPED_TRACE(first);
+
+        const CompiledExpression first_formula = logic.compile(first);
+        const CompiledExpression second_formula = logic.compile(second);
 
         for (const double x1 : grid)
             for (const double x2 : grid)
                 for (const double x3 : grid)
-                    EXPECT_EQ(evaluate(nested_formula, point(x1, x2, x3)) <= 0.0, nested(x1, x2, x3))
+                    EXPECT_EQ(evaluate(first_formula, point(x1, x2, x3)) <= 0.0,
+                              evaluate(second_formula, point(x1, x2, x3)) <= 0.0)
                         << x1 << " " << x2 << " " << x3;
-
-        for (const auto& [first, second] : equivalent)
-        {
-            SCOPED_TRACE(first);
-
-            const CompiledExpression first_formula = logic.compile(first, formulation);
-            const CompiledExpression second_formula = logic.compile(second, formulation);
-
-            for (const double x1 : grid)
-                for (const double x2 : grid)
-                    for (const double x3 : grid)
-                        EXPECT_EQ(evaluate(first_formula, point(x1, x2, x3)) <= 0.0,
-                                  evaluate(second_formula, point(x1, x2, x3)) <= 0.0)
-                            << x1 << " " << x2 << " " << x3;
-        }
     }
 }
 
@@ -319,7 +299,7 @@ TEST(LogicConstraint, ReportsFormulasItCannotReadOrThatAreNeverTrue)
         EXPECT_THROW(logic.compile(formula), runtime_error) << formula;
 
     EXPECT_THROW(logic.compile("1 > 2 OR 3 < 2"), runtime_error);
-    EXPECT_THROW(logic.compile("x1 = 2.5", LogicFormulation::Classical, {{0, {}}}), runtime_error);
+    EXPECT_THROW(logic.compile("x1 = 2.5", {{0, {}}}), runtime_error);
 
     const CompiledExpression always = logic.compile("1 < 2 OR x1 > 20");
     EXPECT_TRUE(always.program.operations.empty());
@@ -351,45 +331,44 @@ TEST(LogicConstraint, AnalyticGradientsMatchCentralDifferences)
     uniform_real_distribution<double> input_value(0.5, 9.5);
     uniform_real_distribution<double> output_value(-0.9, 0.9);
 
-    for (const LogicFormulation formulation : FORMULATIONS)
-        for (const string& formula : formulas)
+    for (const string& formula : formulas)
+    {
+        SCOPED_TRACE(formula);
+
+        const CompiledExpression expression = logic.compile(formula);
+
+        for (int trial = 0; trial < 25; trial++)
         {
-            SCOPED_TRACE(formulation_name(formulation) + ": " + formula);
+            Eigen::VectorXd input = point(input_value(generator), input_value(generator), input_value(generator));
+            Eigen::VectorXd output = Eigen::VectorXd::Constant(1, output_value(generator));
 
-            const CompiledExpression expression = logic.compile(formula, formulation);
+            Eigen::VectorXd input_gradient;
+            Eigen::VectorXd output_gradient;
+            evaluate_input_gradient(expression, input, output, input_gradient);
+            evaluate_output_gradient(expression, input, output, output_gradient);
 
-            for (int trial = 0; trial < 25; trial++)
+            const auto central_difference = [&](Eigen::VectorXd& variables, const Index i)
             {
-                Eigen::VectorXd input = point(input_value(generator), input_value(generator), input_value(generator));
-                Eigen::VectorXd output = Eigen::VectorXd::Constant(1, output_value(generator));
+                const double original = variables(i);
+                const double step = 1e-6*(1.0 + abs(original));
+                variables(i) = original + step;
+                const double forward = expression.evaluate_double(input, output);
+                variables(i) = original - step;
+                const double backward = expression.evaluate_double(input, output);
+                variables(i) = original;
+                return (forward - backward)/(2.0*step);
+            };
 
-                Eigen::VectorXd input_gradient;
-                Eigen::VectorXd output_gradient;
-                evaluate_input_gradient(expression, input, output, input_gradient);
-                evaluate_output_gradient(expression, input, output, output_gradient);
-
-                const auto central_difference = [&](Eigen::VectorXd& variables, const Index i)
-                {
-                    const double original = variables(i);
-                    const double step = 1e-6*(1.0 + abs(original));
-                    variables(i) = original + step;
-                    const double forward = expression.evaluate_double(input, output);
-                    variables(i) = original - step;
-                    const double backward = expression.evaluate_double(input, output);
-                    variables(i) = original;
-                    return (forward - backward)/(2.0*step);
-                };
-
-                for (Index i = 0; i < 3; i++)
-                {
-                    const double numerical = central_difference(input, i);
-                    EXPECT_NEAR(input_gradient(i), numerical, 1e-6*max(1.0, abs(numerical))) << "input " << i;
-                }
-
-                const double numerical = central_difference(output, 0);
-                EXPECT_NEAR(output_gradient(0), numerical, 1e-6*max(1.0, abs(numerical))) << "output";
+            for (Index i = 0; i < 3; i++)
+            {
+                const double numerical = central_difference(input, i);
+                EXPECT_NEAR(input_gradient(i), numerical, 1e-6*max(1.0, abs(numerical))) << "input " << i;
             }
+
+            const double numerical = central_difference(output, 0);
+            EXPECT_NEAR(output_gradient(0), numerical, 1e-6*max(1.0, abs(numerical))) << "output";
         }
+    }
 }
 
 
@@ -399,22 +378,18 @@ TEST(LogicConstraint, GradientsAtSimultaneousZerosAreTheDocumentedSlopes)
 
     // Both comparisons are zero at x1 = x2 = 5, where each moves by 1/10 per unit of its input.
     for (const string formula : {"x1 <= 5 AND x2 <= 5", "x1 <= 5 OR x2 <= 5", "NOT (x1 > 5 OR x2 > 5)"})
-        for (const LogicFormulation formulation : FORMULATIONS)
-        {
-            SCOPED_TRACE(formulation_name(formulation) + ": " + formula);
+    {
+        SCOPED_TRACE(formula);
 
-            Eigen::VectorXd gradient;
-            evaluate_input_gradient(logic.compile(formula, formulation), point(5.0, 5.0, 5.0),
-                                    Eigen::VectorXd::Zero(1), gradient);
+        Eigen::VectorXd gradient;
+        evaluate_input_gradient(logic.compile(formula), point(5.0, 5.0, 5.0), Eigen::VectorXd::Zero(1), gradient);
 
-            ASSERT_TRUE(gradient.allFinite());
+        ASSERT_TRUE(gradient.allFinite());
 
-            const double slope = formulation == LogicFormulation::Classical ? 0.1 : 0.0;
-
-            EXPECT_NEAR(gradient(0), slope, 1e-7);
-            EXPECT_NEAR(gradient(1), slope, 1e-7);
-            EXPECT_EQ(gradient(2), 0.0);
-        }
+        EXPECT_NEAR(gradient(0), 0.1, 1e-7);
+        EXPECT_NEAR(gradient(1), 0.1, 1e-7);
+        EXPECT_EQ(gradient(2), 0.0);
+    }
 }
 
 
@@ -440,30 +415,29 @@ TEST(LogicConstraint, DecidesDiscreteComparisonsOnTheValuesInputsTake)
         {"IF x1 > 6 THEN x2 = 10 ELSE x1 + x3 <= 4",
                               [](double x1, double x2, double x3) { return x1 > 6.0 ? x2 == 10.0 : x1 + x3 <= 4.0; }}};
 
-    for (const LogicFormulation formulation : FORMULATIONS)
-        for (const auto& [formula, truth] : formulas)
-        {
-            SCOPED_TRACE(formulation_name(formulation) + ": " + formula);
+    for (const auto& [formula, truth] : formulas)
+    {
+        SCOPED_TRACE(formula);
 
-            const CompiledExpression expression = logic.compile(formula, formulation, discrete);
+        const CompiledExpression expression = logic.compile(formula, discrete);
 
-            for (int x1 = 0; x1 <= 10; x1++)
-                for (const float x2 : listed)
-                    for (int x3 = 0; x3 <= 10; x3 += 2)
-                    {
-                        const double value = evaluate(expression, point(x1, x2, x3));
+        for (int x1 = 0; x1 <= 10; x1++)
+            for (const float x2 : listed)
+                for (int x3 = 0; x3 <= 10; x3 += 2)
+                {
+                    const double value = evaluate(expression, point(x1, x2, x3));
 
-                        EXPECT_NE(value, 0.0) << x1 << " " << x2 << " " << x3;
-                        EXPECT_EQ(value < 0.0, truth(x1, x2, x3)) << x1 << " " << x2 << " " << x3;
-                    }
-        }
+                    EXPECT_NE(value, 0.0) << x1 << " " << x2 << " " << x3;
+                    EXPECT_EQ(value < 0.0, truth(x1, x2, x3)) << x1 << " " << x2 << " " << x3;
+                }
+    }
 
     // Between whole numbers x1 < 3 changes sign halfway, at 2.5, and x2 <= 3 halfway between 2.5 and 4.
-    const CompiledExpression below_three = logic.compile("x1 < 3", LogicFormulation::Classical, discrete);
+    const CompiledExpression below_three = logic.compile("x1 < 3", discrete);
     EXPECT_LT(evaluate(below_three, point(2.4, 1.0, 0.0)), 0.0);
     EXPECT_GT(evaluate(below_three, point(2.6, 1.0, 0.0)), 0.0);
 
-    const CompiledExpression listed_three = logic.compile("x2 <= 3", LogicFormulation::Classical, discrete);
+    const CompiledExpression listed_three = logic.compile("x2 <= 3", discrete);
     EXPECT_LT(evaluate(listed_three, point(0.0, 3.2, 0.0)), 0.0);
     EXPECT_GT(evaluate(listed_three, point(0.0, 3.3, 0.0)), 0.0);
 }
@@ -541,10 +515,6 @@ TEST(LogicConstraint, CompilesAlikeWhicheverOrderDiscreteConstraintsArrive)
     EXPECT_EQ(logic_first.constraints[0].equation.program.operations,
               integer_first.constraints[1].equation.program.operations);
 
-    const vector<ExpressionOp> classical = logic_first.constraints[0].equation.program.operations;
-    logic_first.set_logic_formulation(LogicFormulation::Quadratic);
-    EXPECT_NE(logic_first.constraints[0].equation.program.operations, classical);
-
     LogicProbe never(setup.network.get());
     never.add_constraint("x2 = 2.5", Condition::Logic);
     EXPECT_THROW(never.add_constraint("x2", Condition::Integer), runtime_error);
@@ -557,83 +527,69 @@ TEST(LogicConstraint, CompilesAlikeWhicheverOrderDiscreteConstraintsArrive)
 
 TEST_P(LogicDriver, HoldsOnCategoricalBinaryAndIntegerInputs)
 {
-    for (const LogicFormulation formulation : FORMULATIONS)
+    CategoricalApproximation setup({"x1", "treated", "count"}, "material", {"steel", "copper", "brass"});
+
+    vector<Variable> variables = setup.network->get_input_variables();
+    variables[1].type = VariableType::Binary;
+    variables[1].set_categories({"no", "yes"});
+    setup.network->set_input_variables(variables);
+
+    const unique_ptr<ResponseOptimization> optimization = make_driver(GetParam(), setup.network.get());
+
+    optimization->add_objective("x1", Sense::Maximize);
+    optimization->add_constraint("treated", Condition::AllowedSet, {0.0f, 1.0f});
+    optimization->add_constraint("count", Condition::Integer);
+    optimization->add_constraint("IF material = \"steel\" THEN x1 <= 4 ELSE (treated = \"yes\" AND x1 < 7)",
+                                 Condition::Logic);
+    optimization->add_constraint("count = 1 OR count >= 8", Condition::Logic);
+
+    const MatrixR results = optimization->perform_response_optimization();
+
+    ASSERT_GT(results.rows(), 0);
+
+    for (Index i = 0; i < results.rows(); i++)
     {
-        SCOPED_TRACE(formulation_name(formulation));
-        set_seed(1234);
+        const Index category = read_category(results, i, 3, 3);
+        const float x1 = results(i, 0);
+        const float treated = results(i, 1);
+        const float count = results(i, 2);
 
-        CategoricalApproximation setup({"x1", "treated", "count"}, "material", {"steel", "copper", "brass"});
-
-        vector<Variable> variables = setup.network->get_input_variables();
-        variables[1].type = VariableType::Binary;
-        variables[1].set_categories({"no", "yes"});
-        setup.network->set_input_variables(variables);
-
-        const unique_ptr<ResponseOptimization> optimization = make_driver(GetParam(), setup.network.get());
-
-        optimization->set_logic_formulation(formulation);
-        optimization->add_objective("x1", Sense::Maximize);
-        optimization->add_constraint("treated", Condition::AllowedSet, {0.0f, 1.0f});
-        optimization->add_constraint("count", Condition::Integer);
-        optimization->add_constraint("IF material = \"steel\" THEN x1 <= 4 ELSE (treated = \"yes\" AND x1 < 7)",
-                                     Condition::Logic);
-        optimization->add_constraint("count = 1 OR count >= 8", Condition::Logic);
-
-        const MatrixR results = optimization->perform_response_optimization();
-
-        ASSERT_GT(results.rows(), 0);
-
-        for (Index i = 0; i < results.rows(); i++)
-        {
-            const Index category = read_category(results, i, 3, 3);
-            const float x1 = results(i, 0);
-            const float treated = results(i, 1);
-            const float count = results(i, 2);
-
-            ASSERT_GE(category, 0) << "row " << i;
-            EXPECT_TRUE(treated == 0.0f || treated == 1.0f) << "row " << i << " treated " << treated;
-            EXPECT_EQ(count, round(count)) << "row " << i;
-            EXPECT_TRUE(count == 1.0f || count >= 8.0f) << "row " << i << " count " << count;
-            EXPECT_TRUE(category == 0 ? x1 <= 4.0f : treated == 1.0f && x1 < 7.0f)
-                << "row " << i << " category " << category << " x1 " << x1 << " treated " << treated;
-        }
-
-        EXPECT_TRUE(optimization->calculate_feasibility(results.leftCols(6), results.rightCols(1)).all());
+        ASSERT_GE(category, 0) << "row " << i;
+        EXPECT_TRUE(treated == 0.0f || treated == 1.0f) << "row " << i << " treated " << treated;
+        EXPECT_EQ(count, round(count)) << "row " << i;
+        EXPECT_TRUE(count == 1.0f || count >= 8.0f) << "row " << i << " count " << count;
+        EXPECT_TRUE(category == 0 ? x1 <= 4.0f : treated == 1.0f && x1 < 7.0f)
+            << "row " << i << " category " << category << " x1 " << x1 << " treated " << treated;
     }
+
+    EXPECT_TRUE(optimization->calculate_feasibility(results.leftCols(6), results.rightCols(1)).all());
 }
 
 
 TEST_P(LogicDriver, HoldsOnNetworkOutputs)
 {
-    for (const LogicFormulation formulation : FORMULATIONS)
+    MinimalApproximation setup({"x1", "x2"}, {"y1"}, 0.0f, 10.0f);
+
+    const auto [median, span] = sample_response(*setup.network, 2, 0.0f, 10.0f);
+
+    const unique_ptr<ResponseOptimization> optimization = make_driver(GetParam(), setup.network.get());
+
+    optimization->add_objective("x1", Sense::Minimize);
+    optimization->add_constraint("y1 >= " + with_digits(median) + " AND (x2 >= 2 OR y1 > " + with_digits(median + 0.25f*span) + ")",
+                                 Condition::Logic);
+
+    const MatrixR results = optimization->perform_response_optimization();
+
+    ASSERT_GT(results.rows(), 0);
+
+    for (Index i = 0; i < results.rows(); i++)
     {
-        SCOPED_TRACE(formulation_name(formulation));
-        set_seed(1234);
-
-        MinimalApproximation setup({"x1", "x2"}, {"y1"}, 0.0f, 10.0f);
-
-        const auto [median, span] = sample_response(*setup.network, 2, 0.0f, 10.0f);
-
-        const unique_ptr<ResponseOptimization> optimization = make_driver(GetParam(), setup.network.get());
-
-        optimization->set_logic_formulation(formulation);
-        optimization->add_objective("x1", Sense::Minimize);
-        optimization->add_constraint("y1 >= " + with_digits(median) + " AND (x2 >= 2 OR y1 > " + with_digits(median + 0.25f*span) + ")",
-                                     Condition::Logic);
-
-        const MatrixR results = optimization->perform_response_optimization();
-
-        ASSERT_GT(results.rows(), 0);
-
-        for (Index i = 0; i < results.rows(); i++)
-        {
-            const float y1 = results(i, 2);
-            EXPECT_GE(y1, median - 1e-5f*span) << "row " << i;
-            EXPECT_TRUE(results(i, 1) >= 2.0f || y1 > median + 0.25f*span - 1e-5f*span) << "row " << i;
-        }
-
-        EXPECT_TRUE(optimization->calculate_feasibility(results.leftCols(2), results.rightCols(1)).all());
+        const float y1 = results(i, 2);
+        EXPECT_GE(y1, median - 1e-5f*span) << "row " << i;
+        EXPECT_TRUE(results(i, 1) >= 2.0f || y1 > median + 0.25f*span - 1e-5f*span) << "row " << i;
     }
+
+    EXPECT_TRUE(optimization->calculate_feasibility(results.leftCols(2), results.rightCols(1)).all());
 }
 
 
@@ -642,10 +598,9 @@ INSTANTIATE_TEST_SUITE_P(Drivers, LogicDriver, testing::Values(Driver::Contracti
                          { return info.param == Driver::Genetic ? "Genetic" : "Contraction"; });
 
 
-// Repairs the same random starts with both formulations and every solver, checks that each repaired point
-// meets its formula, and prints success rate, outer rounds, constraint evaluations, Jacobians, network
-// passes and time per start.
-TEST(LogicRepair, ComparesFormulationsFromIdenticalStarts)
+// Repairs the same random starts with every solver, checks that each repaired point meets its formula, and
+// prints success rate, outer rounds, constraint evaluations, Jacobians, network passes and time per start.
+TEST(LogicRepair, ComparesSolversFromIdenticalStarts)
 {
     set_seed(1234);
 
@@ -710,71 +665,68 @@ TEST(LogicRepair, ComparesFormulationsFromIdenticalStarts)
     ostringstream table;
     table << fixed << setprecision(2)
           << "\nLogic repair from " << starts_number << " identical starts per problem\n"
-          << left << setw(16) << "problem" << setw(11) << "R-function" << setw(21) << "solver"
+          << left << setw(16) << "problem" << setw(21) << "solver"
           << right << setw(9) << "solved %" << setw(8) << "rounds" << setw(8) << "evals" << setw(8) << "jacob."
           << setw(8) << "passes" << setw(10) << "us/start" << "\n";
 
     for (const Problem& problem : problems)
-        for (const LogicFormulation formulation : FORMULATIONS)
+    {
+        vector<Constraint> constraints;
+
+        for (const auto& [column, values] : problem.discrete)
+            constraints.push_back({compile_expression("x" + to_string(column + 1), network), Condition::Integer, {}});
+
+        for (const string& formula : problem.formulas)
+            constraints.push_back({compile_logic(formula, network, domain, problem.discrete), Condition::Logic, {}});
+
+        for (const Repair::Solver solver : solvers)
         {
-            vector<Constraint> constraints;
+            SCOPED_TRACE(problem.name + ", " + solver_name(solver));
 
-            for (const auto& [column, values] : problem.discrete)
-                constraints.push_back({compile_expression("x" + to_string(column + 1), network), Condition::Integer, {}});
+            Repair repair(network, constraints, domain);
+            repair.set_solver(solver);
 
-            for (const string& formula : problem.formulas)
-                constraints.push_back({compile_logic(formula, network, domain, problem.discrete, formulation),
-                                       Condition::Logic, {}});
+            const auto count = [](const string& key) { return profiler::stats().call_count(key); };
+            const long rounds = count("repair:round");
+            const long evaluations = count("repair:evaluate");
+            const long jacobians = count("repair:jacobian");
+            const long passes = count("fp:set");
 
-            for (const Repair::Solver solver : solvers)
+            Index solved = 0;
+            const auto start_time = chrono::steady_clock::now();
+
+            for (Index i = 0; i < starts_number; i++)
             {
-                SCOPED_TRACE(problem.name + ", " + formulation_name(formulation) + ", " + solver_name(solver));
+                const auto [input, output] = repair.solve(starts.row(i).transpose());
 
-                Repair repair(network, constraints, domain);
-                repair.set_solver(solver);
+                if (input.size() == 0) continue;
 
-                const auto count = [](const string& key) { return profiler::stats().call_count(key); };
-                const long rounds = count("repair:round");
-                const long evaluations = count("repair:evaluate");
-                const long jacobians = count("repair:jacobian");
-                const long passes = count("fp:set");
-
-                Index solved = 0;
-                const auto start_time = chrono::steady_clock::now();
-
-                for (Index i = 0; i < starts_number; i++)
-                {
-                    const auto [input, output] = repair.solve(starts.row(i).transpose());
-
-                    if (input.size() == 0) continue;
-
-                    solved++;
-                    EXPECT_TRUE(problem.holds(input.cast<double>(), output.cast<double>()))
-                        << "start " << i << ": " << input.transpose();
-                }
-
-                const double microseconds =
-                    chrono::duration<double, micro>(chrono::steady_clock::now() - start_time).count();
-
-                const double per_start = 1.0/double(starts_number);
-
-                table << left << setw(16) << problem.name << setw(11) << formulation_name(formulation)
-                      << setw(21) << solver_name(solver) << right
-                      << setw(9) << 100.0*double(solved)*per_start;
-
-                if (count("repair:round") > rounds)
-                    table << setw(8) << double(count("repair:round") - rounds)*per_start
-                          << setw(8) << double(count("repair:evaluate") - evaluations)*per_start
-                          << setw(8) << double(count("repair:jacobian") - jacobians)*per_start;
-                else
-                    table << setw(8) << "-" << setw(8) << "-" << setw(8) << "-";
-
-                table << setw(8) << double(count("fp:set") - passes)*per_start
-                      << setw(10) << microseconds*per_start << "\n";
-
-                EXPECT_GT(solved, 0);
+                solved++;
+                EXPECT_TRUE(problem.holds(input.cast<double>(), output.cast<double>()))
+                    << "start " << i << ": " << input.transpose();
             }
+
+            const double microseconds =
+                chrono::duration<double, micro>(chrono::steady_clock::now() - start_time).count();
+
+            const double per_start = 1.0/double(starts_number);
+
+            table << left << setw(16) << problem.name << setw(21) << solver_name(solver) << right
+                  << setw(9) << 100.0*double(solved)*per_start;
+
+            if (count("repair:round") > rounds)
+                table << setw(8) << double(count("repair:round") - rounds)*per_start
+                      << setw(8) << double(count("repair:evaluate") - evaluations)*per_start
+                      << setw(8) << double(count("repair:jacobian") - jacobians)*per_start;
+            else
+                table << setw(8) << "-" << setw(8) << "-" << setw(8) << "-";
+
+            table << setw(8) << double(count("fp:set") - passes)*per_start
+                  << setw(10) << microseconds*per_start << "\n";
+
+            EXPECT_GT(solved, 0);
         }
+    }
 
     profiler::set_enabled(profiling_enabled);
 

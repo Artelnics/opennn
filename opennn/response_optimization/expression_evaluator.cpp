@@ -27,8 +27,8 @@ constexpr Index max_operation_depth = 512;
 constexpr Index max_logic_nodes = Index(1) << 16;
 
 constexpr int logic_conjunction = 0;
-constexpr int logic_slope = 2;
-constexpr int logic_comparison = 4;
+constexpr int logic_slope = 1;
+constexpr int logic_comparison = 2;
 
 
 string abbreviate(const string& expression)
@@ -996,7 +996,7 @@ ExpressionNodePtr differentiate_logic(const ExpressionNode& node, const Index wr
     if (node.index >= logic_comparison)
         return make_mul(make_const(node.constant), differentiate(*node.children[0], wrt_index, variable_kind));
 
-    if (node.index >= logic_slope)
+    if (node.index == logic_slope)
         return make_const(numeric_limits<float>::quiet_NaN());
 
     ExpressionNodePtr derivative = make_const(0.0f);
@@ -1007,8 +1007,7 @@ ExpressionNodePtr differentiate_logic(const ExpressionNode& node, const Index wr
 
         if (as_constant(*value_derivative) == 0.0f) continue;
 
-        ExpressionNodePtr slope = make_logic(logic_slope + int(node.index), clone(*node.children[i]),
-                                             clone(*node.children[1 - i]));
+        ExpressionNodePtr slope = make_logic(logic_slope, clone(*node.children[i]), clone(*node.children[1 - i]));
 
         derivative = make_add(move(derivative), make_mul(move(slope), move(value_derivative)));
     }
@@ -1041,7 +1040,7 @@ ExpressionProgram build_program(const ExpressionNode& node)
 
 
 template<typename Scalar>
-Scalar conjoin_values(const Scalar a, const Scalar b, const bool quadratic)
+Scalar conjoin_values(const Scalar a, const Scalar b)
 {
     constexpr Scalar infinity = numeric_limits<Scalar>::infinity();
 
@@ -1049,41 +1048,35 @@ Scalar conjoin_values(const Scalar a, const Scalar b, const bool quadratic)
     {
         if (a == infinity || b == infinity) return infinity;
 
-        const Scalar other = isinf(a) ? b : a;
-
-        return quadratic && other != Scalar(0) ? other*infinity : other;
+        return isinf(a) ? b : a;
     }
 
     const Scalar norm = hypot(a, b);
     const Scalar sum = a + b;
-    const Scalar classical = sum >= Scalar(0) ? sum + norm : Scalar(2)*a*(b/(sum - norm));
 
-    return quadratic ? norm*classical : classical;
+    return sum >= Scalar(0) ? sum + norm : Scalar(2)*a*(b/(sum - norm));
 }
 
 
 template<typename Scalar>
-Scalar conjunction_slope(const Scalar a, const Scalar b, const bool quadratic)
+Scalar conjunction_slope(const Scalar a, const Scalar b)
 {
     const Scalar norm = hypot(a, b);
 
-    if (norm == Scalar(0)) return quadratic ? Scalar(0) : Scalar(1);
+    if (norm == Scalar(0)) return Scalar(1);
 
-    const Scalar classical = a >= Scalar(0) ? Scalar(1) + a/norm : (b/norm)*(b/(norm - a));
-
-    return quadratic ? a/norm*conjoin_values(a, b, false) + norm*classical : classical;
+    return a >= Scalar(0) ? Scalar(1) + a/norm : (b/norm)*(b/(norm - a));
 }
 
 
 template<typename Scalar>
 int evaluate_logic(const ExpressionOp& operation, Scalar* const stack, int top, const bool truth)
 {
-    const bool marked = (operation.index & 1) != 0;
-
     if (operation.index >= logic_comparison)
     {
         const Scalar difference = stack[top];
-        const bool holds = marked ? difference < Scalar(0) : difference <= Scalar(0);
+        const bool strict = operation.index > logic_comparison;
+        const bool holds = strict ? difference < Scalar(0) : difference <= Scalar(0);
 
         stack[top] = truth ? Scalar(holds ? -1 : 1)
                    : isnan(difference) ? numeric_limits<Scalar>::infinity()
@@ -1094,9 +1087,9 @@ int evaluate_logic(const ExpressionOp& operation, Scalar* const stack, int top, 
 
     --top;
 
-    stack[top] = operation.index >= logic_slope ? conjunction_slope(stack[top], stack[top + 1], marked)
+    stack[top] = operation.index == logic_slope ? conjunction_slope(stack[top], stack[top + 1])
                : truth ? max(stack[top], stack[top + 1])
-                       : conjoin_values(stack[top], stack[top + 1], marked);
+                       : conjoin_values(stack[top], stack[top + 1]);
 
     return top;
 }
@@ -1556,7 +1549,6 @@ struct FormulaParser
     Eigen::VectorXd output_center;
     Eigen::VectorXd output_span;
 
-    bool quadratic = false;
     float numeric_tolerance = 1e-6f;
 
     struct Group
@@ -2072,7 +2064,7 @@ struct FormulaParser
         if (const optional<float> constant = as_constant(*first))
             return *constant < 0.0f ? move(second) : move(first);
 
-        return make_logic(logic_conjunction + int(quadratic), move(first), move(second));
+        return make_logic(logic_conjunction, move(first), move(second));
     }
 
     static void check_copies(const Index nodes)
@@ -2124,7 +2116,6 @@ ExpressionNodePtr parse_logic(const string& formula,
                               const pair<VectorR, VectorR>& output_range,
                               const pair<VectorR, VectorR>& input_domain,
                               vector<pair<Index, vector<float>>> discrete_columns,
-                              const LogicFormulation formulation,
                               const float numeric_tolerance)
 {
     throw_if(trim_view(formula).empty(), "ExpressionParser: empty formula");
@@ -2154,7 +2145,6 @@ ExpressionNodePtr parse_logic(const string& formula,
                          .input_span = upper - lower,
                          .output_center = 0.5*(output_lower + output_upper),
                          .output_span = output_upper - output_lower,
-                         .quadratic = formulation == LogicFormulation::Quadratic,
                          .numeric_tolerance = numeric_tolerance};
 
     if (lexer.peek().kind == Token::Kind::Comparison && lexer.peek().text == "==") lexer.consume();
@@ -2177,7 +2167,6 @@ CompiledExpression compile_logic_formula(const string& formula,
                                          const pair<VectorR, VectorR>& output_range,
                                          const pair<VectorR, VectorR>& input_domain,
                                          const vector<pair<Index, vector<float>>>& discrete_columns,
-                                         const LogicFormulation formulation,
                                          const float numeric_tolerance)
 {
     throw_if(!isfinite(numeric_tolerance) || !(numeric_tolerance > 0.0f),
@@ -2188,7 +2177,7 @@ CompiledExpression compile_logic_formula(const string& formula,
     try
     {
         root = parse_logic(formula, input_variables, output_variables, output_range, input_domain, discrete_columns,
-                           formulation, numeric_tolerance);
+                           numeric_tolerance);
     }
     catch (const exception& e)
     {
@@ -2213,7 +2202,6 @@ CompiledExpression compile_logic(const string& formula,
                                  const Network* network,
                                  const pair<VectorR, VectorR>& input_domain,
                                  const vector<pair<Index, vector<float>>>& discrete_columns,
-                                 const LogicFormulation formulation,
                                  const float numeric_tolerance)
 {
     throw_if(!network, "The neural network has not been set.");
@@ -2223,8 +2211,7 @@ CompiledExpression compile_logic(const string& formula,
              "Logic constraint '" + abbreviate(formula) + "' needs an input domain matching the network.");
 
     return compile_logic_formula(formula, network->get_input_variables(), network->get_output_variables(),
-                                 get_output_range(*network), input_domain, discrete_columns, formulation,
-                                 numeric_tolerance);
+                                 get_output_range(*network), input_domain, discrete_columns, numeric_tolerance);
 }
 
 
@@ -2232,7 +2219,6 @@ CompiledExpression compile_logic(const string& formula,
                                  const Model& model,
                                  const pair<VectorR, VectorR>& input_domain,
                                  const vector<pair<Index, vector<float>>>& discrete_columns,
-                                 const LogicFormulation formulation,
                                  const float numeric_tolerance)
 {
     throw_if(!model.is_set(), "The model has not been set.");
@@ -2242,8 +2228,7 @@ CompiledExpression compile_logic(const string& formula,
              "Logic constraint '" + abbreviate(formula) + "' needs an input domain matching the model.");
 
     return compile_logic_formula(formula, model.get_input_variables(), model.get_output_variables(),
-                                 model.get_output_range(), input_domain, discrete_columns, formulation,
-                                 numeric_tolerance);
+                                 model.get_output_range(), input_domain, discrete_columns, numeric_tolerance);
 }
 
 

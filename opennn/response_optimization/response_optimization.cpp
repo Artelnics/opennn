@@ -396,17 +396,7 @@ void ResponseOptimization::set_feasibility_solver(const FeasibilitySolver new_so
 }
 
 
-void ResponseOptimization::set_logic_formulation(const LogicFormulation new_formulation)
-{
-    throw_if(!is_one_of(new_formulation, LogicFormulation::Classical, LogicFormulation::Quadratic),
-             "Invalid logic formulation.");
-    compile_logic_constraints(new_formulation);
-    logic_formulation = new_formulation;
-}
-
-
-CompiledExpression ResponseOptimization::compile_logic_constraint(const string& formula,
-                                                                  const LogicFormulation formulation) const
+CompiledExpression ResponseOptimization::compile_logic_constraint(const string& formula) const
 {
     vector<pair<Index, vector<float>>> discrete_columns;
 
@@ -415,18 +405,17 @@ CompiledExpression ResponseOptimization::compile_logic_constraint(const string& 
             discrete_columns.emplace_back(column, constraint.condition == Condition::AllowedSet
                                                   ? constraint.values : vector<float>{});
 
-    return compile_logic(formula, model, model.get_domain(), discrete_columns, formulation,
-                         numeric_tolerance);
+    return compile_logic(formula, model, model.get_domain(), discrete_columns, numeric_tolerance);
 }
 
 
-void ResponseOptimization::compile_logic_constraints(const LogicFormulation formulation)
+void ResponseOptimization::compile_logic_constraints()
 {
     vector<CompiledExpression> compiled;
 
     for (const Constraint& constraint : constraints)
         if (constraint.condition == Condition::Logic)
-            compiled.push_back(compile_logic_constraint(constraint.equation.text, formulation));
+            compiled.push_back(compile_logic_constraint(constraint.equation.text));
 
     auto next = compiled.begin();
 
@@ -438,7 +427,7 @@ void ResponseOptimization::compile_logic_constraints(const LogicFormulation form
 
 void ResponseOptimization::add_logic_constraint(const string& formula, const vector<float>& values)
 {
-    Constraint constraint{compile_logic_constraint(formula, logic_formulation), Condition::Logic, {}};
+    Constraint constraint{compile_logic_constraint(formula), Condition::Logic, {}};
 
     constraint.validate();
 
@@ -548,7 +537,7 @@ void ResponseOptimization::add_constraint(const string& expression,
 
     try
     {
-        compile_logic_constraints(logic_formulation);
+        compile_logic_constraints();
     }
     catch (const exception&)
     {

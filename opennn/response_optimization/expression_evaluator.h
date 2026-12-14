@@ -13,8 +13,6 @@ class Network;
 
 enum class ExpressionLinearity { Linear, Nonlinear };
 
-enum class LogicFormulation { Classical, Quadratic };
-
 struct ExpressionOp
 {
     enum class Kind : unsigned char
@@ -96,14 +94,12 @@ CompiledExpression compile_logic(const string&,
                                  const Network*,
                                  const pair<VectorR, VectorR>& input_domain,
                                  const vector<pair<Index, vector<float>>>& discrete_columns = {},
-                                 LogicFormulation = LogicFormulation::Classical,
                                  float numeric_tolerance = 1e-6f);
 
 CompiledExpression compile_logic(const string&,
                                  const Model&,
                                  const pair<VectorR, VectorR>& input_domain,
                                  const vector<pair<Index, vector<float>>>& discrete_columns = {},
-                                 LogicFormulation = LogicFormulation::Classical,
                                  float numeric_tolerance = 1e-6f);
 
 bool is_output_coupled(const CompiledExpression&);

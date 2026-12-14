@@ -79,8 +79,6 @@ public:
     void set_feasibility_margin_factor(float);
     void set_feasibility_solver(FeasibilitySolver);
 
-    void set_logic_formulation(LogicFormulation);
-
     MatrixR perform_response_optimization();
 
     VectorB calculate_feasibility(const MatrixR& inputs, const MatrixR& outputs) const;
@@ -131,9 +129,9 @@ private:
 
     void add_logic_constraint(const string&, const vector<float>&);
 
-    CompiledExpression compile_logic_constraint(const string&, LogicFormulation) const;
+    CompiledExpression compile_logic_constraint(const string&) const;
 
-    void compile_logic_constraints(LogicFormulation);
+    void compile_logic_constraints();
 
     float get_bound_tolerance(float) const;
 
@@ -152,8 +150,6 @@ private:
     Index feasibility_evaluations = 50;
 
     FeasibilitySolver feasibility_solver = FeasibilitySolver::LevenbergMarquardt;
-
-    LogicFormulation logic_formulation = LogicFormulation::Classical;
 
     float diversity_factor = 0.2f;
 };
