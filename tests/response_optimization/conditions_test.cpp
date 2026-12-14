@@ -29,6 +29,21 @@ string driver_name(const testing::TestParamInfo<Driver>& info)
 }
 
 
+Model scripted_model(const vector<float>& scores, Index& evaluations)
+{
+    Model model(ModelType::ExternalSoftware, {Variable("x", "Input")}, {Variable("score", "Target")},
+                {VectorR::Zero(1), VectorR::Ones(1)});
+    model.set_external_function([scores, &evaluations](const MatrixR& inputs)
+    {
+        MatrixR outputs(inputs.rows(), 1);
+        for (Index i = 0; i < inputs.rows(); i++)
+            outputs(i, 0) = scores.at(size_t(evaluations++));
+        return outputs;
+    });
+    return model;
+}
+
+
 class ResponseDriver : public testing::TestWithParam<Driver>
 {
 protected:
@@ -2102,90 +2117,73 @@ INSTANTIATE_TEST_SUITE_P(Drivers,
 
 TEST(GeneticResponse, KeepsUsefulPartialMutationBatch)
 {
-    CategoricalApproximation setup({}, "material", {"first", "best", "rejected"});
-    setup.network->set_parameters(VectorR::Zero(setup.network->get_parameters_buffer_size()));
-    RepairProbe probe(setup.network.get());
-    const auto domain = probe.calculate_domain();
-    GeneticResponse optimization(setup.network.get());
-    optimization.add_objective("best", Sense::Maximize);
-    optimization.add_constraint("first + best + y1", Condition::Equal, {1.0f});
+    Index evaluations = 0;
+    GeneticResponse optimization(scripted_model({0.0f, 0.0f, 0.0f, 0.0f, 1.0f, QUIET_NAN}, evaluations));
+    optimization.add_objective("score", Sense::Maximize);
     optimization.set_points_number(2);
     optimization.set_iterations_number(1);
     optimization.set_sampling_budget_multiplier(1);
     optimization.set_maximum_consecutive_failures(1);
 
-    bool retained_best = false;
-    for (unsigned seed = 0; seed < 1024 && !retained_best; seed++)
-    {
-        SCOPED_TRACE(seed);
-        set_seed(seed);
-        if (probe.calculate_random_input(domain)(0) != 1.0f
-         || probe.calculate_random_input(domain)(0) != 1.0f) continue;
-
-        string warnings;
-        const auto previous_level = logging::level();
-        logging::set_level(logging::Level::Warning);
-        logging::set_sink([&](logging::Level, string_view message) { warnings += message; });
-        set_seed(seed);
-        MatrixR results;
-        EXPECT_NO_THROW(results = optimization.perform_response_optimization());
-        logging::set_sink({});
-        logging::set_level(previous_level);
-
-        ASSERT_EQ(results.rows(), 1);
-        ASSERT_EQ(results.cols(), 4);
-        EXPECT_TRUE(results.allFinite());
-        EXPECT_EQ(results(0, 0) + results(0, 1), 1.0f);
-        retained_best = warnings.find("only 1 of 2 children survived mutation") != string::npos
-                     && results(0, 1) == 1.0f;
-    }
-    EXPECT_TRUE(retained_best);
+    const MatrixR results = optimization.perform_response_optimization();
+    EXPECT_EQ(evaluations, 6);
+    ASSERT_EQ(results.rows(), 1);
+    ASSERT_EQ(results.cols(), 2);
+    EXPECT_TRUE(results.allFinite());
+    EXPECT_GE(results(0, 0), 0.0f);
+    EXPECT_LE(results(0, 0), 1.0f);
+    EXPECT_FLOAT_EQ(results(0, 1), 1.0f);
 }
 
 
 TEST(GeneticResponse, ContinuesFromPartialRecombinationBatch)
 {
-    MinimalApproximation setup({"x1"}, {"y"}, -1.0f, 1.0f);
-    setup.network->set_parameters(VectorR::Zero(setup.network->get_parameters_buffer_size()));
-    RepairProbe probe(setup.network.get());
-    const auto domain = probe.calculate_domain();
-    const auto objective = compile_expression("sqrt(sin(100*x1))", setup.network.get(), "Objective");
-    GeneticResponse optimization(setup.network.get());
-    optimization.add_objective("sqrt(sin(100*x1))", Sense::Maximize);
+    Index evaluations = 0;
+    GeneticResponse optimization(scripted_model({0.0f, 0.0f, 0.0f, QUIET_NAN, 1.0f, 2.0f}, evaluations));
+    optimization.add_objective("score", Sense::Maximize);
     optimization.set_points_number(2);
     optimization.set_iterations_number(1);
     optimization.set_sampling_budget_multiplier(1);
     optimization.set_maximum_consecutive_failures(1);
 
-    bool continued = false;
-    for (unsigned seed = 0; seed < 1024 && !continued; seed++)
-    {
-        SCOPED_TRACE(seed);
-        set_seed(seed);
-        if (!isfinite(objective.evaluate(probe.calculate_random_input(domain), VectorR{}))
-         || !isfinite(objective.evaluate(probe.calculate_random_input(domain), VectorR{}))) continue;
+    const MatrixR results = optimization.perform_response_optimization();
+    EXPECT_EQ(evaluations, 6);
+    ASSERT_EQ(results.rows(), 1);
+    ASSERT_EQ(results.cols(), 2);
+    EXPECT_TRUE(results.allFinite());
+    EXPECT_GE(results(0, 0), 0.0f);
+    EXPECT_LE(results(0, 0), 1.0f);
+    EXPECT_FLOAT_EQ(results(0, 1), 2.0f);
+}
 
-        string warnings;
-        const auto previous_level = logging::level();
-        logging::set_level(logging::Level::Warning);
-        logging::set_sink([&](logging::Level, string_view message) { warnings += message; });
-        set_seed(seed);
-        MatrixR results;
-        EXPECT_NO_THROW(results = optimization.perform_response_optimization());
-        logging::set_sink({});
-        logging::set_level(previous_level);
 
-        ASSERT_EQ(results.rows(), 1);
-        ASSERT_EQ(results.cols(), 2);
-        EXPECT_TRUE(results.allFinite());
-        EXPECT_GE(results(0, 0), -1.0f);
-        EXPECT_LE(results(0, 0), 1.0f);
-        EXPECT_TRUE(isfinite(objective.evaluate(results.row(0).head(1).transpose(), VectorR{})));
-        const size_t partial = warnings.find("only 1 of 2 children could be recombined");
-        continued = partial != string::npos
-                 && warnings.find("children survived mutation", partial) != string::npos;
-    }
-    EXPECT_TRUE(continued);
+TEST(GeneticResponse, KeepsParentsWhenRecombinationFindsNoFeasibleChild)
+{
+    Index evaluations = 0;
+    GeneticResponse optimization(scripted_model({0.0f, 1.0f, QUIET_NAN}, evaluations));
+    optimization.add_objective("score", Sense::Maximize);
+    optimization.set_points_number(2);
+    optimization.set_iterations_number(1);
+    optimization.set_maximum_consecutive_failures(1);
+
+    const MatrixR results = optimization.perform_response_optimization();
+    EXPECT_EQ(evaluations, 3);
+    ASSERT_EQ(results.rows(), 1);
+    ASSERT_EQ(results.cols(), 2);
+    EXPECT_FLOAT_EQ(results(0, 1), 1.0f);
+}
+
+
+TEST(GeneticResponse, RequiresAFeasibleInitialPopulation)
+{
+    Index evaluations = 0;
+    GeneticResponse optimization(scripted_model({QUIET_NAN}, evaluations));
+    optimization.add_objective("score", Sense::Maximize);
+    optimization.set_points_number(2);
+    optimization.set_maximum_consecutive_failures(1);
+
+    EXPECT_THROW(optimization.perform_response_optimization(), runtime_error);
+    EXPECT_EQ(evaluations, 1);
 }
 
 

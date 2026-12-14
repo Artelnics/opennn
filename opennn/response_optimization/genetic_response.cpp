@@ -81,9 +81,7 @@ GeneticResponse::GeneticResponse(const Model& new_model)
 
 
 pair<MatrixR, MatrixR> GeneticResponse::sample_population(const pair<VectorR, VectorR>& domain,
-                                                          const function<VectorR()>& next_candidate,
-                                                          const string& members, const string& outcome,
-                                                          const bool required) const
+                                                          const function<VectorR()>& next_candidate) const
 {
     const Index attempts_limit = get_sampling_budget_multiplier()*points_number;
     FeasibilityRepairSystem feasibility_system = make_feasibility_system(domain);
@@ -119,15 +117,10 @@ pair<MatrixR, MatrixR> GeneticResponse::sample_population(const pair<VectorR, Ve
 
     if (feasible_number == points_number) return {move(inputs), move(outputs)};
 
-    const string shortfall = to_string(feasible_number) + " of " + to_string(points_number) + " " + members + " "
-        + outcome + " with finite objectives in " + to_string(attempts) + " candidate attempts. "
-        + (failure_limit_reached() ? "Consecutive failure limit reached." : "Sampling budget exhausted.");
-
-    throw_if(required && feasible_number == 0, get_sampling_failure() + "Only " + shortfall);
-
-    logging::warning() << "Warning: only " << shortfall
-                       << (feasible_number == 0 ? " Keeping the previous population.\n"
-                                                : " Continuing with the feasible " + members + ".\n");
+    logging::warning() << "Warning: sampled " << feasible_number << " of " << points_number
+                       << " feasible individuals with finite objectives in " << attempts << " candidate attempts. "
+                       << (failure_limit_reached() ? "Consecutive failure limit reached.\n"
+                                                   : "Sampling budget exhausted.\n");
 
     if (feasible_number == 0) return {};
 
@@ -140,8 +133,9 @@ pair<MatrixR, MatrixR> GeneticResponse::sample_population(const pair<VectorR, Ve
 
 pair<MatrixR, MatrixR> GeneticResponse::evolve_population(const pair<VectorR, VectorR>& domain) const
 {
-    pair<MatrixR, MatrixR> population = sample_population(domain, [&] { return calculate_random_input(domain); },
-                                                         "individuals", "could be made feasible", true);
+    pair<MatrixR, MatrixR> population = sample_population(domain, [&] { return calculate_random_input(domain); });
+
+    throw_if(population.first.rows() == 0, get_sampling_failure());
 
     for (Index i = 0; i < iterations_number; i++)
     {
@@ -259,7 +253,7 @@ MatrixR GeneticResponse::recombinate_population(const MatrixR& parent_inputs,
         return first_child;
     };
 
-    return sample_population(domain, next_child, "children", "could be recombined into feasible points").first;
+    return sample_population(domain, next_child).first;
 }
 
 
@@ -275,7 +269,7 @@ pair<MatrixR, MatrixR> GeneticResponse::mutate_population(const MatrixR& offspri
         return child;
     };
 
-    return sample_population(domain, next_child, "children", "survived mutation feasibly");
+    return sample_population(domain, next_child);
 }
 
 

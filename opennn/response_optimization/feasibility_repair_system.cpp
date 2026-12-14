@@ -3,8 +3,14 @@
 
 #include "opennn/response_optimization/feasibility_repair_system.h"
 
-#include "opennn/core/profiler.h"
 #include "opennn/core/tensor_operations.h"
+
+#ifdef OPENNN_PROFILE_RESPONSE
+#include "opennn/core/profiler.h"
+#define PROFILE_REPAIR(name) PROFILE_SCOPE_HOST(name)
+#else
+#define PROFILE_REPAIR(name)
+#endif
 
 namespace opennn
 {
@@ -99,7 +105,7 @@ pair<Eigen::VectorXd, VectorR> FeasibilityRepairSystem::repair(Eigen::VectorXd p
 
     for (Index i = 0; ; i++)
     {
-        PROFILE_SCOPE_HOST("repair:round");
+        PROFILE_REPAIR("repair:round");
 
         const Eigen::VectorXd unrounded = point;
 
@@ -269,7 +275,7 @@ const VectorR& FeasibilityRepairSystem::evaluate_outputs(const Eigen::VectorXd& 
 
 void FeasibilityRepairSystem::evaluate_constraints(const Eigen::VectorXd& point)
 {
-    PROFILE_SCOPE_HOST("repair:evaluate");
+    PROFILE_REPAIR("repair:evaluate");
 
     if (constraints_read_output) evaluate_outputs(point);
 
@@ -374,7 +380,7 @@ void FeasibilityRepairSystem::update_closest_failure()
 Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout> FeasibilityRepairSystem::calculate_jacobian(
     const Eigen::VectorXd& point, const Eigen::VectorXd& values, const VectorR& output, const Eigen::VectorXd& rows) const
 {
-    PROFILE_SCOPE_HOST("repair:jacobian");
+    PROFILE_REPAIR("repair:jacobian");
 
     const bool every_row = rows.size() != values.size();
 

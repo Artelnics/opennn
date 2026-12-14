@@ -760,11 +760,16 @@ TEST(LogicRepair, ComparesFormulationsFromIdenticalStarts)
 
                 table << left << setw(16) << problem.name << setw(11) << formulation_name(formulation)
                       << setw(21) << solver_name(solver) << right
-                      << setw(9) << 100.0*double(solved)*per_start
-                      << setw(8) << double(count("repair:round") - rounds)*per_start
-                      << setw(8) << double(count("repair:evaluate") - evaluations)*per_start
-                      << setw(8) << double(count("repair:jacobian") - jacobians)*per_start
-                      << setw(8) << double(count("fp:set") - passes)*per_start
+                      << setw(9) << 100.0*double(solved)*per_start;
+
+                if (count("repair:round") > rounds)
+                    table << setw(8) << double(count("repair:round") - rounds)*per_start
+                          << setw(8) << double(count("repair:evaluate") - evaluations)*per_start
+                          << setw(8) << double(count("repair:jacobian") - jacobians)*per_start;
+                else
+                    table << setw(8) << "-" << setw(8) << "-" << setw(8) << "-";
+
+                table << setw(8) << double(count("fp:set") - passes)*per_start
                       << setw(10) << microseconds*per_start << "\n";
 
                 EXPECT_GT(solved, 0);

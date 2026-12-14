@@ -4,6 +4,9 @@
 option(OpenNN_BUILD_VISION "Build vision/seq layers, networks, and datasets" ON)
 option(OpenNN_BUILD_SHARED "Build OpenNN as a shared library (DLL) instead of static" OFF)
 option(OpenNN_INSTALL "Generate install rules for the OpenNN library" ON)
+option(OpenNN_PROFILE_RESPONSE "Collect response repair timings and evaluation counts" OFF)
+set_property(SOURCE response_optimization/feasibility_repair_system.cpp APPEND PROPERTY
+    COMPILE_DEFINITIONS "$<$<BOOL:${OpenNN_PROFILE_RESPONSE}>:OPENNN_PROFILE_RESPONSE>")
 if(MSVC)
     set(_opennn_lto_default OFF)
 else()
