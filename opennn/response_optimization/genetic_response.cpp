@@ -53,7 +53,7 @@ vector<vector<Index>> GeneticResponse::fast_non_dominated_sort(const MatrixR& ob
 }
 
 
-Index GeneticResponse::binary_tournament_selection(const Index parents_number)
+Index GeneticResponse::select_parent(const Index parents_number)
 {
     return min(random_integer(0, parents_number - 1), random_integer(0, parents_number - 1));
 }
@@ -71,8 +71,8 @@ GeneticResponse::GeneticResponse(const Model& new_model)
 }
 
 
-pair<MatrixR, MatrixR> GeneticResponse::sample_population(const pair<VectorR, VectorR>& domain,
-                                                          const MatrixR& ranked_parents) const
+pair<MatrixR, MatrixR> GeneticResponse::generate_population(const pair<VectorR, VectorR>& domain,
+                                                            const MatrixR& ranked_parents) const
 {
     const Index attempts_limit = get_sampling_budget_multiplier()*points_number;
     FeasibilityRepairSystem feasibility_system = make_feasibility_system(domain);
@@ -100,11 +100,11 @@ pair<MatrixR, MatrixR> GeneticResponse::sample_population(const pair<VectorR, Ve
                 candidate = exchange(second_child, VectorR());
             else
             {
-                candidate = ranked_parents.row(binary_tournament_selection(ranked_parents.rows())).transpose();
-                second_child = ranked_parents.row(binary_tournament_selection(ranked_parents.rows())).transpose();
+                candidate = ranked_parents.row(select_parent(ranked_parents.rows())).transpose();
+                second_child = ranked_parents.row(select_parent(ranked_parents.rows())).transpose();
 
                 if (random_uniform(0.0f, 1.0f) < crossover_probability)
-                    simulated_binary_crossover(candidate, second_child, domain);
+                    crossover(candidate, second_child, domain);
             }
 
             mutate(candidate, domain);
@@ -143,22 +143,22 @@ pair<MatrixR, MatrixR> GeneticResponse::sample_population(const pair<VectorR, Ve
 }
 
 
-pair<MatrixR, MatrixR> GeneticResponse::evolve_population(const pair<VectorR, VectorR>& domain) const
+pair<MatrixR, MatrixR> GeneticResponse::optimize_population(const pair<VectorR, VectorR>& domain) const
 {
-    pair<MatrixR, MatrixR> population = sample_population(domain);
+    pair<MatrixR, MatrixR> population = generate_population(domain);
 
     throw_if(population.first.rows() == 0, get_sampling_failure());
 
     for (Index i = 0; i < iterations_number; i++)
     {
-        const MatrixR parents = slice_rows(population.first, rank_population(population.first, population.second));
-        const auto offspring = sample_population(domain, parents);
+        const MatrixR parents = slice_rows(population.first, rank_by_fitness(population.first, population.second));
+        const auto offspring = generate_population(domain, parents);
 
         if (offspring.first.rows() == 0) break;
 
         population = append_rows(population, offspring);
 
-        vector<Index> survivors = rank_population(population.first, population.second);
+        vector<Index> survivors = rank_by_fitness(population.first, population.second);
         survivors.resize(min(size_t(points_number), survivors.size()));
         population = slice_rows(population, survivors);
     }
@@ -170,14 +170,14 @@ pair<MatrixR, MatrixR> GeneticResponse::evolve_population(const pair<VectorR, Ve
 MatrixR GeneticResponse::multi_optimization()
 {
     const pair<VectorR, VectorR> domain = calculate_domain();
-    pair<MatrixR, MatrixR> population = evolve_population(domain);
+    pair<MatrixR, MatrixR> population = optimize_population(domain);
 
     vector<Index> front = clean_front(population.first, population.second);
 
     for (Index i = 0; i < iterations_number && Index(front.size()) < requested_front_size; i++)
     {
         const MatrixR parents = slice_rows(population.first, front);
-        const auto offspring = sample_population(domain, parents);
+        const auto offspring = generate_population(domain, parents);
 
         if (offspring.first.rows() == 0) break;
 
@@ -197,7 +197,7 @@ MatrixR GeneticResponse::multi_optimization()
 MatrixR GeneticResponse::single_optimization()
 {
     const pair<VectorR, VectorR> domain = calculate_domain();
-    const pair<MatrixR, MatrixR> population = evolve_population(domain);
+    const pair<MatrixR, MatrixR> population = optimize_population(domain);
 
     const MatrixR objective_values = evaluate_objectives(population.first, population.second);
 
@@ -209,7 +209,7 @@ MatrixR GeneticResponse::single_optimization()
 }
 
 
-vector<Index> GeneticResponse::rank_population(const MatrixR& inputs, const MatrixR& outputs) const
+vector<Index> GeneticResponse::rank_by_fitness(const MatrixR& inputs, const MatrixR& outputs) const
 {
     const MatrixR objective_values = evaluate_objectives(inputs, outputs);
 
@@ -239,9 +239,9 @@ vector<Index> GeneticResponse::rank_population(const MatrixR& inputs, const Matr
 }
 
 
-void GeneticResponse::simulated_binary_crossover(VectorR& first_child,
-                                                  VectorR& second_child,
-                                                  const pair<VectorR, VectorR>& domain) const
+void GeneticResponse::crossover(VectorR& first_child,
+                                VectorR& second_child,
+                                const pair<VectorR, VectorR>& domain) const
 {
     const float exponent = 1.0f/(crossover_distribution_index + 1.0f);
 

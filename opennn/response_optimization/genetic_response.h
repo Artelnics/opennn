@@ -20,19 +20,19 @@ private:
     MatrixR single_optimization() override;
     MatrixR multi_optimization() override;
 
-    pair<MatrixR, MatrixR> sample_population(const pair<VectorR, VectorR>& domain,
-                                             const MatrixR& ranked_parents = {}) const;
+    pair<MatrixR, MatrixR> generate_population(const pair<VectorR, VectorR>& domain,
+                                               const MatrixR& ranked_parents = {}) const;
 
-    pair<MatrixR, MatrixR> evolve_population(const pair<VectorR, VectorR>&) const;
+    pair<MatrixR, MatrixR> optimize_population(const pair<VectorR, VectorR>& domain) const;
 
-    vector<Index> rank_population(const MatrixR& inputs, const MatrixR& outputs) const;
+    vector<Index> rank_by_fitness(const MatrixR& inputs, const MatrixR& outputs) const;
 
     static vector<vector<Index>> fast_non_dominated_sort(const MatrixR& objective_values);
 
-    static Index binary_tournament_selection(Index parents_number);
+    static Index select_parent(Index parents_number);
 
-    void simulated_binary_crossover(VectorR& first_child, VectorR& second_child,
-                                    const pair<VectorR, VectorR>& domain) const;
+    void crossover(VectorR& first_child, VectorR& second_child,
+                    const pair<VectorR, VectorR>& domain) const;
 
     void mutate(VectorR& candidate, const pair<VectorR, VectorR>& domain) const;
 
