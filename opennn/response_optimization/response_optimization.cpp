@@ -65,7 +65,7 @@ pair<vector<pair<Index, float>>, float> fold_fixed_inputs(const CompiledExpressi
         else
             free_terms.emplace_back(column, coefficient);
 
-    return {free_terms, constant};
+    return {move(free_terms), constant};
 }
 
 }
@@ -276,7 +276,7 @@ pair<VectorR, VectorR> ResponseOptimization::calculate_domain()
 
 FeasibilityRepairSystem ResponseOptimization::make_feasibility_system(const pair<VectorR, VectorR>& domain) const
 {
-    FeasibilityRepairSystem feasibility_system(*model, constraints, domain,
+    FeasibilityRepairSystem feasibility_system(model, constraints, domain,
                                                feasibility_rounds, feasibility_evaluations,
                                                numeric_tolerance, feasibility_margin_factor, constraint_tolerance);
     feasibility_system.set_solver(feasibility_solver);

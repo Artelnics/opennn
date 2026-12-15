@@ -864,6 +864,33 @@ TEST(ODEModel, GivesItsTrajectoryWithMorePoints)
 }
 
 
+TEST(ODEModel, FinalOutputsMatchTrajectoriesAtFiniteAndNonfiniteTimes)
+{
+    ODEModel model = make_ode_model({"y"}, {"-y"}, {"1"}, {"start", "end"}, {"start", "end"});
+    const float infinity = numeric_limits<float>::infinity();
+    const float nan = numeric_limits<float>::quiet_NaN();
+    MatrixR inputs(8, 2);
+    inputs << 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, nan, 1.0f,
+              0.0f, nan, infinity, 1.0f, 0.0f, infinity, -infinity, 0.0f;
+
+    for (const Method method : {Method::Automatic, Method::DormandPrince54, Method::RadauIIA5})
+    {
+        SCOPED_TRACE(int(method));
+        model.set_method(method);
+        const MatrixR outputs = model.calculate_outputs(inputs);
+        ASSERT_EQ(outputs.rows(), inputs.rows());
+        ASSERT_EQ(outputs.cols(), 1);
+        for (Index i = 0; i < inputs.rows(); i++)
+        {
+            SCOPED_TRACE(i);
+            const float expected = model.calculate_trajectory(inputs.row(i).transpose())(0, 1);
+            if (isnan(expected)) EXPECT_TRUE(isnan(outputs(i, 0)));
+            else EXPECT_EQ(outputs(i, 0), expected);
+        }
+    }
+}
+
+
 TEST(ODEModel, DifferentiatesThroughTheSolverByFiniteDifferences)
 {
     const ODEModel model = make_decay_model();
@@ -1088,6 +1115,33 @@ TEST_P(ModelDriver, UsesTheHistoryFromItsModelAndOwnsItsCopy)
 
     optimization->set(setup.network.get());
     EXPECT_THROW(optimization->get_model().get_domain(), runtime_error);
+}
+
+
+TEST_P(ModelDriver, KeepsExternalFunctionStateAcrossRepairBatches)
+{
+    ExternalModel model(make_variables({"x"}, "Input"), make_variables({"score"}, "Target"), make_box(1, 0.0f, 1.0f));
+    model.set_function([calls = 0](const MatrixR& inputs) mutable
+    {
+        MatrixR outputs(inputs.rows(), 1);
+        for (Index i = 0; i < inputs.rows(); i++) outputs(i, 0) = float(++calls);
+        return outputs;
+    });
+    const auto optimization = make_driver(GetParam(), model);
+    optimization->set_points_number(3);
+    optimization->set_iterations_number(2);
+    optimization->add_objective("score", Sense::Maximize);
+
+    const float evaluations = GetParam() == Driver::Genetic ? 9.0f : 6.0f;
+    const MatrixR first = optimization->perform_response_optimization();
+    ASSERT_EQ(first.rows(), 1);
+    EXPECT_EQ(first(0, 1), evaluations);
+    EXPECT_EQ(optimization->get_model().calculate_output(VectorR::Zero(1))(0), evaluations + 1.0f);
+    EXPECT_EQ(model.calculate_output(VectorR::Zero(1))(0), 1.0f);
+
+    const MatrixR second = optimization->perform_response_optimization();
+    ASSERT_EQ(second.rows(), 1);
+    EXPECT_EQ(second(0, 1), 2.0f*evaluations + 1.0f);
 }
 
 

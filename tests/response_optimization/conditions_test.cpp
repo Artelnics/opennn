@@ -56,7 +56,7 @@ class RepairProbe : public ResponseOptimization
 {
 public:
 
-    explicit RepairProbe(Network* network) : ResponseOptimization(network) {}
+    using ResponseOptimization::ResponseOptimization;
 
     using ResponseOptimization::calculate_domain;
     using ResponseOptimization::calculate_pareto_front;
@@ -1059,6 +1059,53 @@ TEST(Feasibility, CopiesKeepTheirOwnConstraints)
         ASSERT_EQ(repaired.size(), point.size());
         EXPECT_NEAR(repaired.sum(), 5.0f, 1e-4f);
     }
+}
+
+
+TEST(Feasibility, RepairKeepsItsSharedModelAliveAfterRebinding)
+{
+    weak_ptr<int> lifetime;
+    auto repair = [&]
+    {
+        auto value = make_shared<int>(17);
+        lifetime = value;
+        ExternalModel model({Variable("x", "Input")}, {Variable("y", "Target")},
+                            {VectorR::Zero(1), VectorR::Ones(1)});
+        model.set_function([value](const MatrixR& inputs)
+        {
+            return MatrixR::Constant(inputs.rows(), 1, float(*value));
+        });
+        RepairProbe probe(model);
+        auto system = probe.make_feasibility_system(probe.calculate_domain());
+        probe.set();
+        return system;
+    }();
+
+    ASSERT_FALSE(lifetime.expired());
+    const auto [input, output] = repair.solve(VectorR::Zero(1));
+    ASSERT_EQ(input.size(), 1);
+    ASSERT_EQ(output.size(), 1);
+    EXPECT_EQ(output(0), 17.0f);
+}
+
+
+TEST(Feasibility, DirectConstructionStillCopiesTheModel)
+{
+    ExternalModel model({Variable("x", "Input")}, {Variable("y", "Target")},
+                        {VectorR::Zero(1), VectorR::Ones(1)});
+    model.set_function([calls = 0](const MatrixR& inputs) mutable
+    {
+        return MatrixR::Constant(inputs.rows(), 1, float(++calls));
+    });
+    FeasibilityRepairSystem first(model, {}, model.get_domain());
+    FeasibilityRepairSystem second(model, {}, model.get_domain());
+
+    EXPECT_EQ(first.solve(VectorR::Zero(1)).second(0), 1.0f);
+    EXPECT_EQ(second.solve(VectorR::Zero(1)).second(0), 1.0f);
+    EXPECT_EQ(first.solve(VectorR::Zero(1)).second(0), 2.0f);
+    EXPECT_EQ(model.calculate_output(VectorR::Zero(1))(0), 1.0f);
+
+    EXPECT_THROW(FeasibilityRepairSystem(shared_ptr<const Model>{}, {}, model.get_domain()), runtime_error);
 }
 
 

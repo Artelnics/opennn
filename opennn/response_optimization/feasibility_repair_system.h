@@ -19,6 +19,10 @@ public:
                             Index rounds = 1, Index evaluations = 50,
                             float tolerance = 1e-6f, float margin = 0.1f, float constraint_tolerance = 1e-3f);
 
+    FeasibilityRepairSystem(shared_ptr<const Model>, span<const Constraint>, pair<VectorR, VectorR> domain,
+                            Index rounds = 1, Index evaluations = 50,
+                            float tolerance = 1e-6f, float margin = 0.1f, float constraint_tolerance = 1e-3f);
+
     FeasibilityRepairSystem(Network*, span<const Constraint>, pair<VectorR, VectorR> domain,
                             Index rounds = 1, Index evaluations = 50,
                             float tolerance = 1e-6f, float margin = 0.1f, float constraint_tolerance = 1e-3f);

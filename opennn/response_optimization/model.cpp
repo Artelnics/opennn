@@ -878,7 +878,6 @@ public:
         factored_step = 0.0;
         polynomial_step = 0.0;
         contraction_factor = 1.0;
-        first = true;
         rejected = false;
     }
 
@@ -918,7 +917,6 @@ public:
 
         refresh_jacobian = contraction > JACOBIAN_REUSE;
         jacobian_current = false;
-        first = false;
         rejected = false;
     }
 
@@ -942,7 +940,7 @@ public:
         return *spectrum;
     }
 
-    bool is_first() const { return first; }
+    bool is_first() const { return polynomial_step == 0.0; }
 
     Vector get_increment() const { return z.col(2); }
 
@@ -1068,7 +1066,7 @@ private:
         Vector estimate = real_factors.solve(derivatives + combination);
         const double error = max(calculate_error_norm(estimate, scales), 1e-10);
 
-        if (!(error >= 1.0) || !(first || rejected)) return error;
+        if (!(error >= 1.0) || !(is_first() || rejected)) return error;
 
         Vector refined;
 
@@ -1100,7 +1098,6 @@ private:
     double contraction = JACOBIAN_REUSE;
     double contraction_factor = 1.0;
 
-    bool first = true;
     bool rejected = false;
 };
 
@@ -1467,7 +1464,9 @@ MatrixR ODEModel::calculate_outputs(const MatrixR& inputs) const
     {
         try
         {
-            outputs.row(i) = calculate_trajectory(inputs.row(i).transpose()).rightCols(outputs_number);
+            const VectorR input = inputs.row(i).transpose();
+            const double final_time = time_expressions[1].evaluate_double(get_arguments(input), {});
+            outputs.row(i) = solve(input, {final_time}).states.cast<float>();
         }
         catch (...)
         {

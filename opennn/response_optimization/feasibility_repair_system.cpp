@@ -19,11 +19,21 @@ FeasibilityRepairSystem::FeasibilityRepairSystem(const Model& new_model, span<co
                                                pair<VectorR, VectorR> domain, const Index rounds,
                                                const Index evaluations, const float tolerance, const float margin,
                                                const float new_constraint_tolerance)
-    : model(new_model.clone()), constraints(new_constraints), feasibility_rounds(rounds),
+    : FeasibilityRepairSystem(shared_ptr<const Model>(new_model.clone()), new_constraints, move(domain),
+                              rounds, evaluations, tolerance, margin, new_constraint_tolerance)
+{
+}
+
+
+FeasibilityRepairSystem::FeasibilityRepairSystem(shared_ptr<const Model> new_model, span<const Constraint> new_constraints,
+                                               pair<VectorR, VectorR> domain, const Index rounds,
+                                               const Index evaluations, const float tolerance, const float margin,
+                                               const float new_constraint_tolerance)
+    : model(move(new_model)), constraints(new_constraints), feasibility_rounds(rounds),
       feasibility_evaluations(evaluations), numeric_tolerance(tolerance), feasibility_margin_factor(margin),
       constraint_tolerance(new_constraint_tolerance)
 {
-    throw_if(!model->is_set(), "Feasibility repair requires a model.");
+    throw_if(!model || !model->is_set(), "Feasibility repair requires a model.");
     throw_if(rounds < 0 || evaluations < 1 || !isfinite(tolerance) || tolerance <= 0.0f
              || !isfinite(margin) || margin < 0.0f
              || !isfinite(constraint_tolerance) || constraint_tolerance <= 0.0f, "Invalid feasibility repair settings.");
