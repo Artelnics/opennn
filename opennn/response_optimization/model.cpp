@@ -756,7 +756,9 @@ public:
         double growth = 10.0;
     };
 
-    explicit StepController(const Settings& new_settings = {}) : settings(new_settings) {}
+    StepController() = default;
+
+    explicit StepController(const Settings& new_settings) : settings(new_settings) {}
 
     double propose(const double step, const double error, const double safety, const bool accepted) const
     {
