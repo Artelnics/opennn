@@ -1415,6 +1415,65 @@ TEST(CategoricalBlocks, ReportsOneBlockPerCategoricalVariable)
 }
 
 
+TEST(CategoricalBlocks, SamplingUsesTheCurrentModelBeforeDomainPreparation)
+{
+    MinimalApproximation numeric({"x1", "x2"}, {"y"}, 0.0f, 1.0f);
+    CategoricalApproximation categorical({}, "choice", {"left", "right"});
+    RepairProbe probe(categorical.network.get());
+    const pair<VectorR, VectorR> domain{VectorR::Zero(2), VectorR::Ones(2)};
+
+    for (Index i = 0; i < 4; i++)
+    {
+        const bool uses_categories = i % 2 == 0;
+        if (i != 0) probe.set(uses_categories ? categorical.network.get() : numeric.network.get());
+        set_seed(1234);
+        const VectorR point = probe.calculate_random_input(domain);
+
+        if (uses_categories)
+        {
+            EXPECT_EQ((point.array() == 1.0f).count(), 1);
+            EXPECT_EQ((point.array() == 0.0f).count(), 1);
+        }
+        else
+            EXPECT_TRUE((point.array() > 0.0f && point.array() < 1.0f).all());
+    }
+}
+
+
+TEST_P(ResponseDriver, RefreshesCategoricalLayoutForEverySearch)
+{
+    MinimalApproximation setup({"x1", "x2"}, {"y"}, 0.0f, 1.0f);
+    setup.network->set_parameters(VectorR::Zero(setup.network->get_parameters_buffer_size()));
+    const vector<Variable> numeric_variables = setup.network->get_input_variables();
+    const vector<Variable> categorical_variables{
+        Variable("choice", "Input", VariableType::Categorical, "None", {"left", "right"})};
+    const auto reused = make_driver(GetParam(), setup.network.get());
+    reused->add_objective("y", Sense::Maximize);
+
+    for (const bool categorical : {false, true, false, true})
+    {
+        SCOPED_TRACE(categorical);
+        setup.network->set_input_variables(categorical ? categorical_variables : numeric_variables);
+        const auto fresh = make_driver(GetParam(), setup.network.get());
+        fresh->add_objective("y", Sense::Maximize);
+        std::array<MatrixR, 2> results;
+        std::array<float, 2> next_draw;
+        size_t i = 0;
+        for (ResponseOptimization* optimization : {reused.get(), fresh.get()})
+        {
+            optimization->set_points_number(7);
+            optimization->set_iterations_number(3);
+            set_seed(1234);
+            results[i] = optimization->perform_response_optimization();
+            next_draw[i++] = random_uniform(0.0f, 1.0f);
+        }
+        ASSERT_EQ(results[0].rows(), results[1].rows());
+        EXPECT_TRUE(results[0] == results[1]);
+        EXPECT_EQ(next_draw[0], next_draw[1]);
+    }
+}
+
+
 TEST_P(ResponseDriver, CategoricalResultsSurviveAConstraint)
 {
     CategoricalApproximation setup({"x1", "x2"}, "material", {"steel", "copper", "brass"});

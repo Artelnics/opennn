@@ -87,6 +87,8 @@ protected:
 
     shared_ptr<const Model> model;
 
+    vector<pair<Index, Index>> categorical_blocks;
+
     vector<Objective> objectives;
     vector<Constraint> constraints;
 

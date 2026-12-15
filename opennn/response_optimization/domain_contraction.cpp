@@ -176,11 +176,9 @@ pair<MatrixR, MatrixR> DomainContraction::sample_local_domains(
 
 MatrixR DomainContraction::single_optimization()
 {
-    const vector<pair<Index, Index>> blocks = model->get_categorical_blocks();
-
     pair<VectorR, VectorR> allowed_domain = calculate_domain();
 
-    VectorR half_interval = initial_half_interval(allowed_domain, blocks);
+    VectorR half_interval = initial_half_interval(allowed_domain, categorical_blocks);
 
     pair<VectorR, VectorR> domain = allowed_domain;
 
@@ -200,7 +198,7 @@ MatrixR DomainContraction::single_optimization()
         const VectorR values = evaluate_objectives(feasible_inputs, feasible_outputs).col(0);
 
         for (Index row = 0; row < feasible_inputs.rows(); row++)
-            for (const pair<Index, Index>& block : blocks)
+            for (const pair<Index, Index>& block : categorical_blocks)
             {
                 Index category = 0;
                 feasible_inputs.row(row).segment(block.first, block.second).maxCoeff(&category);
@@ -223,7 +221,7 @@ MatrixR DomainContraction::single_optimization()
 
         half_interval *= contraction_factor;
 
-        contract_categories(allowed_domain, blocks, category_scores, i);
+        contract_categories(allowed_domain, categorical_blocks, category_scores, i);
 
         domain = local_domain(best_input, half_interval, allowed_domain);
     }
@@ -236,13 +234,11 @@ MatrixR DomainContraction::single_optimization()
 
 MatrixR DomainContraction::multi_optimization()
 {
-    const vector<pair<Index, Index>> blocks = model->get_categorical_blocks();
-
     pair<VectorR, VectorR> allowed_domain = calculate_domain();
 
     const VectorR initial_superior = allowed_domain.second;
 
-    VectorR half_interval = initial_half_interval(allowed_domain, blocks);
+    VectorR half_interval = initial_half_interval(allowed_domain, categorical_blocks);
 
     vector<pair<VectorR, VectorR>> local_domains(1, allowed_domain);
 
@@ -262,7 +258,7 @@ MatrixR DomainContraction::multi_optimization()
         VectorR category_scores = VectorR::Zero(allowed_domain.first.size());
 
         for (Index row = 0; row < candidates.first.rows(); row++)
-            for (const pair<Index, Index>& block : blocks)
+            for (const pair<Index, Index>& block : categorical_blocks)
             {
                 Index category = 0;
                 candidates.first.row(row).segment(block.first, block.second).maxCoeff(&category);
@@ -272,7 +268,7 @@ MatrixR DomainContraction::multi_optimization()
 
         half_interval *= contraction_factor;
 
-        contract_categories(allowed_domain, blocks, category_scores, i);
+        contract_categories(allowed_domain, categorical_blocks, category_scores, i);
 
         if (i + 1 < iterations_number)
             local_domains = local_domains_around(candidates.first, half_interval, allowed_domain);

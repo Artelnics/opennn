@@ -266,8 +266,6 @@ void GeneticResponse::crossover(VectorR& first_child,
 
 void GeneticResponse::mutate(VectorR& candidate, const pair<VectorR, VectorR>& domain) const
 {
-    const vector<pair<Index, Index>> categorical_blocks = model->get_categorical_blocks();
-
     Index variables_number = (domain.first.array() < domain.second.array()).count();
 
     for (const auto& [first_column, categories_number] : categorical_blocks)

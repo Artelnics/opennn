@@ -180,6 +180,7 @@ double ResponseOptimization::Constraint::get_bounded_value(const double value) c
 pair<VectorR, VectorR> ResponseOptimization::calculate_domain()
 {
     const pair<VectorR, VectorR> unconstrained_domain = model->get_domain();
+    categorical_blocks = model->get_categorical_blocks();
 
     pair<VectorR, VectorR> domain = unconstrained_domain;
 
@@ -227,7 +228,7 @@ pair<VectorR, VectorR> ResponseOptimization::calculate_domain()
                  + to_string(domain.first(column)) + ", " + to_string(domain.second(column)) + "].");
     }
 
-    for (const auto& [first, size] : model->get_categorical_blocks())
+    for (const auto& [first, size] : categorical_blocks)
     {
         auto lower = domain.first.segment(first, size);
         auto upper = domain.second.segment(first, size);
@@ -322,6 +323,7 @@ void ResponseOptimization::set(Network* new_network)
 void ResponseOptimization::set(const Model& new_model)
 {
     model = new_model.clone();
+    categorical_blocks = model->get_categorical_blocks();
     objectives.clear();
     constraints.clear();
     input_bounds = {};
@@ -623,7 +625,7 @@ void ResponseOptimization::assign_random_categories(VectorR& point, const pair<V
     vector<char> closed_categories;
     vector<float> block;
 
-    for (const auto& [first_column, categories_number] : model->get_categorical_blocks())
+    for (const auto& [first_column, categories_number] : categorical_blocks)
     {
         if (probability < 1.0f && random_uniform(0.0f, 1.0f) >= probability) continue;
 
