@@ -5,6 +5,7 @@
 #include "tests/common/numerical_derivatives.h"
 
 #include <barrier>
+#include <chrono>
 #include <future>
 #include <utility>
 
@@ -990,6 +991,80 @@ TEST_F(GpuComparison, ResidualBlockBatchNormForwardRungParity)
     EXPECT_LT(fp32_cudnn_outputs, 1.0e-3f);
     EXPECT_LT(fp32_own_outputs, 1.0e-3f);
     EXPECT_LT(bf16_own_outputs, 2.0e-2f);
+}
+
+// The autotune times each candidate plan by running its graph again and again.
+// A tensor written over memory the graph also reads -- the running statistics
+// the batch-norm forward updates in place -- must be timed on a throwaway copy,
+// or every timing run applies the update once more and the inference after the
+// step drifts; every other tensor is timed in its own memory. A workspace cap
+// that no earlier run used keys the plans afresh, so the autotune runs even
+// when the plan cache is warm.
+TEST_F(GpuComparison, AutotuneLeavesInPlaceStatisticsIntact)
+{
+    constexpr Index samples_number = 32;
+    const Shape input_shape{4, 4, 16};
+
+    TabularDataset dataset(samples_number, input_shape, Shape{1});
+    dataset.set_data_random();
+    dataset.set_sample_roles("Training");
+
+    Tensor4 inputs(samples_number, input_shape[0], input_shape[1], input_shape[2]);
+    inputs.setRandom();
+
+    Configuration::instance().set(Device::CPU, Type::FP32);
+    Network cpu_network;
+    build_residual_block(cpu_network, input_shape);
+    cpu_network.set_parameters_random();
+    const VectorR parameters = read_host_parameters(cpu_network);
+
+    struct RestoreSettings
+    {
+        bool autotune = device::conv_autotune_enabled();
+        ~RestoreSettings()
+        {
+            device::set_conv_autotune(autotune);
+            device::set_conv_workspace_cap(-1);
+            device::set_allow_tf32(true);
+            device::set_rung(device::BatchNormForwardRung::Auto);
+            device::set_rung(device::BatchNormBackwardRung::Auto);
+        }
+    } restore;
+
+    // IEEE fp32 and the cuDNN batch-norm graphs, so the two runs differ only
+    // in the plans and a repeated statistics update cannot hide in TF32 noise.
+    device::set_allow_tf32(false);
+    device::set_rung(device::BatchNormForwardRung::CudnnGraph);
+    device::set_rung(device::BatchNormBackwardRung::PlainNative);
+
+    struct Run { VectorR gradient; MatrixR outputs; };
+    const auto gpu_run = [&]
+    {
+        Configuration::instance().set(Device::CUDA, Type::FP32);
+        Network gpu_network;
+        build_residual_block(gpu_network, input_shape);
+        gpu_network.set_parameters(parameters);
+        Loss gpu_loss(&gpu_network, &dataset);
+        gpu_loss.set_error(Loss::Error::MeanSquaredError);
+        Run run;
+        run.gradient = calculate_gradient(gpu_loss);
+        run.outputs = gpu_network.calculate_outputs(inputs);
+        return run;
+    };
+
+    device::set_conv_autotune(false);
+    const Run heuristic = gpu_run();
+
+    const int64_t fresh_cap = (int64_t(64) << 20)
+        + int64_t(chrono::steady_clock::now().time_since_epoch().count() % 4096) * 256;
+    device::set_conv_workspace_cap(fresh_cap);
+    device::set_conv_autotune(true);
+    const Run tuned = gpu_run();
+
+    ASSERT_EQ(heuristic.gradient.size(), tuned.gradient.size());
+    ASSERT_EQ(heuristic.outputs.rows(), tuned.outputs.rows());
+    EXPECT_LT(relative_difference(heuristic.gradient, tuned.gradient), 1.0e-3f);
+    EXPECT_LT(relative_difference(heuristic.outputs, tuned.outputs), 1.0e-3f);
 }
 
 // Max pooling on CUDA has two rungs: cuDNN's pooling, and the library's own
