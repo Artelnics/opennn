@@ -15,6 +15,9 @@ namespace opennn
         float min_range = -1.0f;
         float max_range = 1.0f;
 
+        // Training requests: scale with these descriptives instead of recomputing them.
+        bool keep_descriptives = false;
+
         Index size() const noexcept
         {
             return ssize(descriptives);

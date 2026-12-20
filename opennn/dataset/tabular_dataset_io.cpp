@@ -524,6 +524,223 @@ void TabularDataset::read_csv()
     if (is_forecasting()) configure_forecasting(past_time_steps, future_time_steps, multi_target);
 }
 
+namespace
+{
+
+bool parsed_from_csv(const Variable& variable)
+{
+    return variable.type != VariableType::None && variable.type != VariableType::Constant;
+}
+
+// Column of each variable, found by header name: the columns left out at
+// import have no variable. Removes the header line.
+vector<Index> csv_variable_columns(vector<string_view>& lines, const vector<Variable>& variables,
+                                   const bool has_header, const Index id_offset,
+                                   const char separator, const bool has_quotes)
+{
+    string scratch;
+    const vector<string_view> first = get_token_views_maybe_quoted(lines[0], separator, has_quotes, scratch);
+    vector<Index> columns(variables.size());
+
+    if (!has_header)
+    {
+        throw_if(ssize(first) != ssize(variables) + id_offset,
+                 "Without a header, the data file needs one column per variable.");
+        iota(columns.begin(), columns.end(), id_offset);
+        return columns;
+    }
+
+    for (size_t i = 0; i < variables.size(); ++i)
+    {
+        const auto column = find_if(first.begin() + id_offset, first.end(),
+                                    [&](const string_view token) { return trim_view(token) == variables[i].name; });
+        throw_if(column == first.end(), "The data file has no column named {}.", variables[i].name);
+        columns[i] = Index(distance(first.begin(), column));
+    }
+
+    lines.erase(lines.begin());
+    return columns;
+}
+
+// The date format is not stored with the model: the first date in the file decides it.
+DateFormat csv_date_format(const vector<string_view>& lines, const vector<Variable>& variables,
+                           const vector<Index>& columns, const char separator, const bool has_quotes,
+                           const string& missing_label)
+{
+    if (ranges::none_of(variables, [](const Variable& v) { return v.type == VariableType::DateTime; }))
+        return Auto;
+
+    string scratch;
+    vector<string_view> tokens;
+
+    for (const string_view line : lines)
+    {
+        get_token_views_maybe_quoted(line, separator, has_quotes, scratch, tokens);
+
+        for (size_t i = 0; i < variables.size(); ++i)
+        {
+            const size_t column = size_t(columns[i]);
+
+            if (variables[i].type == VariableType::DateTime && column < tokens.size()
+                && !is_missing_token(tokens[column], missing_label))
+                return detect_date_format(tokens[column]);
+        }
+    }
+
+    return Auto;
+}
+
+// A value missing on either side, imputed or cleaned since the import, is not compared.
+bool same_row(const MatrixR& stored, const Index stored_row, const MatrixR& read, const Index read_row,
+              const vector<Variable>& variables, const vector<vector<Index>>& feature_indices)
+{
+    for (size_t i = 0; i < variables.size(); ++i)
+        if (parsed_from_csv(variables[i]))
+            for (const Index column : feature_indices[i])
+            {
+                const float a = stored(stored_row, column);
+                const float b = read(read_row, column);
+                if (!isnan(a) && !isnan(b) && a != b) return false;
+            }
+
+    return true;
+}
+
+// Every used variable has a value the model knows: an unknown category leaves
+// all its indicators at zero.
+bool usable_row(const MatrixR& rows, const Index row,
+                const vector<Variable>& variables, const vector<vector<Index>>& feature_indices)
+{
+    for (size_t i = 0; i < variables.size(); ++i)
+    {
+        if (!parsed_from_csv(variables[i]) || variables[i].role == VariableRole::None) continue;
+
+        float indicators = 0.0f;
+
+        for (const Index column : feature_indices[i])
+        {
+            if (isnan(rows(row, column))) return false;
+            indicators += rows(row, column);
+        }
+
+        if (variables[i].type == VariableType::Categorical && indicators == 0.0f) return false;
+    }
+
+    return true;
+}
+
+// The first rows of the file are parsed again, in chunks, and compared with the samples held.
+void verify_csv_rows(CsvDataParser& parser, const Index rows_number,
+                     const vector<string>& file_ids, const TabularDataset& dataset)
+{
+    constexpr Index chunk_size = 16384;
+
+    const Index first_line = dataset.get_header_line() ? 2 : 1;
+    const vector<vector<Index>> feature_indices = dataset.get_feature_indices();
+
+    for (Index base = 0; base < rows_number; base += chunk_size)
+    {
+        const Index end = min(base + chunk_size, rows_number);
+        MatrixR chunk = MatrixR::Zero(end - base, dataset.get_data().cols());
+
+        parser.parse_rows(base, end, chunk.data());
+        parser.throw_parse_error(first_line);
+
+        for (Index row = base; row < end; ++row)
+            throw_if((dataset.get_has_sample_ids() && file_ids[size_t(row)] != dataset.get_sample_ids()[size_t(row)])
+                     || !same_row(dataset.get_data(), row, chunk, row - base, dataset.get_variables(), feature_indices),
+                     "Line {} of the data file differs from sample {} already loaded. The file must keep "
+                     "the rows already imported, unchanged and in order, before the new ones.",
+                     row + first_line, row + 1);
+    }
+}
+
+}
+
+Index TabularDataset::append_csv(const filesystem::path& path, const Index verified_rows)
+{
+    const Index samples_number = get_samples_number();
+
+    throw_if(storage_mode != StorageMode::Matrix || is_forecasting() || samples_number == 0 || variables.empty(),
+             "TabularDataset::append_csv needs the data of a tabular dataset in memory.");
+    throw_if(verified_rows < 0 || verified_rows > samples_number,
+             "TabularDataset::append_csv cannot verify {} of {} samples.", verified_rows, samples_number);
+
+    const string separator_string = get_separator_string();
+    const char separator = separator_string.empty() ? ',' : separator_string[0];
+
+    CsvReader::Result parsed = CsvReader([this](const string_view line) { check_separators(line); }).read(path);
+    vector<string_view>& lines = parsed.lines;
+
+    throw_if(lines.empty(), "File {} is empty or contains no valid data rows.", path.string());
+
+    const vector<Index> columns =
+        csv_variable_columns(lines, variables, has_header, has_sample_ids ? 1 : 0, separator, parsed.has_quotes);
+    const Index rows_number = ssize(lines);
+
+    throw_if(rows_number < verified_rows,
+             "The data file has fewer rows than the {} samples already loaded.", verified_rows);
+
+    // The parser keeps references to these.
+    const vector<vector<Index>> feature_indices = get_feature_indices();
+    const CategoryMaps category_maps = make_category_maps(variables);
+    const NumberFormat file_number_format =
+        number_format_automatic ? detect_number_format(lines, separator, parsed.has_quotes) : number_format;
+    vector<string> file_ids(has_sample_ids ? size_t(rows_number) : 0);
+    vector<SampleRole> file_roles(size_t(rows_number), SampleRole::Training);
+    VectorI file_variables_missing = VectorI::Zero(ssize(variables));
+    Index file_rows_missing = 0;
+    Index file_missing = 0;
+
+    CsvDataParser parser(lines, variables, columns, feature_indices, category_maps, file_ids, file_roles,
+                         file_variables_missing, file_rows_missing, file_missing,
+                         missing_values_label, file_number_format,
+                         csv_date_format(lines, variables, columns, separator, parsed.has_quotes, missing_values_label),
+                         separator, parsed.has_quotes, has_sample_ids, false, ranges::max(columns) + 1, data.cols());
+
+    verify_csv_rows(parser, verified_rows, file_ids, *this);
+
+    const Index new_rows = rows_number - verified_rows;
+
+    if (new_rows == 0) return 0;
+
+    file_variables_missing.setZero();
+    file_rows_missing = file_missing = 0;
+
+    MatrixR new_data = MatrixR::Zero(new_rows, data.cols());
+
+    parser.parse_rows(verified_rows, rows_number, new_data.data());
+    parser.throw_parse_error(has_header ? 2 : 1);
+
+    // Columns the parser leaves alone keep the value the dataset holds.
+    for (size_t i = 0; i < variables.size(); ++i)
+        if (!parsed_from_csv(variables[i]))
+            for (const Index column : feature_indices[i])
+                new_data.col(column).setConstant(data(0, column));
+
+    for (Index row = 0; row < new_rows; ++row)
+        if (!usable_row(new_data, row, variables, feature_indices))
+            file_roles[size_t(verified_rows + row)] = SampleRole::None;
+
+    invalidate_data();
+
+    data.conservativeResize(samples_number + new_rows, data.cols());
+    data.bottomRows(new_rows) = new_data;
+
+    sample_roles.insert(sample_roles.end(), file_roles.begin() + verified_rows, file_roles.end());
+
+    if (has_sample_ids)
+        sample_ids.insert(sample_ids.end(), file_ids.begin() + verified_rows, file_ids.end());
+
+    missing_values_number += file_missing;
+    rows_missing_values_number += file_rows_missing;
+
+    if (variables_missing_values_number.size() == file_variables_missing.size())
+        variables_missing_values_number += file_variables_missing;
+
+    return new_rows;
+}
+
 DateFormat TabularDataset::configure_csv_columns(vector<string_view>& lines,
                                                   const char file_separator,
                                                   const bool has_quotes)
