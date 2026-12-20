@@ -42,8 +42,10 @@ struct ConvolutionOperator : Operator
 
 #ifdef OPENNN_HAS_CUDA
 
+    // Convolves with the stored weights, then applies a folded batch
+    // normalization: per-channel fp32 scale and shift.
     void apply_gpu_folded(const TensorView& input,
-                          const TensorView& folded_weights,
+                          const TensorView& folded_scale,
                           const TensorView& folded_bias,
                           bool relu, TensorView& output,
                           const TensorView* residual = nullptr) const;

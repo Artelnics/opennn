@@ -61,7 +61,7 @@ public:
     {
         return slot == ReluMask ? ForwardSlotKind::TrainingOnly : ForwardSlotKind::Pooled;
     }
-    // With batch normalization folded into the weights, inference convolves
+    // With batch normalization folded into the convolution, inference convolves
     // straight into the output slot and never writes ConvolutionView -- so the
     // arena was reserving a second full activation per layer that nothing
     // touched. The guard mirrors forward_propagate_folded's own, because the

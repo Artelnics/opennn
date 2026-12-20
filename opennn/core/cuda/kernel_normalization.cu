@@ -755,55 +755,33 @@ void batchnorm_backward_fused_cuda(const Index rows, const Index channels,
     else           launch.template operator()<1>();
 }
 
-// The folded weights are bound to the very tensor the unfolded forward binds the
-// bare convolution weights to, so they must keep that layout: [kernels][kernel_size],
-// scaled in place. This used to transpose to [kernel_size][kernels], which was right
-// while the folded path fed a GEMM but silently wrong once it fed the cuDNN forward
-// graph - every folded layer then convolved with permuted weights.
-template<typename W>
-__global__ void conv_bn_fold_kernel(const Index total, const int kernel_size,
-                                    const W* __restrict__ weights,
-                                    const float* __restrict__ gamma,
-                                    const float* __restrict__ beta,
-                                    const float* __restrict__ mean,
-                                    const float* __restrict__ variance,
-                                    const float epsilon,
-                                    W* __restrict__ folded_weights,
-                                    W* __restrict__ folded_bias)
+// Batch normalization at inference reduced to one fp32 scale and shift per
+// channel. The folded convolution multiplies its output by the scale inside the
+// cuDNN graph rather than baking it into a rescaled copy of the weights: that
+// copy was a second set of convolution weights held for as long as the network
+// served inference, 90 MiB on ResNet-50 in fp32.
+__global__ void batchnorm_scale_shift_kernel(const int channels,
+                                             const float* gamma, const float* beta,
+                                             const float* mean, const float* variance,
+                                             const float epsilon,
+                                             float* scale, float* shift)
 {
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
-         i += Index(blockDim.x) * gridDim.x)
-    {
-        const int k = int(i / kernel_size);
-        const int r = int(i % kernel_size);
-        const float scale = gamma[k] * rsqrtf(variance[k] + epsilon);
-        folded_weights[i] = static_cast<W>(static_cast<float>(weights[i]) * scale);
-        if (r == 0)
-            folded_bias[k] = static_cast<W>(beta[k] - mean[k] * scale);
-    }
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= channels) return;
+
+    scale[k] = gamma[k] * rsqrtf(variance[k] + epsilon);
+    shift[k] = beta[k] - mean[k] * scale[k];
 }
 
-template<typename W>
-void conv_bn_fold_cuda(const Index kernels, const Index kernel_size,
-                       const W* weights,
-                       const float* gamma, const float* beta,
-                       const float* mean, const float* variance,
-                       const float epsilon,
-                       W* folded_weights, W* folded_bias)
+void batchnorm_scale_shift_cuda(const Index channels,
+                                const float* gamma, const float* beta,
+                                const float* mean, const float* variance,
+                                const float epsilon,
+                                float* scale, float* shift)
 {
-    launch_elementwise_strided(kernels * kernel_size, conv_bn_fold_kernel<W>,
-                       checked_int(kernel_size), weights,
-                       gamma, beta, mean, variance, epsilon,
-                       folded_weights, folded_bias);
+    launch_elementwise(channels, batchnorm_scale_shift_kernel,
+                       gamma, beta, mean, variance, epsilon, scale, shift);
 }
-
-template void conv_bn_fold_cuda<float>(const Index, const Index, const float*, const float*,
-                                       const float*, const float*, const float*, const float,
-                                       float*, float*);
-template void conv_bn_fold_cuda<__nv_bfloat16>(const Index, const Index, const __nv_bfloat16*,
-                                               const float*, const float*, const float*,
-                                               const float*, const float,
-                                               __nv_bfloat16*, __nv_bfloat16*);
 
 template<typename T>
 __global__ void add_relu_kernel(const Index total,

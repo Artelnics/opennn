@@ -538,8 +538,8 @@ void Convolutional::recompute_forward_slot(ForwardPropagation& forward_propagati
 
 bool Convolutional::forward_propagate_folded(ForwardPropagation& forward_propagation, size_t layer)
 {
-    // No longer restricted to 1x1: the fold rescales weights, and the cuDNN
-    // forward graph it now feeds convolves any shape. The restriction existed
+    // No longer restricted to 1x1: the fold scales the convolution output per
+    // channel inside the cuDNN forward graph, which convolves any shape. The restriction existed
     // because the old folded path was a GEMM, which only expresses a pointwise
     // convolution.
     if (!batch_norm.active())
@@ -557,40 +557,29 @@ bool Convolutional::forward_propagate_folded(ForwardPropagation& forward_propaga
         folded_dirty = true;
     }
 
-    const Index weight_count = convolution.weights.size();
-    const Index kernel_size  = convolution.kernel_height * convolution.kernel_width * convolution.kernel_channels;
+    const Index kernels = convolution.kernels_number;
 
-    // The folded parameters carry the network's own precision. Emitting fp32
-    // into a bf16 network sent linear_forward down data_for_gemm_dtype(input,
-    // weights.get_type()), which upcasts the activations to match the weights.
-    const Type folded_type = convolution.weights.get_type();
-    const Index folded_element = convolution.weights.is_bf16()
-        ? Index(sizeof(bfloat16)) : Index(sizeof(float));
-
+    // Only the per-channel scale and shift are folded, in fp32; the weights are
+    // convolved as stored. Folding into a rescaled copy of the weights kept a
+    // second set of convolution weights resident through inference.
     if (folded_dirty)
     {
-        folded_parameters.resize_bytes((weight_count + convolution.kernels_number) * folded_element,
-                                       Device::CUDA);
-        convolution.weights.dispatch([&]<typename W>()
-        {
-            conv_bn_fold_cuda(convolution.kernels_number, kernel_size,
-                              convolution.weights.as<W>(),
-                              batch_norm.gamma.as<float>(), batch_norm.beta.as<float>(),
-                              batch_norm.running_mean.as<float>(),
-                              batch_norm.running_variance.as<float>(),
-                              BN_EPSILON,
-                              folded_parameters.as<W>(),
-                              folded_parameters.as<W>() + weight_count);
-        });
+        folded_parameters.resize_bytes(2 * kernels * Index(sizeof(float)), Device::CUDA);
+        batchnorm_scale_shift_cuda(kernels,
+                                   batch_norm.gamma.as<float>(), batch_norm.beta.as<float>(),
+                                   batch_norm.running_mean.as<float>(),
+                                   batch_norm.running_variance.as<float>(),
+                                   BN_EPSILON,
+                                   folded_parameters.as<float>(),
+                                   folded_parameters.as<float>() + kernels);
         folded_dirty = false;
     }
 
-    const TensorView folded_weights(folded_parameters.data(),
-        convolution.weights.get_shape(), folded_type, Device::CUDA);
+    const TensorView folded_scale(folded_parameters.as<float>(),
+                                  Shape{kernels}, Type::FP32, Device::CUDA);
 
-    const TensorView folded_bias(
-        static_cast<char*>(folded_parameters.data()) + weight_count * folded_element,
-        Shape{convolution.kernels_number}, folded_type, Device::CUDA);
+    const TensorView folded_bias(folded_parameters.as<float>() + kernels,
+                                 Shape{kernels}, Type::FP32, Device::CUDA);
 
     const bool relu = batch_norm.fuse_relu;
     TensorView& output = batch_norm.get_output(forward_propagation, layer);
@@ -601,11 +590,11 @@ bool Convolutional::forward_propagate_folded(ForwardPropagation& forward_propaga
         // used to be its own pass over the block output and became the largest
         // kernel in the network once the fold removed batch norm.
         const TensorView& residual_view = forward_propagation.inputs[layer][1];
-        convolution.apply_gpu_folded(input, folded_weights, folded_bias, relu, output,
+        convolution.apply_gpu_folded(input, folded_scale, folded_bias, relu, output,
                                      &residual_view);
     }
     else
-        convolution.apply_gpu_folded(input, folded_weights, folded_bias, relu, output);
+        convolution.apply_gpu_folded(input, folded_scale, folded_bias, relu, output);
 
     activation_operator.forward_propagate(forward_propagation, layer, ForwardPropagationMode::Inference);
 
