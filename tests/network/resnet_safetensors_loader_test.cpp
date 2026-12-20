@@ -279,10 +279,13 @@ TEST(ResNetSafetensorsLoader, FrozenBackboneKeepsItsBatchNormalizationStatistics
     const vector<float> pretrained(network->get_states_data(), network->get_states_data() + states_size);
 
     const Index batch_size = 4;
-    vector<float> images(size_t(batch_size * 16 * 16 * 3));
+    // An aligned tensor, not a vector<float>: the layers map their input with
+    // Eigen's aligned maps, and a vector's 16-byte allocation faulted the AVX
+    // load in scaling whenever the heap did not happen to place it 32-aligned.
+    Tensor4 images(batch_size, 16, 16, 3);
     mt19937 generator(13);
     uniform_real_distribution<float> pixel(0.0f, 255.0f);
-    for (float& value : images) value = pixel(generator);
+    for (Index i = 0; i < images.size(); ++i) images.data()[i] = pixel(generator);
     const TensorView batch(images.data(), {batch_size, 16, 16, 3}, Type::FP32);
 
     ForwardPropagation forward_propagation(batch_size, network.get());
