@@ -63,7 +63,13 @@ public:
         if (previous.rlim_max != RLIM_INFINITY && capped.rlim_cur > previous.rlim_max)
             capped.rlim_cur = previous.rlim_max;
 
-        applied = setrlimit(RLIMIT_DATA, &capped) == 0;
+        if (setrlimit(RLIMIT_DATA, &capped) != 0) return;
+
+        // QEMU user-mode emulation accepts the call and ignores it, so read the
+        // limit back before claiming a cap.
+        rlimit current {};
+        applied = getrlimit(RLIMIT_DATA, &current) == 0
+               && current.rlim_cur == capped.rlim_cur;
     }
 
     ~CommitCap() { if (applied) setrlimit(RLIMIT_DATA, &previous); }
