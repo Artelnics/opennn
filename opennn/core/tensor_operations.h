@@ -133,6 +133,28 @@ void linear_forward(const TensorView&, const TensorView&, const TensorView&,
                     TensorView* pre_activation = nullptr,
                     const TensorView& weight_scale = {},
                     ActivationFunction fused_activation = ActivationFunction::Identity);
+
+// input x weights[i] + biases[i] into outputs[i] for every i, in one launch,
+// when the weights, the biases and the outputs each sit one distance apart --
+// attention's query, key and value projections. false leaves the outputs
+// unwritten: the caller then runs linear_forward once per map.
+bool linear_forward_batched(const TensorView& input,
+                            span<const TensorView> weights,
+                            span<const TensorView> biases,
+                            span<const TensorView> outputs);
+
+// A ReLU layer and the one-output layer after it in one pass over the input,
+// output = activation(relu(input * weights + bias) * head_weights + head_bias),
+// the hidden layer never written: scratch holds the per-row partial sums, one
+// float per 128 hidden units, which the hidden layer's own output has room for.
+// Whether one kernel beats the two layers in turn, which run_in_turn runs, is
+// timed once per shape and kept. false leaves the output to run_in_turn.
+// OPENNN_RELU_HEAD_FUSION=0 turns it off.
+bool relu_head_forward(const TensorView& input, const TensorView& weights, const TensorView& bias,
+                       const TensorView& head_weights, const TensorView& head_bias,
+                       ActivationFunction head_activation, TensorView& scratch, TensorView& output,
+                       const function<void()>& run_in_turn);
+
 struct LinearBackwardOptions
 {
     const TensorView* drelu_mask = nullptr;

@@ -93,6 +93,10 @@ public:
     bool try_wire_drelu_fusion(Dense& producer, Index producer_layer);
 
     bool try_wire_single_output_relu_fusion(Dense& producer, Index producer_layer);
+    // Inference of this one-output layer and the ReLU layer wired before it as
+    // one kernel that never stores the ReLU layer's output, which the caller
+    // must not need, when that pays. false leaves the two layers to run in turn.
+    bool forward_propagate_with_producer(ForwardPropagation&, size_t layer, Dense& producer, size_t producer_layer);
     void reset_single_output_relu_fusion();
     bool single_output_relu_fusion_wired() const { return combination.fuse_input_relu; }
     void reset_drelu_fusion();

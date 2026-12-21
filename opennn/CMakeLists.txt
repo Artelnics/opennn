@@ -471,9 +471,10 @@ if(OPENNN_HAS_CUDA)
     target_include_directories(opennn SYSTEM PRIVATE ${CUDNN_FRONTEND_INCLUDE_DIR})
 
     # CUTLASS is optional and header-only. Without it the narrow-contraction
-    # dense forward compiles to a stub that declines every shape and cuBLASLt
-    # runs everything, which is what the library did before. With it, a first
-    # layer whose contraction is at most 32 can use specialized kernels.
+    # dense forward, the fp32 linear forward, the fused ReLU and one-output
+    # layer pair and the fp32 folded convolution compile to stubs that decline
+    # every shape, and cuBLASLt and cuDNN run everything. With it, each runs on
+    # CUTLASS where it serves the shape and, but for the first, times faster.
     if(OpenNN_CUTLASS_INCLUDE_DIR)
         if(NOT EXISTS "${OpenNN_CUTLASS_INCLUDE_DIR}/cutlass/cutlass.h")
             message(FATAL_ERROR
@@ -482,6 +483,8 @@ if(OPENNN_HAS_CUDA)
         endif()
         target_include_directories(opennn SYSTEM PRIVATE ${OpenNN_CUTLASS_INCLUDE_DIR})
         set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/core/cuda/cutlass_narrow_gemm.cu
+                            ${CMAKE_CURRENT_SOURCE_DIR}/core/cuda/cutlass_conv.cu
+                            ${CMAKE_CURRENT_SOURCE_DIR}/core/cuda/cutlass_linear.cu
                      APPEND PROPERTY COMPILE_DEFINITIONS OPENNN_HAS_CUTLASS)
     endif()
 

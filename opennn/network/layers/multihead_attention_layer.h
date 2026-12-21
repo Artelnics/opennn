@@ -69,6 +69,8 @@ public:
     void apply_input_shape(const Shape&) override;
     void on_compute_dtype_changed() override;
 
+    void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
+
     void set_dropout_rate(float new_dropout_rate) { attention.dropout.set_rate(new_dropout_rate); }
 
     void set_zero_padded_queries(bool new_zero_padded_queries);
@@ -108,10 +110,20 @@ private:
     CombinationOperator         output_projection;
     AttentionOperator           attention;
 
+    // The projections that read the same input -- value, key and, in
+    // self-attention, query -- land side by side in one block, so that one
+    // launch can write all of them when the heads stay interleaved; the Value,
+    // Key and Query slots view into it. 0 when the block is not planned.
+    // Whether the one launch beats the projections in turn is timed per shape.
+    Index packed_projections_number() const noexcept;
+    void bind_projection_pack(ForwardPropagation&, size_t) const;
+    bool project_packed(ForwardPropagation&, size_t) const;
+    bool packing_pays(ForwardPropagation&, size_t, const function<void()>& project_separately) const;
+
     enum Forward {Input, Query, Key, AttentionWeights, AttentionWeightsDropped,
                   ConcatenatedAttentionOutputs, Value, TransposeScratch, SdpaQkvPack,
                   SdpaStats, SdpaQueryLengths, SdpaSourceLengths, SdpaDropoutState,
-                  DropoutMask, Output};
+                  DropoutMask, ProjectionPack, Output};
     enum Backward {
         OutputDelta,
         InputQueryDelta,

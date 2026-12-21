@@ -87,6 +87,12 @@ public:
     vector<TensorSpec> get_forward_specs(Index) const override;
     void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
 
+    // Inference on the GPU: the layer's input scaled into `widened`, whose
+    // rows are wider than the input's, each row's scaled channels followed
+    // by zeros, in place of the layer's own output. False, writing nothing,
+    // when it cannot.
+    bool scale_widened(ForwardPropagation&, size_t, TensorView& widened) const;
+
     float* link_states(float*, Device) override;
 
     void read_JSON_body(const Json*) override;

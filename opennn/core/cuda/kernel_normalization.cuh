@@ -40,7 +40,7 @@ void batchnorm_scale_shift_cuda(const Index channels,
                                 const float* gamma, const float* beta,
                                 const float* mean, const float* variance,
                                 const float epsilon,
-                                float* scale, float* shift);
+                                float* scale, float* shift, float* pairs = nullptr);
 
 void batchnorm_scale_weights_cuda(const Index kernels, const Index kernel_size,
                                   const float* scale, __nv_bfloat16* weights);

@@ -12,6 +12,14 @@ namespace opennn
 void split_heads(const TensorView&, TensorView&);
 void concatenate_heads(const TensorView&, TensorView&);
 
+// Whether the heads stay in [batch, sequence, heads, head dimension] order, as
+// the projection GEMM writes them, rather than being permuted to [batch, heads,
+// sequence, head dimension]. always is set when fused attention reads them in
+// place; the materialized products read them in place too in inference of one
+// sample on the GPU, where one launch serves all the heads: 5% faster on an
+// RTX 3060 Laptop, while at 8 samples the launch per head was slower.
+bool heads_interleaved(bool always, const TensorView& input, ForwardPropagationMode);
+
 struct MultiHeadProjectionOperator : CombinationOperator
 {
     size_t input_view_index = 0;

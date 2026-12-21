@@ -115,6 +115,63 @@ void linear_forward_single_output_cuda(const Index rows,
                      checked_int(features), input, weights, bias, activation, output);
 }
 
+template<typename T>
+__global__ void pad_channels_kernel(const int n,
+                                    const int channels,
+                                    const int padded,
+                                    const T* __restrict__ input,
+                                    T* __restrict__ output)
+{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index >= n) return;
+
+    const int row = index / padded;
+    const int channel = index - row * padded;
+
+    if (channel < channels) output[index] = input[size_t(row) * size_t(channels) + size_t(channel)];
+    else element_from_float(0.0f, output[index]);
+}
+
+template<typename T>
+void pad_channels_cuda(const Index rows, const int channels, const int padded,
+                       const T* input, T* output)
+{
+    launch_elementwise(rows * padded, pad_channels_kernel<T>, channels, padded, input, output);
+}
+
+template<typename T>
+__global__ void relu_head_finish_kernel(const int rows,
+                                        const int tiles,
+                                        const float* __restrict__ partials,
+                                        const void* __restrict__ bias,
+                                        const int bias_fp32,
+                                        const int activation,
+                                        T* __restrict__ output)
+{
+    const int row = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (row >= rows) return;
+
+    const float* row_partials = partials + size_t(row) * size_t(tiles);
+
+    float sum = 0.0f;
+    for (int tile = 0; tile < tiles; ++tile) sum += row_partials[tile];
+
+    if (bias) sum += bias_fp32 ? *static_cast<const float*>(bias)
+                               : element_to_float(*static_cast<const T*>(bias));
+
+    if (activation != activation_identity) sum = opennn_activation_value(sum, activation);
+
+    element_from_float(sum, output[row]);
+}
+
+template<typename T>
+void relu_head_finish_cuda(const Index rows, const int tiles, const float* partials,
+                           const void* bias, const bool bias_fp32, const int activation, T* output)
+{
+    launch_elementwise(rows, relu_head_finish_kernel<T>, tiles, partials, bias, int(bias_fp32),
+                       activation, output);
+}
+
 template<typename T, int CHUNKS>
 __global__ void linear_backward_single_output_kernel(const int rows,
                                                      const int features,
@@ -284,6 +341,9 @@ bool linear_backward_single_output_cuda(const Index rows,
     template void bias_grad_sum_cuda<T>(const Index, const Index, const T*, float*); \
     template void linear_forward_single_output_cuda<T>(const Index, const Index, \
                                                        const T*, const T*, const T*, const int, T*); \
+    template void pad_channels_cuda<T>(const Index, const int, const int, const T*, T*); \
+    template void relu_head_finish_cuda<T>(const Index, const int, const float*, const void*, \
+                                           const bool, const int, T*); \
     template bool linear_backward_single_output_cuda<T>(const Index, const Index, \
                                                         const T*, const T*, const T*, T*, bool, float*, float*);
 

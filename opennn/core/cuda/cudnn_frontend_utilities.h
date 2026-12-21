@@ -433,7 +433,11 @@ inline const std::filesystem::path& plan_cache_directory()
             root = temporary / "opennn-cudnn-plans";
         }
 
-        return root / format("sm{}-cudnn{}", device_sm_version(), CUDNN_VERSION);
+        // The cuDNN that is loaded, not the headers: a serialised plan is
+        // only promised to mean the same thing to the library that wrote it,
+        // and a runtime upgraded under the same build would otherwise read
+        // the old library's plans.
+        return root / format("sm{}-cudnn{}", device_sm_version(), cudnnGetVersion());
     }();
 
     return directory;

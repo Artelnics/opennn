@@ -759,28 +759,35 @@ void batchnorm_backward_fused_cuda(const Index rows, const Index channels,
 // channel. The folded convolution multiplies its output by the scale inside the
 // cuDNN graph rather than baking it into a rescaled copy of the weights: that
 // copy was a second set of convolution weights held for as long as the network
-// served inference, 90 MiB on ResNet-50 in fp32.
+// served inference, 90 MiB on ResNet-50 in fp32. pairs, when given, receives
+// the same two numbers interleaved, scale first, for the CUTLASS convolution's
+// epilogue, which reads both through one per-channel vector.
 __global__ void batchnorm_scale_shift_kernel(const int channels,
                                              const float* gamma, const float* beta,
                                              const float* mean, const float* variance,
                                              const float epsilon,
-                                             float* scale, float* shift)
+                                             float* scale, float* shift, float2* pairs)
 {
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k >= channels) return;
 
-    scale[k] = gamma[k] * rsqrtf(variance[k] + epsilon);
-    shift[k] = beta[k] - mean[k] * scale[k];
+    const float channel_scale = gamma[k] * rsqrtf(variance[k] + epsilon);
+    const float channel_shift = beta[k] - mean[k] * channel_scale;
+
+    scale[k] = channel_scale;
+    shift[k] = channel_shift;
+    if (pairs) pairs[k] = make_float2(channel_scale, channel_shift);
 }
 
 void batchnorm_scale_shift_cuda(const Index channels,
                                 const float* gamma, const float* beta,
                                 const float* mean, const float* variance,
                                 const float epsilon,
-                                float* scale, float* shift)
+                                float* scale, float* shift, float* pairs)
 {
     launch_elementwise(channels, batchnorm_scale_shift_kernel,
-                       gamma, beta, mean, variance, epsilon, scale, shift);
+                       gamma, beta, mean, variance, epsilon, scale, shift,
+                       reinterpret_cast<float2*>(pairs));
 }
 
 // Weights deployed for bf16 inference take the scale in place: they are the

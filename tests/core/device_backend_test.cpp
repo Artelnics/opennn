@@ -588,4 +588,104 @@ TEST(DeviceBackendTest, LtPlanCacheNamesCardAndLibraryAndStoresTunedShape)
     EXPECT_FALSE(failed) << directory;
     EXPECT_GE(plans, 1u) << directory;
 }
+
+// Materialized attention's two products at a translation transformer's
+// sequence length: scores 130 wide, which no aligned tensor-core kernel loads.
+// The tuner may keep cuBLAS's default or a TF32 or full-fp32 cuBLASLt kernel
+// for each; whichever it keeps computes the host's product, and the call that
+// tunes leaves the same output as the calls that follow it.
+TEST(DeviceBackendTest, TunedStridedBatchedGemmMatchesHostProduct)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "CUDA device unavailable.";
+
+    constexpr int rows = 130, depth = 64, batch = 24;
+    constexpr float alpha = 0.125f;
+    const size_t operand = size_t(rows) * depth, square = size_t(rows) * rows;
+    const auto operand_stride = static_cast<long long>(operand);
+    const auto square_stride = static_cast<long long>(square);
+
+    mt19937 generator(7);
+    uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+    vector<float> query(operand * batch), key(operand * batch), weights(square * batch);
+    for (vector<float>* values : {&query, &key, &weights})
+        for (float& value : *values) value = uniform(generator);
+
+    // scores = alpha Q K^T and context = W K, per batch entry.
+    vector<float> scores(square * batch, 0.0f), context(operand * batch, 0.0f);
+    for (size_t b = 0; b < size_t(batch); ++b)
+        for (size_t i = 0; i < size_t(rows); ++i)
+        {
+            for (size_t j = 0; j < size_t(rows); ++j)
+            {
+                float sum = 0.0f;
+                for (size_t d = 0; d < size_t(depth); ++d)
+                    sum += query[b * operand + i * depth + d] * key[b * operand + j * depth + d];
+                scores[b * square + i * rows + j] = alpha * sum;
+            }
+            for (size_t d = 0; d < size_t(depth); ++d)
+            {
+                float sum = 0.0f;
+                for (size_t j = 0; j < size_t(rows); ++j)
+                    sum += weights[b * square + i * rows + j] * key[b * operand + j * depth + d];
+                context[b * operand + i * depth + d] = sum;
+            }
+        }
+
+    const DeviceStream stream = device::get_compute_stream();
+    const auto upload = [&](const vector<float>& values)
+    {
+        const Index bytes = Index(values.size() * sizeof(float));
+        void* buffer = device::allocate(Device::CUDA, bytes);
+        device::copy_async(buffer, values.data(), bytes, device::CopyKind::HostToDevice, stream);
+        return buffer;
+    };
+    const auto download = [&](const void* buffer, size_t count)
+    {
+        vector<float> values(count);
+        device::copy_async(values.data(), buffer, Index(count * sizeof(float)),
+                           device::CopyKind::DeviceToHost, stream);
+        device::synchronize(stream);
+        return values;
+    };
+
+    void* const q = upload(query);
+    void* const k = upload(key);
+    void* const w = upload(weights);
+    void* const s = upload(scores);
+    void* const c = upload(context);
+
+    const auto check = [&](const vector<float>& expected, void* output, size_t count,
+                           const auto& multiply)
+    {
+        float largest = 0.0f;
+        for (const float value : expected) largest = max(largest, fabs(value));
+
+        multiply();
+        const vector<float> tuned = download(output, count);
+        multiply();
+        const vector<float> planned = download(output, count);
+
+        float error = 0.0f;
+        for (size_t i = 0; i < count; ++i) error = max(error, fabs(tuned[i] - expected[i]));
+        EXPECT_LT(error, 5.0e-3f * largest);
+        EXPECT_EQ(tuned, planned);
+    };
+
+    check(scores, s, scores.size(), [&] {
+        gemm_strided_batched_cuda(CUBLAS_OP_T, CUBLAS_OP_N, rows, rows, depth,
+                                  k, CUDA_R_32F, depth, operand_stride,
+                                  q, CUDA_R_32F, depth, operand_stride,
+                                  s, CUDA_R_32F, rows, square_stride, batch, alpha, 0.0f); });
+
+    check(context, c, context.size(), [&] {
+        gemm_strided_batched_cuda(CUBLAS_OP_N, CUBLAS_OP_N, depth, rows, rows,
+                                  k, CUDA_R_32F, depth, operand_stride,
+                                  w, CUDA_R_32F, rows, square_stride,
+                                  c, CUDA_R_32F, depth, operand_stride, batch); });
+
+    for (void* buffer : {q, k, c})
+        device::deallocate(Device::CUDA, buffer, Index(operand * batch * sizeof(float)));
+    for (void* buffer : {w, s})
+        device::deallocate(Device::CUDA, buffer, Index(square * batch * sizeof(float)));
+}
 #endif

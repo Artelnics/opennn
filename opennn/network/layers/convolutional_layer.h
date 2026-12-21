@@ -59,7 +59,8 @@ public:
     bool backward_uses_input(size_t input) const noexcept override { return input != 1 || !residual; }
     ForwardSlotKind get_forward_slot_kind(size_t slot) const override
     {
-        return slot == ReluMask ? ForwardSlotKind::TrainingOnly : ForwardSlotKind::Pooled;
+        if (slot == ReluMask) return ForwardSlotKind::TrainingOnly;
+        return slot == PaddedInput ? ForwardSlotKind::InferenceOnly : ForwardSlotKind::Pooled;
     }
     // With batch normalization folded into the convolution, inference convolves
     // straight into the output slot and never writes ConvolutionView -- so the
@@ -131,6 +132,22 @@ public:
 
     void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
 
+    // Whether inference widens the input to padded_input_channels().
+    bool widens_input() const noexcept
+    {
+#ifdef OPENNN_HAS_CUDA
+        return padded_input_channels() > 0 && !scale_in_weights;
+#else
+        return false;
+#endif
+    }
+
+    // Inference with the widened input written by fill in place of the
+    // layer's input, which goes unread: a scaling layer before it then scales
+    // and widens in one pass. False, before any work, when the pass would not
+    // widen or fill writes nothing; the layer then runs as usual.
+    bool forward_propagate_widened(ForwardPropagation&, size_t, const function<bool(TensorView&)>& fill);
+
 private:
 
 #ifdef OPENNN_HAS_CUDA
@@ -140,8 +157,22 @@ private:
     bool   scale_in_weights = false;
 
     void update_folded_parameters();
-    bool forward_propagate_folded(ForwardPropagation&, size_t);
+    bool forward_propagate_folded(ForwardPropagation&, size_t,
+                                  const function<bool(TensorView&)>* fill_widened_input = nullptr);
+
+    // The convolution over the input widened to padded_input_channels(), with
+    // the weights widened alike, rebuilt when the layer's geometry changes.
+    unique_ptr<ConvolutionOperator> padded_convolution;
+    Buffer padded_weights;
+    const ConvolutionOperator& widened_convolution(Index channels, bool weights_changed);
 #endif
+
+    // Folded inference on the GPU widens an input of one to three channels,
+    // like an image's, to four with zeros, so that the convolution loads four
+    // channels at a time: ResNet-50's first layer at batch 32 on an RTX 3060
+    // Laptop took 1.54 ms with three channels and 1.14 ms with four in fp32,
+    // 1.28 and 0.78 ms in bf16. 0 when the input is not widened.
+    Index padded_input_channels() const noexcept;
 
     Index input_channels = 0;
 
@@ -152,7 +183,8 @@ private:
     ActivationOperator  activation_operator;
     BatchNormalizationOperator   batch_norm;
 
-    enum Forward {Input, ConvolutionView, BatchNormMean, BatchNormInverseVariance, ReluMask, Output};
+    enum Forward {Input, ConvolutionView, BatchNormMean, BatchNormInverseVariance, ReluMask, PaddedInput,
+                  Output};
 
     void update_convolution_operator();
 };

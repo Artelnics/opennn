@@ -258,6 +258,33 @@ bool Dense::try_wire_single_output_relu_fusion(Dense& producer, Index producer_l
     return true;
 }
 
+bool Dense::forward_propagate_with_producer(ForwardPropagation& forward_propagation, size_t layer,
+                                            Dense& producer, size_t producer_layer)
+{
+    const ActivationFunction activation = activation_operator.activation_function;
+    const bool fusable = combination.fuse_input_relu
+        && combination.input_relu_source_layer == Index(producer_layer)
+        && producer.combination.fused_activation == ActivationFunction::ReLU
+        && !batch_norm.active() && !gated && !tied_source
+        && activation != ActivationFunction::Softmax && !activation_needs_input(activation)
+        && !combination.transposed_inference_active && !producer.combination.transposed_inference_active
+        && combination.weight_scale.empty() && producer.combination.weight_scale.empty()
+        && Index(layer) != forward_propagation.binary_logits_layer;
+    if (!fusable) return false;
+
+    TensorView& hidden = producer.combination.get_output(forward_propagation, producer_layer);
+    if (combination.get_input(forward_propagation, layer).get_data() != hidden.get_data()) return false;
+
+    return relu_head_forward(producer.combination.get_input(forward_propagation, producer_layer),
+                             producer.combination.weights, producer.combination.bias,
+                             combination.weights, combination.bias, activation, hidden,
+                             combination.get_output(forward_propagation, layer), [&]
+    {
+        producer.forward_propagate(forward_propagation, producer_layer, ForwardPropagationMode::Inference);
+        forward_propagate(forward_propagation, layer, ForwardPropagationMode::Inference);
+    });
+}
+
 void Dense::reset_single_output_relu_fusion()
 {
     combination.fuse_input_relu = false;

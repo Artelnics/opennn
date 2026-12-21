@@ -45,11 +45,15 @@ struct ConvolutionOperator : Operator
     // Convolves with the stored weights, then applies a folded batch
     // normalization: per-channel fp32 scale and shift, or the shift alone,
     // in the activations' type, when the weights carry the scale.
+    // scale_shift_pairs, for fp32 weights, is the scale and shift again,
+    // interleaved, which lets a CUTLASS kernel serve the call when it times
+    // faster than cuDNN.
     void apply_gpu_folded(const TensorView& input,
                           const TensorView* folded_scale,
                           const TensorView& folded_bias,
                           bool relu, TensorView& output,
-                          const TensorView* residual = nullptr) const;
+                          const TensorView* residual = nullptr,
+                          const float* scale_shift_pairs = nullptr) const;
 #endif
 
     vector<TensorSpec> parameter_specs() const override;

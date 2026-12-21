@@ -5,6 +5,7 @@
 
 #include "opennn/core/cuda/cudnn_frontend_utilities.h"
 #ifdef OPENNN_HAS_CUDA
+#include "opennn/core/cuda/cutlass_conv.cuh"
 #include "opennn/core/cuda/kernel_cast.cuh"
 #include "opennn/core/cuda/kernel_quantization.cuh"
 #endif
@@ -12,6 +13,7 @@
 #include "opennn/core/log.h"
 #include "opennn/core/profiler.h"
 #include "opennn/core/random_utilities.h"
+#include "opennn/core/string_utilities.h"
 #include "opennn/core/tensor_operations.h"
 #include "opennn/network/back_propagation.h"
 #include "opennn/network/forward_propagation.h"
@@ -44,6 +46,10 @@ struct ConvolutionOperator::ConvGraphCache
         bool wgrad_fp32_output = false;
         bool dgrad_adds = false;
         device::CudaEvent fork_event, join_event;
+
+        // What a folded fp32 forward runs on: cuDNN's plan (-1), a CUTLASS
+        // tile, or not yet measured (-2).
+        int forward_variant = -2;
     };
 
     unordered_map<Index, Entry> entries;
@@ -233,6 +239,39 @@ string conv_timing_label(const ConvolutionOperator& op, const char* kind)
                                           op.row_stride);
 }
 
+// The CUTLASS kernels' view of a folded fp32 convolution, when they may
+// serve it at all: fp32 throughout with TF32 allowed, which is what cuDNN's
+// fp32 engines run as well, and every extent within an int. Channel counts and
+// alignment are checked by the kernels, which decline what they cannot load.
+optional<CutlassConvolutionShape> cutlass_shape(const ConvolutionOperator& op,
+                                                const TensorView& input, const TensorView& output,
+                                                const float* scale_shift_pairs,
+                                                const TensorView* residual)
+{
+    static const bool enabled = env_flag_enabled("OPENNN_CUTLASS_CONVOLUTION", true);
+
+    if (!enabled || !scale_shift_pairs || cutlass_convolution_variant_count() == 0
+        || !device::allow_tf32()
+        || !input.is_fp32() || !output.is_fp32() || !op.weights.is_fp32()
+        || (residual && (!residual->is_fp32() || residual->get_data() == output.get_data())))
+        return nullopt;
+
+    const Dims d = make_dims(op, input.get_shape()[0]);
+    const array<int64_t, 13> extents = {d.batch, d.height, d.width, d.channels,
+                                        d.kernels, d.kernel_height, d.kernel_width,
+                                        d.padding_height, d.padding_width,
+                                        d.row_stride, d.column_stride,
+                                        d.output_height, d.output_width};
+    for (const int64_t extent : extents)
+        if (extent < 0 || extent > numeric_limits<int>::max()) return nullopt;
+
+    return CutlassConvolutionShape{int(d.batch), int(d.height), int(d.width), int(d.channels),
+                                   int(d.kernels), int(d.kernel_height), int(d.kernel_width),
+                                   int(d.padding_height), int(d.padding_width),
+                                   int(d.row_stride), int(d.column_stride),
+                                   int(d.output_height), int(d.output_width)};
+}
+
 // A folded batch normalization adds bias as its shift. folded_scale, when
 // given, is its per-channel fp32 scale, and bias the fp32 shift; without it
 // the weights already carry the scale and bias is in the activations' type.
@@ -241,7 +280,8 @@ bool run_convolution_forward(const ConvolutionOperator& op,
                              void* weights, const TensorView& bias,
                              bool relu, bool folded = false,
                              const TensorView* folded_scale = nullptr,
-                             const TensorView* residual = nullptr)
+                             const TensorView* residual = nullptr,
+                             const float* scale_shift_pairs = nullptr)
 {
     return frontend_enabled()
         && run_frontend(*op.conv_graph_cache, "ConvolutionOperator", [&](auto& cache)
@@ -269,9 +309,41 @@ bool run_convolution_forward(const ConvolutionOperator& op,
         if (with_residual) tensors[entry.fwd_R] = residual->get_data();
         tensors[entry.fwd_Y] = output.get_data();
 
-        run_slot(entry.fwd, tensors,
-                 folded ? "ConvolutionOperator fwd folded" : "ConvolutionOperator fwd",
-                 conv_timing_label(op, folded ? "conv_fwd_folded" : "conv_fwd"), true);
+        const auto run_cudnn = [&] {
+            run_slot(entry.fwd, tensors,
+                     folded ? "ConvolutionOperator fwd folded" : "ConvolutionOperator fwd",
+                     conv_timing_label(op, folded ? "conv_fwd_folded" : "conv_fwd"), true);
+        };
+
+        const optional<CutlassConvolutionShape> shape =
+            folded && scaled
+                ? cutlass_shape(op, input, output, scale_shift_pairs, with_residual ? residual : nullptr)
+                : nullopt;
+
+        if (shape)
+        {
+            const auto run_cutlass = [&](int tile) {
+                return cutlass_convolution_forward(
+                    tile, *shape, input.as<float>(), static_cast<const float*>(weights),
+                    scale_shift_pairs, with_residual ? residual->as<float>() : nullptr,
+                    output.as<float>(), relu, device::get_compute_stream());
+            };
+
+            // cuDNN runs fp32 convolutions with a fused scale, shift and
+            // activation on runtime-fusion kernels, which on ResNet-50 at batch
+            // 32 trail TF32 implicit-GEMM kernels by 10-35% a layer on an RTX
+            // 3060 Laptop. Which CUTLASS tile serves a layer best, and whether
+            // any beats cuDNN, depends on the layer, the batch and the card, so
+            // each is timed once, outside capture, and cuDNN serves until then.
+            if (entry.forward_variant == -2 && device::variant_timing_allowed())
+                entry.forward_variant = device::fastest_variant(run_cudnn, run_cutlass,
+                                                                cutlass_convolution_variant_count());
+
+            if (entry.forward_variant >= 0 && run_cutlass(entry.forward_variant))
+                return;
+        }
+
+        run_cudnn();
     });
 }
 
@@ -624,7 +696,8 @@ void ConvolutionOperator::apply_gpu_folded(const TensorView& input,
                                            const TensorView* folded_scale,
                                            const TensorView& folded_bias,
                                            bool relu, TensorView& output,
-                                           const TensorView* residual) const
+                                           const TensorView* residual,
+                                           const float* scale_shift_pairs) const
 {
     PROFILE_SCOPE_BYTES("op:conv_fwd", minimum_traffic_bytes(input, output));
 
@@ -638,7 +711,8 @@ void ConvolutionOperator::apply_gpu_folded(const TensorView& input,
     // cuDNN's precompiled engines, so weights deployed for bf16 inference
     // carry it themselves and the graph adds only the shift.
     const bool ran = cudnn_frontend::run_convolution_forward(
-        *this, input, output, weights.get_data(), folded_bias, relu, true, folded_scale, residual);
+        *this, input, output, weights.get_data(), folded_bias, relu, true, folded_scale, residual,
+        scale_shift_pairs);
 
     // Same answer as apply_gpu and the backward pass: when no plan is available,
     // say whether the card is too old or the plan could not be built, and stop.

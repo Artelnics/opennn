@@ -5,6 +5,7 @@
 #include "opennn/network/training_arena_plan.h"
 #include "opennn/network/layers/layer_registry.h"
 #include "opennn/network/network.h"
+#include "opennn/network/network_internal.h"
 #include "opennn/network/layers/dense_layer.h"
 #include "opennn/core/memory_debug.h"
 #include "opennn/core/device_backend.h"
@@ -258,16 +259,23 @@ static void elide_inference_slots(const vector<unique_ptr<Layer>>& layers,
     }
 }
 
+// The step after which each layer's output is no longer read, the last for an
+// output the caller can see. passed_on marks the outputs that only the next
+// layer reads, once, when that layer can compute through them without storing
+// them: it then reads their layer's input at its own step, so that input stays
+// until then, and the two ways can be timed against each other on it.
 static vector<Index> find_inference_output_release_steps(
+    const vector<unique_ptr<Layer>>& layers,
     const vector<vector<TensorSpec>>& specs,
     const vector<vector<Index>>& sources,
     span<const Index> retained_outputs,
-    Index last_trainable_layer)
+    Index last_trainable_layer,
+    vector<uint8_t>& passed_on)
 {
     const size_t layers_number = specs.size();
     const Index final_step = layers_number == 0 ? 0 : Index(layers_number - 1);
     vector<Index> last_consumers(layers_number);
-    vector<bool> has_consumers(layers_number, false);
+    vector<Index> reads(layers_number, 0);
     iota(last_consumers.begin(), last_consumers.end(), Index(0));
 
     for(size_t consumer = 0; consumer < layers_number; ++consumer)
@@ -275,13 +283,13 @@ static vector<Index> find_inference_output_release_steps(
         {
             const Index producer = resolve_producer(specs, sources, source);
             if(producer < 0) continue;
-            has_consumers[size_t(producer)] = true;
+            ++reads[size_t(producer)];
             last_consumers[size_t(producer)] = max(last_consumers[size_t(producer)], Index(consumer));
         }
 
     vector<bool> observable(layers_number, false);
     for(size_t i = 0; i < layers_number; ++i)
-        observable[i] = !has_consumers[i];
+        observable[i] = reads[i] == 0;
 
     const auto retain = [&](Index layer)
     {
@@ -298,6 +306,22 @@ static vector<Index> find_inference_output_release_steps(
                  "ForwardPropagation::set: retained output layer {} is out of range (network has {} layers).",
                  retained, layers_number);
         retain(retained);
+    }
+
+    passed_on.assign(layers_number, uint8_t{0});
+    for(size_t i = 0; i + 1 < layers_number; ++i)
+    {
+        if(!network_detail::computes_through(*layers[i], *layers[i + 1])
+           || observable[i] || reads[i] != 1 || last_consumers[i] != Index(i + 1))
+            continue;
+
+        passed_on[i] = 1;
+        for(const Index source : sources[i])
+        {
+            const Index producer = resolve_producer(specs, sources, source);
+            if(producer >= 0)
+                last_consumers[size_t(producer)] = max(last_consumers[size_t(producer)], Index(i + 1));
+        }
     }
 
     for(size_t i = 0; i < layers_number; ++i)
@@ -737,6 +761,7 @@ void ForwardPropagation::set(
     inputs.assign(layers_number, {});
     slots.assign(layers_number, {});
     drelu_fused_by_layer.assign(layers_number, uint8_t{0});
+    unwritten_outputs.assign(layers_number, uint8_t{0});
     layer_state_storage.reserve(layers_number);
     layer_session_state_storage->reserve(layers_number);
     for (size_t i = 0; i < layers_number; ++i)
@@ -800,6 +825,11 @@ void ForwardPropagation::set(
 
     if(!is_training(mode))
         elide_inference_slots(layers, forward_specs, network->get_device(), batch_size);
+    else
+        for(size_t i = 0; i < layers_number; ++i)
+            for(size_t j = 0; j < forward_specs[i].size(); ++j)
+                if(layers[i]->get_forward_slot_kind(j + 1) == ForwardSlotKind::InferenceOnly)
+                    forward_specs[i][j] = {};
 
     Index early_release_logical_bytes = 0;
     const vector<Index> output_release_steps = is_training(mode)
@@ -826,8 +856,12 @@ void ForwardPropagation::set(
     else
     {
         const vector<Index> release_steps = find_inference_output_release_steps(
-            forward_specs, source_layers, new_shape_policy.retained_output_layers,
-            network->get_last_trainable_layer_index());
+            layers, forward_specs, source_layers, new_shape_policy.retained_output_layers,
+            network->get_last_trainable_layer_index(), unwritten_outputs);
+        // The output window gathers the final layer's input before it runs.
+        if(new_shape_policy.final_output_capacity > 0 && final_output_layer >= 0)
+            for(const Index source : source_layers[size_t(final_output_layer)])
+                if(source >= 0) unwritten_outputs[size_t(source)] = 0;
         const PooledForwardSlots pooled = collect_forward_slots(
             layers, forward_specs, recomputable_slots, mode, release_steps);
         const MemoryPoolPlan plan = [&]

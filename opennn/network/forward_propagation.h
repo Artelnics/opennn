@@ -138,6 +138,14 @@ struct ForwardPropagation
     vector<uint8_t> drelu_fused_by_layer;
     vector<tuple<size_t, size_t, size_t>> passthrough_overrides;
 
+    // Whether, in inference, the layer's output may go unwritten because the
+    // next layer can compute through it: that layer is its only reader, and
+    // neither the caller nor a compact output window asks for it.
+    bool output_may_stay_unwritten(Index layer) const noexcept
+    {
+        return layer >= 0 && size_t(layer) < unwritten_outputs.size() && unwritten_outputs[size_t(layer)];
+    }
+
     vector<vector<Index>> valid_lengths;
     vector<const int*> device_valid_lengths;
     vector<Buffer> device_valid_length_storage;
@@ -202,6 +210,7 @@ private:
     Index final_output_capacity = 0;
     Index final_output_layer = -1;
     optional<OutputWindow> output_window;
+    vector<uint8_t> unwritten_outputs;
 };
 
 }

@@ -103,7 +103,7 @@ private:
     // Bytes the forward pass moves, for the achieved-bandwidth column of
     // OPENNN_PROFILE. Separates the fused and materialized paths, which is
     // where the two differ most.
-    double forward_bytes(ForwardPropagation&, size_t, const TensorView&, bool) const;
+    double forward_bytes(ForwardPropagation&, size_t, const TensorView&, bool fused, bool interleaved) const;
 
     void apply_unfused(const TensorView&,
                        const TensorView&,
@@ -115,6 +115,7 @@ private:
                        TensorView&,
                        void*,
                        bool is_training,
+                       bool interleaved,
                        SequenceLengths explicit_lengths = {});
 
 #ifdef OPENNN_HAS_CUDA

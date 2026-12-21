@@ -18,8 +18,10 @@
 #include "opennn/network/back_propagation.h"
 #include "opennn/network/forward_propagation.h"
 #include "opennn/network/layers/dense_layer.h"
+#include "opennn/network/layers/scaling_layer.h"
 #include "opennn/network/layers/tokenizer_layer.h"
 #ifndef OPENNN_NO_VISION
+#include "opennn/network/layers/convolutional_layer.h"
 #include "opennn/network/layers/multihead_attention_layer.h"
 #endif
 #include "opennn/network/model_expression.h"
@@ -28,6 +30,22 @@
 
 namespace opennn
 {
+
+bool network_detail::computes_through(const Layer& producer, const Layer& next)
+{
+    if (const auto* head = dynamic_cast<const Dense*>(&next))
+        return dynamic_cast<const Dense*>(&producer) && head->single_output_relu_fusion_wired();
+
+#ifndef OPENNN_NO_VISION
+    if (const auto* convolution = dynamic_cast<const Convolutional*>(&next))
+    {
+        const auto* scaling = dynamic_cast<const Scaling*>(&producer);
+        return scaling && !scaling->is_passthrough() && convolution->widens_input();
+    }
+#endif
+
+    return false;
+}
 
 using network_detail::validate_source_indices;
 using network_detail::validate_source_arity;
@@ -105,6 +123,30 @@ void wire_drelu_fusions(vector<unique_ptr<Layer>>& layers,
         if (!consumer->try_wire_single_output_relu_fusion(*producer, sources[0]) && drelu_enabled)
             consumer->try_wire_drelu_fusion(*producer, sources[0]);
     }
+}
+
+// Layer i and the next as one inference step, when the next can compute
+// through layer i's output without storing it.
+bool forward_propagate_with_next(const vector<unique_ptr<Layer>>& layers,
+                                 ForwardPropagation& forward_propagation, size_t i)
+{
+    Layer& producer = *layers[i];
+    Layer& next = *layers[i + 1];
+    if (!network_detail::computes_through(producer, next)) return false;
+
+    PROFILE_SCOPE("fwd:" + producer.get_name() + "+" + next.get_name());
+
+    if (auto* head = dynamic_cast<Dense*>(&next))
+        return head->forward_propagate_with_producer(forward_propagation, i + 1,
+                                                     static_cast<Dense&>(producer), i);
+
+#ifndef OPENNN_NO_VISION
+    const auto& scaling = static_cast<const Scaling&>(producer);
+    return static_cast<Convolutional&>(next).forward_propagate_widened(forward_propagation, i + 1,
+        [&](TensorView& widened) { return scaling.scale_widened(forward_propagation, i, widened); });
+#else
+    return false;
+#endif
 }
 
 }
@@ -1084,6 +1126,15 @@ void Network::forward_propagate(const vector<TensorView>& input_view,
 
         if (i == forward_propagation.get_final_output_layer())
             forward_propagation.gather_output_window();
+
+        if (!is_training(pass) && i < last_layer_index
+            && forward_propagation.output_may_stay_unwritten(i)
+            && forward_propagate_with_next(layers, forward_propagation, size_t(i)))
+        {
+            forward_propagation.inherit_valid_lengths(size_t(i));
+            forward_propagation.inherit_valid_lengths(size_t(++i));
+            continue;
+        }
 
         PROFILE_SCOPE("fwd:" + layers[i]->get_name());
         layers[i]->forward_propagate(forward_propagation, i, layer_pass);

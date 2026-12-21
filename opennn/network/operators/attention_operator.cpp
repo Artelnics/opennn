@@ -454,9 +454,9 @@ void AttentionOperator::forward_propagate(ForwardPropagation& forward_propagatio
     const TensorView& query = get_input(forward_propagation, layer);
     const Shape& query_shape = query.get_shape();
 
-    const bool sdpa_interleaved = use_sdpa && interleaved_heads && query.is_cuda();
+    const bool interleaved = heads_interleaved(interleaved_heads, query, pass);
 
-    TensorView attention_out = sdpa_interleaved
+    TensorView attention_out = interleaved
         ? forward_slots[attention_output_slot]
         : forward_slots[scratch_slot].reshape_prefix(
               {forward_propagation.batch_size, query_shape[1], query_shape[2], query_shape[3]});
@@ -486,20 +486,21 @@ void AttentionOperator::forward_propagate(ForwardPropagation& forward_propagatio
     apply_unfused(query, get_input(forward_propagation, layer, 1), get_input(forward_propagation, layer, 2), source_input,
                   get_output(forward_propagation, layer), get_output(forward_propagation, layer, 1),
                   attention_out, forward_slots[dropout_mask_slot],
-                  forward_slots[scratch_slot].as<float>(), is_training(pass),
+                  forward_slots[scratch_slot].as<float>(), is_training(pass), interleaved,
                   explicit_lengths);
 
-    if (!sdpa_interleaved) concatenate_output_heads(forward_propagation, layer);
+    if (!interleaved) concatenate_output_heads(forward_propagation, layer);
 
     if (profiler::is_enabled())
         attention_timer.set_bytes(forward_bytes(forward_propagation, layer,
-                                                attention_out, fused_attention));
+                                                attention_out, fused_attention, interleaved));
 }
 
 double AttentionOperator::forward_bytes(ForwardPropagation& forward_propagation,
                                         size_t layer,
                                         const TensorView& attention_out,
-                                        bool fused) const
+                                        bool fused,
+                                        bool interleaved) const
 {
     const TensorView& query = get_input(forward_propagation, layer);
 
@@ -524,11 +525,9 @@ double AttentionOperator::forward_bytes(ForwardPropagation& forward_propagation,
                         * double(source_sequence_length);
 
     // concatenate_output_heads runs whenever the heads were not written
-    // interleaved -- which is not the same condition as being unfused, since a
-    // fused pass without interleaved heads still permutes -- and it reads the
-    // result back to write it out. Leaving it out understated both paths that
-    // pay it against the one that does not.
-    if (!(fused && interleaved_heads))
+    // interleaved, fused or not, and it reads the result back to write it out.
+    // Leaving it out understated the paths that pay it against those that do not.
+    if (!interleaved)
         elements += 2.0 * double(attention_out.size());
 
     return element_bytes * elements;
@@ -629,6 +628,53 @@ void AttentionOperator::back_propagate(ForwardPropagation& forward_propagation, 
                     backward_lengths.host);
 }
 
+#ifdef OPENNN_HAS_CUDA
+
+namespace
+{
+
+// The two products of materialized attention for one sample whose Q, K, V and
+// output stay in [sequence, heads, head dimension] order, as the projections
+// write them: each one strided batch over the heads, in place of the
+// permutations of Q, K, V and the output. Weights are [heads, query, source].
+struct InterleavedHeads
+{
+    Index heads_number;
+    Index query_length;
+    Index source_length;
+    Index head_dimension;
+
+    int row() const { return to_int(heads_number * head_dimension); }
+    long long matrix() const { return query_length * source_length; }
+
+    void multiply_scores(const TensorView& query, const TensorView& key,
+                         const TensorView& attention_weights, float scale) const
+    {
+        gemm_strided_batched_cuda(CUBLAS_OP_T, CUBLAS_OP_N,
+                                  to_int(source_length), to_int(query_length), to_int(head_dimension),
+                                  key.get_data(), key.cuda_dtype(), row(), head_dimension,
+                                  query.get_data(), query.cuda_dtype(), row(), head_dimension,
+                                  attention_weights.get_data(), attention_weights.cuda_dtype(),
+                                  to_int(source_length), matrix(), to_int(heads_number), scale, 0.0f);
+    }
+
+    void multiply_values(const TensorView& attention_weights, const TensorView& value,
+                         const TensorView& output) const
+    {
+        gemm_strided_batched_cuda(CUBLAS_OP_N, CUBLAS_OP_N,
+                                  to_int(head_dimension), to_int(query_length), to_int(source_length),
+                                  value.get_data(), value.cuda_dtype(), row(), head_dimension,
+                                  attention_weights.get_data(), attention_weights.cuda_dtype(),
+                                  to_int(source_length), matrix(),
+                                  output.get_data(), output.cuda_dtype(), row(), head_dimension,
+                                  to_int(heads_number));
+    }
+};
+
+}
+
+#endif
+
 void AttentionOperator::apply_unfused(const TensorView& query,
                               const TensorView& key,
                               const TensorView& value,
@@ -639,6 +685,7 @@ void AttentionOperator::apply_unfused(const TensorView& query,
                               TensorView& dropout_mask,
                               [[maybe_unused]] void* scratch,
                               bool is_training,
+                              [[maybe_unused]] bool interleaved,
                               const SequenceLengths explicit_lengths)
 {
     const bool use_cpu_fast_path =
@@ -715,12 +762,18 @@ void AttentionOperator::apply_unfused(const TensorView& query,
         }
     }
 
-    multiply(query, Transpose::No, key, Transpose::Yes, attention_weights, scaling_factor(), 0.0f);
-
     const Index batch_size = source_input.get_shape()[0];
     const Index source_length = source_input.get_shape()[1];
     const Index embedding_dimension = source_input.get_shape()[2];
     const Index query_length = attention_weights.get_shape()[2];
+
+#ifdef OPENNN_HAS_CUDA
+    const InterleavedHeads heads{heads_number, query_length, source_length, head_dimension};
+    if (interleaved)
+        heads.multiply_scores(query, key, attention_weights, scaling_factor());
+    else
+#endif
+    multiply(query, Transpose::No, key, Transpose::Yes, attention_weights, scaling_factor(), 0.0f);
 
 #ifdef OPENNN_HAS_CUDA
     if (attention_weights.is_cuda() && explicit_lengths.device)
@@ -820,6 +873,9 @@ void AttentionOperator::apply_unfused(const TensorView& query,
         return multiply(attention_weights_dropped, Transpose::No, value, Transpose::No, output);
     }
 
+#ifdef OPENNN_HAS_CUDA
+    if (interleaved) return heads.multiply_values(attention_weights, value, output);
+#endif
     multiply(attention_weights, Transpose::No, value, Transpose::No, output);
 }
 

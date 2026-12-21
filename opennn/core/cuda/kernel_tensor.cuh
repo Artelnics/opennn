@@ -21,6 +21,19 @@ void linear_forward_single_output_cuda(const Index rows, const Index features,
                                        const T* input, const T* weights,
                                        const T* bias, const int activation, T* output);
 
+// Rows of channels values widened to rows of padded ones, the extra ones zero:
+// an image's three channels as the four a vectorized convolution loads.
+template<typename T>
+void pad_channels_cuda(const Index rows, const int channels, const int padded,
+                       const T* input, T* output);
+
+// output[row] = activation(the sum of the row's partials + bias), the last step
+// of a ReLU layer fused with the one-output layer after it: the partials are
+// cutlass_relu_head_forward's. bias, one value in fp32 or in T, may be null.
+template<typename T>
+void relu_head_finish_cuda(const Index rows, const int tiles, const float* partials,
+                           const void* bias, const bool bias_fp32, const int activation, T* output);
+
 template<typename T>
 bool linear_backward_single_output_cuda(const Index rows, const Index features,
                                         const T* output_delta, const T* input,

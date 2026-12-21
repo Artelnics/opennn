@@ -21,6 +21,18 @@ void scale_cuda(const Index n, const int features,
                 TOut* output,
                 bool inverse);
 
+// scale_cuda over rows of `channels` features, each written as a row of
+// `widened` values: the scaled channels, then zeros.
+template<typename TIn, typename TOut>
+void scale_widened_cuda(const Index rows, const int channels, const int widened,
+                        const TIn* input,
+                        const float* minimums, const float* maximums,
+                        const float* means, const float* standard_deviations,
+                        const float* scalers,
+                        float min_range, float max_range,
+                        TOut* output,
+                        bool inverse);
+
 #endif
 
 #endif

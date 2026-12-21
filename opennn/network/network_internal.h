@@ -13,6 +13,11 @@
 namespace opennn::network_detail
 {
 
+// Whether, in inference, `next` can compute through the output of `producer`,
+// the layer before it, without that output being written: it reads the
+// producer's input at its own step instead.
+bool computes_through(const Layer& producer, const Layer& next);
+
 static inline void validate_source_indices(const vector<Index>& sources, Index layer_index, Index layers_count)
 {
     for (const Index src : sources | views::filter([](Index source) { return source >= 0; }))

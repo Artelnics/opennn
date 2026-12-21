@@ -15,7 +15,9 @@
 namespace opennn
 {
 
-enum class ForwardSlotKind { Pooled, Transient, TrainingOnly };
+// TrainingOnly slots are left out of inference passes and InferenceOnly ones,
+// which serve only an inference kernel, out of training passes.
+enum class ForwardSlotKind { Pooled, Transient, TrainingOnly, InferenceOnly };
 enum class BatchNormalization { No, Yes };
 enum class Trainability { Frozen, Trainable };
 enum class LayerType;

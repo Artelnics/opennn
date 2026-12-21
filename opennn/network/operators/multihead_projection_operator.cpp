@@ -74,6 +74,11 @@ void concatenate_heads(const TensorView& source, TensorView& destination)
     split_heads(source, destination);
 }
 
+bool heads_interleaved(bool always, const TensorView& input, ForwardPropagationMode pass)
+{
+    return input.is_cuda() && (always || (!is_training(pass) && input.get_shape()[0] == 1));
+}
+
 void MultiHeadProjectionOperator::set(Index new_input_features, Index new_heads_number,
                               Index new_head_dimension, Type new_compute_dtype)
 {
@@ -82,7 +87,7 @@ void MultiHeadProjectionOperator::set(Index new_input_features, Index new_heads_
                              new_compute_dtype);
 }
 
-void MultiHeadProjectionOperator::forward_propagate(ForwardPropagation& forward_propagation, size_t layer, ForwardPropagationMode)
+void MultiHeadProjectionOperator::forward_propagate(ForwardPropagation& forward_propagation, size_t layer, ForwardPropagationMode pass)
 {
     PROFILE_SCOPE_NAMED(projection_timer, "op:projection_fwd");
 
@@ -127,7 +132,7 @@ void MultiHeadProjectionOperator::forward_propagate(ForwardPropagation& forward_
                + projected * (1.0 + extra_passes)));
     };
 
-    const bool interleaved = interleaved_heads && input.is_cuda();
+    const bool interleaved = heads_interleaved(interleaved_heads, input, pass);
     record_bytes(interleaved ? 0.0 : 2.0);
     TensorView projected = interleaved
         ? head_output.reshape({rows, heads_number * head_dimension})

@@ -343,6 +343,41 @@ void Scaling::forward_propagate(ForwardPropagation& forward_propagation, size_t 
     Layer::forward_propagate(forward_propagation, layer, pass);
 }
 
+bool Scaling::scale_widened(ForwardPropagation& forward_propagation, size_t layer, TensorView& widened) const
+{
+#ifdef OPENNN_HAS_CUDA
+    const TensorView& input = scale_op.get_input(forward_propagation, layer);
+    const Index channels = ssize(descriptives);
+
+    if (is_passthrough() || !scale_op.minimums.get_data() || !input.is_cuda() || !widened.is_cuda()
+        || !(input.is_fp32() || input.is_bf16()) || !(widened.is_fp32() || widened.is_bf16())
+        || channels == 0 || input.get_shape().back() != channels
+        || widened.get_shape().back() <= channels
+        || input.size() / channels != widened.size() / widened.get_shape().back())
+        return false;
+
+    const Index rows = input.size() / channels;
+
+    visit_type_pair<Type::FP32, Type::BF16>(input.get_type(), widened.get_type(),
+        [&]<typename TIn, typename TOut>() {
+            scale_widened_cuda<TIn, TOut>(rows, to_int(channels), to_int(widened.get_shape().back()),
+                                          input.as<TIn>(),
+                                          scale_op.minimums.as_float(),
+                                          scale_op.maximums.as_float(),
+                                          scale_op.means.as_float(),
+                                          scale_op.standard_deviations.as_float(),
+                                          scale_op.scalers.as_float(),
+                                          scale_op.min_range, scale_op.max_range,
+                                          widened.as<TOut>(),
+                                          scale_op.invert);
+        });
+    return true;
+#else
+    (void)forward_propagation; (void)layer; (void)widened;
+    return false;
+#endif
+}
+
 float* Scaling::link_states(float* pointer, Device device)
 {
     refresh_op_storage(device);

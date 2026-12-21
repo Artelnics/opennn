@@ -125,6 +125,40 @@ using GraphWorkspaceViews = std::array<GraphWorkspaceView, static_cast<size_t>(G
 #ifdef OPENNN_HAS_CUDA
 bool cuda_matmul_plan_creation_forbidden() noexcept;
 optional<void*> graph_workspace_override(GraphWorkspaceKind, Index minimum_bytes);
+
+// Whether a kernel choice may be timed now: not under stream capture, which
+// cannot take the event synchronize, nor while plan creation is frozen.
+bool variant_timing_allowed();
+
+// Times `variants` alternative kernels for one call against the library's own
+// path for it, every run writing the same output, and returns the index of the
+// fastest, or -1 when none serves or none beats the baseline. Each one's first
+// run is the warm-up, and the baseline's may tune its plan. The readings within
+// reach of the best are taken again in the reverse order and keep the better
+// one, so a clock drifting under the power limit cannot decide between them.
+// A variant must take at most `margin` of the baseline's time to be chosen.
+int fastest_variant(const function<void()>& run_baseline,
+                    const function<bool(int)>& run_variant, int variants,
+                    float margin = 1.0f);
+
+// A choice timed once per key and kept. `untimed` serves until the key can be
+// timed and once `choices` holds 64 keys, so that a stream of odd batch sizes
+// cannot grow it. The lists are thread-local like the cuBLASLt plans: there is
+// one GPU thread.
+template<typename Key>
+int kept_choice(vector<pair<Key, int>>& choices, const Key& key, int untimed,
+                const function<int()>& time)
+{
+    for (const auto& [known, choice] : choices)
+        if (known == key) return choice;
+
+    constexpr size_t most_choices = 64;
+    if (choices.size() >= most_choices || !variant_timing_allowed()) return untimed;
+
+    const int choice = time();
+    choices.emplace_back(key, choice);
+    return choice;
+}
 #endif
 
 class CudaGraphWorkspaceScope
@@ -419,5 +453,17 @@ void gemm_strided_batched_cuda(BlasOperation transa, BlasOperation transb,
                                void*, DeviceDataType Ctype, int, long long stride_c,
                                int,
                                float alpha = 1.0f, float beta = 0.0f);
+
+// D_i = A_i * B + bias_i for i < batch_count, column-major without transposes:
+// products that read the same B, launched once. Strides count elements, and A,
+// B, D and the bias share one type. false when no cuBLASLt kernel serves the
+// shape, or none may be planned now (under capture, in deterministic mode); the
+// caller then runs the products one by one.
+bool gemm_strided_batched_bias_cuda(int m, int n, int k,
+                                    const void* A, long long stride_a,
+                                    const void* B,
+                                    void* D, long long stride_d,
+                                    const void* bias, long long stride_bias,
+                                    DeviceDataType type, int batch_count);
 
 }
