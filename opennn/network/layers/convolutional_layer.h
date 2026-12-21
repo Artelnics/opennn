@@ -99,6 +99,9 @@ public:
     void apply_input_shape(const Shape&) override;
 
     void on_compute_dtype_changed() override { update_convolution_operator(); }
+#ifdef OPENNN_HAS_CUDA
+    void on_inference_deployment(bool deployed) override;
+#endif
 
     void set_activation_function(const string&);
     void set_batch_normalization(bool new_batch_normalization);
@@ -133,7 +136,10 @@ private:
 #ifdef OPENNN_HAS_CUDA
     Buffer folded_parameters;
     bool   folded_dirty = true;
+    // The deployed bf16 weights carry the batch normalization scale.
+    bool   scale_in_weights = false;
 
+    void update_folded_parameters();
     bool forward_propagate_folded(ForwardPropagation&, size_t);
 #endif
 

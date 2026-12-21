@@ -171,6 +171,12 @@ public:
 
     virtual void on_compute_dtype_changed() {}
 
+    // true: the parameters were just written to inference-only device storage
+    // -- the fp32 master is released and nothing reads them back -- so a layer
+    // may rewrite its own there into a faster inference form. false: that
+    // storage is gone and the parameters are an ordinary copy again.
+    virtual void on_inference_deployment(bool) {}
+
     virtual float* link_states(float*, Device);
 
     float* link_gradients(float*, Device);

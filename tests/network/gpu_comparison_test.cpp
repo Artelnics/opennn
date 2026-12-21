@@ -1472,6 +1472,138 @@ TEST_F(GpuComparison, ResidentInferenceGraphInvalidation)
 
 }
 
+// Deploying a batch-normalized network for bf16 inference folds each batch
+// normalization's scale into its convolution's weights, in place. The outputs
+// must agree with the same network served from its bf16 mirror, where the
+// graph applies the scale; must not move when the parameters are uploaded
+// again, which relinks the weights without rewriting them; and a network
+// recompiled afterwards must not inherit the fold.
+TEST_F(GpuComparison, Bf16InferenceDeploymentFoldsBatchNormalizationIntoWeights)
+{
+    if (device::cuda_compute_capability() < 80)
+        GTEST_SKIP() << "bf16 convolutions need compute capability 8.0.";
+
+    const Index samples_number = 4;
+    const Shape input_shape{32, 32, 3};
+
+    set_seed(23);
+
+    // Pixel values, each image brighter than the one before: the scaling layer
+    // divides by 255, and the global average pooling makes images of
+    // identically distributed pixels all look alike to the classifier.
+    Tensor4 inputs(samples_number, input_shape[0], input_shape[1], input_shape[2]);
+    const Index pixels = inputs.size() / samples_number;
+    for (Index sample = 0; sample < samples_number; ++sample)
+        set_random_uniform(VectorMap(inputs.data() + sample * pixels, pixels),
+                           0.0f, 255.0f * float(sample + 1) / float(samples_number));
+
+    Configuration::instance().set(Device::CUDA, Type::BF16);
+    // Glorot, not set_parameters_random: weights in [-1, 1] grow the
+    // activations layer after layer until the outputs no longer depend on the
+    // input, and a wrong fold would go unseen.
+    ResNet mirrored_network(input_shape, {1, 1, 1, 1}, Shape{8, 16, 32, 64}, Shape{5}, true);
+    mirrored_network.set_parameters_glorot();
+    const VectorR parameters = read_host_parameters(mirrored_network);
+
+    // Running means in [-0.1, 0.1] and variances in [0.5, 1.5]: away from their
+    // initial zero and one, so that the fold has a scale and a shift to carry,
+    // but not so far that the ReLUs zero every activation and hide any error
+    // in it. Each batch normalization keeps its means, then its variances.
+    VectorR states = VectorR::Zero(mirrored_network.get_states_buffer_size());
+    Index offset = 0;
+    for (const auto& layer : mirrored_network.get_layers())
+    {
+        const vector<TensorSpec> specs = layer->get_state_specs();
+        for (size_t i = 0; i < specs.size(); ++i)
+        {
+            const Index size = specs[i].shape.size();
+            if (i % 2 == 0)
+                set_random_uniform(VectorMap(states.data() + offset, size), -0.1f, 0.1f);
+            else
+                set_random_uniform(VectorMap(states.data() + offset, size), 0.5f, 1.5f);
+            offset += get_aligned_size(size);
+        }
+    }
+    mirrored_network.set_states(states);
+
+    const Index input_bytes = inputs.size() * Index(sizeof(float));
+    Buffer input_buffer;
+    input_buffer.resize_bytes(input_bytes, Device::CUDA);
+    device::copy_async(input_buffer.data(), inputs.data(), input_bytes,
+                       device::CopyKind::HostToDevice);
+    device::synchronize();
+
+    const TensorView input_view(input_buffer.data(),
+                                Shape{samples_number, input_shape[0], input_shape[1], input_shape[2]},
+                                Type::FP32, Device::CUDA);
+
+    // The features the classifier reads, not its probabilities: a softmax over
+    // five nearly equal logits squeezes any difference into the last bf16 step.
+    const auto features_of = [&](Network& served)
+    {
+        ForwardPropagation forward_propagation(samples_number, &served);
+        served.calculate_outputs_resident({input_view}, forward_propagation, true);
+        const TensorView& features = forward_propagation.inputs[served.get_layers().size() - 1][0];
+        VectorR host(features.size());
+        device::synchronize();
+        copy_device_to_host_float(features.get_data(), features.get_type(), features.size(),
+                                  host.data(), device::get_compute_stream());
+        device::synchronize();
+        return host;
+    };
+
+    const VectorR mirrored = features_of(mirrored_network);
+
+    // The input reaches the features: the darkest and brightest images differ.
+    const Index features_number = mirrored.size() / samples_number;
+    ASSERT_GT((mirrored.head(features_number) - mirrored.tail(features_number)).cwiseAbs().maxCoeff(),
+              1.0e-1f);
+
+    // Deployment needs the fp32 master still on the host, as a network has it
+    // before its first pass on the device.
+    ResNet network(input_shape, {1, 1, 1, 1}, Shape{8, 16, 32, 64}, Shape{5}, true);
+    network.set_parameters(parameters);
+    network.set_states(states);
+    network.upload_parameters_bf16_inference();
+    const VectorR deployed = features_of(network);
+    const VectorR uploaded_again = features_of(network);
+
+    // The weights took the scale: only the folded pass may read them now.
+    ForwardPropagation training_propagation(samples_number, &network);
+    try
+    {
+        network.forward_propagate({input_view}, training_propagation, ForwardPropagationMode::Training);
+        ADD_FAILURE() << "a training pass ran on weights that carry the batch normalization scale";
+    }
+    catch (const exception& error)
+    {
+        EXPECT_NE(string(error.what()).find("folded in"), string::npos) << error.what();
+    }
+
+    // Differences as a fraction of the largest feature.
+    const float largest = mirrored.cwiseAbs().maxCoeff();
+    const auto difference = [&](const VectorR& other)
+    {
+        return (mirrored - other).cwiseAbs().maxCoeff() / largest;
+    };
+
+    const float deployment_error = difference(deployed);
+    cout << "bf16 deployment with batch normalization in the weights vs bf16 mirror: "
+         << deployment_error << " of the largest feature\n";
+
+    // Rounding the scaled weights to bf16 again and adding the shift in bf16
+    // move the features by about one bf16 step, 6e-3 of the largest; a scale
+    // left out of the weights, or applied twice, moves them by the scale
+    // itself, between 0.8 and 1.4 here.
+    EXPECT_LT(deployment_error, 3.0e-2f);
+    EXPECT_EQ((deployed - uploaded_again).cwiseAbs().maxCoeff(), 0.0f);
+
+    network.compile();
+    network.set_parameters(parameters);
+    network.set_states(states);
+    EXPECT_LT(difference(features_of(network)), 3.0e-2f);
+}
+
 TEST_F(GpuComparison, ForecastingRecurrentForward)
 {
     const Index samples_number = 7;

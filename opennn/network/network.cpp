@@ -315,6 +315,9 @@ void Network::compile(EffectiveConfig new_config, const bool allocate_parameter_
 void Network::clear_low_precision_parameter_storage()
 {
     parameter_store.clear_derived();
+
+    for (const auto& layer : layers)
+        layer->on_inference_deployment(false);
 }
 
 void Network::warn_if_stale_configuration() const
@@ -1229,6 +1232,14 @@ void Network::use_compact_parameter_storage()
     parameter_store.validate(config.training_type);
     link_parameters();
     activate_transposed_inference_weights();
+
+    // Both callers have just written this storage, so a layer rewrites values
+    // it has never rewritten before. The statistics go to the device first:
+    // a convolution folds its batch normalization from them.
+    copy_states_device();
+    for (const auto& layer : layers)
+        layer->on_inference_deployment(true);
+    device::synchronize(device::get_compute_stream());
 }
 
 #endif

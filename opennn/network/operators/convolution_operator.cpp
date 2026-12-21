@@ -233,34 +233,38 @@ string conv_timing_label(const ConvolutionOperator& op, const char* kind)
                                           op.row_stride);
 }
 
-// folded_scale, when given, is the per-channel fp32 scale of a folded batch
-// normalization and bias its fp32 shift.
+// A folded batch normalization adds bias as its shift. folded_scale, when
+// given, is its per-channel fp32 scale, and bias the fp32 shift; without it
+// the weights already carry the scale and bias is in the activations' type.
 bool run_convolution_forward(const ConvolutionOperator& op,
                              const TensorView& input, TensorView& output,
                              void* weights, const TensorView& bias,
-                             bool relu, const TensorView* folded_scale = nullptr,
+                             bool relu, bool folded = false,
+                             const TensorView* folded_scale = nullptr,
                              const TensorView* residual = nullptr)
 {
     return frontend_enabled()
         && run_frontend(*op.conv_graph_cache, "ConvolutionOperator", [&](auto& cache)
     {
         const Index batch = input.get_shape()[0];
-        const bool folded = folded_scale != nullptr;
+        const bool scaled = folded_scale != nullptr;
         const bool use_bias = folded || op.use_bias;
         const bool with_residual = residual && residual->get_data();
 
-        // Folded variants use negative keys; the residual variant has its own
-        // offset so both can coexist with the ordinary forward graph.
-        const Index key = !folded ? batch : with_residual ? -batch - (Index(1) << 20) : -batch;
+        // Folded variants use negative keys, offset per graph -- with or
+        // without the scale, with or without the residual -- so that all of
+        // them can coexist with the ordinary forward graph.
+        const Index variant = (with_residual ? 1 : 0) + (scaled ? 0 : 2);
+        const Index key = !folded ? batch : -batch - variant * (Index(1) << 20);
         auto& entry = detail::bounded_cache_entry(cache.entries, key, graph_cache_capacity);
         if (!entry.fwd.graph)
             build_forward(entry, make_dims(op, batch), relu, use_bias, input.get_type(),
-                          with_residual, folded);
+                          with_residual, scaled);
 
         VariantPack tensors;
         tensors[entry.fwd_X] = input.get_data();
         tensors[entry.fwd_W] = weights;
-        if (folded) tensors[entry.fwd_S] = folded_scale->get_data();
+        if (scaled) tensors[entry.fwd_S] = folded_scale->get_data();
         if (use_bias) tensors[entry.fwd_B] = bias.get_data();
         if (with_residual) tensors[entry.fwd_R] = residual->get_data();
         tensors[entry.fwd_Y] = output.get_data();
@@ -617,7 +621,7 @@ void ConvolutionOperator::apply_gpu(const TensorView& input, TensorView& output)
 }
 
 void ConvolutionOperator::apply_gpu_folded(const TensorView& input,
-                                           const TensorView& folded_scale,
+                                           const TensorView* folded_scale,
                                            const TensorView& folded_bias,
                                            bool relu, TensorView& output,
                                            const TensorView* residual) const
@@ -630,9 +634,11 @@ void ConvolutionOperator::apply_gpu_folded(const TensorView& input,
     // extremely skinny matrix product (M ~ 400k, K = N = 64) and cuBLASLt has
     // nothing good for that shape. The forward graph already ends in pointwises,
     // so the per-channel scale and shift join them and the batch norm pass
-    // disappears with no kernel downgrade and no second copy of the weights.
+    // disappears with no second copy of the weights. In bf16 the scale costs
+    // cuDNN's precompiled engines, so weights deployed for bf16 inference
+    // carry it themselves and the graph adds only the shift.
     const bool ran = cudnn_frontend::run_convolution_forward(
-        *this, input, output, weights.get_data(), folded_bias, relu, &folded_scale, residual);
+        *this, input, output, weights.get_data(), folded_bias, relu, true, folded_scale, residual);
 
     // Same answer as apply_gpu and the backward pass: when no plan is available,
     // say whether the card is too old or the plan could not be built, and stop.

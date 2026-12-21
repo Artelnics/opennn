@@ -783,6 +783,27 @@ void batchnorm_scale_shift_cuda(const Index channels,
                        gamma, beta, mean, variance, epsilon, scale, shift);
 }
 
+// Weights deployed for bf16 inference take the scale in place: they are the
+// only copy, the fp32 master having been released. The forward graph is then
+// convolution, shift and activation, which cuDNN runs on its precompiled bf16
+// engines; with the scale as a pointwise of its own it offers only
+// runtime-fused kernels, and ResNet-50 at batch 1 runs 16% slower.
+__global__ void batchnorm_scale_weights_kernel(const Index total, const int kernel_size,
+                                               const float* __restrict__ scale,
+                                               __nv_bfloat16* __restrict__ weights)
+{
+    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+         i += Index(blockDim.x) * gridDim.x)
+        weights[i] = static_cast<__nv_bfloat16>(static_cast<float>(weights[i]) * scale[i / kernel_size]);
+}
+
+void batchnorm_scale_weights_cuda(const Index kernels, const Index kernel_size,
+                                  const float* scale, __nv_bfloat16* weights)
+{
+    launch_elementwise_strided(kernels * kernel_size, batchnorm_scale_weights_kernel,
+                               checked_int(kernel_size), scale, weights);
+}
+
 template<typename T>
 __global__ void add_relu_kernel(const Index total,
                                 const T* __restrict__ a,

@@ -42,6 +42,9 @@ void batchnorm_scale_shift_cuda(const Index channels,
                                 const float epsilon,
                                 float* scale, float* shift);
 
+void batchnorm_scale_weights_cuda(const Index kernels, const Index kernel_size,
+                                  const float* scale, __nv_bfloat16* weights);
+
 template<typename T>
 void add_relu_cuda(const Index total, const T* a, const T* b,
                    const bool apply_relu, T* y);
