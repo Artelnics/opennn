@@ -27,7 +27,6 @@ Eigen::VectorXd point(const double x1, const double x2, const double x3)
 }
 
 
-// Three inputs in [0, 10] and one output.
 struct LogicCase
 {
     MinimalApproximation setup{{"x1", "x2", "x3"}, {"y1"}};
@@ -92,7 +91,6 @@ TEST(LogicConstraint, MatchesTheTruthTablesOfItsConnectives)
 {
     const LogicCase logic;
 
-    // a, b and c are x1 <= 5, x2 <= 5 and x3 <= 5, decided at 2 (true) or 8 (false).
     const vector<pair<string, Truth>> formulas = {
         {"x1 <= 5 AND x2 <= 5",                  [](bool a, bool b, bool) { return a && b; }},
         {"x1 <= 5 OR x2 <= 5",                   [](bool a, bool b, bool) { return a || b; }},
@@ -138,7 +136,6 @@ TEST(LogicConstraint, SettlesBoundaryZerosByTheExactPredicate)
 {
     const LogicCase logic;
 
-    // At x1 = x2 = 5 each comparison is met with equality or fails exactly there.
     const vector<pair<string, bool>> formulas = {
         {"x1 <= 5", true}, {"x1 < 5", false}, {"x1 >= 5", true}, {"x1 > 5", false},
         {"NOT x1 < 5", true}, {"NOT x1 <= 5", false}, {"x1 = 5", true}, {"x1 <> 5", false},
@@ -156,8 +153,6 @@ TEST(LogicConstraint, SettlesBoundaryZerosByTheExactPredicate)
 }
 
 
-// Where both branches fail, crossing the condition's boundary does not help: a value falling to zero there
-// would be a valley of infeasible points in which repair stalls.
 TEST(LogicConstraint, StaysPositiveOnTheConditionBoundaryWhereBothBranchesFail)
 {
     const LogicCase logic;
@@ -174,7 +169,6 @@ TEST(LogicConstraint, StaysPositiveOnTheConditionBoundaryWhereBothBranchesFail)
 }
 
 
-// sqrt(x1 - 8) is undefined below 8, where comparing it fails, and log(x1) is minus infinity at 0.
 TEST(LogicConstraint, FailsUndefinedComparisonsAndTakesInfinitiesAtTheirLimits)
 {
     const LogicCase logic;
@@ -376,7 +370,6 @@ TEST(LogicConstraint, GradientsAtSimultaneousZerosAreTheDocumentedSlopes)
 {
     const LogicCase logic;
 
-    // Both comparisons are zero at x1 = x2 = 5, where each moves by 1/10 per unit of its input.
     for (const string formula : {"x1 <= 5 AND x2 <= 5", "x1 <= 5 OR x2 <= 5", "NOT (x1 > 5 OR x2 > 5)"})
     {
         SCOPED_TRACE(formula);
@@ -432,7 +425,6 @@ TEST(LogicConstraint, DecidesDiscreteComparisonsOnTheValuesInputsTake)
                 }
     }
 
-    // Between whole numbers x1 < 3 changes sign halfway, at 2.5, and x2 <= 3 halfway between 2.5 and 4.
     const CompiledExpression below_three = logic.compile("x1 < 3", discrete);
     EXPECT_LT(evaluate(below_three, point(2.4, 1.0, 0.0)), 0.0);
     EXPECT_GT(evaluate(below_three, point(2.6, 1.0, 0.0)), 0.0);
@@ -598,8 +590,6 @@ INSTANTIATE_TEST_SUITE_P(Drivers, LogicDriver, testing::Values(Driver::Contracti
                          { return info.param == Driver::Genetic ? "Genetic" : "Contraction"; });
 
 
-// Repairs the same random starts with every solver, checks that each repaired point meets its formula, and
-// prints success rate, outer rounds, constraint evaluations, Jacobians, network passes and time per start.
 TEST(LogicRepair, ComparesSolversFromIdenticalStarts)
 {
     set_seed(1234);
@@ -617,8 +607,6 @@ TEST(LogicRepair, ComparesSolversFromIdenticalStarts)
     const float low = sorted[sorted.size()/4];
     const float high = sorted[3*sorted.size()/4];
 
-    // The formulas are checked in double, as calculate_feasibility and the repair check constraints: a sum of
-    // floats can round onto a threshold that the exact sum misses.
     using Point = Eigen::VectorXd;
 
     struct Problem
@@ -641,7 +629,6 @@ TEST(LogicRepair, ComparesSolversFromIdenticalStarts)
         {"integer", {"x1 = 2 OR x1 >= 8", "IF x1 >= 8 THEN x2 < 3"}, {{0, {}}},
          [](const Point& x, const Point&)
          { return x(0) == round(x(0)) && (x(0) == 2 || x(0) >= 8) && (x(0) < 8 || x(1) < 3); }},
-        // The same rules as one formula, whose R-function weighs both where two constraints are repaired apart.
         {"integer joined", {"(x1 = 2 OR x1 >= 8) AND (IF x1 >= 8 THEN x2 < 3)"}, {{0, {}}},
          [](const Point& x, const Point&)
          { return x(0) == round(x(0)) && (x(0) == 2 || x(0) >= 8) && (x(0) < 8 || x(1) < 3); }}};
