@@ -29,18 +29,28 @@ string driver_name(const testing::TestParamInfo<Driver>& info)
 }
 
 
-ExternalModel scripted_model(const vector<float>& scores, Index& evaluations)
+long count_network_passes(const function<void()>& run)
 {
-    ExternalModel model({Variable("x", "Input")}, {Variable("score", "Target")},
-                        {VectorR::Zero(1), VectorR::Ones(1)});
-    model.set_function([scores, &evaluations](const MatrixR& inputs)
-    {
-        MatrixR outputs(inputs.rows(), 1);
-        for (Index i = 0; i < inputs.rows(); i++)
-            outputs(i, 0) = scores.at(size_t(evaluations++));
-        return outputs;
-    });
-    return model;
+    const bool profiling_enabled = profiler::is_enabled();
+    profiler::set_enabled(true);
+    const long previous_calls = profiler::stats().call_count("fp:set");
+    run();
+    const long calls = profiler::stats().call_count("fp:set") - previous_calls;
+    profiler::set_enabled(profiling_enabled);
+    return calls;
+}
+
+
+string capture_warnings(const function<void()>& run)
+{
+    string warnings;
+    const auto previous_level = logging::level();
+    logging::set_level(logging::Level::Warning);
+    logging::set_sink([&](logging::Level, string_view message) { warnings += message; });
+    run();
+    logging::set_sink({});
+    logging::set_level(previous_level);
+    return warnings;
 }
 
 
@@ -1059,53 +1069,6 @@ TEST(Feasibility, CopiesKeepTheirOwnConstraints)
         ASSERT_EQ(repaired.size(), point.size());
         EXPECT_NEAR(repaired.sum(), 5.0f, 1e-4f);
     }
-}
-
-
-TEST(Feasibility, RepairKeepsItsSharedModelAliveAfterRebinding)
-{
-    weak_ptr<int> lifetime;
-    auto repair = [&]
-    {
-        auto value = make_shared<int>(17);
-        lifetime = value;
-        ExternalModel model({Variable("x", "Input")}, {Variable("y", "Target")},
-                            {VectorR::Zero(1), VectorR::Ones(1)});
-        model.set_function([value](const MatrixR& inputs)
-        {
-            return MatrixR::Constant(inputs.rows(), 1, float(*value));
-        });
-        RepairProbe probe(model);
-        auto system = probe.make_feasibility_system(probe.calculate_domain());
-        probe.set();
-        return system;
-    }();
-
-    ASSERT_FALSE(lifetime.expired());
-    const auto [input, output] = repair.solve(VectorR::Zero(1));
-    ASSERT_EQ(input.size(), 1);
-    ASSERT_EQ(output.size(), 1);
-    EXPECT_EQ(output(0), 17.0f);
-}
-
-
-TEST(Feasibility, DirectConstructionStillCopiesTheModel)
-{
-    ExternalModel model({Variable("x", "Input")}, {Variable("y", "Target")},
-                        {VectorR::Zero(1), VectorR::Ones(1)});
-    model.set_function([calls = 0](const MatrixR& inputs) mutable
-    {
-        return MatrixR::Constant(inputs.rows(), 1, float(++calls));
-    });
-    FeasibilityRepairSystem first(model, {}, model.get_domain());
-    FeasibilityRepairSystem second(model, {}, model.get_domain());
-
-    EXPECT_EQ(first.solve(VectorR::Zero(1)).second(0), 1.0f);
-    EXPECT_EQ(second.solve(VectorR::Zero(1)).second(0), 1.0f);
-    EXPECT_EQ(first.solve(VectorR::Zero(1)).second(0), 2.0f);
-    EXPECT_EQ(model.calculate_output(VectorR::Zero(1))(0), 1.0f);
-
-    EXPECT_THROW(FeasibilityRepairSystem(shared_ptr<const Model>{}, {}, model.get_domain()), runtime_error);
 }
 
 
@@ -2221,115 +2184,184 @@ INSTANTIATE_TEST_SUITE_P(Drivers,
                          driver_name);
 
 
+namespace
+{
+
+const string wavy_objective = "sqrt(sin(100*x1))";
+
+
+struct Generation
+{
+    unsigned seed = 0;
+    VectorR first_parent;
+    VectorR second_parent;
+    MatrixR results;
+    long passes = 0;
+    string warnings;
+};
+
+
+template<typename Accept>
+bool find_generation(const Index budget_multiplier, const Index failures, const Accept& accept)
+{
+    MinimalApproximation setup({"x1"}, {"y"}, -1.0f, 1.0f);
+    setup.network->set_parameters(VectorR::Zero(setup.network->get_parameters_buffer_size()));
+    RepairProbe probe(setup.network.get());
+    const auto domain = probe.calculate_domain();
+    const CompiledExpression objective = compile_expression(wavy_objective, setup.network.get(), "Objective");
+
+    for (unsigned seed = 0; seed < 1024; seed++)
+    {
+        Generation generation{.seed = seed};
+        set_seed(seed);
+        generation.first_parent = probe.calculate_random_input(domain);
+        generation.second_parent = probe.calculate_random_input(domain);
+
+        if (!isfinite(objective.evaluate(generation.first_parent, VectorR{}))
+         || !isfinite(objective.evaluate(generation.second_parent, VectorR{}))) continue;
+
+        GeneticResponse optimization(setup.network.get());
+        optimization.add_objective(wavy_objective, Sense::Maximize);
+        optimization.set_points_number(2);
+        optimization.set_iterations_number(1);
+        optimization.set_sampling_budget_multiplier(budget_multiplier);
+        optimization.set_maximum_consecutive_failures(failures);
+
+        set_seed(seed);
+        generation.warnings = capture_warnings([&]
+        {
+            generation.passes = count_network_passes([&]
+                { generation.results = optimization.perform_response_optimization(); });
+        });
+
+        if (accept(generation, objective)) return true;
+    }
+
+    return false;
+}
+
+}
+
+
 TEST(GeneticResponse, KeepsUsefulPartialOffspringBatch)
 {
-    Index evaluations = 0;
-    GeneticResponse optimization(scripted_model({0.0f, 0.0f, 1.0f, QUIET_NAN}, evaluations));
-    optimization.add_objective("score", Sense::Maximize);
-    optimization.set_points_number(2);
-    optimization.set_iterations_number(1);
-    optimization.set_sampling_budget_multiplier(1);
-    optimization.set_maximum_consecutive_failures(1);
+    EXPECT_TRUE(find_generation(1, 1, [](const Generation& generation, const CompiledExpression& objective)
+    {
+        if (generation.warnings.find("sampled 1 of 2 feasible individuals with finite objectives in 2 candidate "
+                                     "attempts. Consecutive failure limit reached.") == string::npos) return false;
 
-    const MatrixR results = optimization.perform_response_optimization();
-    EXPECT_EQ(evaluations, 4);
-    ASSERT_EQ(results.rows(), 1);
-    ASSERT_EQ(results.cols(), 2);
-    EXPECT_TRUE(results.allFinite());
-    EXPECT_GE(results(0, 0), 0.0f);
-    EXPECT_LE(results(0, 0), 1.0f);
-    EXPECT_FLOAT_EQ(results(0, 1), 1.0f);
+        SCOPED_TRACE(generation.seed);
+        EXPECT_EQ(generation.passes, 4);
+        EXPECT_EQ(generation.results.rows(), 1);
+        EXPECT_EQ(generation.results.cols(), 2);
+        if (generation.results.rows() != 1 || !generation.results.allFinite()) return false;
+
+        const VectorR best = generation.results.row(0).head(1).transpose();
+        EXPECT_TRUE(isfinite(objective.evaluate(best, VectorR{})));
+        return best(0) != generation.first_parent(0) && best(0) != generation.second_parent(0);
+    }));
 }
 
 
 TEST(GeneticResponse, RetriesRejectedOffspring)
 {
-    Index evaluations = 0;
-    GeneticResponse optimization(scripted_model({0.0f, 0.0f, QUIET_NAN, 1.0f, 2.0f}, evaluations));
-    optimization.add_objective("score", Sense::Maximize);
-    optimization.set_points_number(2);
-    optimization.set_iterations_number(1);
-    optimization.set_sampling_budget_multiplier(2);
+    EXPECT_TRUE(find_generation(2, 0, [](const Generation& generation, const CompiledExpression& objective)
+    {
+        if (generation.passes != 5) return false;
 
-    const MatrixR results = optimization.perform_response_optimization();
-    EXPECT_EQ(evaluations, 5);
-    ASSERT_EQ(results.rows(), 1);
-    ASSERT_EQ(results.cols(), 2);
-    EXPECT_TRUE(results.allFinite());
-    EXPECT_GE(results(0, 0), 0.0f);
-    EXPECT_LE(results(0, 0), 1.0f);
-    EXPECT_FLOAT_EQ(results(0, 1), 2.0f);
+        SCOPED_TRACE(generation.seed);
+        EXPECT_TRUE(generation.warnings.empty());
+        EXPECT_EQ(generation.results.rows(), 1);
+        EXPECT_EQ(generation.results.cols(), 2);
+        if (generation.results.rows() != 1 || !generation.results.allFinite()) return false;
+
+        EXPECT_TRUE(isfinite(objective.evaluate(generation.results.row(0).head(1).transpose(), VectorR{})));
+        return true;
+    }));
 }
 
 
 TEST(GeneticResponse, KeepsParentsWhenNoOffspringIsFeasible)
 {
-    Index evaluations = 0;
-    GeneticResponse optimization(scripted_model({0.0f, 1.0f, QUIET_NAN}, evaluations));
-    optimization.add_objective("score", Sense::Maximize);
-    optimization.set_points_number(2);
-    optimization.set_iterations_number(1);
-    optimization.set_maximum_consecutive_failures(1);
+    EXPECT_TRUE(find_generation(1, 1, [](const Generation& generation, const CompiledExpression& objective)
+    {
+        if (generation.passes != 3) return false;
 
-    const MatrixR results = optimization.perform_response_optimization();
-    EXPECT_EQ(evaluations, 3);
-    ASSERT_EQ(results.rows(), 1);
-    ASSERT_EQ(results.cols(), 2);
-    EXPECT_FLOAT_EQ(results(0, 1), 1.0f);
+        SCOPED_TRACE(generation.seed);
+        EXPECT_NE(generation.warnings.find("sampled 0 of 2 feasible individuals with finite objectives in 1 candidate "
+                                           "attempts. Consecutive failure limit reached."), string::npos);
+        EXPECT_EQ(generation.results.rows(), 1);
+        if (generation.results.rows() != 1) return false;
+
+        const bool first_is_best = objective.evaluate(generation.first_parent, VectorR{})
+                                >= objective.evaluate(generation.second_parent, VectorR{});
+        EXPECT_EQ(generation.results(0, 0),
+                  first_is_best ? generation.first_parent(0) : generation.second_parent(0));
+        return true;
+    }));
 }
 
 
 TEST(GeneticResponse, RequiresAFeasibleInitialPopulation)
 {
-    Index evaluations = 0;
-    GeneticResponse optimization(scripted_model({QUIET_NAN}, evaluations));
-    optimization.add_objective("score", Sense::Maximize);
+    MinimalApproximation setup({"x1"}, {"y"}, 0.0f, 1.0f);
+    setup.network->set_parameters(VectorR::Zero(setup.network->get_parameters_buffer_size()));
+    GeneticResponse optimization(setup.network.get());
+    optimization.add_objective("sqrt(x1 - 2)", Sense::Maximize);
     optimization.set_points_number(2);
     optimization.set_maximum_consecutive_failures(1);
 
-    EXPECT_THROW(optimization.perform_response_optimization(), runtime_error);
-    EXPECT_EQ(evaluations, 1);
+    long passes = 0;
+    capture_warnings([&]
+    {
+        passes = count_network_passes([&]
+            { EXPECT_THROW(optimization.perform_response_optimization(), runtime_error); });
+    });
+    EXPECT_EQ(passes, 1);
 }
 
 
 TEST(GeneticResponse, EvaluatesOffspringOncePerGeneration)
 {
+    MinimalApproximation setup({"x1"}, {"y"}, 0.0f, 1.0f);
+    setup.network->set_parameters(VectorR::Zero(setup.network->get_parameters_buffer_size()));
+
     for (const Index points : {1, 7})
     {
         SCOPED_TRACE(points);
         set_seed(1234);
-        Index evaluations = 0;
-        GeneticResponse optimization(scripted_model(vector<float>(64, 1.0f), evaluations));
-        optimization.add_objective("score", Sense::Maximize);
+        GeneticResponse optimization(setup.network.get());
+        optimization.add_objective("x1", Sense::Maximize);
         optimization.set_points_number(points);
         optimization.set_iterations_number(4);
 
-        const MatrixR results = optimization.perform_response_optimization();
-        EXPECT_EQ(evaluations, 5*points);
+        MatrixR results;
+        EXPECT_EQ(count_network_passes([&] { results = optimization.perform_response_optimization(); }), 5*points);
         ASSERT_EQ(results.rows(), 1);
         EXPECT_TRUE(results.allFinite());
-        EXPECT_FLOAT_EQ(results(0, 1), 1.0f);
+        EXPECT_GE(results(0, 0), 0.0f);
+        EXPECT_LE(results(0, 0), 1.0f);
     }
 }
 
 
 TEST(GeneticResponse, EvaluatesOffspringOnceWhenExtendingTheParetoFront)
 {
+    MinimalApproximation setup({"x1"}, {"y"}, 0.0f, 1.0f);
+    setup.network->set_parameters(VectorR::Zero(setup.network->get_parameters_buffer_size()));
     set_seed(1234);
-    Index evaluations = 0;
-    GeneticResponse optimization(scripted_model(vector<float>(128, 1.0f), evaluations));
-    optimization.add_objective("x", Sense::Maximize);
-    optimization.add_objective("-x", Sense::Maximize);
+    GeneticResponse optimization(setup.network.get());
+    optimization.add_objective("x1", Sense::Maximize);
+    optimization.add_objective("-x1", Sense::Maximize);
     optimization.set_points_number(7);
     optimization.set_iterations_number(3);
 
-    const MatrixR results = optimization.perform_response_optimization();
-    EXPECT_EQ(evaluations, 49);
+    MatrixR results;
+    EXPECT_EQ(count_network_passes([&] { results = optimization.perform_response_optimization(); }), 49);
     EXPECT_GT(results.rows(), 1);
     EXPECT_TRUE(results.allFinite());
     EXPECT_TRUE((results.col(0).array() >= 0.0f).all());
     EXPECT_TRUE((results.col(0).array() <= 1.0f).all());
-    EXPECT_TRUE((results.col(1).array() == 1.0f).all());
 }
 
 

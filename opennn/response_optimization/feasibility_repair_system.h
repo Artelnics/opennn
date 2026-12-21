@@ -15,14 +15,6 @@ public:
     using Constraint = ResponseOptimization::Constraint;
     using Solver = ResponseOptimization::FeasibilitySolver;
 
-    FeasibilityRepairSystem(const Model&, span<const Constraint>, pair<VectorR, VectorR> domain,
-                            Index rounds = 1, Index evaluations = 50,
-                            float tolerance = 1e-6f, float margin = 0.1f, float constraint_tolerance = 1e-3f);
-
-    FeasibilityRepairSystem(shared_ptr<const Model>, span<const Constraint>, pair<VectorR, VectorR> domain,
-                            Index rounds = 1, Index evaluations = 50,
-                            float tolerance = 1e-6f, float margin = 0.1f, float constraint_tolerance = 1e-3f);
-
     FeasibilityRepairSystem(Network*, span<const Constraint>, pair<VectorR, VectorR> domain,
                             Index rounds = 1, Index evaluations = 50,
                             float tolerance = 1e-6f, float margin = 0.1f, float constraint_tolerance = 1e-3f);
@@ -67,7 +59,7 @@ private:
     void update_jacobian(Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout>&,
                          const Eigen::VectorXd& step, const Eigen::VectorXd& value_change) const;
 
-    shared_ptr<const Model> model;
+    Network* network;
     span<const Constraint> constraints;
     pair<Eigen::VectorXd, Eigen::VectorXd> bounds;
     Eigen::VectorXd spans;

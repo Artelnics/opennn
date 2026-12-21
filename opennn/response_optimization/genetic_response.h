@@ -13,7 +13,6 @@ class GeneticResponse : public ResponseOptimization
 public:
 
     explicit GeneticResponse(Network* = nullptr);
-    explicit GeneticResponse(const Model&);
 
 private:
 

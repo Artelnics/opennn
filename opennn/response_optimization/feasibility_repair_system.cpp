@@ -3,6 +3,11 @@
 
 #include "opennn/response_optimization/feasibility_repair_system.h"
 
+#include "opennn/network/network.h"
+#include "opennn/network/layers/clamping_layer.h"
+#include "opennn/network/layers/dense_layer.h"
+#include "opennn/network/layers/layer_registry.h"
+#include "opennn/network/layers/scaling_layer.h"
 #include "opennn/core/tensor_operations.h"
 
 #ifdef OPENNN_PROFILE_RESPONSE
@@ -15,25 +20,15 @@
 namespace opennn
 {
 
-FeasibilityRepairSystem::FeasibilityRepairSystem(const Model& new_model, span<const Constraint> new_constraints,
+FeasibilityRepairSystem::FeasibilityRepairSystem(Network* new_network, span<const Constraint> new_constraints,
                                                pair<VectorR, VectorR> domain, const Index rounds,
                                                const Index evaluations, const float tolerance, const float margin,
                                                const float new_constraint_tolerance)
-    : FeasibilityRepairSystem(shared_ptr<const Model>(new_model.clone()), new_constraints, move(domain),
-                              rounds, evaluations, tolerance, margin, new_constraint_tolerance)
-{
-}
-
-
-FeasibilityRepairSystem::FeasibilityRepairSystem(shared_ptr<const Model> new_model, span<const Constraint> new_constraints,
-                                               pair<VectorR, VectorR> domain, const Index rounds,
-                                               const Index evaluations, const float tolerance, const float margin,
-                                               const float new_constraint_tolerance)
-    : model(move(new_model)), constraints(new_constraints), feasibility_rounds(rounds),
+    : network(new_network), constraints(new_constraints), feasibility_rounds(rounds),
       feasibility_evaluations(evaluations), numeric_tolerance(tolerance), feasibility_margin_factor(margin),
       constraint_tolerance(new_constraint_tolerance)
 {
-    throw_if(!model || !model->is_set(), "Feasibility repair requires a model.");
+    throw_if(!network, "Feasibility repair requires a network.");
     throw_if(rounds < 0 || evaluations < 1 || !isfinite(tolerance) || tolerance <= 0.0f
              || !isfinite(margin) || margin < 0.0f
              || !isfinite(constraint_tolerance) || constraint_tolerance <= 0.0f, "Invalid feasibility repair settings.");
@@ -47,29 +42,19 @@ FeasibilityRepairSystem::FeasibilityRepairSystem(shared_ptr<const Model> new_mod
                  && constraint.equation.symmetric_order != Index(constraint.values[0]) + 1,
                  "Cardinality repair requires an equation compiled for its budget.");
     }
-    categorical_blocks = model->get_categorical_blocks();
+    categorical_blocks = get_categorical_blocks(network->get_input_variables());
     constraints_read_output = ranges::any_of(constraints, [](const Constraint& constraint)
         { return is_output_coupled(constraint.equation); });
     set_domain(move(domain));
 }
 
 
-FeasibilityRepairSystem::FeasibilityRepairSystem(Network* new_network, span<const Constraint> new_constraints,
-                                               pair<VectorR, VectorR> domain, const Index rounds,
-                                               const Index evaluations, const float tolerance, const float margin,
-                                               const float new_constraint_tolerance)
-    : FeasibilityRepairSystem(NetworkModel(new_network), new_constraints, move(domain), rounds, evaluations, tolerance,
-                              margin, new_constraint_tolerance)
-{
-}
-
-
 void FeasibilityRepairSystem::set_domain(pair<VectorR, VectorR> domain)
 {
-    throw_if(domain.first.size() == 0 || domain.first.size() != model->get_inputs_number()
+    throw_if(domain.first.size() == 0 || domain.first.size() != network->get_inputs_number()
              || domain.second.size() != domain.first.size()
              || !domain.first.allFinite() || !domain.second.allFinite(),
-             "Feasibility repair requires finite input bounds matching the model.");
+             "Feasibility repair requires finite input bounds matching the network.");
     throw_if(!(domain.second - domain.first).allFinite() || (domain.first.array() > domain.second.array()).any(),
              "Feasibility repair domain must have finite, ordered bounds.");
     bounds = {domain.first.cast<double>(), domain.second.cast<double>()};
@@ -275,7 +260,7 @@ const VectorR& FeasibilityRepairSystem::evaluate_outputs(const Eigen::VectorXd& 
 {
     if (evaluated_output.size() == 0 || evaluated_point.size() != point.size() || evaluated_point != point)
     {
-        evaluated_output = model->calculate_output(VectorR(point.cast<float>()));
+        evaluated_output = network->calculate_outputs(VectorR(point.cast<float>()).transpose()).row(0).transpose();
         evaluated_point = point;
     }
 
@@ -387,6 +372,175 @@ void FeasibilityRepairSystem::update_closest_failure()
 }
 
 
+static bool calculate_activation_derivatives(const ActivationFunction activation, VectorR& values, VectorR& derivatives)
+{
+    if (activation == ActivationFunction::Softmax)
+    {
+        values = (values.array() - values.maxCoeff()).exp();
+        values /= values.sum();
+        derivatives = values;
+        return true;
+    }
+
+    derivatives.resize(values.size());
+    for (Index i = 0; i < values.size(); i++)
+    {
+        const float input = values(i);
+        if (input == 0.0f && is_one_of(activation, ActivationFunction::ReLU, ActivationFunction::LeakyReLU))
+            return false;
+        values(i) = activation_forward_value(activation, input);
+        if (activation == ActivationFunction::GELU) derivatives(i) = gelu_derivative(input);
+        else if (activation == ActivationFunction::GELUTanh) derivatives(i) = gelu_tanh_derivative(input);
+        else if (activation == ActivationFunction::SiLU) derivatives(i) = silu_derivative(input);
+        else derivatives(i) = activation_derivative_from_output_value(activation, values(i));
+    }
+    return true;
+}
+
+
+static const CombinationOperator* get_dense_combination(const Dense& dense)
+{
+    if (dense.get_gated() || dense.get_batch_normalization() || dense.get_tied_weight().source
+     || dense.get_operators().empty()) return nullptr;
+    const auto* combination = dynamic_cast<const CombinationOperator*>(dense.get_operators().front());
+    if (!combination || combination->transposed_inference_active || combination->tied_transposed) return nullptr;
+    const TensorView& weights = combination->weights;
+    if (!weights.get_data() || !weights.is_fp32() || weights.get_device() != Device::CPU
+     || weights.get_shape() != Shape{dense.get_inputs_number(), dense.get_outputs_number()}) return nullptr;
+    const TensorView& bias = combination->bias;
+    if (combination->use_bias && (!bias.get_data() || !bias.is_fp32() || bias.get_device() != Device::CPU
+                              || bias.size() != dense.get_outputs_number())) return nullptr;
+    return combination;
+}
+
+
+static bool calculate_scaling_derivatives(const Scaling& layer, VectorR& values, VectorR& derivatives)
+{
+    const auto& scalers = layer.get_scalers();
+    const auto& descriptives = layer.get_descriptives();
+    if (Index(scalers.size()) != values.size() || scalers.size() != descriptives.size()
+     || layer.get_operators().empty()) return false;
+    const auto* operation = dynamic_cast<const ScaleOperator*>(layer.get_operators().front());
+    if (!operation) return false;
+    derivatives.resize(values.size());
+    for (Index i = 0; i < values.size(); i++)
+    {
+        const ScalerMethod scaler = scalers[size_t(i)];
+        if (scaler == ScalerMethod::Logarithm) return false;
+        const Descriptives& descriptive = descriptives[size_t(i)];
+        derivatives(i) = (layer.is_inverse() ? unscaling_affine : scaling_affine)
+            (scaler, descriptive, layer.get_min_range(), layer.get_max_range()).slope;
+        if (layer.is_inverse() && scaler == ScalerMethod::StandardDeviation
+         && descriptive.standard_deviation <= EPSILON) derivatives(i) = 0.0f;
+    }
+    TensorView buffer(values.data(), {1, values.size()}, Type::FP32, Device::CPU);
+    (layer.is_inverse() ? unscale : scale)(buffer, operation->minimums, operation->maximums,
+        operation->means, operation->standard_deviations, operation->scalers,
+        operation->min_range, operation->max_range, buffer);
+    return true;
+}
+
+
+static bool calculate_clamping_derivatives(const Clamping& layer, VectorR& values, VectorR& derivatives)
+{
+    derivatives.setOnes(values.size());
+    if (layer.get_clamping_method() == Clamping::ClampingMethod::NoClamping) return true;
+    const VectorR lower = layer.get_lower_bounds();
+    const VectorR upper = layer.get_upper_bounds();
+    if (lower.size() != values.size() || upper.size() != values.size() || !lower.allFinite() || !upper.allFinite()
+     || (lower.array() > upper.array()).any())
+        return false;
+    for (Index i = 0; i < values.size(); i++)
+    {
+        if (lower(i) != upper(i) && (values(i) == lower(i) || values(i) == upper(i))) return false;
+        derivatives(i) = values(i) > lower(i) && values(i) < upper(i) ? 1.0f : 0.0f;
+    }
+    values = values.cwiseMax(lower).cwiseMin(upper);
+    return true;
+}
+
+
+static bool is_sequential_cpu_network(const Network& network)
+{
+    if (network.get_device() != Device::CPU || network.get_activation_type() != Type::FP32) return false;
+    const auto& layers = network.get_layers();
+    const auto& sources = network.get_source_layers();
+    if (layers.empty() || sources.size() != layers.size()) return false;
+    Index inputs = network.get_inputs_number();
+    for (size_t i = 0; i < layers.size(); i++)
+    {
+        const Layer& layer = *layers[i];
+        if (sources[i].size() != 1 || sources[i][0] != Index(i) - 1
+         || layer.get_input_shape().get_rank() != 1 || layer.get_output_shape().get_rank() != 1
+         || layer.get_inputs_number() != inputs
+         || layer.get_compute_device() != Device::CPU || layer.get_compute_dtype() != Type::FP32) return false;
+        inputs = layer.get_outputs_number();
+    }
+    return true;
+}
+
+
+static MatrixR calculate_network_jacobian(const Network& network, const VectorR& point, const VectorR& output)
+{
+    if (!is_sequential_cpu_network(network)) return {};
+    const auto& layers = network.get_layers();
+    vector<VectorR> derivatives(layers.size());
+    VectorR values = point;
+
+    for (size_t i = 0; i < layers.size(); i++)
+    {
+        const Layer& layer = *layers[i];
+        const LayerType type = layer.get_type();
+        if (is_one_of(type, LayerType::Dense, LayerType::Activation))
+        {
+            if (type == LayerType::Dense)
+            {
+                const auto* combination = get_dense_combination(static_cast<const Dense&>(layer));
+                if (!combination) return {};
+                values = (combination->weights.as_matrix().transpose()*values).eval();
+                if (combination->use_bias) values += combination->bias.as_vector();
+            }
+            if (!calculate_activation_derivatives(layer.get_output_activation(), values, derivatives[i])) return {};
+        }
+        else if (is_one_of(type, LayerType::Scaling, LayerType::Unscaling))
+        {
+            if (!calculate_scaling_derivatives(static_cast<const Scaling&>(layer), values, derivatives[i])) return {};
+        }
+        else if (type == LayerType::Clamping)
+        {
+            if (!calculate_clamping_derivatives(static_cast<const Clamping&>(layer), values, derivatives[i])) return {};
+        }
+        else return {};
+        if (!values.allFinite() || !derivatives[i].allFinite()) return {};
+    }
+    if (values.size() != output.size() || !output.allFinite()
+     || ((values - output).cwiseAbs().array() > 32.0f*numeric_limits<float>::epsilon()
+           *output.cwiseAbs().cwiseMax(1.0f).array()).any()) return {};
+
+    MatrixR jacobian = MatrixR::Identity(output.size(), output.size());
+    for (size_t i = layers.size(); i-- > 0;)
+    {
+        const Layer& layer = *layers[i];
+        if (is_one_of(layer.get_type(), LayerType::Dense, LayerType::Activation)
+         && layer.get_output_activation() == ActivationFunction::Softmax)
+        {
+            const VectorR& probabilities = derivatives[i];
+            const VectorR weighted = jacobian*probabilities;
+            jacobian.array().rowwise() *= probabilities.transpose().array();
+            jacobian.noalias() -= weighted*probabilities.transpose();
+        }
+        else
+            jacobian.array().rowwise() *= derivatives[i].transpose().array();
+        if (layer.get_type() == LayerType::Dense)
+        {
+            const auto* combination = static_cast<const CombinationOperator*>(layer.get_operators().front());
+            jacobian = (jacobian*combination->weights.as_matrix().transpose()).eval();
+        }
+    }
+    return jacobian.allFinite() ? jacobian : MatrixR{};
+}
+
+
 Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout> FeasibilityRepairSystem::calculate_jacobian(
     const Eigen::VectorXd& point, const Eigen::VectorXd& values, const VectorR& output, const Eigen::VectorXd& rows) const
 {
@@ -410,8 +564,8 @@ Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout> FeasibilityRepairS
     const Eigen::VectorXd double_output = output.cast<double>();
     Eigen::VectorXd gradient(point.size());
     Eigen::VectorXd output_gradient;
-    MatrixR model_jacobian;
-    bool model_jacobian_evaluated = false;
+    MatrixR network_jacobian;
+    bool network_jacobian_evaluated = false;
 
     for (Index i = 0; i < values.size(); i++)
     {
@@ -420,18 +574,18 @@ Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Layout> FeasibilityRepairS
         const CompiledExpression& expression = constraints[size_t(i)].equation;
 
         const bool reads_output = is_output_coupled(expression);
-        if (reads_output && !model_jacobian_evaluated)
+        if (reads_output && !network_jacobian_evaluated)
         {
-            model_jacobian = model->calculate_jacobian(VectorR(point.cast<float>()), output);
-            model_jacobian_evaluated = true;
+            network_jacobian = calculate_network_jacobian(*network, VectorR(point.cast<float>()), output);
+            network_jacobian_evaluated = true;
         }
-        if (!reads_output || model_jacobian.size() != 0)
+        if (!reads_output || network_jacobian.size() != 0)
         {
             evaluate_input_gradient(expression, point, double_output, gradient);
             if (reads_output)
             {
                 evaluate_output_gradient(expression, point, double_output, output_gradient);
-                gradient += model_jacobian.transpose().cast<double>()*output_gradient;
+                gradient += network_jacobian.transpose().cast<double>()*output_gradient;
             }
 
             if (gradient.allFinite())
@@ -496,7 +650,7 @@ void FeasibilityRepairSystem::calculate_numerical_jacobian(
             if (step == 0.0) continue;
 
             if (reads_output)
-                probe_output = model->calculate_output(VectorR(probe.cast<float>()));
+                probe_output = network->calculate_outputs(VectorR(probe.cast<float>()).transpose()).row(0).transpose();
 
             const Eigen::VectorXd input = float_points ? Eigen::VectorXd(probe.cast<float>().cast<double>()) : probe;
             const Eigen::VectorXd output = probe_output.cast<double>();

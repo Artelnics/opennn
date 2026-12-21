@@ -3,6 +3,7 @@
 
 #include "opennn/response_optimization/genetic_response.h"
 #include "opennn/response_optimization/feasibility_repair_system.h"
+#include "opennn/network/network.h"
 #include "opennn/core/random_utilities.h"
 #include "opennn/core/statistics.h"
 #include "opennn/core/tensor_operations.h"
@@ -65,12 +66,6 @@ GeneticResponse::GeneticResponse(Network* new_network)
 }
 
 
-GeneticResponse::GeneticResponse(const Model& new_model)
-    : ResponseOptimization(new_model)
-{
-}
-
-
 pair<MatrixR, MatrixR> GeneticResponse::generate_population(const pair<VectorR, VectorR>& domain,
                                                             const MatrixR& ranked_parents) const
 {
@@ -78,7 +73,7 @@ pair<MatrixR, MatrixR> GeneticResponse::generate_population(const pair<VectorR, 
     FeasibilityRepairSystem feasibility_system = make_feasibility_system(domain);
 
     MatrixR inputs(points_number, domain.first.size());
-    MatrixR outputs(points_number, model->get_outputs_number());
+    MatrixR outputs(points_number, network->get_outputs_number());
 
     Index feasible_number = 0;
     Index attempts = 0;

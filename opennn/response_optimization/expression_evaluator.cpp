@@ -3,8 +3,9 @@
 
 #include "opennn/core/pch.h"
 #include "opennn/response_optimization/expression_evaluator.h"
-#include "opennn/response_optimization/model.h"
 #include "opennn/network/network.h"
+#include "opennn/network/layers/layer_registry.h"
+#include "opennn/network/layers/scaling_layer.h"
 #include "opennn/core/string_utilities.h"
 #include "opennn/core/variable.h"
 
@@ -2110,10 +2111,24 @@ struct FormulaParser
 };
 
 
+pair<Eigen::VectorXd, Eigen::VectorXd> get_output_range(const Network& network)
+{
+    const Index outputs_number = network.get_outputs_number();
+
+    pair<Eigen::VectorXd, Eigen::VectorXd> range{Eigen::VectorXd::Zero(outputs_number),
+                                                 Eigen::VectorXd::Ones(outputs_number)};
+
+    const auto* unscaling = static_cast<const Scaling*>(network.get_first(LayerType::Unscaling));
+
+    if (unscaling && unscaling->get_minimums().size() == outputs_number)
+        range = {unscaling->get_minimums().cast<double>(), unscaling->get_maximums().cast<double>()};
+
+    return range;
+}
+
+
 ExpressionNodePtr parse_logic(const string& formula,
-                              const vector<Variable>& input_variables,
-                              const vector<Variable>& output_variables,
-                              const pair<VectorR, VectorR>& output_range,
+                              const Network& network,
                               const pair<VectorR, VectorR>& input_domain,
                               vector<pair<Index, vector<float>>> discrete_columns,
                               const float numeric_tolerance)
@@ -2126,13 +2141,13 @@ ExpressionNodePtr parse_logic(const string& formula,
         values.erase(ranges::unique(values).begin(), values.end());
     }
 
+    const vector<Variable>& input_variables = network.get_input_variables();
     const vector<pair<string, Index>> inputs = get_variable_columns(input_variables);
-    const vector<pair<string, Index>> outputs = get_variable_columns(output_variables);
+    const vector<pair<string, Index>> outputs = get_variable_columns(network.get_output_variables());
 
     const Eigen::VectorXd lower = input_domain.first.cast<double>();
     const Eigen::VectorXd upper = input_domain.second.cast<double>();
-    const Eigen::VectorXd output_lower = output_range.first.cast<double>();
-    const Eigen::VectorXd output_upper = output_range.second.cast<double>();
+    const auto [output_lower, output_upper] = get_output_range(network);
 
     Lexer lexer(formula, true);
 
@@ -2161,40 +2176,6 @@ ExpressionNodePtr parse_logic(const string& formula,
 }
 
 
-CompiledExpression compile_logic_formula(const string& formula,
-                                         const vector<Variable>& input_variables,
-                                         const vector<Variable>& output_variables,
-                                         const pair<VectorR, VectorR>& output_range,
-                                         const pair<VectorR, VectorR>& input_domain,
-                                         const vector<pair<Index, vector<float>>>& discrete_columns,
-                                         const float numeric_tolerance)
-{
-    throw_if(!isfinite(numeric_tolerance) || !(numeric_tolerance > 0.0f),
-             "Logic constraint '" + abbreviate(formula) + "' needs a positive numeric tolerance.");
-
-    ExpressionNodePtr root;
-
-    try
-    {
-        root = parse_logic(formula, input_variables, output_variables, output_range, input_domain, discrete_columns,
-                           numeric_tolerance);
-    }
-    catch (const exception& e)
-    {
-        throw runtime_error("Logic constraint '" + abbreviate(formula) + "' cannot be read. " + e.what());
-    }
-
-    const optional<float> constant = as_constant(*root);
-
-    throw_if(constant > 0.0f, "Logic constraint '" + abbreviate(formula) + "' can never be true.");
-
-    CompiledExpression compiled = constant ? CompiledExpression{} : compile_ast(*root);
-
-    compiled.text = formula;
-
-    return compiled;
-}
-
 }
 
 
@@ -2210,25 +2191,29 @@ CompiledExpression compile_logic(const string& formula,
           || input_domain.second.size() != input_domain.first.size(),
              "Logic constraint '" + abbreviate(formula) + "' needs an input domain matching the network.");
 
-    return compile_logic_formula(formula, network->get_input_variables(), network->get_output_variables(),
-                                 get_output_range(*network), input_domain, discrete_columns, numeric_tolerance);
-}
+    throw_if(!isfinite(numeric_tolerance) || !(numeric_tolerance > 0.0f),
+             "Logic constraint '" + abbreviate(formula) + "' needs a positive numeric tolerance.");
 
+    ExpressionNodePtr root;
 
-CompiledExpression compile_logic(const string& formula,
-                                 const Model& model,
-                                 const pair<VectorR, VectorR>& input_domain,
-                                 const vector<pair<Index, vector<float>>>& discrete_columns,
-                                 const float numeric_tolerance)
-{
-    throw_if(!model.is_set(), "The model has not been set.");
+    try
+    {
+        root = parse_logic(formula, *network, input_domain, discrete_columns, numeric_tolerance);
+    }
+    catch (const exception& e)
+    {
+        throw runtime_error("Logic constraint '" + abbreviate(formula) + "' cannot be read. " + e.what());
+    }
 
-    throw_if(input_domain.first.size() != model.get_inputs_number()
-          || input_domain.second.size() != input_domain.first.size(),
-             "Logic constraint '" + abbreviate(formula) + "' needs an input domain matching the model.");
+    const optional<float> constant = as_constant(*root);
 
-    return compile_logic_formula(formula, model.get_input_variables(), model.get_output_variables(),
-                                 model.get_output_range(), input_domain, discrete_columns, numeric_tolerance);
+    throw_if(constant > 0.0f, "Logic constraint '" + abbreviate(formula) + "' can never be true.");
+
+    CompiledExpression compiled = constant ? CompiledExpression{} : compile_ast(*root);
+
+    compiled.text = formula;
+
+    return compiled;
 }
 
 
@@ -2247,13 +2232,10 @@ vector<string> split_expression_list(const string& expression)
 }
 
 
-namespace
+vector<string> expand_forecast_steps(const string& expression, const Network* network)
 {
+    throw_if(!network, "The neural network has not been set.");
 
-vector<string> expand_steps(const string& expression,
-                            const vector<Variable>& input_variables,
-                            const vector<Variable>& output_variables)
-{
     vector<Token> tokens;
 
     try
@@ -2265,8 +2247,8 @@ vector<string> expand_steps(const string& expression,
         return {};
     }
 
-    const vector<pair<string, Index>> inputs = get_variable_columns(input_variables);
-    const vector<pair<string, Index>> outputs = get_variable_columns(output_variables);
+    const vector<pair<string, Index>> inputs = get_variable_columns(network->get_input_variables());
+    const vector<pair<string, Index>> outputs = get_variable_columns(network->get_output_variables());
 
     vector<size_t> insertions;
     Index steps = 0;
@@ -2314,45 +2296,6 @@ vector<string> expand_steps(const string& expression,
 }
 
 
-CompiledExpression compile_named_expression(const string& expression,
-                                            const vector<Variable>& input_variables,
-                                            const vector<Variable>& output_variables,
-                                            const string& role)
-{
-    throw_if(expression.find_first_of("<>=") != string::npos,
-             role + " '" + abbreviate(expression) + "' cannot contain comparison symbols. Use a condition instead.");
-
-    try
-    {
-        return compile_expression(expression,
-                                  get_variable_columns(input_variables),
-                                  get_variable_columns(output_variables));
-    }
-    catch (const exception& e)
-    {
-        throw runtime_error(role + " '" + abbreviate(expression) + "' cannot be read. " + e.what());
-    }
-}
-
-}
-
-
-vector<string> expand_forecast_steps(const string& expression, const Network* network)
-{
-    throw_if(!network, "The neural network has not been set.");
-
-    return expand_steps(expression, network->get_input_variables(), network->get_output_variables());
-}
-
-
-vector<string> expand_forecast_steps(const string& expression, const Model& model)
-{
-    throw_if(!model.is_set(), "The model has not been set.");
-
-    return expand_steps(expression, model.get_input_variables(), model.get_output_variables());
-}
-
-
 CompiledExpression compile_expression(const string& expression,
                                       const vector<pair<string, Index>>& inputs,
                                       const vector<pair<string, Index>>& outputs)
@@ -2371,18 +2314,19 @@ CompiledExpression compile_expression(const string& expression,
 {
     throw_if(!network, "The neural network has not been set.");
 
-    return compile_named_expression(expression, network->get_input_variables(), network->get_output_variables(),
-                                    role);
-}
+    throw_if(expression.find_first_of("<>=") != string::npos,
+             role + " '" + abbreviate(expression) + "' cannot contain comparison symbols. Use a condition instead.");
 
-
-CompiledExpression compile_expression(const string& expression,
-                                      const Model& model,
-                                      const string& role)
-{
-    throw_if(!model.is_set(), "The model has not been set.");
-
-    return compile_named_expression(expression, model.get_input_variables(), model.get_output_variables(), role);
+    try
+    {
+        return compile_expression(expression,
+                                  get_variable_columns(network->get_input_variables()),
+                                  get_variable_columns(network->get_output_variables()));
+    }
+    catch (const exception& e)
+    {
+        throw runtime_error(role + " '" + abbreviate(expression) + "' cannot be read. " + e.what());
+    }
 }
 
 

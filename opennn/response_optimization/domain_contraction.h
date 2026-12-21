@@ -13,7 +13,6 @@ class DomainContraction : public ResponseOptimization
 public:
 
     explicit DomainContraction(Network* = nullptr);
-    explicit DomainContraction(const Model&);
 
     void set_contraction_factor(float);
 
