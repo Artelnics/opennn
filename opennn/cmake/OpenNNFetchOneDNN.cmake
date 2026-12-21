@@ -38,6 +38,7 @@ endif()
 
 # Same compiler as OpenNN, so a MinGW or Clang build gets a oneDNN it can link.
 set(_opennn_onednn_cmake_args
+    ${_opennn_subbuild_toolchain_args}
     -DCMAKE_BUILD_TYPE:STRING=${_opennn_onednn_build_type}
     -DCMAKE_C_COMPILER:FILEPATH=${CMAKE_C_COMPILER}
     -DCMAKE_CXX_COMPILER:FILEPATH=${CMAKE_CXX_COMPILER}

@@ -84,6 +84,9 @@ public:
 
     void set_restore_best(bool enabled) { restore_best = enabled; }
 
+    // Off: keep the network's scaling descriptives instead of refitting them to the training samples.
+    void set_refit_scaling(bool enabled) noexcept { refit_scaling = enabled; }
+
     void set_gradient_clip_norm(const float new_clip) { gradient_clip_norm = new_clip; }
 
     void set_joint_gradient_arena(bool enabled) noexcept
@@ -353,6 +356,8 @@ protected:
     bool joint_gradient_arena = false;
 
     bool restore_best = true;
+
+    bool refit_scaling = true;
 
     Index maximum_epochs = 10000;
 

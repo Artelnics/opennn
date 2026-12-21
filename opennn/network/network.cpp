@@ -315,6 +315,9 @@ void Network::compile(EffectiveConfig new_config, const bool allocate_parameter_
 void Network::clear_low_precision_parameter_storage()
 {
     parameter_store.clear_derived();
+
+    for (const auto& layer : layers)
+        layer->on_inference_deployment(false);
 }
 
 void Network::warn_if_stale_configuration() const
@@ -1054,8 +1057,18 @@ void Network::forward_propagate(const vector<TensorView>& input_view,
         if (Index(layer_i) >= first_layer_index)
             forward_propagation.inputs[layer_i][source_j] = pick_input(ext_idx);
 
+    // Frozen layers ahead of the first trainable one never back-propagate, so
+    // they run in inference mode: batch normalization keeps its running
+    // statistics instead of re-estimating them from every batch, which is what
+    // keeps a pretrained backbone pretrained while only the head trains.
+    const Index first_trainable_layer_index = is_training(pass)
+        ? get_first_trainable_layer_index() : 0;
+
     for (Index i = first_layer_index; i <= last_layer_index; ++i)
     {
+        const ForwardPropagationMode layer_pass =
+            i < first_trainable_layer_index ? ForwardPropagationMode::Inference : pass;
+
         const vector<Index>& sources = source_layers[i];
         auto& input_slot = forward_propagation.inputs[i];
 
@@ -1073,7 +1086,7 @@ void Network::forward_propagate(const vector<TensorView>& input_view,
             forward_propagation.gather_output_window();
 
         PROFILE_SCOPE("fwd:" + layers[i]->get_name());
-        layers[i]->forward_propagate(forward_propagation, i, pass);
+        layers[i]->forward_propagate(forward_propagation, i, layer_pass);
 
         forward_propagation.inherit_valid_lengths(size_t(i));
     }
@@ -1219,6 +1232,14 @@ void Network::use_compact_parameter_storage()
     parameter_store.validate(config.training_type);
     link_parameters();
     activate_transposed_inference_weights();
+
+    // Both callers have just written this storage, so a layer rewrites values
+    // it has never rewritten before. The statistics go to the device first:
+    // a convolution folds its batch normalization from them.
+    copy_states_device();
+    for (const auto& layer : layers)
+        layer->on_inference_deployment(true);
+    device::synchronize(device::get_compute_stream());
 }
 
 #endif

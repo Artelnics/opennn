@@ -326,6 +326,12 @@ public:
 Index load_darknet_backbone(Network&, const filesystem::path&, Index);
 Index load_darknet_backbone_v11(Network&, const filesystem::path&);
 Index load_yolov8s_onnx(Network&, const filesystem::path& onnx_path, Index n_classes);
+
+// Loads torchvision ResNet weights saved as safetensors into a ResNet built by
+// this library: every convolution with its batch normalization, statistics
+// included, and the classifier only when it has the same number of classes.
+// Returns the number of layers loaded.
+Index load_resnet_safetensors(Network&, const filesystem::path&);
 #endif
 
 }

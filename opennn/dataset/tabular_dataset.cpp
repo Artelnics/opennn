@@ -1115,7 +1115,17 @@ FeatureScaling TabularDataset::prepare_training_scaling(
         statistic_sample_indices = get_used_sample_indices();
 
     vector<Descriptives> feature_descriptives;
-    if (storage_mode == StorageMode::BinaryFile)
+    if (requested.keep_descriptives)
+    {
+        throw_if(requested.size() < ssize(feature_indices),
+                 "TabularDataset {} training scaling has no descriptives to keep.",
+                 variable_role_to_string(role));
+
+        // One per feature: the first block when they repeat per step ahead.
+        feature_descriptives.assign(requested.descriptives.begin(),
+                                    requested.descriptives.begin() + ssize(feature_indices));
+    }
+    else if (storage_mode == StorageMode::BinaryFile)
     {
         const vector<Descriptives> all_descriptives =
             compute_descriptives_streaming(statistic_sample_indices);

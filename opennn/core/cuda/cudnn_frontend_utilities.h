@@ -893,10 +893,52 @@ inline void select_plan_by_energy(graph::Graph& graph, TensorMap& tensors, void*
     }
 }
 
+// Timing runs the graph again and again, so a tensor written over memory that
+// the graph also reads -- running statistics updated in place, a residual join
+// written over its addend -- would be applied once per run. Tensors whose
+// memory another tensor of the pack also covers are pointed at throwaway
+// scratch; the rest are read, or written with the values the real execution
+// writes again right after. Scratch for every tensor held a second set of
+// activations: 860 MiB on ResNet-50 inference at batch 128.
+template<typename TensorMap>
+inline void redirect_aliased_tensors(TensorMap& tensors, vector<Buffer>& scratch)
+{
+    struct Span { void** pointer; const char* begin; const char* end; };
+    vector<Span> spans;
+
+    for (auto& [tensor, pointer] : tensors)
+    {
+        if (tensor->get_is_pass_by_value() || !pointer) continue;
+
+        const auto& dimensions = tensor->get_dim();
+        const auto& strides = tensor->get_stride();  // validated: one per dimension
+
+        int64_t elements = 1;
+        for (size_t i = 0; i < dimensions.size(); ++i)
+            elements += (dimensions[i] - 1) * strides[i];
+
+        const char* const begin = static_cast<const char*>(pointer);
+        spans.push_back({&pointer, begin, begin + elements * element_bytes(tensor->get_data_type())});
+    }
+
+    scratch.reserve(spans.size());
+
+    for (const Span& span : spans)
+    {
+        if (none_of(spans.begin(), spans.end(), [&](const Span& other)
+            { return &other != &span && other.begin < span.end && span.begin < other.end; }))
+            continue;
+
+        Buffer& buffer = scratch.emplace_back(Device::CUDA);
+        buffer.resize_bytes(Index(span.end - span.begin), Device::CUDA);
+        *span.pointer = buffer.data();
+    }
+}
+
 template<typename TensorMap>
 inline void autotune_now(bool& pending, graph::Graph& graph,
-                         TensorMap& tensors, int64_t& workspace_bytes,
-                         const char* tag = nullptr)
+                         const TensorMap& tensors, int64_t& workspace_bytes,
+                         const char* tag, const bool scratch_aliased)
 {
     if (!pending) return;
     pending = false;
@@ -905,15 +947,19 @@ inline void autotune_now(bool& pending, graph::Graph& graph,
     // Tuning buffers are used once; kept in the block cache they stayed resident for the
     // whole cold-cache run (ResNet-50 inference: 1,358 MiB against 834 warm).
     const device::CudaBlockCacheBypass release_tuning_buffers;
+    TensorMap timed = tensors;
+    vector<Buffer> scratch;
     Buffer tune_workspace{Device::CUDA};
     try
     {
+        if (scratch_aliased) redirect_aliased_tensors(timed, scratch);
+
         const int64_t tune_bytes = autotune_workspace_bytes(graph);
         if (tune_bytes > 0) tune_workspace.resize_bytes(Index(tune_bytes), Device::CUDA);
-        check_status(graph.autotune(device::get_cudnn_handle(), tensors, tune_workspace.data()), "autotune");
+        check_status(graph.autotune(device::get_cudnn_handle(), timed, tune_workspace.data()), "autotune");
 
         if (is_convolution_tag(tag) && conv_energy_stage_active())
-            select_plan_by_energy(graph, tensors, tune_workspace.data(), tag);
+            select_plan_by_energy(graph, timed, tune_workspace.data(), tag);
 
         store_cached_plan(graph);
     }
@@ -929,47 +975,6 @@ inline void autotune_now(bool& pending, graph::Graph& graph,
     device::reset_last_error();
 
     workspace_bytes = graph.get_workspace_size();
-}
-
-template<typename TensorMap>
-inline void autotune_with_scratch(bool& pending, graph::Graph& graph,
-                                  const TensorMap& tensors, int64_t& workspace_bytes,
-                                  const char* tag = nullptr)
-{
-    if (!pending) return;
-    if (device::lanes_available() > 1) device::synchronize();
-
-    const device::CudaBlockCacheBypass release_scratch;  // as in autotune_now(); outlives buffers
-    TensorMap scratch = tensors;
-    vector<Buffer> buffers;
-    buffers.reserve(scratch.size());
-
-    try
-    {
-        for (auto& [tensor, pointer] : scratch)
-        {
-            if (tensor->get_is_pass_by_value()) continue;
-
-            int64_t elements = 1;
-            for (const int64_t dimension : tensor->get_dim()) elements *= dimension;
-
-            Buffer& buffer = buffers.emplace_back(Device::CUDA);
-            buffer.resize_bytes(Index(elements * element_bytes(tensor->get_data_type())),
-                                Device::CUDA);
-            pointer = buffer.data();
-        }
-    }
-    catch (const exception& e)
-    {
-        pending = false;
-        buffers.clear();
-        device::reset_last_error();
-        report_autotune_skipped(tag, e.what());
-        workspace_bytes = graph.get_workspace_size();
-        return;
-    }
-
-    autotune_now(pending, graph, scratch, workspace_bytes, tag);
 }
 
 struct GraphSlot
@@ -1010,12 +1015,10 @@ struct GraphSlot
 
 template<typename TensorMap>
 inline void run_slot(GraphSlot& slot, TensorMap& tensors, const char* what,
-                     const string& timing_label, bool scratch_autotune)
+                     const string& timing_label, bool scratch_aliased)
 {
-    if (scratch_autotune)
-        autotune_with_scratch(slot.autotune_pending, *slot.graph, tensors, slot.workspace_bytes, what);
-    else
-        autotune_now(slot.autotune_pending, *slot.graph, tensors, slot.workspace_bytes, what);
+    autotune_now(slot.autotune_pending, *slot.graph, tensors, slot.workspace_bytes, what,
+                 scratch_aliased);
     execute_graph(*slot.graph, tensors, shared_workspace(slot.workspace_bytes), what, timing_label);
 }
 

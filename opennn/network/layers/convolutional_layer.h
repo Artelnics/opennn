@@ -61,7 +61,7 @@ public:
     {
         return slot == ReluMask ? ForwardSlotKind::TrainingOnly : ForwardSlotKind::Pooled;
     }
-    // With batch normalization folded into the weights, inference convolves
+    // With batch normalization folded into the convolution, inference convolves
     // straight into the output slot and never writes ConvolutionView -- so the
     // arena was reserving a second full activation per layer that nothing
     // touched. The guard mirrors forward_propagate_folded's own, because the
@@ -99,6 +99,9 @@ public:
     void apply_input_shape(const Shape&) override;
 
     void on_compute_dtype_changed() override { update_convolution_operator(); }
+#ifdef OPENNN_HAS_CUDA
+    void on_inference_deployment(bool deployed) override;
+#endif
 
     void set_activation_function(const string&);
     void set_batch_normalization(bool new_batch_normalization);
@@ -113,6 +116,15 @@ public:
     void load_onnx_conv_bias(const float* bias, const float* kernel_nchw);
     void reinit_onnx_cls_out(float prior_bias);
 
+    // Loads a PyTorch convolution followed by its BatchNorm2d without folding:
+    // the kernel in OIHW layout and the four per-channel BN tensors, running
+    // statistics included, so a pretrained network keeps its inference output.
+    void load_conv_batch_normalization(const float* kernel_oihw,
+                                       const float* gamma,
+                                       const float* beta,
+                                       const float* running_mean,
+                                       const float* running_variance);
+
     void read_JSON_body(const Json*) override;
     void write_JSON_body(JsonWriter&) const override;
     void on_loaded() override { update_convolution_operator(); }
@@ -124,7 +136,10 @@ private:
 #ifdef OPENNN_HAS_CUDA
     Buffer folded_parameters;
     bool   folded_dirty = true;
+    // The deployed bf16 weights carry the batch normalization scale.
+    bool   scale_in_weights = false;
 
+    void update_folded_parameters();
     bool forward_propagate_folded(ForwardPropagation&, size_t);
 #endif
 

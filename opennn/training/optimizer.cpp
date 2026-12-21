@@ -702,7 +702,8 @@ void Optimizer::prepare_training_artifacts()
             find_scaling_endpoint(*network, role);
         if (!endpoint) return;
 
-        const FeatureScaling requested = endpoint->get_feature_scaling();
+        FeatureScaling requested = endpoint->get_feature_scaling();
+        requested.keep_descriptives = !refit_scaling;
         endpoint->set_feature_scaling(dataset->prepare_training_scaling(
             role, requested, requested.size()));
     };

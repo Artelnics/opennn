@@ -1234,3 +1234,176 @@ TEST(TabularDataset, ConcurrentBinaryFillsReadPreparedStatistics)
     filesystem::remove(csv_path, error);
     filesystem::remove(cache_path, error);
 }
+
+namespace
+{
+
+void read_plant_csv(TabularDataset& dataset, const string& path)
+{
+    dataset.set_data_path(path);
+    dataset.set_separator(Dataset::Separator::Comma);
+    dataset.set_has_header(true);
+    dataset.set_has_ids(false);
+    dataset.set_missing_values_label("NA");
+    dataset.set_display(false);
+    dataset.read_csv();
+    dataset.set_variable_roles(vector<string>{"Input", "Input", "Input", "Target"});
+}
+
+const string plant_csv =
+    "temperature,mode,pressure,flow\n"
+    "10,A,1.5,100\n"
+    "20,B,2.5,200\n"
+    "30,C,3.5,300\n"
+    "40,A,4.5,400\n"
+    "50,B,5.5,500\n"
+    "60,C,6.5,600\n";
+
+const vector<SampleRole> plant_roles = {SampleRole::Training, SampleRole::Testing,
+                                        SampleRole::Training, SampleRole::Validation,
+                                        SampleRole::Training, SampleRole::None};
+
+void set_plant_roles(TabularDataset& dataset)
+{
+    for (Index i = 0; i < ssize(plant_roles); ++i)
+        dataset.set_sample_role(i, plant_roles[size_t(i)]);
+}
+
+}
+
+TEST(TabularDataset, AppendCsvAddsRowsAndKeepsExistingRoles)
+{
+    const string base_path = "temp_append_base.csv";
+    const string batch_path = "temp_append_batch.csv";
+
+    create_temp_csv_file(base_path, plant_csv);
+
+    // Columns in another order, an extra column, a missing value and a category
+    // the model has never seen.
+    create_temp_csv_file(batch_path,
+        "flow,pressure,extra,mode,temperature\n"
+        "700,7.5,x,B,70\n"
+        "800,NA,x,A,80\n"
+        "900,9.5,x,D,90\n");
+
+    TabularDataset dataset;
+    read_plant_csv(dataset, base_path);
+    set_plant_roles(dataset);
+
+    const Index columns = dataset.get_data().cols();
+    const MatrixR before = dataset.get_data();
+
+    EXPECT_EQ(dataset.append_csv(batch_path), 3);
+
+    ASSERT_EQ(dataset.get_samples_number(), 9);
+    EXPECT_EQ(dataset.get_data().cols(), columns);
+    EXPECT_TRUE(dataset.get_data().topRows(6).isApprox(before, 0.0f));
+
+    const vector<SampleRole>& roles = dataset.get_sample_roles();
+    for (Index i = 0; i < 6; ++i)
+        EXPECT_EQ(roles[size_t(i)], plant_roles[size_t(i)]) << "sample " << i;
+
+    EXPECT_EQ(roles[6], SampleRole::Training);
+    EXPECT_EQ(roles[7], SampleRole::None);
+    EXPECT_EQ(roles[8], SampleRole::None);
+
+    const vector<Index> temperature = dataset.get_feature_indices(Index(0));
+    const vector<Index> mode = dataset.get_feature_indices(Index(1));
+    const vector<Index> flow = dataset.get_feature_indices(Index(3));
+
+    EXPECT_FLOAT_EQ(dataset.get_data()(6, temperature[0]), 70.0f);
+    EXPECT_FLOAT_EQ(dataset.get_data()(6, flow[0]), 700.0f);
+    ASSERT_EQ(mode.size(), 3u);
+    EXPECT_FLOAT_EQ(dataset.get_data()(6, mode[0]), 0.0f);
+    EXPECT_FLOAT_EQ(dataset.get_data()(6, mode[1]), 1.0f);
+    EXPECT_FLOAT_EQ(dataset.get_data()(6, mode[2]), 0.0f);
+
+    remove(base_path.c_str());
+    remove(batch_path.c_str());
+}
+
+TEST(TabularDataset, AppendCsvVerifiesTheRowsOfAGrownFile)
+{
+    const string base_path = "temp_append_grown_base.csv";
+    const string grown_path = "temp_append_grown.csv";
+    const string rewritten_path = "temp_append_rewritten.csv";
+
+    create_temp_csv_file(base_path, plant_csv);
+    create_temp_csv_file(grown_path, plant_csv + "70,A,7.5,700\n" "80,B,8.5,800\n");
+
+    string rewritten = plant_csv + "70,A,7.5,700\n";
+    rewritten.replace(rewritten.find("4.5"), 3, "4.6");
+    create_temp_csv_file(rewritten_path, rewritten);
+
+    TabularDataset dataset;
+    read_plant_csv(dataset, base_path);
+    set_plant_roles(dataset);
+
+    EXPECT_THROW(dataset.append_csv(rewritten_path, 6), runtime_error);
+    EXPECT_EQ(dataset.get_samples_number(), 6);
+
+    EXPECT_EQ(dataset.append_csv(grown_path, 6), 2);
+    EXPECT_EQ(dataset.get_samples_number(), 8);
+    EXPECT_EQ(dataset.get_sample_roles()[1], SampleRole::Testing);
+    EXPECT_FLOAT_EQ(dataset.get_data()(7, dataset.get_feature_indices(Index(0))[0]), 80.0f);
+
+    // Nothing new: the file holds only the rows already loaded.
+    EXPECT_EQ(dataset.append_csv(grown_path, 8), 0);
+    EXPECT_EQ(dataset.get_samples_number(), 8);
+
+    remove(base_path.c_str());
+    remove(grown_path.c_str());
+    remove(rewritten_path.c_str());
+}
+
+TEST(TabularDataset, AppendCsvRejectsAFileWithoutAVariable)
+{
+    const string base_path = "temp_append_missing_base.csv";
+    const string batch_path = "temp_append_missing_batch.csv";
+
+    create_temp_csv_file(base_path, plant_csv);
+    create_temp_csv_file(batch_path, "temperature,mode,flow\n" "70,A,700\n");
+
+    TabularDataset dataset;
+    read_plant_csv(dataset, base_path);
+
+    EXPECT_THROW(dataset.append_csv(batch_path), runtime_error);
+    EXPECT_EQ(dataset.get_samples_number(), 6);
+
+    remove(base_path.c_str());
+    remove(batch_path.c_str());
+}
+
+TEST(TabularDataset, TrainingScalingCanKeepTheRequestedDescriptives)
+{
+    TabularDataset dataset(3, {1}, {1});
+    MatrixR raw(3, 2);
+    raw << 10.0f, 100.0f,
+           20.0f, 200.0f,
+           30.0f, 300.0f;
+    dataset.set_data(raw);
+    dataset.set_sample_roles(SampleRole::Training);
+    dataset.set_variable_scalers("MinimumMaximum");
+
+    FeatureScaling requested;
+    requested.descriptives = {Descriptives(0.0f, 40.0f, 20.0f, 10.0f)};
+    requested.scalers = {ScalerMethod::MinimumMaximum};
+    requested.keep_descriptives = true;
+
+    const FeatureScaling kept = dataset.prepare_training_scaling(VariableRole::Input, requested, 1);
+
+    ASSERT_EQ(kept.size(), 1);
+    EXPECT_FLOAT_EQ(kept.descriptives[0].minimum, 0.0f);
+    EXPECT_FLOAT_EQ(kept.descriptives[0].maximum, 40.0f);
+
+    std::array<float, 3> inputs{};
+    dataset.fill_inputs({0, 1, 2}, {0}, inputs.data(), FillMode::Training);
+    EXPECT_NEAR(inputs[0], -0.5f, EPSILON);
+    EXPECT_NEAR(inputs[1],  0.0f, EPSILON);
+    EXPECT_NEAR(inputs[2],  0.5f, EPSILON);
+
+    requested.keep_descriptives = false;
+    const FeatureScaling refitted = dataset.prepare_training_scaling(VariableRole::Input, requested, 1);
+    EXPECT_FLOAT_EQ(refitted.descriptives[0].minimum, 10.0f);
+    EXPECT_FLOAT_EQ(refitted.descriptives[0].maximum, 30.0f);
+}

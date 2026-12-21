@@ -380,7 +380,10 @@ TEST(MeanSquaredErrorTest, BackPropagateMultiheadAttention)
 
     const type error = calculate_numerical_error(loss);
     const VectorR analytical_gradient = calculate_gradient(loss);
-    const VectorR numerical_gradient = calculate_numerical_gradient(loss);
+
+    // Attention is smooth, so a 2^-6 step is safe. At the default 2^-10, scalar
+    // (non-SIMD) builds accumulate enough rounding in the loss to miss 1e-3.
+    const VectorR numerical_gradient = calculate_numerical_gradient(loss, 16.0f);
 
     EXPECT_GE(error, type(0)) << "A mean squared error is a mean of squares and must not be negative.";
     EXPECT_LT((analytical_gradient - numerical_gradient).array().abs().maxCoeff(), type(1.0e-3));

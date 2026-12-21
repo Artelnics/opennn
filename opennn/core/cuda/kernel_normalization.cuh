@@ -36,13 +36,14 @@ void batchnorm_backward_fused_cuda(const Index rows, const Index channels,
                                    T* dpre, float* dgamma, float* dbeta,
                                    float* partials);
 
-template<typename W>
-void conv_bn_fold_cuda(const Index kernels, const Index kernel_size,
-                       const W* weights,
-                       const float* gamma, const float* beta,
-                       const float* mean, const float* variance,
-                       const float epsilon,
-                       W* folded_weights, W* folded_bias);
+void batchnorm_scale_shift_cuda(const Index channels,
+                                const float* gamma, const float* beta,
+                                const float* mean, const float* variance,
+                                const float epsilon,
+                                float* scale, float* shift);
+
+void batchnorm_scale_weights_cuda(const Index kernels, const Index kernel_size,
+                                  const float* scale, __nv_bfloat16* weights);
 
 template<typename T>
 void add_relu_cuda(const Index total, const T* a, const T* b,

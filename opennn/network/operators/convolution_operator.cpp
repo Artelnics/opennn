@@ -37,7 +37,7 @@ struct ConvolutionOperator::ConvGraphCache
     struct Entry
     {
         cudnn_frontend::GraphSlot fwd, wgrad, bgrad, dgrad;
-        shared_ptr<cudnn_frontend::graph::Tensor_attributes> fwd_X, fwd_W, fwd_B, fwd_R, fwd_Y;
+        shared_ptr<cudnn_frontend::graph::Tensor_attributes> fwd_X, fwd_W, fwd_S, fwd_B, fwd_R, fwd_Y;
         shared_ptr<cudnn_frontend::graph::Tensor_attributes> wgrad_X, wgrad_DY, wgrad_DW;
         shared_ptr<cudnn_frontend::graph::Tensor_attributes> bgrad_DY, bgrad_DB;
         shared_ptr<cudnn_frontend::graph::Tensor_attributes> dgrad_W, dgrad_DY, dgrad_DX, dgrad_R;
@@ -103,7 +103,8 @@ krsc_tensor(graph::Graph& graph, const char* name, const Dims& d)
 }
 
 void build_forward(ConvolutionOperator::ConvGraphCache::Entry& entry, const Dims& d,
-                   bool fuse_relu, bool use_bias, Type dtype, bool fuse_residual = false)
+                   bool fuse_relu, bool use_bias, Type dtype, bool fuse_residual = false,
+                   bool batch_norm_folded = false)
 {
     auto graph = new_graph(dtype);
 
@@ -113,7 +114,21 @@ void build_forward(ConvolutionOperator::ConvGraphCache::Entry& entry, const Dims
     entry.fwd_Y = graph->conv_fprop(entry.fwd_X, entry.fwd_W,
                                     conv_attributes<graph::Conv_fprop_attributes>(d));
 
-    if (use_bias)
+    // Folded batch normalization scales the convolution output per channel and
+    // shifts it, both in fp32, so the stored weights are convolved as they are.
+    if (batch_norm_folded)
+    {
+        entry.fwd_S = per_channel_tensor(*graph, "S", d.kernels);
+        entry.fwd_B = per_channel_tensor(*graph, "B", d.kernels);
+
+        entry.fwd_Y = graph->pointwise(entry.fwd_Y, entry.fwd_S,
+                                       graph::Pointwise_attributes()
+                                       .set_mode(PointwiseMode_t::MUL));
+        entry.fwd_Y = graph->pointwise(entry.fwd_Y, entry.fwd_B,
+                                       graph::Pointwise_attributes()
+                                       .set_mode(PointwiseMode_t::ADD));
+    }
+    else if (use_bias)
     {
         entry.fwd_B = graph->tensor(graph::Tensor_attributes()
                                     .set_name("B")
@@ -218,28 +233,38 @@ string conv_timing_label(const ConvolutionOperator& op, const char* kind)
                                           op.row_stride);
 }
 
+// A folded batch normalization adds bias as its shift. folded_scale, when
+// given, is its per-channel fp32 scale, and bias the fp32 shift; without it
+// the weights already carry the scale and bias is in the activations' type.
 bool run_convolution_forward(const ConvolutionOperator& op,
                              const TensorView& input, TensorView& output,
                              void* weights, const TensorView& bias,
-                             bool relu, bool folded, const TensorView* residual = nullptr)
+                             bool relu, bool folded = false,
+                             const TensorView* folded_scale = nullptr,
+                             const TensorView* residual = nullptr)
 {
     return frontend_enabled()
         && run_frontend(*op.conv_graph_cache, "ConvolutionOperator", [&](auto& cache)
     {
         const Index batch = input.get_shape()[0];
+        const bool scaled = folded_scale != nullptr;
         const bool use_bias = folded || op.use_bias;
         const bool with_residual = residual && residual->get_data();
 
-        // Folded variants use negative keys; the residual variant has its own
-        // offset so both can coexist with the ordinary forward graph.
-        const Index key = !folded ? batch : with_residual ? -batch - (Index(1) << 20) : -batch;
+        // Folded variants use negative keys, offset per graph -- with or
+        // without the scale, with or without the residual -- so that all of
+        // them can coexist with the ordinary forward graph.
+        const Index variant = (with_residual ? 1 : 0) + (scaled ? 0 : 2);
+        const Index key = !folded ? batch : -batch - variant * (Index(1) << 20);
         auto& entry = detail::bounded_cache_entry(cache.entries, key, graph_cache_capacity);
         if (!entry.fwd.graph)
-            build_forward(entry, make_dims(op, batch), relu, use_bias, input.get_type(), with_residual);
+            build_forward(entry, make_dims(op, batch), relu, use_bias, input.get_type(),
+                          with_residual, scaled);
 
         VariantPack tensors;
         tensors[entry.fwd_X] = input.get_data();
         tensors[entry.fwd_W] = weights;
+        if (scaled) tensors[entry.fwd_S] = folded_scale->get_data();
         if (use_bias) tensors[entry.fwd_B] = bias.get_data();
         if (with_residual) tensors[entry.fwd_R] = residual->get_data();
         tensors[entry.fwd_Y] = output.get_data();
@@ -590,28 +615,30 @@ void ConvolutionOperator::apply_gpu(const TensorView& input, TensorView& output)
     }
 
     const bool ran = cudnn_frontend::run_convolution_forward(
-        *this, input, output, weights_data, bias, fuse_relu, false);
+        *this, input, output, weights_data, bias, fuse_relu);
 
     if (!ran) cudnn_frontend::throw_frontend_unavailable("ConvolutionOperator: GPU convolution");
 }
 
 void ConvolutionOperator::apply_gpu_folded(const TensorView& input,
-                                           const TensorView& folded_weights,
+                                           const TensorView* folded_scale,
                                            const TensorView& folded_bias,
                                            bool relu, TensorView& output,
                                            const TensorView* residual) const
 {
     PROFILE_SCOPE_BYTES("op:conv_fwd", minimum_traffic_bytes(input, output));
 
-    // Folding batch norm into the weights is only a win if the convolution it
-    // feeds is still cuDNN's. Routing it through a GEMM instead measured 9.9 ms
-    // a call against cuDNN's 1.6 ms: a 1x1 convolution becomes an extremely
-    // skinny matrix product (M ~ 400k, K = N = 64) and cuBLASLt has nothing
-    // good for that shape. The forward graph already ends in ADD and RELU
-    // pointwises, so the folded weights and bias drop straight into it and the
-    // batch norm pass disappears with no kernel downgrade.
+    // Folding batch norm into the convolution is only a win if the convolution
+    // it feeds is still cuDNN's. Routing it through a GEMM instead measured
+    // 9.9 ms a call against cuDNN's 1.6 ms: a 1x1 convolution becomes an
+    // extremely skinny matrix product (M ~ 400k, K = N = 64) and cuBLASLt has
+    // nothing good for that shape. The forward graph already ends in pointwises,
+    // so the per-channel scale and shift join them and the batch norm pass
+    // disappears with no second copy of the weights. In bf16 the scale costs
+    // cuDNN's precompiled engines, so weights deployed for bf16 inference
+    // carry it themselves and the graph adds only the shift.
     const bool ran = cudnn_frontend::run_convolution_forward(
-        *this, input, output, folded_weights.get_data(), folded_bias, relu, true, residual);
+        *this, input, output, weights.get_data(), folded_bias, relu, true, folded_scale, residual);
 
     // Same answer as apply_gpu and the backward pass: when no plan is available,
     // say whether the card is too old or the plan could not be built, and stop.

@@ -171,6 +171,13 @@ public:
 
     void read_csv();
 
+    // Appends the rows of a CSV file laid out like the data source, matching
+    // columns by header name, and returns how many. Variables and existing roles
+    // do not change; a new sample is Training, or None when a used variable is
+    // missing or has an unknown category. The first verified_rows rows of the
+    // file must be the samples already held. Requires StorageMode::Matrix.
+    Index append_csv(const filesystem::path&, Index verified_rows = 0);
+
     void fill_inputs(const vector<Index>&,
                      const vector<Index>&,
                      float*,

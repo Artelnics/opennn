@@ -6,7 +6,9 @@
 #include "opennn/core/string_utilities.h"
 
 #ifdef OPENNN_HAS_CUDA
+#include "opennn/core/cuda/kernel_cast.cuh"
 #include "opennn/core/cuda/kernel_normalization.cuh"
+#include "opennn/core/device_backend.h"
 #endif
 
 namespace opennn
@@ -412,6 +414,33 @@ void Convolutional::load_onnx_folded_conv_bn(const float* kernel_nchw,
 #endif
 }
 
+void Convolutional::load_conv_batch_normalization(const float* kernel_oihw,
+                                                  const float* gamma,
+                                                  const float* beta,
+                                                  const float* running_mean,
+                                                  const float* running_variance)
+{
+    throw_if(!batch_norm.active(),
+             "Convolutional layer '{}': load_conv_batch_normalization requires batch normalization.",
+             label);
+
+    const Index O = convolution.kernels_number;
+
+    float* const weights = convolution.weights.as<float>();
+    for_each_kernel_weight(convolution, [&](Index ohwi, Index oihw, Index)
+                           { weights[ohwi] = kernel_oihw[oihw]; });
+
+    copy_n(gamma,            O, batch_norm.gamma.as<float>());
+    copy_n(beta,             O, batch_norm.beta.as<float>());
+    copy_n(running_mean,     O, batch_norm.running_mean.as<float>());
+    copy_n(running_variance, O, batch_norm.running_variance.as<float>());
+    batch_norm.invalidate_inference_cache();
+
+#ifdef OPENNN_HAS_CUDA
+    folded_dirty = true;
+#endif
+}
+
 void Convolutional::get_folded_parameters(vector<float>& kernel_oihw, vector<float>& bias) const
 {
     const Index O  = convolution.kernels_number;
@@ -494,6 +523,12 @@ void Convolutional::forward_propagate(ForwardPropagation& forward_propagation, s
         folded_dirty = true;
     else if (forward_propagate_folded(forward_propagation, layer))
         return;
+
+    // Any pass but the folded one would apply batch normalization on top of
+    // the scale the weights already carry.
+    throw_if(scale_in_weights,
+             "Convolutional layer '{}': its weights were deployed for inference with batch "
+             "normalization folded in; recompile the network to train it.", label);
 #endif
 
     Layer::forward_propagate(forward_propagation, layer, pass);
@@ -509,10 +544,77 @@ void Convolutional::recompute_forward_slot(ForwardPropagation& forward_propagati
 
 #ifdef OPENNN_HAS_CUDA
 
+namespace
+{
+
+// folded_parameters holds the fp32 scale and shift, then the bf16 shift.
+Index bf16_shift_offset(Index kernels)
+{
+    return get_aligned_bytes(2 * kernels * Index(sizeof(float)));
+}
+
+}
+
+void Convolutional::on_inference_deployment(bool deployed)
+{
+    scale_in_weights = false;
+    folded_dirty = true;
+
+    // bf16 weights only. In fp32 cuDNN runs the scale-and-shift graph on TF32
+    // engines that beat the shift-only graph's: ResNet-50 at batch 1 runs 30%
+    // faster with it. INT8 weights are dequantized per call, outside the
+    // folded pass. Inputs whose channels are not a multiple of 8, like an
+    // image network's three, keep the scale too: their shift-only graph gets a
+    // generic engine without tensor cores, nearly twice as slow on ResNet-50's
+    // first layer.
+    if (!deployed || !batch_norm.active() || !convolution.weights.is_bf16()
+        || !convolution.weights.is_cuda() || !batch_norm.running_variance.is_cuda()
+        || convolution.kernel_channels % 8 != 0)
+        return;
+
+    scale_in_weights = true;
+    update_folded_parameters();
+
+    const Index kernels = convolution.kernels_number;
+    batchnorm_scale_weights_cuda(kernels, convolution.weights.size() / kernels,
+                                 folded_parameters.as<float>(),
+                                 convolution.weights.as<bfloat16>());
+}
+
+// The batch normalization reduced to one fp32 scale and shift per channel and,
+// when the weights carry the scale, the shift again in bf16 after them: the
+// shift-only graph adds it in the activations' type.
+void Convolutional::update_folded_parameters()
+{
+    const Index kernels = convolution.kernels_number;
+
+    folded_parameters.resize_bytes(scale_in_weights
+                                       ? bf16_shift_offset(kernels) + kernels * Index(sizeof(bfloat16))
+                                       : 2 * kernels * Index(sizeof(float)),
+                                   Device::CUDA);
+
+    float* const scale = folded_parameters.as<float>();
+    float* const shift = scale + kernels;
+
+    batchnorm_scale_shift_cuda(kernels,
+                               batch_norm.gamma.as<float>(), batch_norm.beta.as<float>(),
+                               batch_norm.running_mean.as<float>(),
+                               batch_norm.running_variance.as<float>(),
+                               BN_EPSILON, scale, shift);
+
+    if (scale_in_weights)
+        cast_fp32_to_bf16(kernels, shift,
+                          reinterpret_cast<bfloat16*>(folded_parameters.as<char>()
+                                                      + bf16_shift_offset(kernels)),
+                          device::get_compute_stream());
+
+    folded_dirty = false;
+}
+
 bool Convolutional::forward_propagate_folded(ForwardPropagation& forward_propagation, size_t layer)
 {
-    // No longer restricted to 1x1: the fold rescales weights, and the cuDNN
-    // forward graph it now feeds convolves any shape. The restriction existed
+    // No longer restricted to 1x1: the fold scales the convolution output per
+    // channel inside the cuDNN forward graph, which convolves any shape. The restriction existed
     // because the old folded path was a GEMM, which only expresses a pointwise
     // convolution.
     if (!batch_norm.active())
@@ -530,40 +632,30 @@ bool Convolutional::forward_propagate_folded(ForwardPropagation& forward_propaga
         folded_dirty = true;
     }
 
-    const Index weight_count = convolution.weights.size();
-    const Index kernel_size  = convolution.kernel_height * convolution.kernel_width * convolution.kernel_channels;
+    const Index kernels = convolution.kernels_number;
 
-    // The folded parameters carry the network's own precision. Emitting fp32
-    // into a bf16 network sent linear_forward down data_for_gemm_dtype(input,
-    // weights.get_type()), which upcasts the activations to match the weights.
-    const Type folded_type = convolution.weights.get_type();
-    const Index folded_element = convolution.weights.is_bf16()
-        ? Index(sizeof(bfloat16)) : Index(sizeof(float));
-
+    // Only the per-channel scale and shift are folded, in fp32; the weights are
+    // convolved as stored. Folding into a rescaled copy of the weights kept a
+    // second set of convolution weights resident through inference. Weights
+    // deployed for bf16 inference are the exception: they are the only copy,
+    // so they took the scale in place, and only the shift remains.
     if (folded_dirty)
-    {
-        folded_parameters.resize_bytes((weight_count + convolution.kernels_number) * folded_element,
-                                       Device::CUDA);
-        convolution.weights.dispatch([&]<typename W>()
-        {
-            conv_bn_fold_cuda(convolution.kernels_number, kernel_size,
-                              convolution.weights.as<W>(),
-                              batch_norm.gamma.as<float>(), batch_norm.beta.as<float>(),
-                              batch_norm.running_mean.as<float>(),
-                              batch_norm.running_variance.as<float>(),
-                              BN_EPSILON,
-                              folded_parameters.as<W>(),
-                              folded_parameters.as<W>() + weight_count);
-        });
-        folded_dirty = false;
-    }
+        update_folded_parameters();
 
-    const TensorView folded_weights(folded_parameters.data(),
-        convolution.weights.get_shape(), folded_type, Device::CUDA);
+    throw_if(scale_in_weights && !input.is_bf16(),
+             "Convolutional layer '{}': weights deployed for bf16 inference need bf16 inputs.",
+             label);
 
-    const TensorView folded_bias(
-        static_cast<char*>(folded_parameters.data()) + weight_count * folded_element,
-        Shape{convolution.kernels_number}, folded_type, Device::CUDA);
+    const TensorView folded_scale(folded_parameters.as<float>(),
+                                  Shape{kernels}, Type::FP32, Device::CUDA);
+
+    const TensorView folded_bias = scale_in_weights
+        ? TensorView(folded_parameters.as<char>() + bf16_shift_offset(kernels),
+                     Shape{kernels}, Type::BF16, Device::CUDA)
+        : TensorView(folded_parameters.as<float>() + kernels,
+                     Shape{kernels}, Type::FP32, Device::CUDA);
+
+    const TensorView* const scale = scale_in_weights ? nullptr : &folded_scale;
 
     const bool relu = batch_norm.fuse_relu;
     TensorView& output = batch_norm.get_output(forward_propagation, layer);
@@ -574,11 +666,11 @@ bool Convolutional::forward_propagate_folded(ForwardPropagation& forward_propaga
         // used to be its own pass over the block output and became the largest
         // kernel in the network once the fold removed batch norm.
         const TensorView& residual_view = forward_propagation.inputs[layer][1];
-        convolution.apply_gpu_folded(input, folded_weights, folded_bias, relu, output,
+        convolution.apply_gpu_folded(input, scale, folded_bias, relu, output,
                                      &residual_view);
     }
     else
-        convolution.apply_gpu_folded(input, folded_weights, folded_bias, relu, output);
+        convolution.apply_gpu_folded(input, scale, folded_bias, relu, output);
 
     activation_operator.forward_propagate(forward_propagation, layer, ForwardPropagationMode::Inference);
 

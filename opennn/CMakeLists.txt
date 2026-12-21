@@ -130,7 +130,7 @@ list(FILTER HEADER_FILES EXCLUDE REGEX "/core/cuda/flash_attention_shim/")
 
 if(NOT OpenNN_BUILD_VISION)
     set(_opennn_vision_pattern
-        ".*/(convolutional_layer|pooling_layer|pooling_layer_3d|normalization_layer_3d|grouped_query_attention_layer|flatten_layer|embedding_layer|multihead_attention_layer|detection_layer|detection_v8_layer|detection_v8_operator|onnx_loader|yolo_dataset(_io)?|segmentation_dataset)\\.cpp$")
+        ".*/(convolutional_layer|pooling_layer|pooling_layer_3d|normalization_layer_3d|grouped_query_attention_layer|flatten_layer|embedding_layer|multihead_attention_layer|detection_layer|detection_v8_layer|detection_v8_operator|onnx_loader|safetensors_loader|yolo_dataset(_io)?|segmentation_dataset)\\.cpp$")
     list(FILTER CPP_SOURCES EXCLUDE REGEX "${_opennn_vision_pattern}")
 endif()
 
@@ -196,6 +196,16 @@ target_link_libraries(opennn PUBLIC
     $<INSTALL_INTERFACE:ZLIB::ZLIBSTATIC>)
 
 include(ExternalProject)
+
+# Dependencies built by ExternalProject are separate CMake runs that inherit
+# nothing from this one: without the toolchain file, cross-compiling OpenNN
+# would build them for the host.
+set(_opennn_subbuild_toolchain_args)
+if(CMAKE_CROSSCOMPILING AND CMAKE_TOOLCHAIN_FILE)
+    list(APPEND _opennn_subbuild_toolchain_args
+        "-DCMAKE_TOOLCHAIN_FILE:FILEPATH=${CMAKE_TOOLCHAIN_FILE}")
+endif()
+
 set(_opennn_jpeg_install_dir
     ${CMAKE_BINARY_DIR}/_deps/opennn_libjpeg_turbo-install)
 set(_opennn_jpeg_include_dir
@@ -211,7 +221,9 @@ endif()
 file(MAKE_DIRECTORY ${_opennn_jpeg_include_dir} ${_opennn_jpeg_lib_dir})
 
 set(_opennn_jpeg_cmake_args
+    ${_opennn_subbuild_toolchain_args}
     -DCMAKE_BUILD_TYPE:STRING=${CMAKE_BUILD_TYPE}
+    -DCMAKE_C_COMPILER:FILEPATH=${CMAKE_C_COMPILER}
     -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
     -DCMAKE_INSTALL_INCLUDEDIR=${CMAKE_INSTALL_INCLUDEDIR}
     -DCMAKE_INSTALL_LIBDIR=${CMAKE_INSTALL_LIBDIR}

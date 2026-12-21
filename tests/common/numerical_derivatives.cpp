@@ -128,7 +128,7 @@ VectorR calculate_gradient(Loss& loss)
 }
 
 
-VectorR calculate_numerical_gradient(Loss& loss)
+VectorR calculate_numerical_gradient(Loss& loss, const float step_scale)
 {
     TrainingSetup setup(loss, "calculate_numerical_gradient");
 
@@ -153,7 +153,7 @@ VectorR calculate_numerical_gradient(Loss& loss)
 
     for (Index parameter = 0; parameter < parameters_number; ++parameter)
     {
-        const float step = central_difference_step(parameters(parameter));
+        const float step = step_scale * central_difference_step(parameters(parameter));
         numerical_gradient(parameter) = (error_with_offset(parameter, step)
                                          - error_with_offset(parameter, -step)) / (2.0f * step);
     }

@@ -17,6 +17,9 @@ float   central_difference_step(float x);
 
 float   calculate_numerical_error(Loss& loss);
 VectorR calculate_gradient(Loss& loss);
-VectorR calculate_numerical_gradient(Loss& loss);
+
+// A larger step_scale reduces the rounding noise of the difference, for smooth
+// networks whose loss sums many terms. Keep 1 near activation kinks.
+VectorR calculate_numerical_gradient(Loss& loss, float step_scale = 1.0f);
 
 }
