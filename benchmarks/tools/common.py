@@ -213,7 +213,7 @@ def cpu_busy_fraction(seconds: float = 1.0,
             return 0.0
         return max(0.0, 1.0 - (idle_after - idle_before) / elapsed)
 
-    wanted = None if cores is None else {f"cpu{index}" for index in cores}
+    wanted = {f"cpu{index}" for index in cores} if cores else None
 
     def snapshot() -> tuple[int, int]:
         total = idle = 0
@@ -269,7 +269,8 @@ class ForeignActivity:
     def __init__(self, launched_pid: int, cores: list[int] | None = None,
                  interval: float = 1.0):
         self.own = {os.getpid(), launched_pid}
-        self.cores = None if cores is None else set(cores)
+        # No detected performance cores (WSL has no cpufreq) means all of them.
+        self.cores = set(cores) if cores else None
         self.interval = interval
         self.samples: list[tuple[float, float, float]] = []   # start, end, fraction
         self.ncpus = os.cpu_count() or 1
@@ -627,6 +628,13 @@ class Monitor:
 
     def __init__(self, interval_ms: int = 20, measure_idle_first: bool = True,
                  device: str = "cuda"):
+        # Under WSL2 every NVML query crosses into the Windows driver, and
+        # polling at 20 ms slowed a Python framework's dense inference by 7%
+        # while OpenNN was unaffected. WSL gives no power samples anyway, so
+        # only memory is polled there, and peaks that matter last far longer
+        # than 250 ms.
+        if "microsoft" in platform.release().lower():
+            interval_ms = max(interval_ms, 250)
         self.interval_ms = int(os.environ.get("OPENNN_BENCH_MONITOR_MS", interval_ms))
         self.power_drain_ms = int(os.environ.get("OPENNN_BENCH_POWER_DRAIN_MS", 1000))
         self.device = device
