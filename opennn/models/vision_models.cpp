@@ -4,6 +4,7 @@
 #include "opennn/models/models.h"
 #include "opennn/core/log.h"
 
+#include <array>
 #include <utility>
 
 #include "opennn/core/io_utilities.h"
@@ -904,9 +905,9 @@ Yolo::Yolo(const Shape& input_shape,
         maps = Vgg::build(*this, input_shape, body_activation);
     else
     {
-        static constexpr array variants{Darknet::Variant::DarknetTiny, Darknet::Variant::DarknetTinyV3,
-                                        Darknet::Variant::Darknet53, Darknet::Variant::CSPDarknet53,
-                                        Darknet::Variant::CSPDarknet53v11};
+        static constexpr std::array variants{
+            Darknet::Variant::DarknetTiny, Darknet::Variant::DarknetTinyV3, Darknet::Variant::Darknet53,
+            Darknet::Variant::CSPDarknet53, Darknet::Variant::CSPDarknet53v11};
         const auto selected = ranges::find(variants, backbone, backbone_kind);
         throw_if(selected == variants.end(), "YOLO requires a network for a custom backbone.");
         maps = Darknet::build(*this, input_shape, *selected, body_activation, model_size);

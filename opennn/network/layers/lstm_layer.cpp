@@ -5,6 +5,7 @@
 #include "opennn/network/layers/layer_registry.h"
 
 #include "opennn/core/device_backend.h"
+#include "opennn/core/json.h"
 #include "opennn/core/memory_debug.h"
 #include "opennn/core/random_utilities.h"
 #include "opennn/core/profiler.h"
@@ -12,6 +13,7 @@
 #include "opennn/core/tensor_operations.h"
 #include "opennn/network/forward_propagation.h"
 #include "opennn/network/back_propagation.h"
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -1795,8 +1797,8 @@ static array<const TensorView*, 2 * LSTMOperator::GateCount> cudnn_gate_pairs(
     const LSTMOperator::GateViews& input, const LSTMOperator::GateViews& recurrent = {})
 {
     // cuDNN puts input before forget, for both weights and their gradients.
-    constexpr array order{LSTMOperator::Input, LSTMOperator::Forget,
-                          LSTMOperator::Candidate, LSTMOperator::Output};
+    constexpr std::array order{LSTMOperator::Input, LSTMOperator::Forget,
+                               LSTMOperator::Candidate, LSTMOperator::Output};
     array<const TensorView*, 2 * LSTMOperator::GateCount> views;
     for (size_t gate = 0; gate < order.size(); ++gate)
     {
