@@ -20,7 +20,15 @@ endif()
 file(GLOB_RECURSE TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
 list(FILTER TEST_SOURCES EXCLUDE REGEX "-DESKTOP-[^/\\\\]*\\.cpp$")
 
+# The dense-forward memory cap measures one process. A prior test can leave
+# reusable allocator arenas that invalidate the oversized-allocation control.
+set(memory_test_source "${CMAKE_CURRENT_SOURCE_DIR}/network/linear_forward_memory_test.cpp")
+list(REMOVE_ITEM TEST_SOURCES "${memory_test_source}")
+add_executable(opennn_linear_forward_memory_test common/main.cpp "${memory_test_source}")
+target_link_libraries(opennn_linear_forward_memory_test PRIVATE GTest::gtest opennn)
+
 add_executable(opennn_tests ${TEST_SOURCES})
+add_dependencies(opennn_tests opennn_linear_forward_memory_test)
 
 target_link_libraries(opennn_tests PRIVATE GTest::gtest opennn)
 
@@ -34,6 +42,7 @@ target_precompile_headers(opennn_expression_execution_tests PRIVATE common/pch.h
 
 if(WIN32)
     target_link_libraries(opennn_tests PRIVATE ws2_32)
+    target_link_libraries(opennn_linear_forward_memory_test PRIVATE ws2_32)
     target_link_libraries(opennn_expression_execution_tests PRIVATE ws2_32)
 endif()
 
@@ -48,5 +57,6 @@ endif()
 target_precompile_headers(opennn_tests PRIVATE common/pch.h)
 
 add_test(NAME run_tests COMMAND opennn_tests)
+add_test(NAME linear_forward_memory COMMAND opennn_linear_forward_memory_test)
 set(OpenNN_UNIT_TEST_TIMEOUT 600 CACHE STRING "Unit-suite timeout in seconds")
-set_tests_properties(run_tests PROPERTIES TIMEOUT ${OpenNN_UNIT_TEST_TIMEOUT})
+set_tests_properties(run_tests linear_forward_memory PROPERTIES TIMEOUT ${OpenNN_UNIT_TEST_TIMEOUT})

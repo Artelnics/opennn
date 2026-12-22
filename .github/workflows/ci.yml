@@ -332,6 +332,7 @@ jobs:
         run: |
           cmake --build build-coverage --target opennn_tests --parallel 2
           ./build-coverage/bin/opennn_tests
+          ./build-coverage/bin/opennn_linear_forward_memory_test
       - name: Enforce and publish baseline
         run: |
           gcovr --root "$PWD" --filter 'opennn/' --exclude 'opennn/core/cuda/' --exclude '.*\.cu$' \
