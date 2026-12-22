@@ -5,6 +5,7 @@
 #include "opennn/network/layers/layer_registry.h"
 
 #include "opennn/core/device_backend.h"
+#include "opennn/core/memory_debug.h"
 #include "opennn/core/random_utilities.h"
 #include "opennn/core/profiler.h"
 #include "opennn/core/string_utilities.h"
@@ -269,53 +270,48 @@ struct OneDnnLstmPlan
     unique_ptr<lstm_backward::primitive_desc> backward_desc;
     unique_ptr<lstm_backward> backward;
 
+    // A shared part, then one area per concurrent execution, each slice's
+    // sequences in it. The forward pass keeps them in the layer state: header,
+    // packed weights and zero initial state, then per area the scratchpad,
+    // final hidden and cell state and the slice's input and output. The
+    // backward pass keeps them in its scratch: the backward weights, then per
+    // area the scratchpad, workspace, the slice's sequences, their gradients
+    // and its share of the weight gradients.
     size_t weights_layer_offset = 0;
     size_t weights_iter_offset = 0;
-    size_t workspace_offset = 0;
-    size_t scratchpad_offset = 0;
-    size_t iter_state_offset = 0;
-    size_t iter_state_bytes = 0;
-    size_t state_bytes = 0;
     size_t zero_iter_offset = 0;
-    bool batch_major_sequences = false;
-    bool provide_src_iter = false;
+    size_t iter_state_bytes = 0;
+    size_t shared_bytes = 0;
+
+    size_t scratchpad_bytes = 0;          // offsets within an area from here
+    size_t workspace_offset = 0;
+    size_t source_offset = 0;
+    size_t sequence_offset = 0;
+    size_t sequence_delta_offset = 0;
+    size_t source_delta_offset = 0;
+    size_t weights_layer_delta_offset = 0;
+    size_t weights_iter_delta_offset = 0;
+    size_t bias_delta_offset = 0;
+    size_t worker_bytes = 0;
+
+    size_t worker_offset(Index worker) const { return shared_bytes + size_t(worker) * worker_bytes; }
+    size_t state_bytes(Index workers) const { return worker_offset(workers); }
 
     OneDnnLstmPlan(Index batch, Index time, Index inputs, Index hidden, bool training)
     {
         const memory::dims src_dims{time, batch, inputs};
         const memory::dims dst_dims{time, batch, hidden};
 
-        // oneDNN 3.x accepts physical NTC in its JIT RNN, but accepting it and
-        // running it well are different things: brgemm dispatches either way,
-        // and on NTC it strides across the batch for every timestep instead of
-        // walking one contiguous plane. Describing the storage directly saves a
-        // transpose and costs more than the transpose is worth.
-        //
-        // Measured on LSTM(15->128), 24 steps, batch 256, as the median oneDNN
-        // primitive time over 685 executions -- not end-to-end throughput,
-        // which is too noisy at this margin to see it:
-        //
-        //     NTC  3.860 / 3.866 ms      TNC  3.672 / 3.673 ms
-        //
-        // two independent passes each. The transpose it now pays for is
-        // batch*time*inputs, 368 KiB here, one parallel memcpy loop against a
-        // 3.7 ms primitive. PyTorch reaches the same brgemm:avx2 kernel through
-        // TNC, which is what prompted comparing them.
-        //
-        // OPENNN_RNN_ONEDNN_BATCH_MAJOR=1 restores the NTC description so the
-        // choice stays measurable. oneDNN 2.x never took this path: it drops to
-        // its reference RNN on NTC, so it keeps TNC as it always did.
-#if DNNL_VERSION_MAJOR >= 3
-        batch_major_sequences = !training
-            && env_flag_enabled("OPENNN_RNN_ONEDNN_BATCH_MAJOR", false);
-#endif
-        const memory::format_tag sequence_layout =
-            batch_major_sequences ? memory::format_tag::ntc
-                                  : memory::format_tag::tnc;
+        // Time-major (TNC), not batch-major (NTC): oneDNN 3.x runs NTC through
+        // the same brgemm kernel but strides across the batch at every step,
+        // and LSTM(15->128) over 24 steps at batch 256 took 3.86 ms a primitive
+        // on NTC against 3.67 ms on TNC, more than the transpose costs.
+        // PyTorch reaches the kernel through TNC too, and oneDNN 2.x drops to
+        // its reference RNN on NTC.
         src_layer_desc = memory::desc(src_dims, memory::data_type::f32,
-                                      sequence_layout);
+                                      memory::format_tag::tnc);
         dst_layer_desc = memory::desc(dst_dims, memory::data_type::f32,
-                                      sequence_layout);
+                                      memory::format_tag::tnc);
         if (!training)
             iter_desc = memory::desc({1, 1, batch, hidden},
                                      memory::data_type::f32,
@@ -341,19 +337,10 @@ struct OneDnnLstmPlan
         const memory::desc& forward_weights_iter_desc =
             training ? user_weights_iter_desc : any_weights_iter;
         const memory::desc none;
-        // An explicit zeroed src_iter, rather than none. Passing none asks
-        // oneDNN to synthesise the zero initial state itself, and it charges
-        // more for that than the 128 KiB memset below costs. Median primitive
-        // time over 685 executions, two passes each:
-        //
-        //     none  3.732 / 3.731 ms      zeroed src_iter  3.692 / 3.692 ms
-        //
-        // It is also what PyTorch passes for the same cell, which is how the
-        // difference was found: with this and TNC the two engines' primitive
-        // descriptors are byte-identical.
-        provide_src_iter = !training
-            && env_flag_enabled("OPENNN_RNN_ONEDNN_SRC_ITER", true);
-        const memory::desc& src_iter_desc = provide_src_iter ? iter_desc : none;
+        // An explicit zeroed src_iter in inference, rather than none: oneDNN
+        // charges more for synthesising the zero state (3.73 ms a primitive
+        // against 3.69 ms), and it is what PyTorch passes for the same cell.
+        const memory::desc& src_iter_desc = training ? none : iter_desc;
         primitive_attr attributes;
         attributes.set_scratchpad_mode(scratchpad_mode::user);
 
@@ -379,22 +366,23 @@ struct OneDnnLstmPlan
 #endif
         forward = lstm_forward(forward_desc);
 
-        weights_layer_offset = ONEDNN_LSTM_STATE_HEADER;
-        weights_iter_offset = align_onednn_offset(
-            weights_layer_offset + forward_desc.weights_layer_desc().get_size());
-        workspace_offset = align_onednn_offset(
-            weights_iter_offset + forward_desc.weights_iter_desc().get_size());
-        scratchpad_offset = align_onednn_offset(
-            workspace_offset + (training ? forward_desc.workspace_desc().get_size() : 0));
-        iter_state_offset = align_onednn_offset(
-            scratchpad_offset + forward_desc.scratchpad_desc().get_size());
-        iter_state_bytes = training ? 0 : iter_desc.get_size();
-        zero_iter_offset = align_onednn_offset(
-            iter_state_offset + 2 * iter_state_bytes);
-        state_bytes = align_onednn_offset(
-            zero_iter_offset + (provide_src_iter ? iter_state_bytes : 0));
+        const auto aligned = [](const memory::desc& desc)
+        { return align_onednn_offset(desc.get_size()); };
 
-        if (!training) return;
+        if (!training)
+        {
+            weights_layer_offset = ONEDNN_LSTM_STATE_HEADER;
+            weights_iter_offset = weights_layer_offset + aligned(forward_desc.weights_layer_desc());
+            zero_iter_offset = weights_iter_offset + aligned(forward_desc.weights_iter_desc());
+            iter_state_bytes = aligned(iter_desc);
+            shared_bytes = zero_iter_offset + iter_state_bytes;
+
+            scratchpad_bytes = aligned(forward_desc.scratchpad_desc());
+            source_offset = scratchpad_bytes + 2 * iter_state_bytes;
+            sequence_offset = source_offset + aligned(src_layer_desc);
+            worker_bytes = sequence_offset + aligned(dst_layer_desc);
+            return;
+        }
 
         // oneDNN's f32 backward reference kernel consumes weights with the
         // input channel innermost (ldgoi), while its forward kernel uses
@@ -436,6 +424,26 @@ struct OneDnnLstmPlan
             backward_descriptor, attributes, cpu_engine, forward_desc);
 #endif
         backward = make_unique<lstm_backward>(*backward_desc);
+
+        weights_layer_offset = 0;
+        weights_iter_offset = aligned(backward_desc->weights_layer_desc());
+        shared_bytes = weights_iter_offset + aligned(backward_desc->weights_iter_desc());
+
+        // The forward and backward executions of a slice run one after the
+        // other, so they share a scratchpad.
+        scratchpad_bytes = max(aligned(forward_desc.scratchpad_desc()),
+                               aligned(backward_desc->scratchpad_desc()));
+        workspace_offset = scratchpad_bytes;
+        source_offset = workspace_offset + aligned(forward_desc.workspace_desc());
+        sequence_offset = source_offset + aligned(src_layer_desc);
+        sequence_delta_offset = sequence_offset + aligned(dst_layer_desc);
+        source_delta_offset = sequence_delta_offset + aligned(dst_layer_desc);
+        weights_layer_delta_offset = source_delta_offset + aligned(src_layer_desc);
+        weights_iter_delta_offset = weights_layer_delta_offset
+            + aligned(backward_desc->diff_weights_layer_desc());
+        bias_delta_offset = weights_iter_delta_offset
+            + aligned(backward_desc->diff_weights_iter_desc());
+        worker_bytes = bias_delta_offset + aligned(bias_desc);
     }
 };
 
@@ -459,6 +467,57 @@ shared_ptr<OneDnnLstmPlan> onednn_lstm_plan(Index batch, Index time,
     auto plan = make_shared<OneDnnLstmPlan>(batch, time, inputs, hidden, training);
     plans[key] = plan;
     return plan;
+}
+
+// Batch-major rows [rows][time][features] to and from oneDNN's time-major
+// planes [time][plane][features], `plane` rows each. Parallel unless already
+// inside a parallel region.
+void to_time_major(const float* batch_major, float* time_major,
+                   Index rows, Index plane, Index time_steps, Index features)
+{
+    #pragma omp parallel for schedule(static) if(!omp_in_parallel())
+    for (Index time = 0; time < time_steps; ++time)
+        for (Index row = 0; row < rows; ++row)
+            memcpy(time_major + (time * plane + row) * features,
+                   batch_major + (row * time_steps + time) * features,
+                   size_t(features) * sizeof(float));
+}
+
+void to_batch_major(const float* time_major, float* batch_major,
+                    Index rows, Index plane, Index time_steps, Index features)
+{
+    #pragma omp parallel for schedule(static) if(!omp_in_parallel())
+    for (Index time = 0; time < time_steps; ++time)
+        for (Index row = 0; row < rows; ++row)
+            memcpy(batch_major + (row * time_steps + time) * features,
+                   time_major + (time * plane + row) * features,
+                   size_t(features) * sizeof(float));
+}
+
+// Rows of the batch one oneDNN execution carries, forward and backward. oneDNN
+// splits each step of the whole batch across the team, so every step ends at
+// a barrier and the team waits for its slowest core 24 times a pass. Each
+// thread taking slices of the batch through every step on its own, the
+// faster cores taking more slices, removes the barriers. LSTM(15->128) over
+// 24 steps at batch 8192 on a 20-thread i7-12700H, two passes each:
+//
+//     whole batch 75.0k samples/s    rows 64  107.2k    rows 128  108.8k
+//     rows 208    104.4k             rows 256 106.4k
+//
+// and in a second session rows 112 110.8k against rows 128 118.6k, so the
+// rows are a multiple of 64. Four slices per thread, rounded up to 64 and
+// capped at 256; OPENNN_RNN_ONEDNN_ROWS fixes the rows, 0 for the whole
+// batch at once.
+Index onednn_slice_rows(Index batch)
+{
+    const long long requested = env_int_or("OPENNN_RNN_ONEDNN_ROWS", -1);
+    if (requested >= 0) return requested == 0 ? batch : min(Index(requested), batch);
+
+    const Index threads = Index(omp_get_max_threads());
+    if (threads <= 1) return batch;
+
+    const Index per_slice = (batch + 4 * threads - 1) / (4 * threads);
+    return min(batch, clamp((per_slice + 63) / 64 * 64, Index(64), Index(256)));
 }
 
 void pack_onednn_gate_matrix(vector<float>& packed,
@@ -494,7 +553,7 @@ void pack_onednn_bias(vector<float>& packed,
     }
 }
 
-void unpack_onednn_gate_matrix(const vector<float>& packed,
+void unpack_onednn_gate_matrix(const float* packed,
                                initializer_list<const TensorView*> gates,
                                Index rows, Index hidden)
 {
@@ -504,57 +563,101 @@ void unpack_onednn_gate_matrix(const vector<float>& packed,
         float* destination = view->as<float>();
         for (Index row = 0; row < rows; ++row)
             memcpy(destination + row * hidden,
-                   packed.data() + size_t((row * 4 + gate) * hidden),
+                   packed + size_t((row * 4 + gate) * hidden),
                    size_t(hidden) * sizeof(float));
         ++gate;
     }
 }
 
-void unpack_onednn_bias(const vector<float>& packed,
+void unpack_onednn_bias(const float* packed,
                         initializer_list<const TensorView*> gates,
                         Index hidden)
 {
     Index gate = 0;
     for (const TensorView* view : gates)
     {
-        memcpy(view->as<float>(), packed.data() + size_t(gate * hidden),
+        memcpy(view->as<float>(), packed + size_t(gate * hidden),
                size_t(hidden) * sizeof(float));
         ++gate;
     }
-}
-
-bool onednn_lstm_supported(const TensorView& input,
-                           Index hidden_size,
-                           Type compute_dtype,
-                           ActivationFunction activation,
-                           ActivationFunction recurrent_activation)
-{
-    return !input.is_cuda()
-        && input.is_fp32()
-        && hidden_size >= 128
-        && compute_dtype == Type::FP32
-        && activation == ActivationFunction::Tanh
-        && recurrent_activation == ActivationFunction::Sigmoid
-        && getenv("OPENNN_NO_ONEDNN_LSTM") == nullptr;
 }
 
 }
 
 #endif
 
+// The scalar fallback reached with its slots unplanned: oneDNN was expected
+// to run the layer and did not.
+static void throw_if_fallback_unplanned(const TensorView& gate, const TensorView& work)
+{
+    throw_if(gate.empty() && !work.empty(),
+             "LSTM: oneDNN could not run this layer and the CPU fallback's slots were "
+             "not planned; set OPENNN_NO_ONEDNN_LSTM=1.");
+}
+
+bool LSTMOperator::runs_on_onednn() const
+{
+#ifdef OPENNN_HAS_ONEDNN
+    return output_features >= 128
+        && compute_dtype == Type::FP32
+        && activation_function == ActivationFunction::Tanh
+        && recurrent_activation_function == ActivationFunction::Sigmoid
+        && getenv("OPENNN_NO_ONEDNN_LSTM") == nullptr;
+#else
+    return false;
+#endif
+}
+
+#ifdef OPENNN_HAS_ONEDNN
+namespace
+{
+
+// Runs slice(slice, worker, stream) over every slice of the batch: inline
+// with oneDNN threading each execution when there is one slice, otherwise
+// one execution per thread at a time, slices handed out as threads free up.
+// An exception may not leave an OpenMP region, so the first is carried out.
+template<typename Slice>
+void for_each_slice(const engine& cpu, Index slices, Index workers, const Slice& slice)
+{
+    const ScopedStaticOmpTeams static_teams;
+
+    if (slices == 1)
+    {
+        stream slice_stream(cpu);
+        slice(Index(0), Index(0), slice_stream);
+        return;
+    }
+
+    exception_ptr failure;
+    #pragma omp parallel num_threads(int(workers))
+    {
+        stream slice_stream(cpu);
+        const Index worker = Index(omp_get_thread_num());
+        #pragma omp for schedule(dynamic, 1)
+        for (Index index = 0; index < slices; ++index)
+            try { slice(index, worker, slice_stream); }
+            catch (...)
+            {
+                #pragma omp critical(opennn_onednn_lstm_failure)
+                if (!failure) failure = current_exception();
+            }
+    }
+    if (failure) rethrow_exception(failure);
+}
+
+}
+#endif
+
 bool LSTMOperator::apply_onednn(
     const TensorView& input,
     TensorView& output,
     TensorView& sequence_output,
-    TensorView& input_sequence_scratch,
-    TensorView& output_sequence_scratch,
     Buffer& forward_state,
     bool is_training,
     uint64_t parameters_version) const
 {
 #ifdef OPENNN_HAS_ONEDNN
-    if (!onednn_lstm_supported(input, output_features, compute_dtype, activation_function,
-                               recurrent_activation_function))
+    if (input.is_cuda() || !input.is_fp32() || !runs_on_onednn())
         return false;
 
     const Index batch = input.get_shape()[0];
@@ -562,23 +665,32 @@ bool LSTMOperator::apply_onednn(
 
     try
     {
+        // Training too runs forward for inference: the backward pass runs
+        // each slice forward again for training, so no workspace is kept.
+        const Index rows = onednn_slice_rows(batch);
+        const Index slices = (batch + rows - 1) / rows;
+        const Index workers = min(slices, Index(omp_get_max_threads()));
+
         shared_ptr<OneDnnLstmPlan> plan;
         {
             PROFILE_SCOPE_HOST("rnn:onednn_plan");
-            plan = onednn_lstm_plan(
-                batch, time_steps, input_features, output_features,
-                is_training);
+            plan = onednn_lstm_plan(rows, time_steps, input_features, output_features, false);
         }
 
+        const Index state_bytes = Index(plan->state_bytes(workers));
         const bool retained_state = forward_state.owns_memory()
             && forward_state.get_device() == Device::CPU
-            && forward_state.byte_size() == Index(plan->state_bytes);
-        forward_state.resize_bytes(Index(plan->state_bytes), Device::CPU);
+            && forward_state.byte_size() == state_bytes;
+        forward_state.resize_bytes(state_bytes, Device::CPU);
         char* const state = forward_state.as<char>();
         auto* const header = reinterpret_cast<OneDnnLstmStateHeader*>(state);
 
         if (!retained_state)
+        {
             memset(header, 0, ONEDNN_LSTM_STATE_HEADER);
+            memory_debug::record("layer_state", "LSTM::onednn_forward_state", state_bytes,
+                                 format("rows={},workers={}", rows, workers));
+        }
 
         const uintptr_t plan_identity = reinterpret_cast<uintptr_t>(plan.get());
         const bool packed_weights_current = !is_training
@@ -590,13 +702,17 @@ bool LSTMOperator::apply_onednn(
         if (!packed_weights_current)
             memset(header, 0, ONEDNN_LSTM_STATE_HEADER);
 
-        vector<float> layer_weights;
-        vector<float> iter_weights;
-        vector<float> bias;
+        const engine& cpu = plan->cpu_engine;
+        memory packed_layer(plan->forward_desc.weights_layer_desc(), cpu,
+                                  state + plan->weights_layer_offset);
+        memory packed_iter(plan->forward_desc.weights_iter_desc(), cpu,
+                                 state + plan->weights_iter_offset);
 
         if (!packed_weights_current)
         {
             PROFILE_SCOPE_HOST("rnn:onednn_pack_weights");
+            vector<float> layer_weights;
+            vector<float> iter_weights;
             pack_onednn_gate_matrix(layer_weights,
                                     {&input_weights, &forget_weights,
                                      &candidate_weights, &output_weights},
@@ -605,136 +721,71 @@ bool LSTMOperator::apply_onednn(
                                     {&input_recurrent_weights, &forget_recurrent_weights,
                                      &candidate_recurrent_weights, &output_recurrent_weights},
                                     output_features, output_features);
+            memory user_layer(plan->user_weights_layer_desc, cpu, layer_weights.data());
+            memory user_iter(plan->user_weights_iter_desc, cpu, iter_weights.data());
+            stream reorder_stream(cpu);
+            reorder(user_layer, packed_layer).execute(reorder_stream, user_layer, packed_layer);
+            reorder(user_iter, packed_iter).execute(reorder_stream, user_iter, packed_iter);
+            reorder_stream.wait();
         }
 
+        vector<float> bias;
+        pack_onednn_bias(bias,
+                         {&input_bias, &forget_bias, &candidate_bias, &output_bias},
+                         output_features);
+        const memory bias_memory(plan->bias_desc, cpu, bias.data());
+
+        // Zeroed every call: it cannot go stale behind the packed-weight cache.
+        void* const zero_iter = state + plan->zero_iter_offset;
+        memset(zero_iter, 0, plan->iter_state_bytes);
+
+        const float* const batch_major_input = input.as<float>();
+
+        // One slice of `rows` samples through every step. A short last slice
+        // runs padded, its extra rows zero in and discarded out.
+        const auto run_slice = [&](Index slice, Index worker, stream& slice_stream)
         {
-            PROFILE_SCOPE_HOST("rnn:onednn_pack_bias");
-            pack_onednn_bias(bias,
-                             {&input_bias, &forget_bias, &candidate_bias, &output_bias},
-                             output_features);
-        }
+            const Index first = slice * rows;
+            const Index count = min(rows, batch - first);
+            char* const area = state + plan->worker_offset(worker);
+            float* const source = reinterpret_cast<float*>(area + plan->source_offset);
+            float* const sequence = reinterpret_cast<float*>(area + plan->sequence_offset);
 
-        const float* batch_major_input = input.as<float>();
-        float* time_major_input = input_sequence_scratch.as<float>();
+            if (count < rows) memset(source, 0, plan->src_layer_desc.get_size());
+            to_time_major(batch_major_input + first * time_steps * input_features, source,
+                          count, rows, time_steps, input_features);
 
-        if (!plan->batch_major_sequences)
-        {
-            PROFILE_SCOPE_HOST("rnn:onednn_transpose_input");
-            #pragma omp parallel for schedule(static)
-            for (Index time = 0; time < time_steps; ++time)
-                for (Index sample = 0; sample < batch; ++sample)
-                    memcpy(time_major_input + (time * batch + sample) * input_features,
-                           batch_major_input + (sample * time_steps + time) * input_features,
-                           size_t(input_features) * sizeof(float));
-        }
+            // The final hidden state is the output itself when it fits there.
+            float* const final_hidden = !return_sequences && count == rows
+                ? output.as<float>() + first * output_features
+                : reinterpret_cast<float*>(area + plan->scratchpad_bytes);
 
-        stream execution_stream(plan->cpu_engine);
-        memory packed_layer(plan->forward_desc.weights_layer_desc(), plan->cpu_engine,
-                            state + plan->weights_layer_offset);
-        memory packed_iter(plan->forward_desc.weights_iter_desc(), plan->cpu_engine,
-                           state + plan->weights_iter_offset);
-        memory user_layer;
-        memory user_iter;
-
-        if (!packed_weights_current)
-        {
-            PROFILE_SCOPE_HOST("rnn:onednn_reorder_weights");
-            user_layer = memory(plan->user_weights_layer_desc, plan->cpu_engine,
-                                layer_weights.data());
-            user_iter = memory(plan->user_weights_iter_desc, plan->cpu_engine,
-                               iter_weights.data());
-            reorder(user_layer, packed_layer).execute(
-                execution_stream, user_layer, packed_layer);
-            reorder(user_iter, packed_iter).execute(
-                execution_stream, user_iter, packed_iter);
-        }
-
-        unordered_map<int, memory> arguments;
-        {
-            PROFILE_SCOPE_HOST("rnn:onednn_arguments");
-            void* const source_layer_data = plan->batch_major_sequences
-                ? static_cast<void*>(const_cast<float*>(batch_major_input))
-                : static_cast<void*>(time_major_input);
-            arguments = {
-                {DNNL_ARG_SRC_LAYER,
-                 memory(plan->src_layer_desc, plan->cpu_engine,
-                        source_layer_data)},
+            plan->forward.execute(slice_stream, {
+                {DNNL_ARG_SRC_LAYER, memory(plan->src_layer_desc, cpu, source)},
+                {DNNL_ARG_SRC_ITER, memory(plan->iter_desc, cpu, zero_iter)},
+                {DNNL_ARG_SRC_ITER_C, memory(plan->iter_desc, cpu, zero_iter)},
                 {DNNL_ARG_WEIGHTS_LAYER, packed_layer},
                 {DNNL_ARG_WEIGHTS_ITER, packed_iter},
-                {DNNL_ARG_BIAS,
-                 memory(plan->bias_desc, plan->cpu_engine, bias.data())},
-                {DNNL_ARG_DST_LAYER,
-                 memory(plan->dst_layer_desc, plan->cpu_engine,
-                        plan->batch_major_sequences && return_sequences
-                            ? sequence_output.get_data()
-                            : output_sequence_scratch.get_data())},
-                {DNNL_ARG_SCRATCHPAD,
-                 memory(plan->forward_desc.scratchpad_desc(), plan->cpu_engine,
-                        state + plan->scratchpad_offset)}
-            };
-        }
+                {DNNL_ARG_BIAS, bias_memory},
+                {DNNL_ARG_DST_LAYER, memory(plan->dst_layer_desc, cpu, sequence)},
+                {DNNL_ARG_DST_ITER, memory(plan->iter_desc, cpu, final_hidden)},
+                {DNNL_ARG_DST_ITER_C, memory(plan->iter_desc, cpu,
+                                             area + plan->scratchpad_bytes + plan->iter_state_bytes)},
+                {DNNL_ARG_SCRATCHPAD, memory(plan->forward_desc.scratchpad_desc(), cpu, area)}});
+            slice_stream.wait();
 
-        if (plan->provide_src_iter)
-        {
-            // Zeroed every call rather than once: 128 KiB of memset against a
-            // 3.7 ms primitive is 0.1%, and it cannot go stale behind the
-            // packed-weight cache the way a write-once buffer could.
-            void* const zero_iter = state + plan->zero_iter_offset;
-            memset(zero_iter, 0, plan->iter_state_bytes);
-            arguments.emplace(DNNL_ARG_SRC_ITER,
-                memory(plan->iter_desc, plan->cpu_engine, zero_iter));
-            arguments.emplace(DNNL_ARG_SRC_ITER_C,
-                memory(plan->iter_desc, plan->cpu_engine, zero_iter));
-        }
-
-        if (!is_training)
-        {
-            PROFILE_SCOPE_HOST("rnn:onednn_final_state");
-            void* const final_hidden = return_sequences
-                ? state + plan->iter_state_offset
-                : output.get_data();
-            void* const final_cell = state + plan->iter_state_offset
-                                   + plan->iter_state_bytes;
-            arguments.emplace(DNNL_ARG_DST_ITER,
-                memory(plan->iter_desc, plan->cpu_engine, final_hidden));
-            arguments.emplace(DNNL_ARG_DST_ITER_C,
-                memory(plan->iter_desc, plan->cpu_engine, final_cell));
-        }
-
-        if (is_training)
-            arguments.emplace(DNNL_ARG_WORKSPACE,
-                memory(plan->forward_desc.workspace_desc(), plan->cpu_engine,
-                       state + plan->workspace_offset));
+            if (return_sequences)
+                to_batch_major(sequence, sequence_output.as<float>()
+                                             + first * time_steps * output_features,
+                               count, rows, time_steps, output_features);
+            else if (count < rows)
+                memcpy(output.as<float>() + first * output_features, final_hidden,
+                       size_t(count * output_features) * sizeof(float));
+        };
 
         {
             PROFILE_SCOPE_HOST("rnn:onednn_forward");
-            const ScopedStaticOmpTeams static_teams;
-            plan->forward.execute(execution_stream, arguments);
-            execution_stream.wait();
-        }
-
-        if (!return_sequences && is_training)
-        {
-            PROFILE_SCOPE_HOST("rnn:onednn_output_copy");
-            const float* sequence = output_sequence_scratch.as<float>();
-            float* result = output.as<float>();
-
-            memcpy(result,
-                   sequence + (time_steps - 1) * batch * output_features,
-                   size_t(batch * output_features) * sizeof(float));
-        }
-        else if (return_sequences && !plan->batch_major_sequences)
-        {
-            const float* time_major_output = output_sequence_scratch.as<float>();
-            float* batch_major_output = sequence_output.as<float>();
-
-            PROFILE_SCOPE_HOST("rnn:onednn_transpose_output");
-            #pragma omp parallel for schedule(static)
-            for (Index time = 0; time < time_steps; ++time)
-                for (Index sample = 0; sample < batch; ++sample)
-                    memcpy(batch_major_output + (sample * time_steps + time) * output_features,
-                           time_major_output + (time * batch + sample) * output_features,
-                           size_t(output_features) * sizeof(float));
+            for_each_slice(cpu, slices, workers, run_slice);
         }
 
         header->packed_parameters_version =
@@ -756,7 +807,6 @@ bool LSTMOperator::apply_onednn(
     }
 #else
     (void)input; (void)output; (void)sequence_output;
-    (void)input_sequence_scratch; (void)output_sequence_scratch;
     (void)forward_state; (void)is_training; (void)parameters_version;
     return false;
 #endif
@@ -764,79 +814,40 @@ bool LSTMOperator::apply_onednn(
 
 bool LSTMOperator::apply_delta_onednn(
     const TensorView& input,
-    const TensorView& input_sequence,
-    const TensorView& sequence_output,
     const TensorView& output_delta,
     TensorView& input_delta,
-    TensorView& sequence_delta_scratch,
-    TensorView& input_delta_scratch,
     const Buffer& forward_state,
     Buffer& backward_scratch,
     bool return_seq) const
 {
 #ifdef OPENNN_HAS_ONEDNN
-    if (!onednn_lstm_supported(input, output_features, compute_dtype, activation_function,
-                               recurrent_activation_function)
+    if (input.is_cuda() || !input.is_fp32() || !runs_on_onednn()
         || forward_state.byte_size() < Index(ONEDNN_LSTM_STATE_HEADER)
         || *forward_state.as<uint64_t>() != ONEDNN_LSTM_TRAINING_MAGIC)
         return false;
 
+    // Each slice runs forward for training here, then straight back, so the
+    // workspace exists for one slice per thread and never for the batch:
+    // 1.49 GiB for LSTM(15->128) over 24 steps at batch 8192, which put the
+    // training peak at 2.1 GB; in slices it is 0.85 GB.
     const Index batch = input.get_shape()[0];
+    const Index rows = onednn_slice_rows(batch);
+    const Index slices = (batch + rows - 1) / rows;
+    const Index workers = min(slices, Index(omp_get_max_threads()));
     shared_ptr<OneDnnLstmPlan> plan = onednn_lstm_plan(
-        batch, time_steps, input_features, output_features, true);
-    throw_if(!plan->backward || forward_state.byte_size() < Index(plan->state_bytes),
-             "oneDNN LSTM backward has no matching training state.");
+        rows, time_steps, input_features, output_features, true);
 
-    float* diff_destination = nullptr;
-
-    if (return_seq)
-    {
-        const float* batch_major_delta = output_delta.as<float>();
-        diff_destination = sequence_delta_scratch.as<float>();
-
-        PROFILE_SCOPE_HOST("rnn:onednn_transpose_output_delta");
-        #pragma omp parallel for schedule(static)
-        for (Index time = 0; time < time_steps; ++time)
-            for (Index sample = 0; sample < batch; ++sample)
-                memcpy(diff_destination + (time * batch + sample) * output_features,
-                       batch_major_delta + (sample * time_steps + time) * output_features,
-                       size_t(output_features) * sizeof(float));
-    }
-    else
-    {
-        sequence_delta_scratch.setZero();
-        diff_destination = sequence_delta_scratch.as<float>();
-        const float* final_delta = output_delta.as<float>();
-
-        memcpy(diff_destination + (time_steps - 1) * batch * output_features,
-               final_delta, size_t(batch * output_features) * sizeof(float));
-    }
-
-    vector<float> discarded_input_delta;
-    float* diff_source = nullptr;
-    if (!input_delta.empty())
-        diff_source = input_delta_scratch.as<float>();
-    else
-    {
-        discarded_input_delta.resize(size_t(batch * time_steps * input_features));
-        diff_source = discarded_input_delta.data();
-    }
-
-    vector<float> bias;
-    vector<float> diff_layer_weights(size_t(input_features * 4 * output_features));
-    vector<float> diff_iter_weights(size_t(output_features * 4 * output_features));
-    vector<float> diff_bias(size_t(4 * output_features));
-    vector<char> packed_diff_layer(
-        plan->backward_desc->diff_weights_layer_desc().get_size());
-    vector<char> packed_diff_iter(
-        plan->backward_desc->diff_weights_iter_desc().get_size());
-
-    pack_onednn_bias(bias,
-                     {&input_bias, &forget_bias, &candidate_bias, &output_bias},
-                     output_features);
+    const Index scratch_bytes = Index(plan->state_bytes(workers));
+    if (backward_scratch.byte_size() != scratch_bytes)
+        memory_debug::record("layer_state", "LSTM::onednn_backward_scratch", scratch_bytes,
+                             format("rows={},workers={}", rows, workers));
+    backward_scratch.resize_bytes(scratch_bytes, Device::CPU);
+    char* const scratch = backward_scratch.as<char>();
+    const engine& cpu = plan->cpu_engine;
 
     vector<float> layer_weights;
     vector<float> iter_weights;
+    vector<float> bias;
     pack_onednn_gate_matrix(layer_weights,
                             {&input_weights, &forget_weights,
                              &candidate_weights, &output_weights},
@@ -845,118 +856,132 @@ bool LSTMOperator::apply_delta_onednn(
                             {&input_recurrent_weights, &forget_recurrent_weights,
                              &candidate_recurrent_weights, &output_recurrent_weights},
                             output_features, output_features);
+    pack_onednn_bias(bias,
+                     {&input_bias, &forget_bias, &candidate_bias, &output_bias},
+                     output_features);
 
-    backward_scratch.resize_bytes(
-        Index(plan->backward_desc->scratchpad_desc().get_size()), Device::CPU);
+    memory user_layer(plan->user_weights_layer_desc, cpu, layer_weights.data());
+    memory user_iter(plan->user_weights_iter_desc, cpu, iter_weights.data());
+    memory backward_layer(plan->backward_desc->weights_layer_desc(), cpu,
+                                scratch + plan->weights_layer_offset);
+    memory backward_iter(plan->backward_desc->weights_iter_desc(), cpu,
+                               scratch + plan->weights_iter_offset);
+    {
+        stream reorder_stream(cpu);
+        reorder(user_layer, backward_layer).execute(reorder_stream, user_layer, backward_layer);
+        reorder(user_iter, backward_iter).execute(reorder_stream, user_iter, backward_iter);
+        reorder_stream.wait();
+    }
+    const memory bias_memory(plan->bias_desc, cpu, bias.data());
 
-    char* const state = static_cast<char*>(const_cast<void*>(forward_state.data()));
-    stream execution_stream(plan->cpu_engine);
-    vector<char> backward_layer_weights(
-        plan->backward_desc->weights_layer_desc().get_size());
-    vector<char> backward_iter_weights(
-        plan->backward_desc->weights_iter_desc().get_size());
-    memory user_layer(plan->user_weights_layer_desc, plan->cpu_engine,
-                      layer_weights.data());
-    memory backward_layer(plan->backward_desc->weights_layer_desc(),
-                          plan->cpu_engine, backward_layer_weights.data());
-    memory user_iter(plan->user_weights_iter_desc, plan->cpu_engine,
-                     iter_weights.data());
-    memory backward_iter(plan->backward_desc->weights_iter_desc(),
-                         plan->cpu_engine, backward_iter_weights.data());
-    reorder(user_layer, backward_layer).execute(
-        execution_stream, user_layer, backward_layer);
-    reorder(user_iter, backward_iter).execute(
-        execution_stream, user_iter, backward_iter);
-    execution_stream.wait();
+    // oneDNN adds each slice's weight gradients to its worker's share.
+    const size_t delta_bytes = plan->worker_bytes - plan->weights_layer_delta_offset;
+    for (Index worker = 0; worker < workers; ++worker)
+        memset(scratch + plan->worker_offset(worker) + plan->weights_layer_delta_offset, 0, delta_bytes);
 
-    unordered_map<int, memory> arguments{
-        {DNNL_ARG_SRC_LAYER,
-         memory(plan->src_layer_desc, plan->cpu_engine,
-                const_cast<void*>(input_sequence.get_data()))},
-        {DNNL_ARG_WEIGHTS_LAYER, backward_layer},
-        {DNNL_ARG_WEIGHTS_ITER, backward_iter},
-        {DNNL_ARG_BIAS,
-         memory(plan->bias_desc, plan->cpu_engine, bias.data())},
-        {DNNL_ARG_DST_LAYER,
-         memory(plan->dst_layer_desc, plan->cpu_engine,
-                const_cast<void*>(sequence_output.get_data()))},
-        {DNNL_ARG_WORKSPACE,
-         memory(plan->forward_desc.workspace_desc(), plan->cpu_engine,
-                state + plan->workspace_offset)},
-        {DNNL_ARG_DIFF_SRC_LAYER,
-         memory(plan->src_layer_desc, plan->cpu_engine, diff_source)},
-        {DNNL_ARG_DIFF_WEIGHTS_LAYER,
-         memory(plan->backward_desc->diff_weights_layer_desc(), plan->cpu_engine,
-                packed_diff_layer.data())},
-        {DNNL_ARG_DIFF_WEIGHTS_ITER,
-         memory(plan->backward_desc->diff_weights_iter_desc(), plan->cpu_engine,
-                packed_diff_iter.data())},
-        {DNNL_ARG_DIFF_BIAS,
-         memory(plan->bias_desc, plan->cpu_engine, diff_bias.data())},
-        {DNNL_ARG_DIFF_DST_LAYER,
-         memory(plan->dst_layer_desc, plan->cpu_engine, diff_destination)},
-        {DNNL_ARG_SCRATCHPAD,
-         memory(plan->backward_desc->scratchpad_desc(), plan->cpu_engine,
-                backward_scratch.data())}
+    const float* const batch_major_input = input.as<float>();
+    const float* const batch_major_delta = output_delta.as<float>();
+    float* const batch_major_input_delta = input_delta.empty() ? nullptr : input_delta.as<float>();
+    const size_t sequence_bytes = plan->dst_layer_desc.get_size();
+
+    const auto run_slice = [&](Index slice, Index worker, stream& slice_stream)
+    {
+        const Index first = slice * rows;
+        const Index count = min(rows, batch - first);
+        char* const area = scratch + plan->worker_offset(worker);
+        float* const source = reinterpret_cast<float*>(area + plan->source_offset);
+        float* const sequence_delta = reinterpret_cast<float*>(area + plan->sequence_delta_offset);
+        float* const source_delta = reinterpret_cast<float*>(area + plan->source_delta_offset);
+
+        if (count < rows) memset(source, 0, plan->src_layer_desc.get_size());
+        to_time_major(batch_major_input + first * time_steps * input_features, source,
+                      count, rows, time_steps, input_features);
+
+        // Without sequences only the last step's output has a gradient.
+        if (return_seq)
+        {
+            if (count < rows) memset(sequence_delta, 0, sequence_bytes);
+            to_time_major(batch_major_delta + first * time_steps * output_features, sequence_delta,
+                          count, rows, time_steps, output_features);
+        }
+        else
+        {
+            memset(sequence_delta, 0, sequence_bytes);
+            memcpy(sequence_delta + (time_steps - 1) * rows * output_features,
+                   batch_major_delta + first * output_features,
+                   size_t(count * output_features) * sizeof(float));
+        }
+
+        const memory source_memory(plan->src_layer_desc, cpu, source);
+        const memory sequence_memory(plan->dst_layer_desc, cpu, area + plan->sequence_offset);
+        const memory workspace(plan->forward_desc.workspace_desc(), cpu, area + plan->workspace_offset);
+
+        plan->forward.execute(slice_stream, {
+            {DNNL_ARG_SRC_LAYER, source_memory},
+            {DNNL_ARG_WEIGHTS_LAYER, user_layer},
+            {DNNL_ARG_WEIGHTS_ITER, user_iter},
+            {DNNL_ARG_BIAS, bias_memory},
+            {DNNL_ARG_DST_LAYER, sequence_memory},
+            {DNNL_ARG_WORKSPACE, workspace},
+            {DNNL_ARG_SCRATCHPAD, memory(plan->forward_desc.scratchpad_desc(), cpu, area)}});
+
+        plan->backward->execute(slice_stream, {
+            {DNNL_ARG_SRC_LAYER, source_memory},
+            {DNNL_ARG_WEIGHTS_LAYER, backward_layer},
+            {DNNL_ARG_WEIGHTS_ITER, backward_iter},
+            {DNNL_ARG_BIAS, bias_memory},
+            {DNNL_ARG_DST_LAYER, sequence_memory},
+            {DNNL_ARG_WORKSPACE, workspace},
+            {DNNL_ARG_DIFF_SRC_LAYER, memory(plan->src_layer_desc, cpu, source_delta)},
+            {DNNL_ARG_DIFF_WEIGHTS_LAYER, memory(plan->backward_desc->diff_weights_layer_desc(), cpu,
+                                                 area + plan->weights_layer_delta_offset)},
+            {DNNL_ARG_DIFF_WEIGHTS_ITER, memory(plan->backward_desc->diff_weights_iter_desc(), cpu,
+                                                area + plan->weights_iter_delta_offset)},
+            {DNNL_ARG_DIFF_BIAS, memory(plan->bias_desc, cpu, area + plan->bias_delta_offset)},
+            {DNNL_ARG_DIFF_DST_LAYER, memory(plan->dst_layer_desc, cpu, sequence_delta)},
+            {DNNL_ARG_SCRATCHPAD, memory(plan->backward_desc->scratchpad_desc(), cpu, area)}});
+        slice_stream.wait();
+
+        if (batch_major_input_delta)
+            to_batch_major(source_delta, batch_major_input_delta
+                                             + first * time_steps * input_features,
+                           count, rows, time_steps, input_features);
     };
 
     {
         PROFILE_SCOPE_HOST("rnn:onednn_backward");
-        const ScopedStaticOmpTeams static_teams;
-        plan->backward->execute(execution_stream, arguments);
-        execution_stream.wait();
+        for_each_slice(cpu, slices, workers, run_slice);
     }
 
-    memory packed_diff_layer_memory(
-        plan->backward_desc->diff_weights_layer_desc(), plan->cpu_engine,
-        packed_diff_layer.data());
-    memory user_diff_layer_memory(
-        plan->user_weights_layer_desc, plan->cpu_engine,
-        diff_layer_weights.data());
-    memory packed_diff_iter_memory(
-        plan->backward_desc->diff_weights_iter_desc(), plan->cpu_engine,
-        packed_diff_iter.data());
-    memory user_diff_iter_memory(
-        plan->user_weights_iter_desc, plan->cpu_engine,
-        diff_iter_weights.data());
-
-    reorder(packed_diff_layer_memory, user_diff_layer_memory).execute(
-        execution_stream, packed_diff_layer_memory, user_diff_layer_memory);
-    reorder(packed_diff_iter_memory, user_diff_iter_memory).execute(
-        execution_stream, packed_diff_iter_memory, user_diff_iter_memory);
-    execution_stream.wait();
-
-    if (!input_delta.empty())
+    // The workers' shares summed into the first, in the user layout the
+    // backward primitive was given for them.
+    float* const total = reinterpret_cast<float*>(scratch + plan->worker_offset(0)
+                                                  + plan->weights_layer_delta_offset);
+    for (Index worker = 1; worker < workers; ++worker)
     {
-        const float* time_major_delta = diff_source;
-        float* batch_major_delta = input_delta.as<float>();
-
-        PROFILE_SCOPE_HOST("rnn:onednn_transpose_input_delta");
-        #pragma omp parallel for schedule(static)
-        for (Index time = 0; time < time_steps; ++time)
-            for (Index sample = 0; sample < batch; ++sample)
-                memcpy(batch_major_delta + (sample * time_steps + time) * input_features,
-                       time_major_delta + (time * batch + sample) * input_features,
-                       size_t(input_features) * sizeof(float));
+        const float* const share = reinterpret_cast<const float*>(
+            scratch + plan->worker_offset(worker) + plan->weights_layer_delta_offset);
+        for (size_t i = 0; i < delta_bytes / sizeof(float); ++i)
+            total[i] += share[i];
     }
 
-    unpack_onednn_gate_matrix(diff_layer_weights,
+    const char* const deltas = scratch + plan->worker_offset(0);
+    unpack_onednn_gate_matrix(reinterpret_cast<const float*>(deltas + plan->weights_layer_delta_offset),
                               {&input_weight_gradient, &forget_weight_gradient,
                                &candidate_weight_gradient, &output_weight_gradient},
                               input_features, output_features);
-    unpack_onednn_gate_matrix(diff_iter_weights,
+    unpack_onednn_gate_matrix(reinterpret_cast<const float*>(deltas + plan->weights_iter_delta_offset),
                               {&input_recurrent_weight_gradient, &forget_recurrent_weight_gradient,
                                &candidate_recurrent_weight_gradient, &output_recurrent_weight_gradient},
                               output_features, output_features);
-    unpack_onednn_bias(diff_bias,
+    unpack_onednn_bias(reinterpret_cast<const float*>(deltas + plan->bias_delta_offset),
                        {&input_bias_gradient, &forget_bias_gradient,
                         &candidate_bias_gradient, &output_bias_gradient},
                        output_features);
 
     return true;
 #else
-    (void)input; (void)input_sequence; (void)sequence_output; (void)output_delta;
-    (void)input_delta; (void)sequence_delta_scratch; (void)input_delta_scratch;
+    (void)input; (void)output_delta; (void)input_delta;
     (void)forward_state; (void)backward_scratch; (void)return_seq;
     return false;
 #endif
@@ -984,15 +1009,13 @@ void LSTMOperator::forward_propagate(ForwardPropagation& forward_propagation, si
                          return_sequences, is_training(pass),
                          forward_propagation.get_parameters_version());
 
-    if (apply_onednn(input, output,
-                     return_sequences ? output : hidden_state,
-                     forward_slots[CudnnInputSequenceSlot],
-                     forward_slots[CudnnOutputSequenceSlot],
+    if (apply_onednn(input, output, output,
                      forward_propagation.layer_state_storage[layer],
                      is_training(pass),
                      forward_propagation.get_parameters_version()))
         return;
 
+    throw_if_fallback_unplanned(forget_gate, output);
     apply(input, output, forget_gate, input_gate, candidate_gate, output_gate,
           cell_state, hidden_state, cell_activation, is_training(pass));
 }
@@ -1381,17 +1404,14 @@ void LSTMOperator::back_propagate(ForwardPropagation& forward_propagation, BackP
                                return_sequences);
 
     if (apply_delta_onednn(input,
-                           forward_slots[CudnnInputSequenceSlot],
-                           forward_slots[CudnnOutputSequenceSlot],
                            output_delta,
                            input_delta,
-                           backward_slots[CudnnOutputDeltaScratchSlot],
-                           backward_slots[CudnnInputDeltaScratchSlot],
                            forward_propagation.layer_state_storage[layer],
                            back_propagation.layer_scratch_storage[layer],
                            return_sequences))
         return;
 
+    throw_if_fallback_unplanned(forget_gate, output_delta);
     apply_delta(input, output_delta, input_delta, hidden_delta, cell_delta,
                 forget_delta, input_gate_delta, candidate_delta, output_gate_delta,
                 forget_gate, input_gate, candidate_gate, output_gate, cell_state,
@@ -1786,22 +1806,14 @@ static array<const TensorView*, 2 * LSTMOperator::GateCount> cudnn_gate_pairs(
     return views;
 }
 
-CudnnRnnShapeSlot& LSTMOperator::ensure_cudnn_setup_(
-    Index batch_size, bool for_training) const
+CudnnRnnConfig LSTMOperator::cudnn_config_() const
 {
-    using F_ = ActivationFunction;
-    if (activation_function != F_::Tanh
-        || recurrent_activation_function != F_::Sigmoid)
-    {
-        throw runtime_error(
-            "LSTMOperator::apply_gpu: cuDNN CUDNN_LSTM only supports "
-            "Tanh cell activation + Sigmoid gate activation. "
-            "Reconfigure the layer or fall back to CPU.");
-    }
-
-    return cudnn_setup_({CUDNN_LSTM, compute_dtype},
-                        input_features, output_features, time_steps,
-                        batch_size, for_training);
+    throw_if(activation_function != ActivationFunction::Tanh
+             || recurrent_activation_function != ActivationFunction::Sigmoid,
+             "LSTMOperator::apply_gpu: cuDNN CUDNN_LSTM only supports "
+             "Tanh cell activation + Sigmoid gate activation. "
+             "Reconfigure the layer or fall back to CPU.");
+    return {CUDNN_LSTM, compute_dtype};
 }
 
 void LSTMOperator::pack_weights_to_cudnn_(Buffer& forward_state,
@@ -1900,16 +1912,31 @@ vector<TensorSpec> LSTM::get_forward_specs(Index batch_size) const
     const Shape input_sequence_shape{
         batch_size, T, ((get_input_features() + 7) / 8) * 8};
 
+    // Only the scalar CPU fallback keeps the gate, cell state and cell
+    // activation sequences; cuDNN keeps its own in the layer state, and
+    // oneDNN one slice's per thread there. Time-major cuDNN reads and writes
+    // its own sequence copies, and batch-major cuDNN and the fallback the
+    // hidden-state one.
+    const bool cuda = get_compute_device() == Device::CUDA;
+#ifdef OPENNN_HAS_CUDA
+    const bool time_major = cuda && cudnn_rnn_time_major();
+#else
+    const bool time_major = false;
+#endif
+    const bool onednn = !cuda && lstm_op.runs_on_onednn();
+    const Shape gate_shape = cuda || onednn ? Shape{} : sequence_shape;
+    const Shape hidden_shape = time_major || onednn ? Shape{} : sequence_shape;
+
     return {
-        {sequence_shape,  compute_dtype},
-        {sequence_shape,  compute_dtype},
-        {sequence_shape,  compute_dtype},
-        {sequence_shape,  compute_dtype},
-        {sequence_shape,  compute_dtype},
-        {sequence_shape,  compute_dtype},
-        {sequence_shape,  compute_dtype},
-        {input_sequence_shape, compute_dtype},
-        {sequence_shape,  compute_dtype},
+        {gate_shape,      compute_dtype},
+        {gate_shape,      compute_dtype},
+        {gate_shape,      compute_dtype},
+        {gate_shape,      compute_dtype},
+        {gate_shape,      compute_dtype},
+        {hidden_shape,    compute_dtype},
+        {gate_shape,      compute_dtype},
+        {time_major ? input_sequence_shape : Shape{}, compute_dtype},
+        {time_major ? sequence_shape : Shape{}, compute_dtype},
         {return_sequences ? sequence_shape : Shape{batch_size, output_features}, compute_dtype},
     };
 }
@@ -1918,8 +1945,16 @@ vector<TensorSpec> LSTM::get_backward_specs(Index batch_size) const
 {
     if (!is_trainable) return {};
 
+    // The step scratches are the scalar fallback's; cuDNN has its sequence
+    // gradient copies, and oneDNN keeps one slice's per thread in its scratch.
+    const bool cuda = get_compute_device() == Device::CUDA;
+    const bool scalar = !cuda && !lstm_op.runs_on_onednn();
     const Shape input_delta_shape = Shape{batch_size}.append(get_input_shape());
-    const Shape scratch_shape{batch_size, output_features};
+    const Shape scratch_shape = scalar ? Shape{batch_size, output_features} : Shape{};
+    const Shape output_sequence_shape = cuda ? Shape{batch_size, get_time_steps(), output_features} : Shape{};
+    const Shape input_sequence_shape = cuda
+        ? Shape{batch_size, get_time_steps(), ((get_input_features() + 7) / 8) * 8}
+        : Shape{};
 
     return {
         {input_delta_shape, compute_dtype},
@@ -1929,8 +1964,8 @@ vector<TensorSpec> LSTM::get_backward_specs(Index batch_size) const
         {scratch_shape,     compute_dtype},
         {scratch_shape,     compute_dtype},
         {scratch_shape,     compute_dtype},
-        {{batch_size, get_time_steps(), output_features}, compute_dtype},
-        {{batch_size, get_time_steps(), ((get_input_features() + 7) / 8) * 8}, compute_dtype},
+        {output_sequence_shape, compute_dtype},
+        {input_sequence_shape,  compute_dtype},
     };
 }
 

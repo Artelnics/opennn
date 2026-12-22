@@ -16,6 +16,13 @@ template<typename T>
 void bias_grad_sum_cuda(const Index batch, const Index features,
                         const T* delta, float* bias_grad);
 
+// delta = delta where output > 0, else 0, in place, and bias_grad += the
+// column sums of the result: a ReLU layer's backward and its bias reduction in
+// one pass. bias_grad must start zeroed.
+template<typename T>
+void relu_backward_bias_grad_cuda(const Index rows, const Index features,
+                                  const T* output, T* delta, float* bias_grad);
+
 template<typename T>
 void linear_forward_single_output_cuda(const Index rows, const Index features,
                                        const T* input, const T* weights,
@@ -39,7 +46,8 @@ bool linear_backward_single_output_cuda(const Index rows, const Index features,
                                         const T* output_delta, const T* input,
                                         const T* weights, T* input_delta,
                                         bool fuse_input_relu,
-                                        float* weight_gradient, float* bias_gradient);
+                                        float* weight_gradient, float* bias_gradient,
+                                        float* input_bias_gradient);
 
 #endif
 

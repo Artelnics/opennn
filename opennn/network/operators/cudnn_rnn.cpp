@@ -51,16 +51,30 @@ static bool persist_env_enabled()
     return enabled;
 }
 
-static bool time_major_env_enabled()
+bool cudnn_rnn_time_major()
 {
     static const bool enabled = env_flag_enabled("OPENNN_RNN_TIME_MAJOR", true);
     return enabled;
 }
 
+// cuDNN's inference workspace holds the input projection of every step at
+// once -- 644 MiB for 24 steps of an LSTM at batch 8192 and width 128, the
+// layer's largest allocation. Long inference sequences run instead in spans
+// of steps that hand the hidden and cell state on, keeping the workspace near
+// OPENNN_RNN_SPAN_MB (128 by default; 0 runs every sequence whole), read on
+// every call so a test can lower it.
+static Index inference_span_steps(Index workspace_bytes, Index time_steps)
+{
+    const Index budget = Index(env_int_or("OPENNN_RNN_SPAN_MB", 128)) << 20;
+    if (budget <= 0 || workspace_bytes <= budget) return time_steps;
+    const Index spans = (workspace_bytes + budget - 1) / budget;
+    return (time_steps + spans - 1) / spans;
+}
+
 static Index cudnn_input_features(Index logical_features, bool persistent)
 {
     static const bool pad_features = env_flag_enabled("OPENNN_RNN_PAD_FEATURES", true);
-    return !persistent && time_major_env_enabled() && pad_features
+    return !persistent && cudnn_rnn_time_major() && pad_features
         ? ((logical_features + 7) / 8) * 8
         : logical_features;
 }
@@ -318,7 +332,7 @@ CudnnRnnShapeSlot& CudnnRnnState::cudnn_setup_attempt_(const CudnnRnnConfig& con
         slot.batch = batch_size;
         slot.time  = T;
         slot.input_features = F;
-        slot.time_major = time_major_env_enabled();
+        slot.time_major = cudnn_rnn_time_major();
 
         slot.x_desc.reset();
         slot.y_desc.reset();
@@ -557,7 +571,8 @@ void CudnnRnnState::cudnn_rnn_forward_(const CudnnRnnShapeSlot& initial_shape,
                                        bool is_training, bool has_cell_state,
                                        const void* x, void* y,
                                        Buffer& forward_state,
-                                       const function<CudnnRnnShapeSlot&()>& reconfigure) const
+                                       const function<CudnnRnnShapeSlot&()>& reconfigure,
+                                       const CudnnRnnCarry& carry) const
 {
     PROFILE_SCOPE("rnn:cudnn_forward");
     BackendState& state = backend_state;
@@ -577,8 +592,9 @@ void CudnnRnnState::cudnn_rnn_forward_(const CudnnRnnShapeSlot& initial_shape,
             shape.seq_dev.as<int32_t>(),
             shape.x_desc, x,
             shape.y_desc, y,
-            shape.h_desc, nullptr, nullptr,
-            has_cell_state ? shape.c_desc : shape.h_desc, nullptr, nullptr,
+            shape.h_desc, carry.hx, carry.hy,
+            has_cell_state ? shape.c_desc : shape.h_desc,
+            has_cell_state ? carry.cx : nullptr, has_cell_state ? carry.cy : nullptr,
             size_t(state.weight_space_bytes), forward_state.data(),
             size_t(shape.workspace_bytes), workspace,
             is_training ? size_t(shape.reserve_space_bytes) : 0,
@@ -667,6 +683,14 @@ void CudnnRnnState::cudnn_rnn_backward_(const CudnnRnnShapeSlot& shape,
     CHECK_CUDNN(backward_weights_status);
 }
 
+CudnnRnnShapeSlot& CudnnRnnState::ensure_cudnn_setup_(const CudnnRnnDims& dims,
+                                                     Index batch_size, Index time_steps,
+                                                     bool for_training) const
+{
+    return cudnn_setup_(cudnn_config_(), dims.input_features, dims.output_features,
+                        time_steps, batch_size, for_training);
+}
+
 void CudnnRnnState::drive_cudnn_forward_(const CudnnRnnDims& dims,
                                          const TensorView& input,
                                          TensorView& sequence_output,
@@ -681,33 +705,74 @@ void CudnnRnnState::drive_cudnn_forward_(const CudnnRnnDims& dims,
     const auto backend_lock = lock_backend_state();
 
     const auto prepare = [&]() -> CudnnRnnShapeSlot& {
-        CudnnRnnShapeSlot& shape = ensure_cudnn_setup_(batch_size, is_training);
+        CudnnRnnShapeSlot& shape = ensure_cudnn_setup_(dims, batch_size, dims.time_steps,
+                                                       is_training);
         prepare_cudnn_forward_state_(forward_state, is_training, shape);
         pack_weights_to_cudnn_(forward_state, parameters_version);
         return shape;
     };
     CudnnRnnShapeSlot& shape = prepare();
+    // Copied: the span setups below may recycle the slot `shape` refers to.
+    const bool time_major = shape.time_major;
+    const Index cudnn_features = shape.input_features;
 
     const void* x_data = input.get_data();
     void* y_data = sequence_output.get_data();
-    if (shape.time_major)
+    if (time_major)
     {
         PROFILE_SCOPE("rnn:transpose_input");
-        const Index cudnn_input_features = shape.input_features;
         input.dispatch([&]<typename Scalar>()
         {
             batch_time_to_time_batch_padded_cuda<Scalar>(
-                batch_size, dims.time_steps, dims.input_features, cudnn_input_features,
+                batch_size, dims.time_steps, dims.input_features, cudnn_features,
                 input.as<Scalar>(), cudnn_input_sequence.as<Scalar>());
         });
         x_data = cudnn_input_sequence.get_data();
         y_data = cudnn_output_sequence.get_data();
     }
 
-    cudnn_rnn_forward_(shape, is_training, dims.has_cell_state,
-                       x_data, y_data, forward_state, prepare);
+    const Index T = dims.time_steps;
+    const Index span = is_training || !time_major || backend_state.persist_algo_active
+        ? T : inference_span_steps(shape.workspace_bytes, T);
+    // Without sequences the last span's hidden state is the output itself.
+    const bool output_written = span < T && !dims.return_sequences;
 
-    if (dims.return_sequences && shape.time_major)
+    if (span == T)
+        cudnn_rnn_forward_(shape, is_training, dims.has_cell_state,
+                           x_data, y_data, forward_state, prepare);
+    else
+    {
+        PROFILE_SCOPE("rnn:inference_spans");
+        const size_t element = size_t(input.byte_size() / input.size());
+        const size_t state_bytes = size_t(batch_size * dims.output_features) * element;
+        // Two (h, c) pairs, one read and one written by each span.
+        char* const carry = ensure_workspace<char>(device::GraphWorkspaceKind::RnnCarry,
+                                                   Index(4 * state_bytes));
+        const auto h = [&](Index k) { return carry + size_t(k % 2) * 2 * state_bytes; };
+        const auto c = [&](Index k) { return h(k) + state_bytes; };
+
+        for (Index first = 0, k = 0; first < T; first += span, ++k)
+        {
+            const Index steps = min(span, T - first);
+            const bool last = first + steps == T;
+            CudnnRnnShapeSlot& part = ensure_cudnn_setup_(dims, batch_size, steps, false);
+            const CudnnRnnCarry state{first ? h(k - 1) : nullptr,
+                                      last && output_written ? output.get_data() : h(k),
+                                      first ? c(k - 1) : nullptr,
+                                      last ? nullptr : c(k)};
+            cudnn_rnn_forward_(part, false, dims.has_cell_state,
+                               static_cast<const char*>(x_data)
+                                   + size_t(first * batch_size * cudnn_features) * element,
+                               static_cast<char*>(y_data)
+                                   + size_t(first * batch_size * dims.output_features) * element,
+                               forward_state, [&]() -> CudnnRnnShapeSlot& { return part; },
+                               state);
+        }
+    }
+
+    if (output_written) return;
+
+    if (dims.return_sequences && time_major)
     {
         PROFILE_SCOPE("rnn:transpose_output");
         output.dispatch([&]<typename Scalar>()
@@ -719,7 +784,7 @@ void CudnnRnnState::drive_cudnn_forward_(const CudnnRnnDims& dims,
     }
     else if (dims.return_sequences)
         copy(sequence_output, output);
-    else if (shape.time_major)
+    else if (time_major)
         output.dispatch([&]<typename Scalar>()
         {
             gather_time_major_slice_cuda<Scalar>(
@@ -752,7 +817,7 @@ void CudnnRnnState::drive_cudnn_backward_(const CudnnRnnDims& dims,
     const Index T = dims.time_steps;
     const auto backend_lock = lock_backend_state();
 
-    CudnnRnnShapeSlot& shape = ensure_cudnn_setup_(batch_size, true);
+    CudnnRnnShapeSlot& shape = ensure_cudnn_setup_(dims, batch_size, T, true);
 
     const void* dy_data = output_delta.get_data();
     if (dims.return_sequences && shape.time_major)

@@ -11,7 +11,9 @@
 namespace opennn
 {
 
-inline constexpr int RNN_SHAPE_SLOTS = 3;
+// A layer's training shape, and its inference shape with the span and
+// remainder that long inference sequences are cut into, stay warm together.
+inline constexpr int RNN_SHAPE_SLOTS = 4;
 
 struct CudnnRnnShapeSlot
 {
@@ -31,18 +33,22 @@ struct CudnnRnnShapeSlot
     Buffer seq_dev {Device::CUDA};
 };
 
-#ifdef OPENNN_HAS_CUDA
-
 struct CudnnRnnConfig
 {
     DnnRNNMode cell_mode;
     Type data_type = Type::FP32;
 };
 
+#ifdef OPENNN_HAS_CUDA
+
 // cuDNN's RNN API took BFLOAT16 later than the rest of the library did, and it
 // answers NOT_SUPPORTED for every math type and precision when it cannot. The
 // answer is a property of the linked runtime, so it is asked once by asking.
 bool cudnn_rnn_supports_bf16();
+
+// cuDNN reads and writes time-major copies of the sequences unless
+// OPENNN_RNN_TIME_MAJOR=0; the batch-major output sequence is then unused.
+bool cudnn_rnn_time_major();
 
 #endif
 
@@ -90,11 +96,23 @@ protected:
 
 #ifdef OPENNN_HAS_CUDA
 
+    // The state a span starts from and the state it leaves; null is zero in,
+    // discarded out. No member initializers: GCC rejects them in a default
+    // argument inside the enclosing class, and `{}` already zeroes all four.
+    struct CudnnRnnCarry
+    {
+        const void* hx;
+        void* hy;
+        const void* cx;
+        void* cy;
+    };
+
     void cudnn_rnn_forward_(const CudnnRnnShapeSlot&,
                             bool is_training, bool has_cell_state,
                             const void* x, void* y,
                             Buffer& forward_state,
-                            const function<CudnnRnnShapeSlot&()>& reconfigure) const;
+                            const function<CudnnRnnShapeSlot&()>& reconfigure,
+                            const CudnnRnnCarry& carry = {}) const;
     void cudnn_rnn_backward_(const CudnnRnnShapeSlot&,
                              bool has_cell_state,
                              const void* x, const void* y, const void* dy,
@@ -137,9 +155,9 @@ protected:
     string cudnn_rnn_configuration_(const CudnnRnnShapeSlot&,
                                     const char* mode) const;
 
-    // What the two recurrent layers do not share: the shape they configure
+    // What the two recurrent layers do not share: the cell they configure
     // cuDNN with, and how their weights pack into cuDNN's layout.
-    virtual CudnnRnnShapeSlot& ensure_cudnn_setup_(Index batch_size, bool for_training) const = 0;
+    virtual CudnnRnnConfig cudnn_config_() const = 0;
     virtual void pack_weights_to_cudnn_(Buffer&, uint64_t parameters_version) const = 0;
     virtual void unpack_gradients_from_cudnn_(Buffer&) const = 0;
 
@@ -155,6 +173,9 @@ protected:
         bool  return_sequences = false;
         bool  has_cell_state   = false;
     };
+
+    CudnnRnnShapeSlot& ensure_cudnn_setup_(const CudnnRnnDims&, Index batch_size,
+                                           Index time_steps, bool for_training) const;
 
     void drive_cudnn_forward_(const CudnnRnnDims&,
                               const TensorView& input,

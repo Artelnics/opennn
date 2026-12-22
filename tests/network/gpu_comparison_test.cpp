@@ -3,6 +3,7 @@
 
 #include "tests/common/pch.h"
 #include "tests/common/numerical_derivatives.h"
+#include "tests/common/test_helpers.h"
 
 #include <barrier>
 #include <chrono>
@@ -12,6 +13,7 @@
 #ifdef OPENNN_HAS_CUDA
 
 #include "opennn/core/configuration.h"
+#include "opennn/core/profiler.h"
 #include "opennn/core/tensor_types.h"
 #include "opennn/dataset/dataset.h"
 #include "opennn/dataset/tabular_dataset.h"
@@ -366,6 +368,54 @@ TEST_F(GpuComparison, DenseDreluFusedGradient)
     ASSERT_NE(first_mask, first_forward.slots[0].end());
     ASSERT_NE(second_mask, second_forward.slots[0].end());
     EXPECT_NE(first_mask->get_data(), second_mask->get_data());
+
+    Loss gpu_loss(&gpu_network, &dataset);
+    gpu_loss.set_error(Loss::Error::MeanSquaredError);
+    const VectorR gpu_gradient = calculate_gradient(gpu_loss);
+
+    ASSERT_EQ(cpu_gradient.size(), gpu_gradient.size());
+    EXPECT_LT(relative_difference(cpu_gradient, gpu_gradient), 1.0e-3f);
+}
+
+// Without the DReLU epilogue each ReLU layer reduces its own bias gradient:
+// the first in the pass that applies its derivative, the second inside the
+// one-output head's backward kernel. Both reductions against the CPU.
+TEST_F(GpuComparison, DenseFusedBiasReductionGradient)
+{
+    const Index samples_number = 37;
+    const Index inputs_number = 4;
+    const Index hidden_number = 128;
+
+    Configuration::instance().set(Device::CPU, Type::FP32);
+    TabularDataset dataset(samples_number, {inputs_number}, {1});
+    dataset.set_data_random();
+    dataset.set_sample_roles("Training");
+
+    const auto build = [&](Network& network)
+    {
+        network.add_layer(make_unique<opennn::Dense>(Shape{inputs_number}, Shape{hidden_number}, "ReLU"));
+        network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{hidden_number}, "ReLU"));
+        network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{1}, "Identity"));
+        network.compile();
+    };
+
+    Network cpu_network;
+    build(cpu_network);
+    cpu_network.set_parameters_random();
+    const VectorR parameters = read_host_parameters(cpu_network);
+
+    Loss cpu_loss(&cpu_network, &dataset);
+    cpu_loss.set_error(Loss::Error::MeanSquaredError);
+    const VectorR cpu_gradient = calculate_gradient(cpu_loss);
+
+    Configuration::instance().set(Device::CUDA, Type::FP32);
+    Network gpu_network;
+    build(gpu_network);
+    gpu_network.set_parameters(parameters);
+
+    const auto* output_layer = dynamic_cast<const opennn::Dense*>(gpu_network.get_layers()[2].get());
+    ASSERT_NE(output_layer, nullptr);
+    EXPECT_TRUE(output_layer->single_output_relu_fusion_wired());
 
     Loss gpu_loss(&gpu_network, &dataset);
     gpu_loss.set_error(Loss::Error::MeanSquaredError);
@@ -1827,6 +1877,58 @@ TEST_F(GpuComparison, RnnDescriptorCacheSupportsConcurrentMixedBatches)
         };
         expect_concurrent_gpu_outputs(first_inputs, second_inputs, build_network);
     }
+}
+
+// Long inference sequences run in spans that carry the LSTM state from one to
+// the next (inference_span_steps in cudnn_rnn.cpp). A 1 MiB budget cuts this
+// sequence into spans of two steps; the outputs must still be the CPU's.
+// Batch 512 keeps cuDNN off its persistent algorithm, which never spans.
+TEST_F(GpuComparison, LstmInferenceSpansMatchCpu)
+{
+    const Index samples_number = 512;
+    const Index time_steps = 32;
+    const Index input_features = 4;
+    const Index neurons = 64;
+
+    Tensor3 inputs(samples_number, time_steps, input_features);
+    inputs.setRandom();
+
+    const opennn_test::ScopedEnvironmentVariable span_budget("OPENNN_RNN_SPAN_MB", "1");
+    const bool profiling = profiler::is_enabled();
+    profiler::set_enabled(true);
+
+    for (const bool return_sequences : {false, true})
+    {
+        SCOPED_TRACE(return_sequences ? "sequences" : "last step");
+        const auto build = [&](Network& network)
+        {
+            auto layer = make_unique<LSTM>(Shape{time_steps, input_features}, Shape{neurons});
+            layer->set_return_sequences(return_sequences);
+            network.add_layer(std::move(layer));
+            network.compile();
+        };
+
+        Configuration::instance().set(Device::CPU, Type::FP32);
+        Network cpu_network;
+        build(cpu_network);
+        cpu_network.set_parameters_random();
+        const VectorR parameters = read_host_parameters(cpu_network);
+        const MatrixR cpu_outputs = cpu_network.calculate_outputs(inputs);
+
+        Configuration::instance().set(Device::CUDA, Type::FP32);
+        Network gpu_network;
+        build(gpu_network);
+        gpu_network.set_parameters(parameters);
+        const long spans = profiler::stats().call_count("rnn:inference_spans");
+        const MatrixR gpu_outputs = gpu_network.calculate_outputs(inputs);
+
+        EXPECT_GT(profiler::stats().call_count("rnn:inference_spans"), spans);
+        ASSERT_EQ(cpu_outputs.rows(), gpu_outputs.rows());
+        ASSERT_EQ(cpu_outputs.cols(), gpu_outputs.cols());
+        EXPECT_LT(relative_difference(cpu_outputs, gpu_outputs), 1.0e-3f);
+    }
+
+    profiler::set_enabled(profiling);
 }
 
 TEST_F(GpuComparison, ForecastingLstmForward)

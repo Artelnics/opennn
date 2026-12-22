@@ -128,6 +128,13 @@ void softmax_backward(const TensorView&, TensorView&, float alpha = 1.0f);
 void activation_forward(TensorView&, ActivationFunction);
 void activation_backward(const TensorView&, TensorView&, ActivationFunction);
 
+// A ReLU layer's backward and its bias gradient in one pass over the delta, on
+// CUDA: delta (in place) and bias_gradient (overwritten) as activation_backward
+// followed by a column sum would leave them. False, with nothing written, when
+// the delta is not on the GPU or there is no bias gradient.
+bool relu_backward_bias_gradient(const TensorView& outputs, TensorView& delta,
+                                 const TensorView& bias_gradient);
+
 void linear_forward(const TensorView&, const TensorView&, const TensorView&,
                     TensorView&, LinearEpilogue epilogue = LinearEpilogue::Bias,
                     TensorView* pre_activation = nullptr,
@@ -162,6 +169,10 @@ struct LinearBackwardOptions
     const TensorView* addend = nullptr;
 
     bool* fused_input_relu = nullptr;
+
+    // With fused_input_relu: the ReLU layer's bias gradient, filled from the
+    // input delta by the same pass when *fused_input_relu comes back true.
+    const TensorView* input_bias_gradient = nullptr;
 };
 
 void linear_backward(const TensorView&, const TensorView&, const TensorView&,

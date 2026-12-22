@@ -155,9 +155,12 @@ private:
     bool was_enabled;
 };
 
-void check_onednn_gradient_against_scalar(const bool return_sequences)
+// With slice rows given, oneDNN trains the batch in slices of that many
+// samples, each run forward again in the backward pass.
+void check_onednn_gradient_against_scalar(const bool return_sequences,
+                                          const Index samples_number = 4,
+                                          const char* slice_rows = nullptr)
 {
-    const Index samples_number = 4;
     const Index inputs_number  = 3;
     const Index time_steps     = 3;
     const Index neurons        = 128;
@@ -190,6 +193,7 @@ void check_onednn_gradient_against_scalar(const bool return_sequences)
     {
         const ScopedEnvironmentVariable enable_onednn(
             "OPENNN_NO_ONEDNN_LSTM", nullptr);
+        const ScopedEnvironmentVariable rows("OPENNN_RNN_ONEDNN_ROWS", slice_rows);
         onednn_gradient = calculate_gradient(loss);
     }
 
@@ -207,7 +211,8 @@ void check_onednn_gradient_against_scalar(const bool return_sequences)
 
     EXPECT_LT((onednn_gradient - scalar_gradient).array().abs().maxCoeff(),
               type(1.0e-3))
-        << "return_sequences=" << return_sequences;
+        << "return_sequences=" << return_sequences
+        << " samples=" << samples_number;
 }
 
 void check_onednn_inference_cache(const bool return_sequences)
@@ -309,16 +314,65 @@ void check_onednn_inference_cache(const bool return_sequences)
     EXPECT_GT((original - updated).array().abs().maxCoeff(), 1.0e-4f);
     EXPECT_LT((updated - second_updated).array().abs().maxCoeff(), 1.0e-7f);
 
-    ForwardPropagation scalar(samples_number, &network,
-                              ForwardPropagationMode::Inference);
+    // Planned with oneDNN off: only the scalar path keeps the gate slots.
     VectorR scalar_updated;
     {
         const ScopedEnvironmentVariable disable_onednn(
             "OPENNN_NO_ONEDNN_LSTM", "1");
+        ForwardPropagation scalar(samples_number, &network,
+                                  ForwardPropagationMode::Inference);
         scalar_updated = run(scalar);
     }
 
     EXPECT_LT((updated - scalar_updated).array().abs().maxCoeff(), 2.0e-4f)
+        << "return_sequences=" << return_sequences;
+}
+
+// Inference in slices of 64 rows, the last one 8 rows short, against the
+// whole batch at once and the scalar path.
+void check_onednn_inference_slices(const bool return_sequences)
+{
+    const Index samples_number = 200;
+    const Index inputs_number  = 4;
+    const Index time_steps     = 5;
+    const Index neurons        = 128;
+
+    Network network;
+    auto layer = make_unique<LSTM>(
+        Shape{time_steps, inputs_number}, Shape{neurons});
+    layer->set_return_sequences(return_sequences);
+    network.add_layer(std::move(layer));
+    network.compile();
+    set_varied_parameters(network);
+
+    Tensor3 inputs(samples_number, time_steps, inputs_number);
+    for (Index i = 0; i < inputs.size(); ++i)
+        inputs.data()[i] = 0.1f * sin(0.07f * float(i) + 0.3f);
+
+    const vector<TensorView> input_views{
+        TensorView(inputs.data(), {samples_number, time_steps, inputs_number})};
+
+    const auto run = [&](const char* rows, const char* no_onednn)
+    {
+        const ScopedEnvironmentVariable slice_rows("OPENNN_RNN_ONEDNN_ROWS", rows);
+        const ScopedEnvironmentVariable onednn("OPENNN_NO_ONEDNN_LSTM", no_onednn);
+        ForwardPropagation forward_propagation(samples_number, &network,
+                                               ForwardPropagationMode::Inference);
+        network.forward_propagate(
+            input_views, forward_propagation, ForwardPropagationMode::Inference);
+        const TensorView output = forward_propagation.get_outputs();
+        VectorR snapshot(output.size());
+        memcpy(snapshot.data(), output.get_data(), size_t(output.byte_size()));
+        return snapshot;
+    };
+
+    const VectorR sliced = run("64", nullptr);
+    const VectorR whole = run("0", nullptr);
+    const VectorR scalar = run("0", "1");
+
+    EXPECT_LT((sliced - whole).array().abs().maxCoeff(), 1.0e-5f)
+        << "return_sequences=" << return_sequences;
+    EXPECT_LT((sliced - scalar).array().abs().maxCoeff(), 2.0e-4f)
         << "return_sequences=" << return_sequences;
 }
 
@@ -356,6 +410,17 @@ TEST(LstmFusedPath, OneDnnAnalyticGradientMatchesScalar)
 #endif
 }
 
+TEST(LstmFusedPath, OneDnnSlicedGradientMatchesScalar)
+{
+#ifndef OPENNN_TEST_HAS_ONEDNN
+    GTEST_SKIP() << "oneDNN support is disabled in this build";
+#else
+    // Four slices of 64, the last one 8 short.
+    check_onednn_gradient_against_scalar(false, 200, "64");
+    check_onednn_gradient_against_scalar(true, 200, "64");
+#endif
+}
+
 TEST(LstmFusedPath, OneDnnInferenceCacheTracksParameters)
 {
 #ifndef OPENNN_TEST_HAS_ONEDNN
@@ -363,5 +428,15 @@ TEST(LstmFusedPath, OneDnnInferenceCacheTracksParameters)
 #else
     check_onednn_inference_cache(false);
     check_onednn_inference_cache(true);
+#endif
+}
+
+TEST(LstmFusedPath, OneDnnInferenceSlicesMatchWholeBatch)
+{
+#ifndef OPENNN_TEST_HAS_ONEDNN
+    GTEST_SKIP() << "oneDNN support is disabled in this build";
+#else
+    check_onednn_inference_slices(false);
+    check_onednn_inference_slices(true);
 #endif
 }

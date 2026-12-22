@@ -1610,6 +1610,9 @@ void linear_backward(const TensorView& output_delta, const TensorView& input, co
     const TensorView* drelu_mask = options.drelu_mask;
     const TensorView* addend = options.addend && !options.addend->empty() ? options.addend : nullptr;
     bool* const fused_input_relu = options.fused_input_relu;
+    const TensorView* input_bias_gradient =
+        fused_input_relu && options.input_bias_gradient && !options.input_bias_gradient->empty()
+            ? options.input_bias_gradient : nullptr;
     validate_linear_io(input, weights, output_delta, false, operation);
     require_fp32_or_bf16(output_delta, operation, "output delta");
     require_fp32_or_bf16(input, operation, "input");
@@ -1666,10 +1669,15 @@ void linear_backward(const TensorView& output_delta, const TensorView& input, co
                  "linear_backward: the input delta addend needs a non-accumulating input delta.");
     }
 
+    if (input_bias_gradient)
+        throw_if(!input_bias_gradient->is_fp32()
+                 || input_bias_gradient->size() != input.get_shape().back(),
+                 "linear_backward: input bias gradient must be an FP32 input-feature vector.");
+
     if (output_delta.is_cuda())
         return linear_backward_gpu(output_delta, input, weights, weight_gradient, bias_gradient,
                                    input_delta, accumulate_input_delta,
-                                   {drelu_mask, addend, fused_input_relu});
+                                   {drelu_mask, addend, fused_input_relu, input_bias_gradient});
     if (fused_input_relu) *fused_input_relu = false;
     linear_backward_cpu(output_delta, input, weights, weight_gradient, bias_gradient,
                         input_delta, accumulate_input_delta, addend);
@@ -2281,7 +2289,8 @@ static void linear_backward_gpu(const TensorView& output_delta, const TensorView
                 has_input_delta ? input_delta.as<T>() : nullptr,
                 fuse_relu,
                 weight_gradient.as<float>(),
-                bias_gradient.empty() ? nullptr : bias_gradient.as<float>());
+                bias_gradient.empty() ? nullptr : bias_gradient.as<float>(),
+                options.input_bias_gradient ? options.input_bias_gradient->as<float>() : nullptr);
         });
         if (done)
         {
@@ -2404,6 +2413,33 @@ OPENNN_GPU_OPS(OPENNN_STUB_GPU_OP)
 #undef OPENNN_STUB_GPU_OP
 
 #endif
+
+bool relu_backward_bias_gradient(const TensorView& outputs, TensorView& delta,
+                                 const TensorView& bias_gradient)
+{
+#ifdef OPENNN_HAS_CUDA
+    if (!delta.is_cuda() || outputs.empty() || bias_gradient.empty()) return false;
+
+    constexpr string_view operation = "relu_backward_bias_gradient";
+    require_same_shape(outputs, delta, operation);
+    require_same_type(outputs, delta, operation);
+    require_same_device(outputs, delta, operation);
+    require_fp32_or_bf16(delta, operation, "delta");
+    const Index features = delta.get_shape().back();
+    throw_if(!bias_gradient.is_fp32() || bias_gradient.size() != features,
+             "relu_backward_bias_gradient: bias gradient must be an FP32 feature vector.");
+
+    zero_bias_gradient_async(bias_gradient);
+    delta.dispatch([&]<typename T>() {
+        relu_backward_bias_grad_cuda<T>(delta.size() / features, features,
+                                        outputs.as<T>(), delta.as<T>(), bias_gradient.as<float>());
+    });
+    return true;
+#else
+    (void)outputs; (void)delta; (void)bias_gradient;
+    return false;
+#endif
+}
 
 
 MatrixR append_rows(const MatrixR& starting_matrix, const MatrixR& block)

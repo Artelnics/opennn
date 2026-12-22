@@ -726,6 +726,14 @@ void ForwardPropagation::set(
              "ForwardPropagation::set: retained outputs are inference-only; "
              "training keeps every activation alive for the backward pass.");
 
+    // The CPU threading setup (one OpenMP team size, and MKL told to use it
+    // without varying it) is applied when the runtime is first asked for. A
+    // CPU network can reach MKL through Eigen before anything else asks:
+    // MKL then shrinks its team for small products, libgomp rebuilds its pool
+    // between each of them and the next OpenMP region, and the scalar LSTM
+    // tests ran more than ten times slower.
+    (void)get_device();
+
     PROFILE_SCOPE_HOST("fp:set");
 
     reset_cuda_graph();

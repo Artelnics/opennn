@@ -113,7 +113,7 @@ private:
                          Buffer&) const;
 
     bool cudnn_rnn_eligible_(const TensorView&) const;
-    CudnnRnnShapeSlot& ensure_cudnn_setup_(Index batch_size, bool for_training) const;
+    CudnnRnnConfig cudnn_config_() const;
     void pack_weights_to_cudnn_(Buffer&, uint64_t) const;
     void unpack_gradients_from_cudnn_(Buffer&) const;
     void apply_gpu_cudnn_(const TensorView&, TensorView&, TensorView&,

@@ -518,19 +518,10 @@ bool RecurrentOperator::cudnn_rnn_eligible_(const TensorView& reference) const
         && is_one_of(reference.get_type(), Type::FP32, Type::BF16);
 }
 
-static CudnnRnnConfig recurrent_cudnn_config(ActivationFunction activation, Type data_type)
+CudnnRnnConfig RecurrentOperator::cudnn_config_() const
 {
-    return {activation == ActivationFunction::ReLU ? CUDNN_RNN_RELU
-                                                   : CUDNN_RNN_TANH,
-            data_type};
-}
-
-CudnnRnnShapeSlot& RecurrentOperator::ensure_cudnn_setup_(Index batch_size,
-                                                          bool for_training) const
-{
-    return cudnn_setup_(recurrent_cudnn_config(activation, compute_dtype),
-                        input_features, output_features, time_steps,
-                        batch_size, for_training);
+    return {activation == ActivationFunction::ReLU ? CUDNN_RNN_RELU : CUDNN_RNN_TANH,
+            compute_dtype};
 }
 
 void RecurrentOperator::pack_weights_to_cudnn_(Buffer& forward_state,

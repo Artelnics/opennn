@@ -1896,6 +1896,11 @@ TensorView Network::calculate_outputs_resident(const vector<TensorView>& gpu_inp
     const bool profiler_was_enabled = profiler::is_enabled();
     profiler::set_enabled(false);
 
+    // The thread-local workspaces the warmup grew are replaced by the stable
+    // ones from here on; freeing them first keeps the two from coexisting,
+    // which doubled the peak (+644 MiB for a cuDNN LSTM at batch 8192). If the
+    // capture fails, eager calls grow them again on demand.
+    release_thread_workspaces();
     forward_propagation.prepare_cuda_graph_workspaces();
     const device::GraphWorkspaceViews graph_workspace_views =
         forward_propagation.get_cuda_graph_workspace_views();

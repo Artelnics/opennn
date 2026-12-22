@@ -28,6 +28,15 @@ struct CombinationOperator : Operator
 
     bool fuse_input_relu = false;
     Index input_relu_source_layer = -1;
+    const CombinationOperator* input_relu_source = nullptr;
+
+    // drelu_fused_by_layer value of a ReLU layer whose consumer applied the
+    // derivative and also reduced the layer's bias gradient.
+    static constexpr uint8_t relu_and_bias_fused_by_consumer = 2;
+
+    // This layer's own ReLU backward and bias reduction run in back_propagate
+    // on CUDA; the layer's activation operator skips them there.
+    bool fuse_relu_backward = false;
 
     bool emit_relu_mask = false;
     mutable bool relu_mask_fusion_disabled = false;
@@ -61,6 +70,9 @@ struct CombinationOperator : Operator
     void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
     void back_propagate(ForwardPropagation&, BackPropagation&, size_t) const override;
 
+private:
+
+    const TensorView& apply_own_relu_backward(ForwardPropagation&, size_t, TensorView&) const;
 };
 
 }

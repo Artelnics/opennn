@@ -126,6 +126,8 @@ void Dense::configure_operators()
         combination.relu_mask_slot = DreluMask;
 
         activation_operator.forward_fused = false;
+        activation_operator.backward_fused = false;
+        combination.fuse_relu_backward = false;
         activation_operator.saved_output_slot.reset();
         return;
     }
@@ -201,6 +203,8 @@ void Dense::configure_operators()
         combination.output_slots = {CombinationView, Output};
 
     activation_operator.forward_fused = fuse_relu || fuse_gelu_tanh || fuse_single_output;
+    activation_operator.backward_fused = fuse_relu;
+    combination.fuse_relu_backward = fuse_relu;
 
     dropout.input_slots  = {Output};
     dropout.output_slots = {Output};
@@ -254,6 +258,7 @@ bool Dense::try_wire_single_output_relu_fusion(Dense& producer, Index producer_l
 
     combination.fuse_input_relu = true;
     combination.input_relu_source_layer = producer_layer;
+    combination.input_relu_source = &producer.combination;
     producer.activation_operator.backward_fused_by_consumer = true;
     return true;
 }
@@ -289,6 +294,7 @@ void Dense::reset_single_output_relu_fusion()
 {
     combination.fuse_input_relu = false;
     combination.input_relu_source_layer = -1;
+    combination.input_relu_source = nullptr;
     activation_operator.backward_fused_by_consumer = false;
 }
 

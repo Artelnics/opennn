@@ -122,6 +122,10 @@ struct LSTMOperator : Operator, CudnnRnnState
     void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
     void back_propagate(ForwardPropagation&, BackPropagation&, size_t) const override;
 
+    // On CPU this layer runs on oneDNN's LSTM primitive, which keeps its gates
+    // in the layer state: the scalar fallback's slots are then not planned.
+    bool runs_on_onednn() const;
+
 private:
     void apply(const TensorView&,
                TensorView&,
@@ -154,18 +158,12 @@ private:
     bool apply_onednn(const TensorView&,
                       TensorView&,
                       TensorView&,
-                      TensorView&,
-                      TensorView&,
                       Buffer&,
                       bool is_training,
                       uint64_t parameters_version) const;
 
     bool apply_delta_onednn(const TensorView&,
                             const TensorView&,
-                            const TensorView&,
-                            const TensorView&,
-                            TensorView&,
-                            TensorView&,
                             TensorView&,
                             const Buffer&,
                             Buffer&,
@@ -193,7 +191,7 @@ private:
                          Buffer&,
                          bool return_seq) const;
 
-    CudnnRnnShapeSlot& ensure_cudnn_setup_(Index batch_size, bool for_training) const;
+    CudnnRnnConfig cudnn_config_() const;
     void pack_weights_to_cudnn_(Buffer&, uint64_t) const;
     void unpack_gradients_from_cudnn_(Buffer&) const;
 

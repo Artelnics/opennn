@@ -154,14 +154,37 @@ void CombinationOperator::forward_propagate(ForwardPropagation& forward_propagat
     linear_forward(get_input(forward_propagation, layer), weights, bias, output, epilogue, nullptr, weight_scale);
 }
 
+// The ReLU fused into the forward product comes back here on CUDA: one sweep
+// over the delta applies its derivative and reduces the bias gradient, so the
+// weight-gradient product leaves the bias alone. A consumer that already
+// applied the derivative leaves just the bias. Returns the bias gradient the
+// product still has to reduce, empty when none.
+const TensorView& CombinationOperator::apply_own_relu_backward(ForwardPropagation& forward_propagation,
+                                                               size_t layer,
+                                                               TensorView& output_delta) const
+{
+    static const TensorView no_bias_gradient;
+    const uint8_t consumer_fused = layer < forward_propagation.drelu_fused_by_layer.size()
+        ? forward_propagation.drelu_fused_by_layer[layer] : uint8_t{0};
+    const bool relu_pending = fuse_relu_backward && output_delta.is_cuda() && consumer_fused == 0;
+    const TensorView& output = get_output(forward_propagation, layer);
+    const bool bias_reduced = consumer_fused == relu_and_bias_fused_by_consumer
+        || (relu_pending && relu_backward_bias_gradient(output, output_delta, bias_gradient));
+    if (relu_pending && !bias_reduced)
+        activation_backward(output, output_delta, ActivationFunction::ReLU);
+    return bias_reduced ? no_bias_gradient : bias_gradient;
+}
+
 void CombinationOperator::back_propagate(ForwardPropagation& forward_propagation, BackPropagation& back_propagation, size_t layer) const
 {
     PROFILE_SCOPE("op:combination_bwd");
     throw_if(tied_transposed, "CombinationOperator: a tied projection is inference-only.");
     auto& backward_slots = back_propagation.slots[layer];
 
-    const TensorView& input        = get_input(forward_propagation, layer);
-    const TensorView& output_delta = get_output_delta(back_propagation, layer);
+    const TensorView& input  = get_input(forward_propagation, layer);
+    TensorView& output_delta = get_output_delta(back_propagation, layer);
+    const TensorView& unreduced_bias_gradient =
+        apply_own_relu_backward(forward_propagation, layer, output_delta);
 
     TensorView empty_input_delta;
     TensorView& input_delta = slot_or(backward_slots, input_delta_slots, 0,
@@ -180,8 +203,9 @@ void CombinationOperator::back_propagate(ForwardPropagation& forward_propagation
                      "CombinationOperator: fused DReLU mask slot was not planned.");
             const TensorView& relu_mask =
                 forward_propagation.slots[size_t(drelu_source_layer)][*drelu_source->relu_mask_slot];
-            return linear_backward(output_delta, input, weights, weight_gradient, bias_gradient,
-                                   input_delta, accumulate_input_delta, {.drelu_mask = &relu_mask});
+            return linear_backward(output_delta, input, weights, weight_gradient,
+                                   unreduced_bias_gradient, input_delta, accumulate_input_delta,
+                                   {.drelu_mask = &relu_mask});
         }
         catch (const runtime_error& error)
         {
@@ -201,15 +225,20 @@ void CombinationOperator::back_propagate(ForwardPropagation& forward_propagation
         : no_addend;
 
     bool fused_input_relu = false;
-    linear_backward(output_delta, input, weights, weight_gradient, bias_gradient, input_delta,
-                    accumulate_input_delta,
+    const TensorView* input_bias_gradient = input_relu_source && input_relu_source->fuse_relu_backward
+        ? &input_relu_source->bias_gradient : nullptr;
+    linear_backward(output_delta, input, weights, weight_gradient, unreduced_bias_gradient,
+                    input_delta, accumulate_input_delta,
                     {.addend = addend.empty() ? nullptr : &addend,
-                     .fused_input_relu = fuse_input_relu ? &fused_input_relu : nullptr});
+                     .fused_input_relu = fuse_input_relu ? &fused_input_relu : nullptr,
+                     .input_bias_gradient = input_bias_gradient});
 
     if (fuse_input_relu && input_relu_source_layer >= 0
         && size_t(input_relu_source_layer) < forward_propagation.drelu_fused_by_layer.size())
         forward_propagation.drelu_fused_by_layer[size_t(input_relu_source_layer)] =
-            fused_input_relu ? 1 : 0;
+            !fused_input_relu ? 0
+            : input_bias_gradient && !input_bias_gradient->empty() ? relu_and_bias_fused_by_consumer
+                                                                   : 1;
 
     if (recover_unfused)
         activation_backward(input, input_delta, ActivationFunction::ReLU);
