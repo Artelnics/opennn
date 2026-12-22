@@ -49,8 +49,9 @@ void Training::set_network(Network* new_network)
 
 void Training::set_loss(const string& new_loss)
 {
-    loss = make_unique<Loss>(network, dataset);
-    loss->set_error(new_loss);
+    auto replacement = make_unique<Loss>(network, dataset);
+    replacement->set_error(new_loss);
+    loss.swap(replacement);
 
     if (optimizer)
         optimizer->set(loss.get());
@@ -149,34 +150,25 @@ void Training::from_JSON(const JsonDocument& document)
 {
     const Json* root_element = get_json_root(document, "Training");
 
+    Training restored;
+    restored.network = network;
+    restored.dataset = dataset;
+
     const Json* loss_element = require_json_field(root_element, "Loss");
-
     const string loss_method = read_json_string(loss_element, "Error");
+    restored.set_loss(loss_method);
+    restored.loss->from_JSON(JsonDocument::wrap(loss_method, loss_element->at(loss_method)));
+    if (const Json* regularization = loss_element->find("Regularization"))
+        restored.loss->regularization_from_JSON(JsonDocument::wrap("Regularization", *regularization));
 
-    const Json* loss_method_element = loss_element->find(loss_method.c_str());
+    const Json* optimizer_element = require_json_field(root_element, "Optimizer");
+    const string method = read_json_string(optimizer_element, "OptimizationMethod");
+    restored.set_optimization_algorithm(method);
+    restored.optimizer->from_JSON(JsonDocument::wrap(method, optimizer_element->at(method)));
+    restored.optimizer->set_display(read_json_bool(root_element, "Display"));
 
-    throw_if(!loss_method_element, "{} element is nullptr.\n", loss_method);
-
-    set_loss(loss_method);
-    loss->from_JSON(JsonDocument::wrap(loss_method, *loss_method_element));
-
-    const Json* optimization_algorithm_element = require_json_field(root_element, "Optimizer");
-
-    const string optimization_method = read_json_string(optimization_algorithm_element, "OptimizationMethod");
-
-    const Json* optimization_method_element = optimization_algorithm_element->find(optimization_method.c_str());
-
-    throw_if(!optimization_method_element, "{} element is nullptr.\n", optimization_method);
-
-    set_optimization_algorithm(optimization_method);
-    optimizer->from_JSON(JsonDocument::wrap(optimization_method, *optimization_method_element));
-
-    const Json* regularization_element = loss_element->find("Regularization");
-
-    if (regularization_element)
-        loss->regularization_from_JSON(JsonDocument::wrap("Regularization", *regularization_element));
-
-    optimizer->set_display(read_json_bool(root_element, "Display"));
+    loss.swap(restored.loss);
+    optimizer.swap(restored.optimizer);
 }
 
 void Training::save(const filesystem::path& file_name) const
@@ -186,8 +178,6 @@ void Training::save(const filesystem::path& file_name) const
 
 void Training::load(const filesystem::path& file_name)
 {
-    set_default();
-
     from_JSON(load_json_file(file_name));
 }
 

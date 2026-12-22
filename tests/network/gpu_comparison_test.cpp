@@ -37,6 +37,7 @@
 #include "opennn/network/back_propagation.h"
 #include "opennn/dataset/batch.h"
 #include "opennn/core/device_backend.h"
+#include "opennn/core/tensor_operations.h"
 #include "opennn/core/cuda/cutlass_conv.cuh"
 #include "opennn/core/cuda/flash_attention.cuh"
 #include "opennn/core/cuda/kernel_prelude.cuh"
@@ -1972,32 +1973,24 @@ TEST_F(GpuComparison, ForecastingRecurrentAndLstmBf16Forward)
     Tensor3 inputs(samples_number, past, features);
     inputs.setRandom();
 
-    const auto compare = [&](bool lstm)
+    const auto compare = [&](ForecastingNetwork::Cell cell)
     {
         Configuration::instance().set(Device::CPU, Type::FP32);
-        unique_ptr<Network> cpu = lstm
-            ? unique_ptr<Network>(make_unique<ForecastingLstmNetwork>(
-                  Shape{past, features}, Shape{6, 5}, Shape{1}))
-            : unique_ptr<Network>(make_unique<ForecastingNetwork>(
-                  Shape{past, features}, Shape{6, 5}, Shape{1}));
-        cpu->set_parameters_random();
-        const VectorR parameters = read_host_parameters(*cpu);
-        const MatrixR reference = cpu->calculate_outputs(inputs);
+        ForecastingNetwork cpu({past, features}, {6, 5}, {1}, cell);
+        cpu.set_parameters_random();
+        const VectorR parameters = read_host_parameters(cpu);
+        const MatrixR reference = cpu.calculate_outputs(inputs);
 
         Configuration::instance().set(Device::CUDA, Type::BF16);
-        unique_ptr<Network> gpu = lstm
-            ? unique_ptr<Network>(make_unique<ForecastingLstmNetwork>(
-                  Shape{past, features}, Shape{6, 5}, Shape{1}))
-            : unique_ptr<Network>(make_unique<ForecastingNetwork>(
-                  Shape{past, features}, Shape{6, 5}, Shape{1}));
-        gpu->set_parameters(parameters);
-        const MatrixR actual = gpu->calculate_outputs(inputs);
+        ForecastingNetwork gpu({past, features}, {6, 5}, {1}, cell);
+        gpu.set_parameters(parameters);
+        const MatrixR actual = gpu.calculate_outputs(inputs);
 
         EXPECT_LT(relative_difference(reference, actual), 5.0e-2f);
     };
 
-    compare(false);
-    compare(true);
+    compare(ForecastingNetwork::Cell::Recurrent);
+    compare(ForecastingNetwork::Cell::LSTM);
 }
 
 // The cuDNN RNN keeps a descriptor, a weight space and three shape slots alive
@@ -2023,29 +2016,19 @@ TEST_F(GpuComparison, RnnStateSurvivesRepeatedShapeChanges)
     // created.
     const vector<Index> batch_cycle = {2, 70, 5, 2, 96, 70, 2};
 
-    const auto check = [&](bool lstm)
+    const auto check = [&](ForecastingNetwork::Cell cell)
     {
-        SCOPED_TRACE(lstm ? "LSTM" : "Recurrent");
-
-        const auto build = [&]() -> unique_ptr<Network>
-        {
-            if (lstm)
-                return make_unique<ForecastingLstmNetwork>(
-                    Shape{past, features}, Shape{6, 5}, Shape{1});
-
-            return make_unique<ForecastingNetwork>(
-                Shape{past, features}, Shape{6, 5}, Shape{1});
-        };
+        SCOPED_TRACE(cell == ForecastingNetwork::Cell::LSTM ? "LSTM" : "Recurrent");
 
         Configuration::instance().set(Device::CPU, Type::FP32);
-        unique_ptr<Network> cpu = build();
-        cpu->set_parameters_random();
-        const VectorR parameters = read_host_parameters(*cpu);
+        ForecastingNetwork cpu({past, features}, {6, 5}, {1}, cell);
+        cpu.set_parameters_random();
+        const VectorR parameters = read_host_parameters(cpu);
 
         Configuration::instance().set(Device::CUDA, Type::FP32);
-        unique_ptr<Network> gpu = build();
-        gpu->set_parameters(parameters);
-        gpu->copy_parameters_device();
+        ForecastingNetwork gpu({past, features}, {6, 5}, {1}, cell);
+        gpu.set_parameters(parameters);
+        gpu.copy_parameters_device();
 
         for (size_t step = 0; step < batch_cycle.size(); ++step)
         {
@@ -2058,15 +2041,15 @@ TEST_F(GpuComparison, RnnStateSurvivesRepeatedShapeChanges)
 
             // No Configuration::set here: each network resolved its device at
             // compile() and setting it again only warns.
-            const MatrixR reference = cpu->calculate_outputs(inputs);
-            const MatrixR actual = gpu->calculate_outputs(inputs);
+            const MatrixR reference = cpu.calculate_outputs(inputs);
+            const MatrixR actual = gpu.calculate_outputs(inputs);
 
             EXPECT_LT(relative_difference(reference, actual), 1.0e-3f);
         }
     };
 
-    check(false);
-    check(true);
+    check(ForecastingNetwork::Cell::Recurrent);
+    check(ForecastingNetwork::Cell::LSTM);
 }
 
 
@@ -2141,28 +2124,20 @@ TEST_F(GpuComparison, ForecastingRecurrentAndLstmBf16Gradient)
     dataset.configure_forecasting(5);
     dataset.set_sample_roles("Training");
 
-    const auto compare = [&](bool lstm)
+    const auto compare = [&](ForecastingNetwork::Cell cell)
     {
         Configuration::instance().set(Device::CPU, Type::FP32);
-        unique_ptr<Network> cpu = lstm
-            ? unique_ptr<Network>(make_unique<ForecastingLstmNetwork>(
-                  dataset.get_input_shape(), Shape{6, 5}, dataset.get_target_shape()))
-            : unique_ptr<Network>(make_unique<ForecastingNetwork>(
-                  dataset.get_input_shape(), Shape{6, 5}, dataset.get_target_shape()));
-        cpu->set_parameters_random();
-        const VectorR parameters = read_host_parameters(*cpu);
-        Loss cpu_loss(cpu.get(), &dataset);
+        ForecastingNetwork cpu(dataset.get_input_shape(), {6, 5}, dataset.get_target_shape(), cell);
+        cpu.set_parameters_random();
+        const VectorR parameters = read_host_parameters(cpu);
+        Loss cpu_loss(&cpu, &dataset);
         cpu_loss.set_error(Loss::Error::MeanSquaredError);
         const VectorR reference = calculate_gradient(cpu_loss);
 
         Configuration::instance().set(Device::CUDA, Type::BF16);
-        unique_ptr<Network> gpu = lstm
-            ? unique_ptr<Network>(make_unique<ForecastingLstmNetwork>(
-                  dataset.get_input_shape(), Shape{6, 5}, dataset.get_target_shape()))
-            : unique_ptr<Network>(make_unique<ForecastingNetwork>(
-                  dataset.get_input_shape(), Shape{6, 5}, dataset.get_target_shape()));
-        gpu->set_parameters(parameters);
-        Loss gpu_loss(gpu.get(), &dataset);
+        ForecastingNetwork gpu(dataset.get_input_shape(), {6, 5}, dataset.get_target_shape(), cell);
+        gpu.set_parameters(parameters);
+        Loss gpu_loss(&gpu, &dataset);
         gpu_loss.set_error(Loss::Error::MeanSquaredError);
         const VectorR actual = calculate_gradient(gpu_loss);
 
@@ -2170,8 +2145,8 @@ TEST_F(GpuComparison, ForecastingRecurrentAndLstmBf16Gradient)
         EXPECT_LT(relative_difference(reference, actual), 1.0e-1f);
     };
 
-    compare(false);
-    compare(true);
+    compare(ForecastingNetwork::Cell::Recurrent);
+    compare(ForecastingNetwork::Cell::LSTM);
 }
 
 TEST_F(GpuComparison, ForecastingLstmFusedGradient)
@@ -2621,11 +2596,81 @@ TEST_F(GpuComparison, DenseReluHeadInferenceMatchesCpu)
         EXPECT_TRUE(inference.output_may_stay_unwritten(1));
         EXPECT_FALSE(inference.output_may_stay_unwritten(2));
 
-        // The first call times the two ways, the second runs the one kept.
+        // The first call times the two ways, unless an earlier run kept the
+        // verdict, and the second runs the one kept.
         const float tolerance = type == Type::BF16 ? 2.0e-2f : 2.0e-3f;
         EXPECT_LT(relative_difference(reference, gpu_network.calculate_outputs(inputs)), tolerance);
         EXPECT_LT(relative_difference(reference, gpu_network.calculate_outputs(inputs)), tolerance);
     }
+
+    Configuration::instance().set(Device::CPU, Type::FP32);
+}
+
+// Once a timing has kept the one kernel, a later plan leaves the hidden layer
+// room only for the partial sums. Where the kernel then declines, here for 250
+// hidden inputs its accesses cannot load, the hidden layer gets its full room
+// back and the two layers run in turn. Either way the outputs match the CPU's.
+TEST_F(GpuComparison, DenseReluHeadScratchOnlyHiddenMatchesCpu)
+{
+    const Index samples_number = 384;
+    const Index inputs_number = 48;
+    const Index hidden_number = 392;   // three 128-unit blocks and part of a fourth
+
+    MatrixR inputs(samples_number, inputs_number);
+    inputs.setRandom();
+    const TensorView input_view(inputs.data(), Shape{samples_number, inputs_number}, Type::FP32);
+
+    for (const Index hidden_inputs : {Index(256), Index(250)})
+        for (const Type type : {Type::FP32, Type::BF16})
+        {
+            SCOPED_TRACE(format("{} hidden inputs, {}", hidden_inputs, type == Type::BF16 ? "bf16" : "fp32"));
+
+            const auto build = [&](Network& network)
+            {
+                network.add_layer(make_unique<opennn::Dense>(Shape{inputs_number}, Shape{hidden_inputs}, "ReLU"));
+                network.add_layer(make_unique<opennn::Dense>(Shape{hidden_inputs}, Shape{hidden_number}, "ReLU"));
+                network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{1}, "Sigmoid"));
+                network.compile();
+            };
+
+            Configuration::instance().set(Device::CPU, Type::FP32);
+            Network cpu_network;
+            build(cpu_network);
+            cpu_network.set_parameters_random();
+            const MatrixR reference = cpu_network.calculate_outputs(inputs);
+
+            Configuration::instance().set(Device::CUDA, type);
+            Network gpu_network;
+            build(gpu_network);
+            gpu_network.set_parameters(read_host_parameters(cpu_network));
+            gpu_network.copy_parameters_device();
+
+            // As though an earlier process had timed the one kernel faster.
+            device::remember_choice(relu_head_choice_name(samples_number, hidden_inputs, hidden_number, type), 0);
+            if (relu_head_remembered_scratch_bytes(samples_number, hidden_inputs, hidden_number, type) == 0)
+                continue;   // Without CUTLASS, TF32 or the plan cache, no plan is made smaller.
+
+            ForwardPropagation inference(samples_number, &gpu_network, ForwardPropagationMode::Inference);
+            ASSERT_TRUE(inference.output_holds_only_scratch(1));
+            EXPECT_FALSE(inference.output_holds_only_scratch(0));
+
+            const auto run = [&]
+            {
+                gpu_network.forward_propagate({input_view}, inference, ForwardPropagationMode::Inference);
+                const TensorView outputs = inference.get_outputs();
+                MatrixR host(samples_number, 1);
+                device::synchronize();
+                copy_device_to_host_float(outputs.get_data(), outputs.get_type(), outputs.size(),
+                                          host.data(), device::get_compute_stream());
+                device::synchronize();
+                return host;
+            };
+
+            const float tolerance = type == Type::BF16 ? 2.0e-2f : 2.0e-3f;
+            EXPECT_LT(relative_difference(reference, run()), tolerance);
+            EXPECT_EQ(inference.output_holds_only_scratch(1), hidden_inputs == 256);
+            EXPECT_LT(relative_difference(reference, run()), tolerance);
+        }
 
     Configuration::instance().set(Device::CPU, Type::FP32);
 }

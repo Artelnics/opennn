@@ -47,6 +47,14 @@ bool network_detail::computes_through(const Layer& producer, const Layer& next)
     return false;
 }
 
+Index network_detail::computed_through_output_bytes(const Layer& producer, const Layer& next,
+                                                    size_t producer_layer, const TensorSpec& producer_output)
+{
+    const auto* head = dynamic_cast<const Dense*>(&next);
+    const auto* hidden = dynamic_cast<const Dense*>(&producer);
+    return head && hidden ? head->producer_output_bytes(*hidden, producer_layer, producer_output) : 0;
+}
+
 using network_detail::validate_source_indices;
 using network_detail::validate_source_arity;
 
@@ -216,6 +224,31 @@ void Network::finalize_build()
 {
     compile();
     set_parameters_glorot();
+}
+
+void Network::extend_from(Network& backbone, Index last_layer, const function<void()>& build_head)
+{
+    throw_if(!layers.empty() || last_layer < 0 || last_layer >= backbone.get_layers_number()
+             || backbone.fp32_master_released()
+             || backbone.get_parameters_buffer_size() != get_aligned_size(backbone.get_parameter_specs())
+             || backbone.get_states_buffer_size() != backbone.get_states_size(),
+             "Extending a network requires a compiled backbone with its full parameters.");
+    if (backbone.get_parameters_device() == Device::CUDA) backbone.copy_parameters_host();
+    if (backbone.states.get_device() == Device::CUDA) backbone.copy_states_host();
+
+    layers = std::move(backbone.layers);
+    source_layers = std::move(backbone.source_layers);
+    layers.resize(size_t(last_layer + 1));
+    source_layers.resize(layers.size());
+    input_variables = std::move(backbone.input_variables);
+    const Index weights_count = get_aligned_size(get_parameter_specs());
+    const Index states_count = get_states_size();
+    build_head();
+
+    const HostParametersGuard parameters_guard(*this);
+    const HostStatesGuard states_guard(*this);
+    if (weights_count) get_parameters_map().head(weights_count) = backbone.parameter_store.master.as_vector().head(weights_count);
+    if (states_count) states.as_vector().head(states_count) = backbone.states.as_vector().head(states_count);
 }
 
 void Network::configure_layers(const function<void(Layer&)>& apply)
@@ -1135,6 +1168,9 @@ void Network::forward_propagate(const vector<TensorView>& input_view,
             forward_propagation.inherit_valid_lengths(size_t(++i));
             continue;
         }
+
+        if (forward_propagation.output_holds_only_scratch(i))
+            forward_propagation.restore_full_output(size_t(i));
 
         PROFILE_SCOPE("fwd:" + layers[i]->get_name());
         layers[i]->forward_propagate(forward_propagation, i, layer_pass);

@@ -442,6 +442,38 @@ namespace
         return record;
     }
 
+    // Written aside and renamed, so that a reader never sees half a file.
+    void write_plan_cache_file(const filesystem::path& file, string_view bytes)
+    {
+        if (!lt_plan_cache_enabled() || lt_plan_cache_path().empty()) return;
+
+        error_code failed;
+        filesystem::create_directories(lt_plan_cache_path(), failed);
+        if (failed) return;
+
+        static atomic<uint64_t> sequence{0};
+
+        const filesystem::path pending = file.string()
+            + format(".{:x}-{}.tmp", std::hash<thread::id>{}(this_thread::get_id()), sequence++);
+
+        {
+            ofstream stream(pending, ios::binary | ios::trunc);
+            if (!stream) return;
+            stream.write(bytes.data(), streamsize(bytes.size()));
+            if (!stream) { filesystem::remove(pending, failed); return; }
+        }
+
+        filesystem::rename(pending, file, failed);
+        if (failed) filesystem::remove(pending, failed);
+    }
+
+    // One line holding the name, so that a hash collision reads as absent,
+    // and one holding the choice.
+    filesystem::path remembered_choice_file(const string& name)
+    {
+        return lt_plan_cache_path() / format("{:016x}.choice", std::hash<string>{}(name));
+    }
+
     filesystem::path matmul_plan_cache_file(const MatmulPlanCacheRecord& record)
     {
         // The record version is part of the name, so builds that write
@@ -540,25 +572,8 @@ namespace
         record.cudnn_plan_index = matmul::cudnn::candidate(
             plan.cudnn_plan.get(), plan.cudnn_candidate).plan_index;
 
-        error_code failed;
-        filesystem::create_directories(lt_plan_cache_path(), failed);
-        if (failed) return;
-
-        static atomic<uint64_t> sequence{0};
-
-        const filesystem::path file = matmul_plan_cache_file(record);
-        const filesystem::path pending = file.string()
-            + format(".{:x}-{}.tmp", std::hash<thread::id>{}(this_thread::get_id()), sequence++);
-
-        {
-            ofstream stream(pending, ios::binary | ios::trunc);
-            if (!stream) return;
-            stream.write(reinterpret_cast<const char*>(&record), streamsize(sizeof(record)));
-            if (!stream) { filesystem::remove(pending, failed); return; }
-        }
-
-        filesystem::rename(pending, file, failed);
-        if (failed) filesystem::remove(pending, failed);
+        write_plan_cache_file(matmul_plan_cache_file(record),
+                              string_view(reinterpret_cast<const char*>(&record), sizeof(record)));
     }
 
     cublasComputeType_t matmul_compute_type(cudaDataType_t a_type,
@@ -1639,6 +1654,22 @@ string device::lt_plan_cache_directory() noexcept
     {
         return {};
     }
+}
+
+optional<int> device::remembered_choice(const string& name)
+{
+    if (!lt_plan_cache_enabled() || lt_plan_cache_path().empty()) return nullopt;
+
+    ifstream stream(remembered_choice_file(name));
+    string stored_name;
+    int choice = 0;
+    if (!getline(stream, stored_name) || stored_name != name || !(stream >> choice)) return nullopt;
+    return choice;
+}
+
+void device::remember_choice(const string& name, int choice)
+{
+    write_plan_cache_file(remembered_choice_file(name), format("{}\n{}\n", name, choice));
 }
 
 const void* data_for_gemm_dtype(const TensorView& input, Type target_type)

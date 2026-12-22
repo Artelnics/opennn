@@ -220,7 +220,7 @@ TEST(BertTest, ForSequenceClassificationForward)
     const Index batch = 2, seq = 6, vocab = 30, hidden = 8, heads = 2;
     const Index intermediate = 16, layers = 2, labels = 3;
 
-    BertForSequenceClassification model(seq, vocab, hidden, heads, intermediate, layers, labels);
+    auto model = Bert::for_sequence_classification(seq, vocab, hidden, heads, intermediate, layers, labels);
 
     vector<float> input_ids(size_t(batch * seq));
     vector<float> token_type_ids(size_t(batch * seq));

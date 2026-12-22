@@ -52,9 +52,9 @@ bool cudnn_rnn_time_major();
 
 #endif
 
-struct CudnnRnnState
+class CudnnRnnState
 {
-protected:
+private:
     struct BackendState
     {
         mutex access_mutex;
@@ -155,16 +155,14 @@ protected:
     string cudnn_rnn_configuration_(const CudnnRnnShapeSlot&,
                                     const char* mode) const;
 
-    // What the two recurrent layers do not share: the cell they configure
-    // cuDNN with, and how their weights pack into cuDNN's layout.
-    virtual CudnnRnnConfig cudnn_config_() const = 0;
-    virtual void pack_weights_to_cudnn_(Buffer&, uint64_t parameters_version) const = 0;
-    virtual void unpack_gradients_from_cudnn_(Buffer&) const = 0;
+public:
+    struct WeightLayout
+    {
+        int count;
+        const TensorView* const* matrices;
+        const TensorView* const* biases;
+    };
 
-    // What they do share. Driving cuDNN is the same sequence either way --
-    // configure, pack, transpose into time-major, run, transpose back -- and
-    // both layers had written it out, ~150 lines apiece, differing only in the
-    // cell state the LSTM carries and the plain RNN does not.
     struct CudnnRnnDims
     {
         Index input_features  = 0;
@@ -172,12 +170,10 @@ protected:
         Index time_steps      = 0;
         bool  return_sequences = false;
         bool  has_cell_state   = false;
+        CudnnRnnConfig config;
     };
 
-    CudnnRnnShapeSlot& ensure_cudnn_setup_(const CudnnRnnDims&, Index batch_size,
-                                           Index time_steps, bool for_training) const;
-
-    void drive_cudnn_forward_(const CudnnRnnDims&,
+    void drive_cudnn_forward_(const CudnnRnnDims&, WeightLayout,
                               const TensorView& input,
                               TensorView& sequence_output,
                               TensorView& output,
@@ -187,7 +183,7 @@ protected:
                               bool is_training,
                               uint64_t parameters_version) const;
 
-    void drive_cudnn_backward_(const CudnnRnnDims&,
+    void drive_cudnn_backward_(const CudnnRnnDims&, WeightLayout,
                                const TensorView& input,
                                const TensorView& sequence_output,
                                const TensorView& output_delta,
@@ -198,6 +194,10 @@ protected:
                                TensorView& input_delta_scratch,
                                const Buffer& forward_state,
                                Buffer& backward_scratch) const;
+
+private:
+    CudnnRnnShapeSlot& ensure_cudnn_setup_(const CudnnRnnDims&, Index batch_size,
+                                           Index time_steps, bool for_training) const;
 #endif
 
     mutable BackendState backend_state;

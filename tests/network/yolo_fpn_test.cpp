@@ -23,6 +23,37 @@
 using namespace opennn;
 using namespace opennn_test;
 
+TEST(YoloFPN, CustomBackbonePreservesWeightsStatesAndFeatureSources)
+{
+    auto body = make_unique<ResNet>(ResNet::Depth::D18, Shape{32, 32, 3}, Shape{3});
+    const BackboneFeatures maps = body->get_feature_maps();
+    ASSERT_EQ(body->get_layer(maps.stride8)->get_output_shape(), Shape({4, 4, 128}));
+    ASSERT_EQ(body->get_layer(maps.stride16)->get_output_shape(), Shape({2, 2, 256}));
+    ASSERT_EQ(body->get_layer(maps.stride32)->get_output_shape(), Shape({1, 1, 512}));
+    ASSERT_GT(body->get_states_buffer_size(), 0);
+    body->get_parameters_map()(0) = 0.125f;
+    body->get_states_data()[0] = 0.75f;
+    const vector<std::array<float, 2>> anchors(9, {0.1f, 0.2f});
+    Yolo detector(std::move(body), maps, 2, anchors, Yolo::HeadStyle::FPN);
+    EXPECT_FALSE(ranges::any_of(detector.get_layers(), [](const auto& layer) { return layer->get_label() == "classifier"; }));
+    EXPECT_EQ(detector.get_parameters_map()(0), 0.125f);
+    EXPECT_EQ(detector.get_states_data()[0], 0.75f);
+    EXPECT_EQ(detector.get_layer("neck_p5_lat")->get_output_shape(), Shape({1, 1, 256}));
+    EXPECT_EQ(detector.get_layer("fpn_p3_cat")->get_output_shape(), Shape({4, 4, 256}));
+}
+
+TEST(YoloFPN, StandaloneBackbonesExposeTheirAvailableScales)
+{
+    Vgg vgg({32, 32, 3});
+    const auto vgg_maps = vgg.get_feature_maps();
+    EXPECT_EQ(vgg.get_layer(vgg_maps.stride32)->get_output_shape(), Shape({1, 1, 1024}));
+    Darknet tiny({32, 32, 3}, Darknet::Variant::DarknetTinyV3);
+    const auto tiny_maps = tiny.get_feature_maps();
+    EXPECT_EQ(tiny_maps.stride8, -1);
+    EXPECT_EQ(tiny.get_layer(tiny_maps.stride16)->get_output_shape()[0], 2);
+    EXPECT_EQ(tiny.get_layer(tiny_maps.stride32)->get_output_shape()[0], 1);
+}
+
 TEST(YoloFPN, SingleHeadLargeGridNoObjectGradientMatchesNumerical)
 {
     // Fixture: two object-free 8x8 images of clearly different, unsaturated

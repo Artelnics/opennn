@@ -155,12 +155,22 @@ bool linear_forward_batched(const TensorView& input,
 // the hidden layer never written: scratch holds the per-row partial sums, one
 // float per 128 hidden units, which the hidden layer's own output has room for.
 // Whether one kernel beats the two layers in turn, which run_in_turn runs, is
-// timed once per shape and kept. false leaves the output to run_in_turn.
+// timed once per shape and process, and remembered for later processes. false
+// leaves the output to run_in_turn. An empty run_in_turn says the hidden layer
+// has room only for the partials: the fused kernel then runs if it can.
 // OPENNN_RELU_HEAD_FUSION=0 turns it off.
 bool relu_head_forward(const TensorView& input, const TensorView& weights, const TensorView& bias,
                        const TensorView& head_weights, const TensorView& head_bias,
                        ActivationFunction head_activation, TensorView& scratch, TensorView& output,
                        const function<void()>& run_in_turn);
+
+// The name relu_head_forward keeps its verdict for these shapes under, with
+// device::remember_choice: the fused variant, or -1 for the two layers in turn.
+string relu_head_choice_name(Index rows, Index inputs, Index hidden, Type type);
+
+// The bytes relu_head_forward's partials take, when an earlier timing found
+// the fused kernel faster for these shapes; 0 when none did.
+Index relu_head_remembered_scratch_bytes(Index rows, Index inputs, Index hidden, Type type);
 
 struct LinearBackwardOptions
 {

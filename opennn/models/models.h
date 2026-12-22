@@ -37,9 +37,16 @@ class ForecastingNetwork : public Network
 
 public:
 
+    enum class Cell { Recurrent, LSTM };
+
     ForecastingNetwork(const Shape&,
                        const Shape&,
                        const Shape&);
+
+    ForecastingNetwork(const Shape&,
+                       const Shape&,
+                       const Shape&,
+                       Cell);
 };
 
 class ForecastingLstmNetwork : public Network
@@ -75,10 +82,25 @@ public:
                                const Shape&);
 };
 
-class ResNet : public Network
+// Layer indices of the spatial outputs, keyed by their reduction from the input.
+struct BackboneFeatures
+{
+    Index stride8 = -1;
+    Index stride16 = -1;
+    Index stride32 = -1;
+};
+
+class ResNet final : public Network
 {
 
 public:
+
+    enum class Depth { D18, D34, D50, D101, D152 };
+
+    // An empty output shape builds the feature extractor without the classifier.
+    explicit ResNet(Depth, const Shape& input_shape = {224, 224, 3},
+                    const Shape& output_shape = {1000});
+    BackboneFeatures get_feature_maps() const noexcept { return features; }
 
     static unique_ptr<ResNet> from_pretrained(const filesystem::path&);
 
@@ -87,33 +109,59 @@ public:
            const Shape&,
            const Shape&,
            bool use_bottleneck = false);
+
+private:
+    BackboneFeatures features;
 };
 
-// ResNet-50 v1.5, the torchvision resnet50 topology: bottleneck stages
-// [3, 4, 6, 3] at widths [64, 128, 256, 512], each stage's first block
-// striding its 3x3 convolution. ImageNet-1k shapes by default.
-class ResNet50 final : public ResNet
+enum class VisionActivation { ReLU, LeakyReLU, SiLU };
+
+class Vgg final : public Network
 {
-
 public:
+    explicit Vgg(const Shape&, VisionActivation = VisionActivation::ReLU);
+    BackboneFeatures get_feature_maps() const noexcept { return features; }
 
-    explicit ResNet50(const Shape& input_shape = {224, 224, 3},
-                      const Shape& output_shape = {1000});
+private:
+    friend class Yolo;
+    static BackboneFeatures build(Network&, const Shape&, VisionActivation);
+    BackboneFeatures features;
+};
+
+class Darknet final : public Network
+{
+public:
+    enum class Variant { DarknetTiny, DarknetTinyV3, Darknet53, CSPDarknet53, CSPDarknet53v11 };
+
+    enum class ModelSize { n, s, m, l, x };
+
+    Darknet(const Shape&, Variant, VisionActivation = VisionActivation::ReLU,
+            ModelSize = ModelSize::l);
+    BackboneFeatures get_feature_maps() const noexcept { return features; }
+    Variant get_variant() const noexcept { return variant; }
+    ModelSize get_model_size() const noexcept { return size; }
+
+private:
+    friend class Yolo;
+    static BackboneFeatures build(Network&, const Shape&, Variant, VisionActivation, ModelSize);
+    Variant variant;
+    ModelSize size;
+    BackboneFeatures features;
 };
 
 class Yolo : public Network
 {
 public:
 
-    enum class Backbone { Vgg, DarknetTiny, DarknetTinyV3, Darknet53, CSPDarknet53, CSPDarknet53v11 };
+    enum class Backbone { Vgg, DarknetTiny, DarknetTinyV3, Darknet53, CSPDarknet53, CSPDarknet53v11, ResNet50, Custom };
 
     using ClassActivation = DetectionClassActivation;
 
     enum class HeadStyle { Single, FPN, PANet, FPNv8 };
 
-    enum class BodyActivation { ReLU, LeakyReLU, SiLU };
+    using BodyActivation = VisionActivation;
 
-    enum class ModelSize { n, s, m, l, x };
+    using ModelSize = Darknet::ModelSize;
 
     Yolo(const Shape&,
                 Index,
@@ -127,9 +175,17 @@ public:
                 Index reg_max = 1,
                 ModelSize model_size = ModelSize::l);
 
+    Yolo(unique_ptr<Network> backbone, BackboneFeatures, Index classes_number,
+         const vector<array<float, 2>>& anchors, HeadStyle = HeadStyle::Single,
+         ClassActivation = ClassActivation::Softmax, BodyActivation = BodyActivation::ReLU,
+         bool use_sppf = false, Index reg_max = 1);
+
     Index load_pretrained_backbone(const filesystem::path&);
 
 private:
+
+    void build_head(BackboneFeatures, Index, const vector<array<float, 2>>&,
+                    ClassActivation, HeadStyle, BodyActivation, bool, Index, ModelSize);
 
     Backbone backbone;
 };
@@ -291,33 +347,25 @@ public:
          Index intermediate_size,
          Index layers_number,
          Index type_vocabulary_size = 2);
-};
-
-class BertForSequenceClassification final : public Network
-{
-public:
+    static Bert for_sequence_classification(Index sequence_length, Index vocabulary_size,
+                                            Index hidden_size, Index heads_number,
+                                            Index intermediate_size, Index layers_number,
+                                            Index labels_number, Index type_vocabulary_size = 2);
 
     struct Pretrained
     {
-        unique_ptr<BertForSequenceClassification> model;
+        unique_ptr<Bert> model;
         filesystem::path vocabulary_path;
         Index sequence_length;
     };
-
     static Pretrained from_pretrained(const filesystem::path&);
 
-    BertForSequenceClassification();
-
-    BertForSequenceClassification(Index sequence_length,
-                                  Index vocabulary_size,
-                                  Index hidden_size,
-                                  Index heads_number,
-                                  Index intermediate_size,
-                                  Index layers_number,
-                                  Index labels_number,
-                                  Index type_vocabulary_size = 2);
-
     void set_dropout_rate(const float);
+
+private:
+    Bert(NetworkTask, Index sequence_length, Index vocabulary_size, Index hidden_size,
+         Index heads_number, Index intermediate_size, Index layers_number,
+         Index labels_number, Index type_vocabulary_size);
 };
 
 #endif

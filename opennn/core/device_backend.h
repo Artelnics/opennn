@@ -142,6 +142,12 @@ int fastest_variant(const function<void()>& run_baseline,
                     const function<bool(int)>& run_variant, int variants,
                     float margin = 1.0f);
 
+// A timed choice that outlives the process, stored by name beside the cuBLASLt
+// plans, whose directory names the card and the library versions. Empty when
+// that cache is off or the name was never stored.
+optional<int> remembered_choice(const string& name);
+void remember_choice(const string& name, int choice);
+
 // A choice timed once per key and kept. `untimed` serves until the key can be
 // timed and once `choices` holds 64 keys, so that a stream of odd batch sizes
 // cannot grow it. The lists are thread-local like the cuBLASLt plans: there is

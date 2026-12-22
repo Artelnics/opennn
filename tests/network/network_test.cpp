@@ -339,7 +339,7 @@ TEST(NetworkTest, LanguageModelsRetainTheirDropoutPolicies)
          "decoder_internal_dense_1", "decoder_external_dense_1"});
     TextGenerationNetwork generation(3, 6, 4, 2, 8, 1);
     expect_model_dropout_policy(generation, {"internal_dense_1", "external_dense_1"});
-    BertForSequenceClassification bert(3, 6, 4, 2, 8, 1, 2);
+    auto bert = Bert::for_sequence_classification(3, 6, 4, 2, 8, 1, 2);
     expect_model_dropout_policy(bert, {"feed_forward_output_1", "pooler"});
 }
 
@@ -1328,6 +1328,30 @@ TEST(NetworkTest, ForecastingConstructor)
     EXPECT_EQ(network.get_task(), NetworkTask::Forecasting);
 }
 
+TEST(NetworkTest, ForecastingLstmCellConstructor)
+{
+    ForecastingNetwork network({4, 2}, {6, 3}, {1}, ForecastingNetwork::Cell::LSTM);
+    ForecastingLstmNetwork legacy({4, 2}, {6, 3}, {1});
+
+    ASSERT_EQ(network.get_layers_number(), 6);
+    EXPECT_EQ(network.get_task(), NetworkTask::Forecasting);
+    EXPECT_EQ(network.get_layer(1)->get_name(), "LSTM");
+    EXPECT_EQ(network.get_layer(1)->get_label(), "lstm_layer_1");
+    EXPECT_EQ(network.get_layer(1)->get_output_shape(), Shape({4, 6}));
+    EXPECT_EQ(network.get_layer(2)->get_name(), "LSTM");
+    EXPECT_EQ(network.get_layer(2)->get_label(), "lstm_layer");
+    EXPECT_EQ(network.get_layer(2)->get_output_shape(), Shape({3}));
+    EXPECT_EQ(network.get_layer_labels(), legacy.get_layer_labels());
+
+    ASSERT_EQ(network.get_parameters_buffer_size(), legacy.get_parameters_buffer_size());
+    const VectorR parameters = VectorR::Random(network.get_parameters_buffer_size());
+    network.set_parameters(parameters);
+    legacy.set_parameters(parameters);
+    Tensor3 inputs(2, 4, 2);
+    inputs.setRandom();
+    EXPECT_TRUE(network.calculate_outputs(inputs).isApprox(legacy.calculate_outputs(inputs), 1.0e-6f));
+}
+
 TEST(NetworkTest, AnomalyDetectionSymmetricEncoderConstructor)
 {
     Autoencoder network({140}, {32, 16, 8}, "ReLU", "Sigmoid");
@@ -1393,7 +1417,7 @@ TEST(NetworkTest, ImageClassificationConstructor)
 
 TEST(NetworkTest, ResNet50Constructor)
 {
-    ResNet50 network;
+    ResNet network(ResNet::Depth::D50);
 
     EXPECT_EQ(network.get_task(), NetworkTask::ImageClassification);
     EXPECT_EQ(network.get_input_shape(), Shape({224, 224, 3}));
@@ -1438,7 +1462,7 @@ TEST(NetworkTest, ResNet50ClassifiesOtherShapes)
 {
     const Index classes_number = 10;
 
-    ResNet50 network({32, 32, 3}, {classes_number});
+    ResNet network(ResNet::Depth::D50, {32, 32, 3}, {classes_number});
 
     EXPECT_EQ(network.get_output_shape(), Shape({classes_number}));
     EXPECT_EQ(network.get_parameters_number(), 25557032 - (1000 - classes_number) * (2048 + 1));

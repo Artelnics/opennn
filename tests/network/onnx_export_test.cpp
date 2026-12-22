@@ -15,7 +15,6 @@
 #include "opennn/network/layers/dense_layer.h"
 #include "opennn/network/layers/detection_v8_layer.h"
 #include "opennn/network/layers/scaling_layer.h"
-#include "opennn/network/layers/unscaling_layer.h"
 #include "opennn/core/statistics.h"
 
 #include <array>
@@ -141,7 +140,7 @@ unique_ptr<ApproximationNetwork> build_scaled_network(const string& activation)
                                Descriptives(-1.0f, 1.0f, 0.0f, 1.0f),
                                Descriptives(-5.0f, 5.0f, 1.0f, 2.0f)});
 
-    Unscaling* unscaling = static_cast<Unscaling*>(network->get_first("Unscaling"));
+    Scaling* unscaling = static_cast<Scaling*>(network->get_first("Unscaling"));
     unscaling->set_scalers(vector<string>{"MinimumMaximum", "Logarithm"});
     unscaling->set_descriptives({Descriptives(-10.0f, 10.0f, 0.0f, 5.0f),
                                  Descriptives(0.5f, 50.0f, 5.0f, 10.0f)});

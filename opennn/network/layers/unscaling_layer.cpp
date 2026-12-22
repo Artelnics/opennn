@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
-#include "opennn/network/layers/unscaling_layer.h"
+#include "opennn/network/layers/scaling_layer.h"
 
 #include "opennn/core/json.h"
 #include "opennn/core/string_utilities.h"
@@ -10,13 +10,7 @@
 namespace opennn
 {
 
-Unscaling::Unscaling(const Shape& new_input_shape, const string& new_label)
-    : Scaling(LayerType::Unscaling, true)
-{
-    set(new_input_shape.dim_or_zero(0), new_label);
-}
-
-void Unscaling::set(Index new_neurons_number, const string& new_label)
+void Scaling::set_inverse(Index new_neurons_number, const string& new_label)
 {
     set_label(new_label);
 
@@ -28,14 +22,14 @@ void Unscaling::set(Index new_neurons_number, const string& new_label)
     op_storage_dirty = true;
 }
 
-void Unscaling::apply_input_shape(const Shape& new_input_shape)
+void Scaling::apply_inverse_input_shape(const Shape& new_input_shape)
 {
 
     const string previous_label = get_label();
     const vector<Descriptives> previous_descriptives = descriptives;
     const vector<ScalerMethod> previous_scalers = scalers;
 
-    set(new_input_shape.empty() ? 0 : new_input_shape.back(), previous_label);
+    set_inverse(new_input_shape.empty() ? 0 : new_input_shape.back(), previous_label);
 
     if (ssize(previous_descriptives) == ssize(descriptives))
     {
@@ -44,7 +38,7 @@ void Unscaling::apply_input_shape(const Shape& new_input_shape)
     }
 }
 
-void Unscaling::read_JSON_body(const Json* root_element)
+void Scaling::read_inverse_JSON(const Json* root_element)
 {
     if (!root_element) return;
 
@@ -82,7 +76,7 @@ void Unscaling::read_JSON_body(const Json* root_element)
     refresh_op_storage(op_storage.get_device());
 }
 
-void Unscaling::write_JSON_body(JsonWriter& printer) const
+void Scaling::write_inverse_JSON(JsonWriter& printer) const
 {
     add_json_field(printer, "MinRange", min_range);
     add_json_field(printer, "MaxRange", max_range);
@@ -107,12 +101,6 @@ void Unscaling::write_JSON_body(JsonWriter& printer) const
         printer.end_array_object();
     }
     printer.end_array();
-}
-
-string Unscaling::write_expression(const vector<string>& input_names,
-                                   const vector<string>& output_names) const
-{
-    return write_scaling_expression(input_names, output_names, true);
 }
 
 }

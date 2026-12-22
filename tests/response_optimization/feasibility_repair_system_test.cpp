@@ -351,7 +351,7 @@ TEST_P(FeasibilitySolver, RepairsThroughScaledFrozenDenseLayersAndUpdatedWeights
     auto* scaling = static_cast<Scaling*>(network.get_first("Scaling"));
     scaling->set_scalers(ScalerMethod::MeanStandardDeviation);
     scaling->set_descriptives({Descriptives(-10, 10, 1, 2), Descriptives(-10, 10, -2, 4)});
-    auto* unscaling = static_cast<Unscaling*>(network.get_first("Unscaling"));
+    auto* unscaling = static_cast<Scaling*>(network.get_first("Unscaling"));
     unscaling->set_scalers(ScalerMethod::MeanStandardDeviation);
     unscaling->set_descriptives({Descriptives(-100, 100, 10, 2), Descriptives(-100, 100, -3, 0.5f)});
     network.compile(Device::CPU);

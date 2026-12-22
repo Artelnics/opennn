@@ -9,7 +9,6 @@
 
 #include "opennn/network/layers/layer_registry.h"
 #include "opennn/network/layers/scaling_layer.h"
-#include "opennn/network/layers/unscaling_layer.h"
 #include "opennn/network/layers/clamping_layer.h"
 #include "opennn/network/layers/dense_layer.h"
 #include "opennn/network/layers/recurrent_layer.h"

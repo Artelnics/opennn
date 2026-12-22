@@ -3,6 +3,7 @@
 
 #include "tests/common/pch.h"
 
+#include "opennn/core/json.h"
 #include "opennn/core/random_utilities.h"
 #include "opennn/model_selection/growing_inputs.h"
 #include "opennn/training/training.h"
@@ -84,10 +85,15 @@ TEST(GrowingInputsTest, InputSelectionKnownResult)
     GrowingInputs growing_inputs(&training);
     growing_inputs.set_display(false);
 
-    growing_inputs.set_maximum_inputs_number(1);
+    growing_inputs.set_maximum_inputs_number(2);
+    growing_inputs.set_maximum_epochs(1);
     InputSelectionResult results = growing_inputs.perform_input_selection();
 
     EXPECT_EQ(results.optimal_input_variables_indices.size(), size_t(1));
+    EXPECT_EQ(growing_inputs.get_maximum_inputs_number(), 2);
+    JsonWriter writer;
+    growing_inputs.to_JSON(writer);
+    EXPECT_EQ(Json::parse(writer.c_str()).at("GrowingInputs").at("MaximumInputsNumber").as_double(), 2);
     if (!results.optimal_input_variables_indices.empty())
         EXPECT_EQ(results.optimal_input_variables_indices.front(), Index(0));
 }

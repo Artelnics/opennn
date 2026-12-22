@@ -5,7 +5,6 @@
 
 #include "opennn/core/statistics.h"
 #include "opennn/core/tensor_types.h"
-#include "opennn/network/layers/unscaling_layer.h"
 #include "opennn/network/layers/scaling_layer.h"
 #include "opennn/network/network.h"
 
@@ -13,7 +12,7 @@ using namespace opennn;
 
 TEST(UnscalingTest, DefaultConstructor)
 {
-    Unscaling unscaling_layer;
+    Scaling unscaling_layer(Scaling::Direction::Inverse);
 
     EXPECT_EQ(unscaling_layer.get_name(), "Unscaling");
     EXPECT_EQ(unscaling_layer.get_input_shape(), Shape{ 0 });
@@ -22,7 +21,7 @@ TEST(UnscalingTest, DefaultConstructor)
 
 TEST(UnscalingTest, GeneralConstructor)
 {
-    Unscaling unscaling_layer({ 3 });
+    Scaling unscaling_layer(Scaling::Direction::Inverse, { 3 });
 
     EXPECT_EQ(unscaling_layer.get_input_shape(), Shape{ 3 });
     EXPECT_EQ(unscaling_layer.get_output_shape(), Shape{ 3 });
@@ -40,10 +39,10 @@ TEST(UnscalingTest, ForwardPropagate)
         samples_number = 1;
 
         Network network;
-        network.add_layer(make_unique<Unscaling>(Shape{inputs_number}));
+        network.add_layer(make_unique<Scaling>(Scaling::Direction::Inverse, Shape{inputs_number}));
         network.compile();
 
-        Unscaling* layer = static_cast<Unscaling*>(network.get_layer(0).get());
+        Scaling* layer = static_cast<Scaling*>(network.get_layer(0).get());
         layer->set_scalers("None");
 
         Tensor2 data_to_unscale(samples_number, inputs_number);
@@ -65,10 +64,10 @@ TEST(UnscalingTest, ForwardPropagate)
         samples_number = 3;
 
         Network network;
-        network.add_layer(make_unique<Unscaling>(Shape{inputs_number}));
+        network.add_layer(make_unique<Scaling>(Scaling::Direction::Inverse, Shape{inputs_number}));
         network.compile();
 
-        Unscaling* layer = static_cast<Unscaling*>(network.get_layer(0).get());
+        Scaling* layer = static_cast<Scaling*>(network.get_layer(0).get());
         layer->set_scalers("MinimumMaximum");
 
         MatrixR original_data(samples_number, inputs_number);

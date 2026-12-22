@@ -97,6 +97,10 @@ public:
     // one kernel that never stores the ReLU layer's output, which the caller
     // must not need, when that pays. false leaves the two layers to run in turn.
     bool forward_propagate_with_producer(ForwardPropagation&, size_t layer, Dense& producer, size_t producer_layer);
+    // The bytes producer's output then needs, when an earlier timing found
+    // computing through it faster: the partials only; 0 otherwise.
+    Index producer_output_bytes(const Dense& producer, size_t producer_layer,
+                                const TensorSpec& producer_output) const;
     void reset_single_output_relu_fusion();
     bool single_output_relu_fusion_wired() const { return combination.fuse_input_relu; }
     void reset_drelu_fusion();
@@ -140,6 +144,8 @@ private:
 
     void configure_operators();
     bool saves_pre_dropout_activation() const;
+    // Whether, by both layers' settings, this layer computes through producer's ReLU output.
+    bool fuses_with_producer(const Dense& producer, size_t producer_layer) const;
 };
 
 }

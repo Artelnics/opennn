@@ -51,17 +51,27 @@ static void bias_v8_class_logits(Network& network)
 unique_ptr<ResNet> ResNet::from_pretrained(
     const filesystem::path& weights_path)
 {
-    auto model = make_unique<ResNet50>();
+    auto model = make_unique<ResNet>(Depth::D50);
     model->load_parameters_binary(weights_path);
     return model;
 }
 
-ResNet50::ResNet50(const Shape& input_shape, const Shape& output_shape)
-    : ResNet(input_shape,
-             vector<Index>{3, 4, 6, 3},
-             Shape{64, 128, 256, 512},
-             output_shape,
-             true)
+static vector<Index> resnet_stages(ResNet::Depth depth)
+{
+    switch (depth)
+    {
+        case ResNet::Depth::D18:  return {2, 2, 2, 2};
+        case ResNet::Depth::D34:
+        case ResNet::Depth::D50:  return {3, 4, 6, 3};
+        case ResNet::Depth::D101: return {3, 4, 23, 3};
+        case ResNet::Depth::D152: return {3, 8, 36, 3};
+    }
+    throw invalid_argument("Unknown ResNet depth.");
+}
+
+ResNet::ResNet(Depth depth, const Shape& input_shape, const Shape& output_shape)
+    : ResNet(input_shape, resnet_stages(depth), {64, 128, 256, 512}, output_shape,
+             depth != Depth::D18 && depth != Depth::D34)
 {
 }
 
@@ -200,8 +210,21 @@ ResNet::ResNet(const Shape& input_shape,
                            {last_index});
 
     for (size_t i = 0; i < blocks_per_stage.size(); ++i)
+    {
+        throw_if(blocks_per_stage[i] <= 0, "ResNet: stage must contain a block.");
         for (Index j = 0; j < blocks_per_stage[i]; ++j)
             last_index = add_block(last_index, i, j, initial_filters[i]);
+        if (i == 1) features.stride8 = last_index;
+        if (i == 2) features.stride16 = last_index;
+        if (i == 3) features.stride32 = last_index;
+    }
+
+    if (output_shape.empty())
+    {
+        compile();
+        set_parameters_random();
+        return;
+    }
 
     const Shape pre_pool = get_layer(last_index)->get_output_shape();
     last_index = add_layer(make_unique<Pooling>(pre_pool,
@@ -230,21 +253,11 @@ static vector<array<float, 2>> sort_anchors_by_area(const vector<array<float, 2>
     return sorted;
 }
 
-struct BackboneFeatures
-{
-    Index c3 = -1;
-    Index c4 = -1;
-    Index c5 = -1;
-};
-
-struct YoloBuilder
+struct VisionBuilder
 {
     Network& network;
     const char* act;
-    Shape stride;
-    Index classes_number;
-    Yolo::ClassActivation class_activation;
-    Index reg_max;
+    Shape stride{1, 1};
 
     Index add_layer(unique_ptr<Layer> layer, const vector<Index>& sources) const
     {
@@ -252,15 +265,142 @@ struct YoloBuilder
     }
 
     const unique_ptr<Layer>& get_layer(Index index) const { return network.get_layer(index); }
+
     const vector<unique_ptr<Layer>>& get_layers() const { return network.get_layers(); }
+
     Index get_layers_number() const { return network.get_layers_number(); }
 
+    Index add_conv(Index input_index, const Shape& kernel_shape,
+                   const char* activation, const Shape& kernel_stride,
+                   BatchNormalization batch_norm, const string& name) const
+    {
+        const bool needs_own_layer =
+            activation_needs_input(ActivationOperator::from_string(activation));
+
+        const Index convolution_index = add_layer(make_unique<Convolutional>(
+                                                      get_layer(input_index)->get_output_shape(),
+                                                      kernel_shape, needs_own_layer ? "Identity" : activation,
+                                                      kernel_stride, "Same",
+                                                      batch_norm, name),
+                                                  {input_index});
+
+        if (!needs_own_layer) return convolution_index;
+
+        return add_layer(make_unique<Activation>(get_layer(convolution_index)->get_output_shape(),
+                                                 activation, name + "_act"),
+                         {convolution_index});
+    }
+
+    Index add_sppf(Index input_index,
+                   Index channels,
+                   const string& prefix,
+                   const function<Index(Index, const Shape&, const string&)>& add_block) const
+    {
+        const Index half = channels / 2;
+
+        const Index projected = add_block(input_index, Shape{1, 1, channels, half}, prefix + "_in");
+        const Shape shape = get_layer(projected)->get_output_shape();
+
+        vector<Index> pooled = {projected};
+        for (Index i = 1; i <= 3; ++i)
+            pooled.push_back(add_layer(make_unique<Pooling>(
+                shape, Shape{5, 5}, Shape{1, 1}, Shape{2, 2}, PoolingMethod::MaxPooling,
+                prefix + format("_p{}", i)), {pooled.back()}));
+
+        const Index concatenated = add_layer(make_unique<Concatenation>(
+            shape, vector<Index>{half, half, half, half}, prefix + "_cat"),
+            pooled);
+
+        return add_block(concatenated, Shape{1, 1, 4 * half, channels}, prefix + "_out");
+    }
+
+    Index scale_csp_v11_channels(Index base, Darknet::ModelSize model_size) const
+    {
+        const float width = model_size == Darknet::ModelSize::n ? 0.25f
+                          : model_size == Darknet::ModelSize::s ? 0.50f
+                          : model_size == Darknet::ModelSize::m ? 0.75f
+                          : model_size == Darknet::ModelSize::x ? 1.25f
+                          :                                              1.00f;
+
+        return max(Index(8), Index(round(float(base) * width / 8.f) * 8));
+    }
+
+    Index scale_csp_v11_depth(Index base, Darknet::ModelSize model_size) const
+    {
+        const float depth = model_size == Darknet::ModelSize::n ? 0.33f
+                          : model_size == Darknet::ModelSize::s ? 0.33f
+                          : model_size == Darknet::ModelSize::m ? 0.67f
+                          :                                              1.00f;
+
+        return max(Index(1), Index(round(float(base) * depth)));
+    }
+
+    Index add_csp_v11_block(Index input_index,
+                            const Shape& kernel,
+                            const Shape& kernel_stride,
+                            const string& name) const
+    {
+        const Index convolution = add_conv(input_index, kernel, "Identity",
+                                           kernel_stride, BatchNormalization::Yes, name);
+
+        return add_layer(make_unique<Activation>(get_layer(convolution)->get_output_shape(),
+                                                 act, name + "_act"),
+                         {convolution});
+    }
+
+    Index add_c2f(Index input_index,
+                  Index input_channels,
+                  Index output_channels,
+                  Index blocks_number,
+                  bool shortcut,
+                  const string& prefix) const
+    {
+        const Index half = output_channels / 2;
+        const Index branch_1 = add_csp_v11_block(input_index,
+            Shape{1, 1, input_channels, half}, stride, prefix + "_cv1a");
+        const Index branch_2 = add_csp_v11_block(input_index,
+            Shape{1, 1, input_channels, half}, stride, prefix + "_cv1b");
+
+        vector<Index> concatenation_inputs = {branch_1, branch_2};
+        Index block_input = branch_2;
+
+        for (Index i = 0; i < blocks_number; ++i)
+        {
+            const string block_prefix = prefix + format("_b{}", i + 1);
+            Index block = add_csp_v11_block(block_input,
+                Shape{3, 3, half, half}, stride, block_prefix + "_cv1");
+            block = add_csp_v11_block(block,
+                Shape{3, 3, half, half}, stride, block_prefix + "_cv2");
+
+            if (shortcut)
+                block = add_layer(make_unique<Addition>(get_layer(block)->get_output_shape(),
+                                                        block_prefix + "_add"),
+                                  {block, block_input});
+
+            concatenation_inputs.push_back(block);
+            block_input = block;
+        }
+
+        const Shape spatial_shape = get_layer(branch_1)->get_output_shape();
+        const Index concatenation = add_layer(make_unique<Concatenation>(
+            spatial_shape, vector<Index>(2 + blocks_number, half), prefix + "_cat"),
+            concatenation_inputs);
+
+        return add_csp_v11_block(concatenation,
+            Shape{1, 1, (2 + blocks_number) * half, output_channels},
+            stride, prefix + "_cv2");
+    }
+};
+
+struct BackboneBuilder : VisionBuilder
+{
     BackboneFeatures add_vgg_backbone(const Shape& input_shape) const
     {
         const vector<Index> filters = {32, 64, 128, 256, 512};
         const Shape pool{2, 2};
         const Shape pool_stride{2, 2};
         const Shape no_padding{0, 0};
+        BackboneFeatures features;
         Index last_index = -1;
 
         for (Index i = 0; i < ssize(filters); ++i)
@@ -278,6 +418,8 @@ struct YoloBuilder
             last_index = add_layer(make_unique<Pooling>(
                 get_layer(last_index)->get_output_shape(), pool, pool_stride,
                 no_padding, PoolingMethod::MaxPooling, format("yolo_pool_{}", i + 1)), {});
+            if (i == 2) features.stride8 = last_index;
+            if (i == 3) features.stride16 = last_index;
         }
 
         last_index = add_layer(make_unique<Convolutional>(
@@ -285,7 +427,8 @@ struct YoloBuilder
             Shape{3, 3, get_layer(last_index)->get_output_shape()[2], 1024},
             act, stride, "Same", BatchNormalization::Yes, "yolo_conv_6"), {});
 
-        return {.c5 = last_index};
+        features.stride32 = last_index;
+        return features;
     }
 
     BackboneFeatures add_darknet_tiny_v3_backbone(const Shape& input_shape) const
@@ -333,94 +476,7 @@ struct YoloBuilder
                 c3_index = get_layers_number() - 1 - (stage.pool ? 1 : 0);
         }
 
-        return {.c3 = c3_index, .c5 = last_index};
-    }
-
-    Index add_sppf(Index input_index,
-                   Index channels,
-                   const string& prefix,
-                   const function<Index(Index, const Shape&, const string&)>& add_block) const
-    {
-        const Index half = channels / 2;
-
-        const Index projected = add_block(input_index, Shape{1, 1, channels, half}, prefix + "_in");
-        const Shape shape = get_layer(projected)->get_output_shape();
-
-        vector<Index> pooled = {projected};
-        for (Index i = 1; i <= 3; ++i)
-            pooled.push_back(add_layer(make_unique<Pooling>(
-                shape, Shape{5, 5}, Shape{1, 1}, Shape{2, 2}, PoolingMethod::MaxPooling,
-                prefix + format("_p{}", i)), {pooled.back()}));
-
-        const Index concatenated = add_layer(make_unique<Concatenation>(
-            shape, vector<Index>{half, half, half, half}, prefix + "_cat"),
-            pooled);
-
-        return add_block(concatenated, Shape{1, 1, 4 * half, channels}, prefix + "_out");
-    }
-
-    Index add_conv(Index input_index, const Shape& kernel_shape,
-                   const char* activation, const Shape& kernel_stride,
-                   BatchNormalization batch_norm, const string& name) const
-    {
-        const bool needs_own_layer =
-            activation_needs_input(ActivationOperator::from_string(activation));
-
-        const Index convolution_index = add_layer(make_unique<Convolutional>(
-                                                      get_layer(input_index)->get_output_shape(),
-                                                      kernel_shape, needs_own_layer ? "Identity" : activation,
-                                                      kernel_stride, "Same",
-                                                      batch_norm, name),
-                                                  {input_index});
-
-        if (!needs_own_layer) return convolution_index;
-
-        return add_layer(make_unique<Activation>(get_layer(convolution_index)->get_output_shape(),
-                                                 activation, name + "_act"),
-                         {convolution_index});
-    }
-
-    void apply_yolo_prior_bias(Index n_classes) const
-    {
-        static constexpr float PRIOR_BIAS = -4.5951f;
-        const Index vpb = 5 + n_classes;
-        for (const auto& layer : get_layers())
-        {
-            auto* conv = dynamic_cast<Convolutional*>(layer.get());
-            if (!conv) continue;
-            if (conv->get_label().rfind("yolo_logits", 0) != 0) continue;
-            auto& views = conv->get_parameter_views();
-            if (views.empty() || views[0].empty()) continue;
-            float* b = views[0].as<float>();
-            const Index n = conv->get_kernels_number();
-            for (Index k = 0; k * vpb <= n - vpb; ++k)
-                std::fill(b + k * vpb + 4, b + (k + 1) * vpb, PRIOR_BIAS);
-        }
-    }
-
-    void finish_yolo() const
-    {
-        network.compile();
-        network.set_parameters_random();
-        apply_yolo_prior_bias(classes_number);
-    }
-
-    Index add_det_head(Index feature_index,
-                       const vector<array<float, 2>>& head_anchors,
-                       const string& name) const
-    {
-        const Index logits_index = add_conv(feature_index,
-            Shape{1, 1, get_layer(feature_index)->get_output_shape()[2],
-                  3 * (5 + classes_number)},
-            "Identity", stride, BatchNormalization::No, "yolo_logits_" + name);
-
-        const Index detection_index = add_layer(make_unique<Detection>(
-                                                    get_layer(logits_index)->get_output_shape(),
-                                                    head_anchors, "detection_" + name),
-                                                {logits_index});
-        static_cast<Detection&>(*get_layers().back())
-            .set_class_activation(class_activation);
-        return detection_index;
+        return {.stride16 = c3_index, .stride32 = last_index};
     }
 
     Index add_residual_block(Index input_index, Index channels, Index mid,
@@ -463,9 +519,9 @@ struct YoloBuilder
                     format("darknet_s{}_b{}", i + 1, j),
                     "_conv1", "_conv2", "_relu");
 
-            if (i == 1) features.c3 = last_index;
-            if (i == 2) features.c4 = last_index;
-            if (i == 3) features.c5 = last_index;
+            if (i == 1) features.stride8 = last_index;
+            if (i == 2) features.stride16 = last_index;
+            if (i == 3) features.stride32 = last_index;
         }
 
         return features;
@@ -538,89 +594,12 @@ struct YoloBuilder
             }
 
             input_channels = channels;
-            if (i == 2) features.c3 = last_index;
-            if (i == 3) features.c4 = last_index;
-            if (i == 4) features.c5 = last_index;
+            if (i == 2) features.stride8 = last_index;
+            if (i == 3) features.stride16 = last_index;
+            if (i == 4) features.stride32 = last_index;
         }
 
         return features;
-    }
-
-    Index scale_csp_v11_channels(Index base, Yolo::ModelSize model_size) const
-    {
-        const float width = model_size == Yolo::ModelSize::n ? 0.25f
-                          : model_size == Yolo::ModelSize::s ? 0.50f
-                          : model_size == Yolo::ModelSize::m ? 0.75f
-                          : model_size == Yolo::ModelSize::x ? 1.25f
-                          :                                              1.00f;
-
-        return max(Index(8), Index(round(float(base) * width / 8.f) * 8));
-    }
-
-    Index scale_csp_v11_depth(Index base, Yolo::ModelSize model_size) const
-    {
-        const float depth = model_size == Yolo::ModelSize::n ? 0.33f
-                          : model_size == Yolo::ModelSize::s ? 0.33f
-                          : model_size == Yolo::ModelSize::m ? 0.67f
-                          :                                              1.00f;
-
-        return max(Index(1), Index(round(float(base) * depth)));
-    }
-
-    Index add_csp_v11_block(Index input_index,
-                            const Shape& kernel,
-                            const Shape& kernel_stride,
-                            const string& name) const
-    {
-        const Index convolution = add_conv(input_index, kernel, "Identity",
-                                           kernel_stride, BatchNormalization::Yes, name);
-
-        return add_layer(make_unique<Activation>(get_layer(convolution)->get_output_shape(),
-                                                 act, name + "_act"),
-                         {convolution});
-    }
-
-    Index add_c2f(Index input_index,
-                  Index input_channels,
-                  Index output_channels,
-                  Index blocks_number,
-                  bool shortcut,
-                  const string& prefix) const
-    {
-        const Index half = output_channels / 2;
-        const Index branch_1 = add_csp_v11_block(input_index,
-            Shape{1, 1, input_channels, half}, stride, prefix + "_cv1a");
-        const Index branch_2 = add_csp_v11_block(input_index,
-            Shape{1, 1, input_channels, half}, stride, prefix + "_cv1b");
-
-        vector<Index> concatenation_inputs = {branch_1, branch_2};
-        Index block_input = branch_2;
-
-        for (Index i = 0; i < blocks_number; ++i)
-        {
-            const string block_prefix = prefix + format("_b{}", i + 1);
-            Index block = add_csp_v11_block(block_input,
-                Shape{3, 3, half, half}, stride, block_prefix + "_cv1");
-            block = add_csp_v11_block(block,
-                Shape{3, 3, half, half}, stride, block_prefix + "_cv2");
-
-            if (shortcut)
-                block = add_layer(make_unique<Addition>(get_layer(block)->get_output_shape(),
-                                                        block_prefix + "_add"),
-                                  {block, block_input});
-
-            concatenation_inputs.push_back(block);
-            block_input = block;
-        }
-
-        const Shape spatial_shape = get_layer(branch_1)->get_output_shape();
-        const Index concatenation = add_layer(make_unique<Concatenation>(
-            spatial_shape, vector<Index>(2 + blocks_number, half), prefix + "_cat"),
-            concatenation_inputs);
-
-        return add_csp_v11_block(concatenation,
-            Shape{1, 1, (2 + blocks_number) * half, output_channels},
-            stride, prefix + "_cv2");
     }
 
     BackboneFeatures add_csp_darknet53_v11_backbone(
@@ -649,17 +628,67 @@ struct YoloBuilder
                 Shape{3, 3, channels, output_channels}, stride_2, prefix + "_down");
             last_index = add_c2f(last_index, output_channels, output_channels, blocks, true, prefix);
             channels = output_channels;
-            if (stage == 1) features.c3 = last_index;
-            if (stage == 2) features.c4 = last_index;
+            if (stage == 1) features.stride8 = last_index;
+            if (stage == 2) features.stride16 = last_index;
         }
 
-        features.c5 = add_sppf(last_index, channels, "c8_sppf",
+        features.stride32 = add_sppf(last_index, channels, "c8_sppf",
             [&](Index next_input, const Shape& kernel, const string& name)
             {
                 return add_csp_v11_block(next_input, kernel, stride, name);
             });
 
         return features;
+    }
+};
+
+struct YoloBuilder : VisionBuilder
+{
+    Index classes_number;
+    Yolo::ClassActivation class_activation;
+    Index reg_max;
+
+    void apply_yolo_prior_bias(Index n_classes) const
+    {
+        static constexpr float PRIOR_BIAS = -4.5951f;
+        const Index vpb = 5 + n_classes;
+        for (const auto& layer : get_layers())
+        {
+            auto* conv = dynamic_cast<Convolutional*>(layer.get());
+            if (!conv) continue;
+            if (conv->get_label().rfind("yolo_logits", 0) != 0) continue;
+            auto& views = conv->get_parameter_views();
+            if (views.empty() || views[0].empty()) continue;
+            float* b = views[0].as<float>();
+            const Index n = conv->get_kernels_number();
+            for (Index k = 0; k * vpb <= n - vpb; ++k)
+                std::fill(b + k * vpb + 4, b + (k + 1) * vpb, PRIOR_BIAS);
+        }
+    }
+
+    void finish_yolo() const
+    {
+        network.compile();
+        network.set_parameters_random();
+        apply_yolo_prior_bias(classes_number);
+    }
+
+    Index add_det_head(Index feature_index,
+                       const vector<array<float, 2>>& head_anchors,
+                       const string& name) const
+    {
+        const Index logits_index = add_conv(feature_index,
+            Shape{1, 1, get_layer(feature_index)->get_output_shape()[2],
+                  3 * (5 + classes_number)},
+            "Identity", stride, BatchNormalization::No, "yolo_logits_" + name);
+
+        const Index detection_index = add_layer(make_unique<Detection>(
+                                                    get_layer(logits_index)->get_output_shape(),
+                                                    head_anchors, "detection_" + name),
+                                                {logits_index});
+        static_cast<Detection&>(*get_layers().back())
+            .set_class_activation(class_activation);
+        return detection_index;
     }
 
     Index add_yolo_neck(Index idx, Index in_ch,
@@ -720,6 +749,130 @@ struct YoloBuilder
     }
 };
 
+static const char* activation_name(VisionActivation activation)
+{
+    switch (activation)
+    {
+        case VisionActivation::LeakyReLU: return "LeakyReLU";
+        case VisionActivation::SiLU: return "SiLU";
+        case VisionActivation::ReLU: return "ReLU";
+    }
+    throw invalid_argument("Unknown backbone activation.");
+}
+
+static Yolo::Backbone backbone_kind(Darknet::Variant variant)
+{
+    using enum Darknet::Variant;
+    switch (variant)
+    {
+        case DarknetTiny:      return Yolo::Backbone::DarknetTiny;
+        case DarknetTinyV3:    return Yolo::Backbone::DarknetTinyV3;
+        case Darknet53:        return Yolo::Backbone::Darknet53;
+        case CSPDarknet53:     return Yolo::Backbone::CSPDarknet53;
+        case CSPDarknet53v11:  return Yolo::Backbone::CSPDarknet53v11;
+    }
+    throw invalid_argument("Unknown Darknet variant.");
+}
+
+BackboneFeatures Vgg::build(Network& network, const Shape& shape, VisionActivation activation)
+{
+    throw_if(shape.get_rank() != 3, "Vgg requires height, width and channels.");
+    return BackboneBuilder{{network, activation_name(activation)}}.add_vgg_backbone(shape);
+}
+
+BackboneFeatures Darknet::build(Network& network, const Shape& shape, Variant kind,
+                                VisionActivation activation, ModelSize size)
+{
+    throw_if(shape.get_rank() != 3, "Darknet requires height, width and channels.");
+    throw_if(size != ModelSize::l && kind != Variant::CSPDarknet53v11,
+             "Only CSPDarknet53v11 supports model sizes.");
+    const BackboneBuilder builder{{network, activation_name(activation)}};
+    switch (kind)
+    {
+        case Variant::DarknetTiny: return builder.add_darknet_tiny_backbone(shape);
+        case Variant::DarknetTinyV3: return builder.add_darknet_tiny_v3_backbone(shape);
+        case Variant::Darknet53: return builder.add_darknet53_backbone(shape, false);
+        case Variant::CSPDarknet53: return builder.add_darknet53_backbone(shape, true);
+        case Variant::CSPDarknet53v11: return builder.add_csp_darknet53_v11_backbone(shape, size);
+    }
+    throw invalid_argument("Unknown Darknet variant.");
+}
+
+Vgg::Vgg(const Shape& shape, VisionActivation activation)
+    : features(build(*this, shape, activation))
+{
+    finalize_build();
+}
+
+Darknet::Darknet(const Shape& shape, Variant new_variant, VisionActivation activation,
+                 ModelSize model_size)
+    : variant(new_variant), size(model_size)
+{
+    features = build(*this, shape, variant, activation, size);
+    finalize_build();
+}
+
+static bool has_pyramid(Yolo::Backbone backbone)
+{
+    using enum Yolo::Backbone;
+    return is_one_of(backbone, Darknet53, CSPDarknet53, ResNet50, Custom);
+}
+
+static void validate_yolo(const Shape& input_shape, Index classes_number,
+                          const vector<array<float, 2>>& anchors, Index grid_size, Yolo::Backbone backbone,
+                          Yolo::HeadStyle head_style, bool use_sppf, Index reg_max, Yolo::ModelSize model_size)
+{
+    using Backbone = Yolo::Backbone;
+    using HeadStyle = Yolo::HeadStyle;
+    using ModelSize = Yolo::ModelSize;
+    throw_if(input_shape.get_rank() != 3, "Yolo: input shape must be rank 3 (H, W, C).");
+    throw_if(classes_number <= 0 || anchors.empty(),
+             "Yolo: classes_number and anchors must be valid.");
+    throw_if(grid_size <= 0 || input_shape[0] <= 0 || input_shape[0] % 32 != 0
+             || input_shape[0] / 32 != grid_size || input_shape[1] != input_shape[0],
+             "Yolo: this minimal builder expects input H/W == grid_size * 32.");
+    const bool pyramid = has_pyramid(backbone);
+    if (head_style == HeadStyle::FPN)
+    {
+        throw_if(!pyramid && !is_one_of(backbone, Backbone::DarknetTiny, Backbone::DarknetTinyV3),
+                 "Yolo: HeadStyle::FPN is not available for the chosen backbone; "
+                 "use DarknetTiny, DarknetTinyV3, Darknet53 or CSPDarknet53.");
+        throw_if(ssize(anchors) != 9 && ssize(anchors) != 6,
+                 "Yolo: HeadStyle::FPN expects 6 anchors (2-head) or 9 anchors (3-head).");
+        throw_if(backbone == Backbone::DarknetTinyV3 && ssize(anchors) != 6,
+                 "Yolo: DarknetTinyV3 with HeadStyle::FPN is 2-head and requires exactly 6 anchors.");
+    }
+    if (head_style == HeadStyle::FPN && is_one_of(backbone, Backbone::DarknetTiny, Backbone::ResNet50,
+                                                 Backbone::Darknet53, Backbone::CSPDarknet53))
+        throw_if(anchors.size() != 9, "Three-scale FPN requires nine anchors.");
+    if (head_style == HeadStyle::PANet)
+    {
+        throw_if(!pyramid,
+                 "Yolo: PANet requires a three-scale backbone.");
+        throw_if(ssize(anchors) != 9,
+                 "Yolo: HeadStyle::PANet requires exactly 9 anchors.");
+    }
+
+    throw_if(head_style == HeadStyle::FPNv8
+             && !pyramid && backbone != Backbone::CSPDarknet53v11,
+             "Yolo: FPNv8 requires a three-scale backbone.");
+
+    throw_if(backbone == Backbone::CSPDarknet53v11 && head_style != HeadStyle::FPNv8,
+             "Yolo: CSPDarknet53v11 backbone only supports FPNv8 head style.");
+
+    throw_if(reg_max > 1 && head_style != HeadStyle::FPNv8,
+             "Yolo: reg_max applies to HeadStyle::FPNv8 only; the anchor heads ignore it.");
+
+    throw_if(use_sppf && !((pyramid
+                            && (head_style == HeadStyle::FPN || head_style == HeadStyle::PANet))
+                           || (backbone == Backbone::CSPDarknet53v11 && head_style == HeadStyle::FPNv8)),
+             "Yolo: use_sppf applies to three-scale backbones with FPN/PANet, "
+             "or CSPDarknet53v11 with FPNv8.");
+
+    throw_if(model_size != ModelSize::l && backbone != Backbone::CSPDarknet53v11,
+             "Yolo: model_size applies to the CSPDarknet53v11 backbone only.");
+}
+
 Yolo::Yolo(const Shape& input_shape,
                          Index classes_number,
                          const vector<array<float, 2>>& anchors,
@@ -734,68 +887,88 @@ Yolo::Yolo(const Shape& input_shape,
     : Network(NetworkTask::ObjectDetection),
       backbone(backbone)
 {
-    throw_if(input_shape.get_rank() != 3, "Yolo: input shape must be rank 3 (H, W, C).");
-    throw_if(classes_number <= 0 || anchors.empty(),
-             "Yolo: classes_number and anchors must be valid.");
-    throw_if(input_shape[0] != grid_size * 32 || input_shape[1] != grid_size * 32,
-             "Yolo: this minimal builder expects input H/W == grid_size * 32.");
-    if (head_style == HeadStyle::FPN)
+    validate_yolo(input_shape, classes_number, anchors, grid_size, backbone, head_style,
+                  use_sppf, reg_max, model_size);
+    if (backbone == Backbone::ResNet50)
     {
-        throw_if(!is_one_of(backbone, Backbone::DarknetTiny, Backbone::DarknetTinyV3,
-                            Backbone::Darknet53, Backbone::CSPDarknet53),
-                 "Yolo: HeadStyle::FPN is not available for the chosen backbone; "
-                 "use DarknetTiny, DarknetTinyV3, Darknet53 or CSPDarknet53.");
-        throw_if(ssize(anchors) != 9 && ssize(anchors) != 6,
-                 "Yolo: HeadStyle::FPN expects 6 anchors (2-head) or 9 anchors (3-head).");
-        throw_if(backbone == Backbone::DarknetTinyV3 && ssize(anchors) != 6,
-                 "Yolo: DarknetTinyV3 with HeadStyle::FPN is 2-head and requires exactly 6 anchors.");
+        auto body = make_unique<ResNet>(ResNet::Depth::D50, input_shape, Shape{});
+        const auto maps = body->get_feature_maps();
+        extend_from(*body, maps.stride32, [&] {
+            build_head(maps, classes_number, anchors, class_activation,
+                       head_style, body_activation, use_sppf, reg_max, model_size);
+        });
+        return;
     }
-    if (head_style == HeadStyle::PANet)
+    BackboneFeatures maps;
+    if (backbone == Backbone::Vgg)
+        maps = Vgg::build(*this, input_shape, body_activation);
+    else
     {
-        throw_if(backbone != Backbone::Darknet53 && backbone != Backbone::CSPDarknet53,
-                 "Yolo: HeadStyle::PANet requires Backbone::Darknet53 or CSPDarknet53.");
-        throw_if(ssize(anchors) != 9,
-                 "Yolo: HeadStyle::PANet requires exactly 9 anchors.");
+        static constexpr array variants{Darknet::Variant::DarknetTiny, Darknet::Variant::DarknetTinyV3,
+                                        Darknet::Variant::Darknet53, Darknet::Variant::CSPDarknet53,
+                                        Darknet::Variant::CSPDarknet53v11};
+        const auto selected = ranges::find(variants, backbone, backbone_kind);
+        throw_if(selected == variants.end(), "YOLO requires a network for a custom backbone.");
+        maps = Darknet::build(*this, input_shape, *selected, body_activation, model_size);
     }
+    build_head(maps, classes_number, anchors, class_activation,
+               head_style, body_activation, use_sppf, reg_max, model_size);
+}
 
-    const bool is_darknet53_family =
-        backbone == Backbone::Darknet53 || backbone == Backbone::CSPDarknet53;
+Yolo::Yolo(unique_ptr<Network> body, BackboneFeatures maps, Index classes_number,
+           const vector<array<float, 2>>& anchors, HeadStyle head_style,
+           ClassActivation class_activation, BodyActivation body_activation, bool use_sppf, Index reg_max)
+    : Network(NetworkTask::ObjectDetection), backbone(Backbone::Custom)
+{
+    throw_if(!body, "YOLO requires a backbone.");
+    ModelSize size = ModelSize::l;
+    if (const auto* darknet = dynamic_cast<const Darknet*>(body.get()))
+    {
+        backbone = backbone_kind(darknet->get_variant());
+        size = darknet->get_model_size();
+    }
+    const Shape shape = body->get_input_shape();
+    throw_if(shape.get_rank() != 3, "YOLO requires a spatial backbone.");
+    validate_yolo(shape, classes_number, anchors, shape[0] / 32, backbone, head_style, use_sppf, reg_max, size);
+    const Index last_feature = head_style == HeadStyle::Single
+        ? maps.stride32 : max({maps.stride8, maps.stride16, maps.stride32});
+    extend_from(*body, last_feature, [&] {
+        build_head(maps, classes_number, anchors, class_activation,
+                   head_style, body_activation, use_sppf, reg_max, size);
+    });
+}
 
-    throw_if(head_style == HeadStyle::FPNv8
-             && !is_darknet53_family && backbone != Backbone::CSPDarknet53v11,
-             "Yolo: HeadStyle::FPNv8 requires Darknet53, CSPDarknet53 or CSPDarknet53v11.");
-
-    throw_if(backbone == Backbone::CSPDarknet53v11 && head_style != HeadStyle::FPNv8,
-             "Yolo: CSPDarknet53v11 backbone only supports FPNv8 head style.");
-
-    throw_if(reg_max > 1 && head_style != HeadStyle::FPNv8,
-             "Yolo: reg_max applies to HeadStyle::FPNv8 only; the anchor heads ignore it.");
-
-    throw_if(use_sppf && !((is_darknet53_family
-                            && (head_style == HeadStyle::FPN || head_style == HeadStyle::PANet))
-                           || (backbone == Backbone::CSPDarknet53v11 && head_style == HeadStyle::FPNv8)),
-             "Yolo: use_sppf applies to Darknet53/CSPDarknet53 with FPN/PANet, "
-             "or CSPDarknet53v11 with FPNv8.");
-
-    throw_if(model_size != ModelSize::l && backbone != Backbone::CSPDarknet53v11,
-             "Yolo: model_size applies to the CSPDarknet53v11 backbone only.");
-
-    const char* act = (body_activation == BodyActivation::LeakyReLU) ? "LeakyReLU"
-                    : (body_activation == BodyActivation::SiLU)      ? "SiLU"
-                    :                                                   "ReLU";
-
+void Yolo::build_head(BackboneFeatures features, Index classes_number,
+                      const vector<array<float, 2>>& anchors,
+                      ClassActivation class_activation, HeadStyle head_style, BodyActivation body_activation,
+                      bool use_sppf, Index reg_max, ModelSize model_size)
+{
+    const bool pyramid = has_pyramid(backbone);
+    const bool two_scales = backbone == Backbone::DarknetTinyV3
+        || (backbone == Backbone::Custom && head_style == HeadStyle::FPN && anchors.size() == 6);
+    const Shape input_shape = get_input_shape();
+    auto require_map = [&](Index index, Index factor) {
+        throw_if(index < 0 || index >= get_layers_number(), "YOLO requires a stride-{} feature map.", factor);
+        const Shape shape = get_layer(index)->get_output_shape();
+        throw_if(shape.get_rank() != 3 || shape[0] != input_shape[0] / factor
+                 || shape[1] != input_shape[1] / factor, "Invalid stride-{} feature shape.", factor);
+    };
+    require_map(features.stride32, 32);
+    if (head_style != HeadStyle::Single)
+    {
+        require_map(features.stride16, 16);
+        if (!two_scales) require_map(features.stride8, 8);
+    }
+    const char* act = activation_name(body_activation);
     const Shape stride{1, 1};
 
-    const YoloBuilder builder{*this, act, stride, classes_number, class_activation, reg_max};
+    const YoloBuilder builder{{*this, act, stride}, classes_number, class_activation, reg_max};
     const Shape stride_2{2, 2};
 
-    if (backbone == Backbone::Vgg)
-        builder.add_vgg_backbone(input_shape);
-    else if (backbone == Backbone::DarknetTinyV3)
+    if (two_scales)
     {
-        const BackboneFeatures features = builder.add_darknet_tiny_v3_backbone(input_shape);
-        const Index c3_index = features.c3;
-        const Index last_index = features.c5;
+        const Index c3_index = features.stride16;
+        const Index last_index = features.stride32;
 
         if (head_style == HeadStyle::FPN)
         {
@@ -826,11 +999,9 @@ Yolo::Yolo(const Shape& input_shape,
     }
     else if (backbone == Backbone::CSPDarknet53v11)
     {
-        const BackboneFeatures features =
-            builder.add_csp_darknet53_v11_backbone(input_shape, model_size);
-        const Index p3_idx = features.c3;
-        const Index p4_idx = features.c4;
-        const Index p5_idx = features.c5;
+        const Index p3_idx = features.stride8;
+        const Index p4_idx = features.stride16;
+        const Index p5_idx = features.stride32;
 
         const Index c3 = builder.scale_csp_v11_channels(256, model_size);
         const Index c4 = builder.scale_csp_v11_channels(512, model_size);
@@ -882,31 +1053,29 @@ Yolo::Yolo(const Shape& input_shape,
         }
 
     }
-    else if (backbone == Backbone::Darknet53 || backbone == Backbone::CSPDarknet53)
+    else if (pyramid)
     {
-        const bool use_csp = (backbone == Backbone::CSPDarknet53);
-        const BackboneFeatures features = builder.add_darknet53_backbone(input_shape, use_csp);
-        const Index c3_index = features.c3;
-        const Index c4_index = features.c4;
-        const Index c5_index = features.c5;
+        const Index c3_index = features.stride8;
+        const Index c4_index = features.stride16;
+        const Index c5_index = features.stride32;
 
         auto build_fpn_trunk = [&](Index entry, const string& pfx) -> array<Index, 3> {
-            const Index p5n = builder.add_yolo_neck(entry, 1024, 512, 1024, pfx + "neck_p5");
+            const Index p5n = builder.add_yolo_neck(entry, get_layer(entry)->get_output_shape()[2], 512, 1024, pfx + "neck_p5");
 
             const Index p5l = builder.add_conv(p5n, Shape{1, 1, 512, 256}, act, stride, BatchNormalization::Yes, pfx + "neck_p5_lat");
             const Index p4c = builder.add_top_down(
                 p5l, c4_index, pfx + "fpn_p5_upsampling", pfx + "fpn_p4_cat");
-            const Index p4n = builder.add_yolo_neck(p4c, 768, 256, 512, pfx + "neck_p4");
+            const Index p4n = builder.add_yolo_neck(p4c, get_layer(p4c)->get_output_shape()[2], 256, 512, pfx + "neck_p4");
 
             const Index p4l = builder.add_conv(p4n, Shape{1, 1, 256, 128}, act, stride, BatchNormalization::Yes, pfx + "neck_p4_lat");
             const Index p3c = builder.add_top_down(
                 p4l, c3_index, pfx + "fpn_p4_upsampling", pfx + "fpn_p3_cat");
-            return {p5n, p4n, builder.add_yolo_neck(p3c, 384, 128, 256, pfx + "neck_p3")};
+            return {p5n, p4n, builder.add_yolo_neck(p3c, get_layer(p3c)->get_output_shape()[2], 128, 256, pfx + "neck_p3")};
         };
 
         if (head_style == HeadStyle::FPN || head_style == HeadStyle::PANet)
         {
-            throw_if(ssize(anchors) != 9, "Yolo: Darknet53 FPN/PANet requires exactly 9 anchors.");
+            throw_if(ssize(anchors) != 9, "Yolo: three-scale FPN/PANet requires exactly 9 anchors.");
 
             const vector<array<float,2>> anchors_sorted = sort_anchors_by_area(anchors);
             const vector<array<float,2>> anchors_small (anchors_sorted.begin(),     anchors_sorted.begin()+3);
@@ -983,12 +1152,11 @@ Yolo::Yolo(const Shape& input_shape,
             return;
         }
     }
-    else
+    else if (backbone == Backbone::DarknetTiny)
     {
-        const BackboneFeatures features = builder.add_darknet_tiny_backbone(input_shape);
-        const Index c3_index = features.c3;
-        const Index c4_index = features.c4;
-        const Index c5_index = features.c5;
+        const Index c3_index = features.stride8;
+        const Index c4_index = features.stride16;
+        const Index c5_index = features.stride32;
 
         if (head_style == HeadStyle::FPN)
         {
@@ -1028,10 +1196,11 @@ Yolo::Yolo(const Shape& input_shape,
 
     const Index detection_channels = ssize(anchors) * (5 + classes_number);
 
-    add_layer(make_unique<Convolutional>(get_output_shape(),
-                                         Shape{1, 1, get_output_shape()[2], detection_channels},
+    const Shape feature_shape = get_layer(features.stride32)->get_output_shape();
+    add_layer(make_unique<Convolutional>(feature_shape,
+                                         Shape{1, 1, feature_shape[2], detection_channels},
                                          "Identity", stride, "Same", BatchNormalization::No,
-                                         "yolo_logits"));
+                                         "yolo_logits"), {features.stride32});
 
     add_layer(make_unique<Detection>(get_output_shape(), anchors, "detection_layer"));
     static_cast<Detection&>(*get_layers().back())
@@ -1087,6 +1256,8 @@ Index Yolo::load_pretrained_backbone(
                 *this,
                 download_weights("yolov4.conv.137", YOLO_V4_URL));
 
+        case Backbone::ResNet50:
+        case Backbone::Custom:
         case Backbone::Vgg:
         case Backbone::DarknetTiny:
             throw runtime_error(

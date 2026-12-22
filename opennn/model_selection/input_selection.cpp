@@ -8,6 +8,7 @@
 #include "opennn/model_selection/growing_inputs.h"
 #include "opennn/model_selection/selection_utilities.h"
 #include "opennn/network/network.h"
+#include "opennn/training/training.h"
 
 namespace opennn
 {
@@ -15,6 +16,16 @@ namespace opennn
 InputSelection::InputSelection(Training* new_training)
 {
     set(new_training);
+}
+
+void InputSelection::set_maximum_inputs_number(const Index new_maximum_inputs_number)
+{
+    const Dataset* dataset = training ? training->get_dataset() : nullptr;
+    const Index inputs_number = dataset ? dataset->get_variables_number(VariableRole::Input) : 0;
+
+    maximum_inputs_number = inputs_number > 0
+        ? min(max<Index>(new_maximum_inputs_number, 1), inputs_number)
+        : new_maximum_inputs_number;
 }
 
 void InputSelection::configure_network_inputs(Network* network, Dataset* dataset, Index input_features_number) const

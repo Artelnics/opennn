@@ -524,23 +524,6 @@ CudnnRnnConfig RecurrentOperator::cudnn_config_() const
             compute_dtype};
 }
 
-void RecurrentOperator::pack_weights_to_cudnn_(Buffer& forward_state,
-                                               uint64_t parameters_version) const
-{
-    const TensorView* weights[2] = {&input_weights, &recurrent_weights};
-    const TensorView* biases[2]  = {&bias, nullptr};
-    cudnn_pack_weights_(2, input_features, output_features,
-                        weights, biases, forward_state, parameters_version);
-}
-
-void RecurrentOperator::unpack_gradients_from_cudnn_(Buffer& backward_scratch) const
-{
-    const TensorView* weight_gradients[2] = {&input_weight_gradient, &recurrent_weight_gradient};
-    const TensorView* bias_gradients[2]   = {&bias_gradient, nullptr};
-    cudnn_unpack_gradients_(2, input_features, output_features,
-                            weight_gradients, bias_gradients,
-                            backward_scratch);
-}
 void RecurrentOperator::apply_gpu_cudnn_(const TensorView& input,
                                          TensorView& hidden_states,
                                          TensorView& output,
@@ -550,7 +533,10 @@ void RecurrentOperator::apply_gpu_cudnn_(const TensorView& input,
                                          bool is_training,
                                          uint64_t parameters_version) const
 {
-    drive_cudnn_forward_({input_features, output_features, time_steps, return_sequences, false},
+    const TensorView* weights[2] = {&input_weights, &recurrent_weights};
+    const TensorView* biases[2]  = {&bias, nullptr};
+    cudnn.drive_cudnn_forward_({input_features, output_features, time_steps, return_sequences, false, cudnn_config_()},
+                         {2, weights, biases},
                          input, hidden_states, output,
                          cudnn_input_sequence, cudnn_output_sequence,
                          forward_state, is_training, parameters_version);
@@ -567,7 +553,10 @@ void RecurrentOperator::apply_delta_gpu_cudnn_(const TensorView& input,
                                                const Buffer& forward_state,
                                                Buffer& backward_scratch) const
 {
-    drive_cudnn_backward_({input_features, output_features, time_steps, return_sequences, false},
+    const TensorView* weight_gradients[2] = {&input_weight_gradient, &recurrent_weight_gradient};
+    const TensorView* bias_gradients[2]   = {&bias_gradient, nullptr};
+    cudnn.drive_cudnn_backward_({input_features, output_features, time_steps, return_sequences, false, cudnn_config_()},
+                         {2, weight_gradients, bias_gradients},
                           input, hidden_states, output_delta,
                           cudnn_input_sequence, cudnn_output_sequence,
                           input_delta, sequence_delta_scratch, input_delta_scratch,

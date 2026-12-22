@@ -27,7 +27,6 @@
 #include "opennn/network/layers/recurrent_layer.h"
 #include "opennn/network/layers/scaling_layer.h"
 #include "opennn/network/layers/tokenizer_layer.h"
-#include "opennn/network/layers/unscaling_layer.h"
 #include "opennn/network/layers/upsampling_layer.h"
 
 using namespace opennn;
@@ -177,7 +176,7 @@ unique_ptr<Layer> make_serializable_layer(LayerType type)
 
     case Unscaling:
     {
-        auto layer = make_unique<opennn::Unscaling>(Shape{3}, "unscaling_roundtrip");
+        auto layer = make_unique<opennn::Scaling>(opennn::Scaling::Direction::Inverse, Shape{3}, "unscaling_roundtrip");
         layer->set_descriptives({Descriptives(-2.0f, 4.0f, 1.0f, 1.5f),
                                  Descriptives(-3.0f, 5.0f, 0.5f, 2.0f),
                                  Descriptives(0.0f, 8.0f, 3.0f, 2.5f)});

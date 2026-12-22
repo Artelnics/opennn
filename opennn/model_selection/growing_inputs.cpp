@@ -64,16 +64,6 @@ void GrowingInputs::set_default()
         : 50;
 }
 
-void GrowingInputs::set_maximum_inputs_number(const Index new_maximum_inputs_number)
-{
-    const Dataset* dataset = training ? training->get_dataset() : nullptr;
-    const Index inputs_number = dataset ? dataset->get_variables_number(VariableRole::Input) : 0;
-
-    maximum_inputs_number = inputs_number > 0
-        ? min(max<Index>(new_maximum_inputs_number, 1), inputs_number)
-        : new_maximum_inputs_number;
-}
-
 InputSelectionResult GrowingInputs::perform_input_selection()
 {
 
@@ -311,8 +301,6 @@ InputSelectionResult GrowingInputs::perform_input_selection()
     install_optimal_inputs(network, dataset,
                            input_selection_results.optimal_input_variables_indices,
                            target_variable_indices, time_variable_indices);
-
-    set_maximum_inputs_number(dataset->get_variables_number(VariableRole::Input));
 
     finalize_selected_model(training, network,
                             input_selection_results.optimal_parameters, folds_number, display, "inputs");

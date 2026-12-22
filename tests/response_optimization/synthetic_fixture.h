@@ -10,7 +10,6 @@
 #include "opennn/network/network.h"
 #include "opennn/network/layers/clamping_layer.h"
 #include "opennn/network/layers/scaling_layer.h"
-#include "opennn/network/layers/unscaling_layer.h"
 #include "opennn/response_optimization/response_optimization.h"
 
 using namespace opennn;
@@ -70,7 +69,7 @@ struct MinimalApproximation
         static_cast<Scaling*>(network->get_first("Scaling"))
             ->set_descriptives(make_descriptives(inputs_number, input_minimum, input_maximum));
 
-        static_cast<Unscaling*>(network->get_first("Unscaling"))
+        static_cast<Scaling*>(network->get_first("Unscaling"))
             ->set_descriptives(make_descriptives(outputs_number, output_minimum, output_maximum));
     }
 };
@@ -135,7 +134,7 @@ struct CategoricalApproximation
 
         static_cast<Scaling*>(network->get_first("Scaling"))->set_descriptives(input_descriptives);
 
-        static_cast<Unscaling*>(network->get_first("Unscaling"))
+        static_cast<Scaling*>(network->get_first("Unscaling"))
             ->set_descriptives(make_descriptives(outputs_number, -1.0f, 1.0f));
     }
 };

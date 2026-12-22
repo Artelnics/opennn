@@ -10,7 +10,7 @@
 #include "opennn/models/models.h"
 #include "opennn/evaluation/evaluation.h"
 #include "opennn/network/layers/dense_layer.h"
-#include "opennn/network/layers/unscaling_layer.h"
+#include "opennn/network/layers/scaling_layer.h"
 
 using namespace opennn;
 
@@ -160,7 +160,7 @@ TEST(Evaluation, ErrorChannelsPreserveRangesSignZeroRangesAndTestingOrder)
         ApproximationNetwork network({1}, {}, {5});
         network.get_parameters_map().setZero();
         if (network.is_gpu()) network.copy_parameters_device();
-        auto* unscaling = static_cast<Unscaling*>(network.get_first("Unscaling"));
+        auto* unscaling = static_cast<Scaling*>(network.get_first("Unscaling"));
         unscaling->set_scalers("None");
         unscaling->set_descriptives({Descriptives(0, 0, 0, 1), Descriptives(-1, 1, 0, 1),
                                     Descriptives(-2, 2, 0, 1), Descriptives(0, 1, 0, 1),

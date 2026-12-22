@@ -38,8 +38,8 @@ int main(int argc, char* argv[])
 
         cout << "Loading pretrained model..." << endl;
         auto pretrained =
-            BertForSequenceClassification::from_pretrained(model_directory);
-        BertForSequenceClassification& model = *pretrained.model;
+            Bert::from_pretrained(model_directory);
+        Bert& model = *pretrained.model;
 
         TextDataset dataset({.input_layout = TextDataset::InputLayout::TokensAndMask,
                              .sequence_length = pretrained.sequence_length});

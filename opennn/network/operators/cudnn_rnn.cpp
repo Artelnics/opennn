@@ -687,11 +687,11 @@ CudnnRnnShapeSlot& CudnnRnnState::ensure_cudnn_setup_(const CudnnRnnDims& dims,
                                                      Index batch_size, Index time_steps,
                                                      bool for_training) const
 {
-    return cudnn_setup_(cudnn_config_(), dims.input_features, dims.output_features,
+    return cudnn_setup_(dims.config, dims.input_features, dims.output_features,
                         time_steps, batch_size, for_training);
 }
 
-void CudnnRnnState::drive_cudnn_forward_(const CudnnRnnDims& dims,
+void CudnnRnnState::drive_cudnn_forward_(const CudnnRnnDims& dims, WeightLayout weights,
                                          const TensorView& input,
                                          TensorView& sequence_output,
                                          TensorView& output,
@@ -708,7 +708,8 @@ void CudnnRnnState::drive_cudnn_forward_(const CudnnRnnDims& dims,
         CudnnRnnShapeSlot& shape = ensure_cudnn_setup_(dims, batch_size, dims.time_steps,
                                                        is_training);
         prepare_cudnn_forward_state_(forward_state, is_training, shape);
-        pack_weights_to_cudnn_(forward_state, parameters_version);
+        cudnn_pack_weights_(weights.count, dims.input_features, dims.output_features,
+                           weights.matrices, weights.biases, forward_state, parameters_version);
         return shape;
     };
     CudnnRnnShapeSlot& shape = prepare();
@@ -800,7 +801,7 @@ void CudnnRnnState::drive_cudnn_forward_(const CudnnRnnDims& dims,
         });
 }
 
-void CudnnRnnState::drive_cudnn_backward_(const CudnnRnnDims& dims,
+void CudnnRnnState::drive_cudnn_backward_(const CudnnRnnDims& dims, WeightLayout gradients,
                                           const TensorView& input,
                                           const TensorView& sequence_output,
                                           const TensorView& output_delta,
@@ -872,7 +873,8 @@ void CudnnRnnState::drive_cudnn_backward_(const CudnnRnnDims& dims,
         });
     }
 
-    unpack_gradients_from_cudnn_(backward_scratch);
+    cudnn_unpack_gradients_(gradients.count, dims.input_features, dims.output_features,
+                            gradients.matrices, gradients.biases, backward_scratch);
 }
 
 }

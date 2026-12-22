@@ -15,13 +15,10 @@ public:
 
     explicit GrowingInputs(Training* = nullptr);
 
-    Index get_minimum_inputs_number() const override { return minimum_inputs_number; }
-    Index get_maximum_inputs_number() const override { return maximum_inputs_number; }
-
     void set_default();
 
-    void set_maximum_inputs_number(const Index);
-    void set_minimum_inputs_number(const Index new_minimum_inputs_number) { minimum_inputs_number = new_minimum_inputs_number; }
+    void set_trials_number(const Index new_trials_number) { trials_number = new_trials_number; }
+    void set_maximum_validation_failures(const Index new_maximum_validation_failures) { maximum_validation_failures = new_maximum_validation_failures; }
 
     void set_warm_start(bool new_warm_start) { warm_start = new_warm_start; }
 
@@ -33,8 +30,8 @@ public:
 
 private:
 
-    Index minimum_inputs_number = 1;
-    Index maximum_inputs_number = 1;
+    Index trials_number = 3;
+    Index maximum_validation_failures = 100;
 
     bool warm_start = true;
 

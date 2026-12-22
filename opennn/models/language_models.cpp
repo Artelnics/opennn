@@ -376,8 +376,8 @@ constexpr string_view BERT_BASE_URL =
 constexpr string_view BERT_WEIGHTS_FILE = "bert-base-uncased-seq64.bin";
 constexpr string_view BERT_VOCABULARY_FILE = "bert-base-uncased-vocab.txt";
 
-BertForSequenceClassification::Pretrained
-BertForSequenceClassification::from_pretrained(
+Bert::Pretrained
+Bert::from_pretrained(
     const filesystem::path& data_directory)
 {
     download_files_if_missing(
@@ -389,8 +389,8 @@ BertForSequenceClassification::from_pretrained(
     const filesystem::path vocabulary_path = data_directory / BERT_VOCABULARY_FILE;
 
     constexpr Index sequence_length = 64;
-    auto model = make_unique<BertForSequenceClassification>(
-        sequence_length, 30522, 768, 12, 3072, 12, 1);
+    auto model = unique_ptr<Bert>(new Bert(NetworkTask::TextClassification,
+        sequence_length, 30522, 768, 12, 3072, 12, 1, 2));
     model->load_parameters_binary(weights_path);
 
     return {std::move(model), vocabulary_path, sequence_length};
@@ -732,22 +732,20 @@ MatrixR TextClassificationNetwork::calculate_text_outputs(
     return Network::calculate_text_outputs(input_documents);
 }
 
-BertForSequenceClassification::BertForSequenceClassification()
-    : Network(NetworkTask::TextClassification)
+Bert Bert::for_sequence_classification(Index sequence_length, Index vocabulary_size,
+                                       Index hidden_size, Index heads_number, Index intermediate_size,
+                                       Index layers_number, Index labels_number, Index type_vocabulary_size)
 {
+    return Bert(NetworkTask::TextClassification, sequence_length, vocabulary_size, hidden_size,
+                heads_number, intermediate_size, layers_number, labels_number, type_vocabulary_size);
 }
 
-BertForSequenceClassification::BertForSequenceClassification(Index sequence_length,
-                                                             Index vocabulary_size,
-                                                             Index hidden_size,
-                                                             Index heads_number,
-                                                             Index intermediate_size,
-                                                             Index layers_number,
-                                                             Index labels_number,
-                                                             Index type_vocabulary_size)
-    : Network(NetworkTask::TextClassification)
+Bert::Bert(NetworkTask task, Index sequence_length, Index vocabulary_size,
+           Index hidden_size, Index heads_number, Index intermediate_size,
+           Index layers_number, Index labels_number, Index type_vocabulary_size)
+    : Network(task)
 {
-    throw_if(labels_number == 0, "BertForSequenceClassification: labels_number must be > 0.");
+    throw_if(labels_number == 0, "Bert: labels_number must be > 0.");
 
     const Index encoder_index = add_bert_encoder(*this, sequence_length, vocabulary_size, hidden_size,
                                                  heads_number, intermediate_size, layers_number,
@@ -765,7 +763,7 @@ BertForSequenceClassification::BertForSequenceClassification(Index sequence_leng
     finalize_build();
 }
 
-void BertForSequenceClassification::set_dropout_rate(const float new_dropout_rate)
+void Bert::set_dropout_rate(const float new_dropout_rate)
 {
     set_attention_and_dense_dropout(new_dropout_rate,
                                     {"feed_forward_output", "pooler"});

@@ -98,6 +98,11 @@ def framework_versions(python: str | None = None) -> dict[str, Any]:
         "tensorflow": "import tensorflow as tf;b=tf.sysconfig.get_build_info();"
                       "print(tf.__version__);print(b.get('cuda_version'));"
                       "print(b.get('cudnn_version'))",
+        "jax": "import jax;from importlib import metadata as m;print(jax.__version__);"
+               "print(next((d.version for d in m.distributions()"
+               " if (d.metadata['Name'] or '').startswith('nvidia-cuda-runtime')),None));"
+               "print(next((d.version for d in m.distributions()"
+               " if (d.metadata['Name'] or '').startswith('nvidia-cudnn')),None))",
         "onnxruntime": "import onnxruntime as o;from importlib import metadata as m;"
                        "from onnxruntime.capi import build_and_package_info as b;"
                        "print(o.__version__);print(getattr(b,'cuda_version',None));"

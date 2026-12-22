@@ -53,7 +53,7 @@ NAACL-HLT 2019, pages 4171-4186, DOI 10.18653/v1/N19-1423.
 
 ### Conversion and file identification
 
-The converted release targets `BertForSequenceClassification` with dimensions
+The converted release targets `Bert::for_sequence_classification` with dimensions
 `64, 30522, 768, 12, 3072, 12, 1`: a sequence length of 64, the original
 30,522-token vocabulary, 12 encoder layers and a single-output classification
 head. The binary storage and classification architecture are OpenNN

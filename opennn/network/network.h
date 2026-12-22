@@ -389,6 +389,8 @@ protected:
 
     // Compile a newly built model and initialize its parameters with Glorot.
     void finalize_build();
+    // Take a compiled graph and retain its learned parameters and states when adding a head.
+    void extend_from(Network& backbone, Index last_layer, const function<void()>& build_head);
     // Update execution settings without changing parameter/state layouts.
     // Preserve learned values and the compiled device/precision configuration.
     void configure_layers(const function<void(Layer&)>&);

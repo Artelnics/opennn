@@ -11,7 +11,7 @@
 namespace opennn
 {
 
-struct LSTMOperator : Operator, CudnnRnnState
+struct LSTMOperator : Operator
 {
     enum ForwardSlot
     {
@@ -127,6 +127,9 @@ struct LSTMOperator : Operator, CudnnRnnState
     bool runs_on_onednn() const;
 
 private:
+#ifdef OPENNN_HAS_CUDA
+    CudnnRnnState cudnn;
+#endif
     void apply(const TensorView&,
                TensorView&,
                TensorView&,
@@ -192,8 +195,6 @@ private:
                          bool return_seq) const;
 
     CudnnRnnConfig cudnn_config_() const;
-    void pack_weights_to_cudnn_(Buffer&, uint64_t) const;
-    void unpack_gradients_from_cudnn_(Buffer&) const;
 
 };
 

@@ -11,7 +11,7 @@
 namespace opennn
 {
 
-struct RecurrentOperator : Operator, CudnnRnnState
+struct RecurrentOperator : Operator
 {
     enum ForwardScratchSlot
     {
@@ -69,6 +69,9 @@ struct RecurrentOperator : Operator, CudnnRnnState
     void back_propagate(ForwardPropagation&, BackPropagation&, size_t) const override;
 
 private:
+#ifdef OPENNN_HAS_CUDA
+    CudnnRnnState cudnn;
+#endif
     void apply(const TensorView&,
                TensorView&,
                TensorView&,
@@ -114,8 +117,6 @@ private:
 
     bool cudnn_rnn_eligible_(const TensorView&) const;
     CudnnRnnConfig cudnn_config_() const;
-    void pack_weights_to_cudnn_(Buffer&, uint64_t) const;
-    void unpack_gradients_from_cudnn_(Buffer&) const;
     void apply_gpu_cudnn_(const TensorView&, TensorView&, TensorView&,
                           TensorView&, TensorView&, Buffer&, bool is_training,
                           uint64_t parameters_version) const;

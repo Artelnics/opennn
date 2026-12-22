@@ -403,7 +403,8 @@ static PooledForwardSlots collect_forward_slots(
     const vector<vector<TensorSpec>>& specs,
     const vector<size_t>& recomputable_slots,
     const ForwardPropagationMode mode,
-    const vector<Index>& output_release_steps)
+    const vector<Index>& output_release_steps,
+    span<const Index> output_bytes = {})
 {
     PooledForwardSlots pooled;
     const bool training = is_training(mode);
@@ -422,8 +423,10 @@ static PooledForwardSlots collect_forward_slots(
                 ? (output && output_release_steps[i] >= 0
                     ? output_release_steps[i] : backward_base - Index(i))
                 : (output ? output_release_steps[i] : Index(i));
+            const Index bytes = output && i < output_bytes.size() && output_bytes[i] > 0
+                ? get_aligned_bytes(output_bytes[i]) : get_aligned_bytes(spec);
             pooled.persistent.emplace_back(i, j);
-            pooled.lifetimes.push_back({get_aligned_bytes(spec), Index(i), last_step});
+            pooled.lifetimes.push_back({bytes, Index(i), last_step});
         }
 
     if(!training) return pooled;
@@ -765,6 +768,7 @@ void ForwardPropagation::set(
     passthrough_overrides.clear();
     device_valid_length_storage.clear();
     output_window.reset();
+    restored_outputs.clear();
 
     inputs.assign(layers_number, {});
     slots.assign(layers_number, {});
@@ -870,8 +874,22 @@ void ForwardPropagation::set(
         if(new_shape_policy.final_output_capacity > 0 && final_output_layer >= 0)
             for(const Index source : source_layers[size_t(final_output_layer)])
                 if(source >= 0) unwritten_outputs[size_t(source)] = 0;
+        // An output the next layer computes through, when an earlier process
+        // timed that faster, keeps only the room for the next layer's scratch.
+        vector<Index> output_bytes(layers_number, 0);
+        if(!new_shape_policy.capture_binary_logits)
+            for(size_t i = 0; i + 1 < layers_number; ++i)
+            {
+                if(!unwritten_outputs[i] || forward_specs[i].empty()) continue;
+                const TensorSpec& output = forward_specs[i].back();
+                const Index bytes = network_detail::computed_through_output_bytes(
+                    *layers[i], *layers[i + 1], i, output);
+                if(bytes <= 0 || get_aligned_bytes(bytes) >= get_aligned_bytes(output)) continue;
+                output_bytes[i] = bytes;
+                unwritten_outputs[i] = only_scratch;
+            }
         const PooledForwardSlots pooled = collect_forward_slots(
-            layers, forward_specs, recomputable_slots, mode, release_steps);
+            layers, forward_specs, recomputable_slots, mode, release_steps, output_bytes);
         const MemoryPoolPlan plan = [&]
         {
             PROFILE_SCOPE_HOST("fp:set:plan");
@@ -919,6 +937,29 @@ void ForwardPropagation::set(
         set_active_sequence_length(sequence_capacity);
     if (new_shape_policy.capture_binary_logits)
         enable_binary_logits();
+}
+
+void ForwardPropagation::restore_full_output(size_t layer)
+{
+    const TensorView& output = slots[layer].back();
+    const void* const planned = output.get_data();
+    Buffer& storage = restored_outputs.emplace_back(output.get_device());
+    storage.resize_bytes(output.size() * type_bytes(output.get_type()), output.get_device());
+
+    // The output and its one reader's views of it, as planned and at capacity.
+    const auto rebind = [&](vector<vector<TensorView>>& views, size_t at)
+    {
+        if (at >= views.size()) return;
+        for (TensorView& view : views[at])
+            if (view.get_data() == planned)
+                view = TensorView(storage.data(), view.get_shape(), view.get_type(), view.get_device());
+    };
+    rebind(slots, layer);
+    rebind(capacity_slots, layer);
+    rebind(inputs, layer + 1);
+    rebind(capacity_inputs, layer + 1);
+
+    unwritten_outputs[layer] = 1;
 }
 
 Index ForwardPropagation::bind_slots(

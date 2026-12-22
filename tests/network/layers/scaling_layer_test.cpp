@@ -5,7 +5,6 @@
 
 #include "opennn/network/network.h"
 #include "opennn/network/layers/scaling_layer.h"
-#include "opennn/network/layers/unscaling_layer.h"
 #include "opennn/core/statistics.h"
 
 using namespace opennn;
@@ -34,7 +33,7 @@ TEST(ScalingLayerTest, GeneralConstructor)
 TEST(ScalingLayerTest, ImplementsFeatureScalingEndpoint)
 {
     Scaling scaling({1});
-    Unscaling unscaling({1});
+    Scaling unscaling(Scaling::Direction::Inverse, {1});
 
     FeatureScalingEndpoint& input_endpoint = scaling;
     FeatureScalingEndpoint& target_endpoint = unscaling;
@@ -66,7 +65,7 @@ TEST(ScalingLayerTest, ScalingAndUnscalingExpressionsShareAffineFormatting)
     scaling.set_descriptives(descriptives);
     scaling.set_scalers("MeanStandardDeviation");
 
-    Unscaling unscaling({1});
+    Scaling unscaling(Scaling::Direction::Inverse, {1});
     unscaling.set_descriptives(descriptives);
     unscaling.set_scalers("MeanStandardDeviation");
 
@@ -84,7 +83,7 @@ TEST(ScalingLayerTest, ExpressionUsesExplicitOutputsAndRejectsMissingBindings)
               "left = x;\nright = y;\n");
     EXPECT_THROW(scaling.write_expression({"x"}, {"left", "right"}), runtime_error);
     EXPECT_THROW(scaling.write_expression({"x", "y"}, {"left"}), runtime_error);
-    Unscaling unscaling({2});
+    Scaling unscaling(Scaling::Direction::Inverse, {2});
     EXPECT_THROW(unscaling.write_expression({"x", "y"}, {}), runtime_error);
 }
 

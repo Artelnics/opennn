@@ -77,6 +77,7 @@ FAMILIES = {
 PYTHON_ENGINES = {
     "pytorch": ("", "OPENNN_BENCH_PYTORCH_PYTHON"),
     "tensorflow": ("_tf", "OPENNN_BENCH_TF_PYTHON"),
+    "jax": ("_jax", "OPENNN_BENCH_JAX_PYTHON"),
     # Inference only, on the model OpenNN exports (families/<family>_ort.py).
     "onnxruntime": ("_ort", "OPENNN_BENCH_ORT_PYTHON"),
 }
@@ -457,7 +458,7 @@ def main() -> int:
                         help="Specialized families expose their own options with --family NAME --help")
     parser.add_argument("--mode", default="train", choices=("train", "infer"))
     parser.add_argument("--engines", default="opennn,pytorch",
-                        help="comma-separated: opennn, pytorch, tensorflow")
+                        help="comma-separated: opennn, pytorch, tensorflow, jax")
     parser.add_argument("--batch", default="8192",
                         help="8192 | 1024,8192 | 1024:OOM")
     parser.add_argument("--precision", default="bf16", choices=("fp32", "bf16", "strict"))

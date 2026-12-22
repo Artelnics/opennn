@@ -22,12 +22,6 @@ public:
     const string& get_initialization_method() const noexcept { return initialization_method; }
     void set_initialization_method(const string&);
 
-    Index get_minimum_inputs_number() const override { return minimum_inputs_number; }
-    Index get_maximum_inputs_number() const override { return maximum_inputs_number; }
-
-    void set_minimum_inputs_number(const Index new_minimum) { minimum_inputs_number = new_minimum; }
-    void set_maximum_inputs_number(const Index);
-
     void set_individuals_number(const Index new_individuals_number = 4);
 
     void set_mutation_rate(const float rate) { mutation_rate = clamp(rate, 0.0f, 1.0f); }
@@ -69,9 +63,6 @@ private:
     VectorR fitness;
 
     VectorB selected;
-
-    Index minimum_inputs_number = 1;
-    Index maximum_inputs_number = 0;
 
     float mutation_rate = 0.05f;
 

@@ -20,7 +20,6 @@
 #include "opennn/network/layers/recurrent_layer.h"
 #include "opennn/network/layers/scaling_layer.h"
 #include "opennn/network/layers/tokenizer_layer.h"
-#include "opennn/network/layers/unscaling_layer.h"
 #include "opennn/network/layers/upsampling_layer.h"
 #ifndef OPENNN_NO_VISION
 #include "opennn/network/layers/convolutional_layer.h"
@@ -54,6 +53,11 @@ template<typename Class>
 unique_ptr<Layer> construct_layer()
 {
     return make_unique<Class>();
+}
+
+unique_ptr<Layer> construct_unscaling()
+{
+    return make_unique<Scaling>(Scaling::Direction::Inverse);
 }
 
 #ifndef OPENNN_NO_VISION
@@ -105,7 +109,7 @@ constexpr std::array<LayerRegistration, layer_types_number> layer_registrations 
     {LayerType::Recurrent,              "Recurrent",              construct_layer<Recurrent>},
     {LayerType::Scaling,                "Scaling",                construct_layer<Scaling>},
     {LayerType::Tokenizer,              "Tokenizer",              construct_layer<Tokenizer>},
-    {LayerType::Unscaling,              "Unscaling",              construct_layer<Unscaling>},
+    {LayerType::Unscaling,              "Unscaling",              construct_unscaling},
     {LayerType::Upsampling,             "Upsampling",             construct_layer<Upsampling>},
     {LayerType::C2PSA,                  "C2PSA",                  construct_layer<C2PSA>}
 }};

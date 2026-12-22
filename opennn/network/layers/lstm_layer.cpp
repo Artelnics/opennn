@@ -1816,23 +1816,6 @@ CudnnRnnConfig LSTMOperator::cudnn_config_() const
     return {CUDNN_LSTM, compute_dtype};
 }
 
-void LSTMOperator::pack_weights_to_cudnn_(Buffer& forward_state,
-                                                        uint64_t parameters_version) const
-{
-    const auto weights = cudnn_gate_pairs(gate_weights(), gate_recurrent_weights());
-    const auto biases = cudnn_gate_pairs(gate_biases());
-    cudnn_pack_weights_(8, input_features, output_features,
-                        weights.data(), biases.data(), forward_state, parameters_version);
-}
-
-void LSTMOperator::unpack_gradients_from_cudnn_(Buffer& backward_scratch) const
-{
-    const auto weight_gradients = cudnn_gate_pairs(gate_weight_gradients(), gate_recurrent_weight_gradients());
-    const auto bias_gradients = cudnn_gate_pairs(gate_bias_gradients());
-    cudnn_unpack_gradients_(8, input_features, output_features,
-                            weight_gradients.data(), bias_gradients.data(),
-                            backward_scratch);
-}
 void LSTMOperator::apply_gpu(const TensorView& input,
                                       TensorView& output,
                                       TensorView& sequence_output_scratch,
@@ -1846,7 +1829,10 @@ void LSTMOperator::apply_gpu(const TensorView& input,
     const Index batch_size = input.get_shape()[0];
     if (!input.get_data() || output_features == 0 || time_steps == 0 || batch_size == 0) return;
 
-    drive_cudnn_forward_({input_features, output_features, time_steps, return_seq, true},
+    const auto weights = cudnn_gate_pairs(gate_weights(), gate_recurrent_weights());
+    const auto biases = cudnn_gate_pairs(gate_biases());
+    cudnn.drive_cudnn_forward_({input_features, output_features, time_steps, return_seq, true, cudnn_config_()},
+                         {8, weights.data(), biases.data()},
                          input, sequence_output_scratch, output,
                          cudnn_input_sequence, cudnn_output_sequence,
                          forward_state, is_training, parameters_version);
@@ -1869,7 +1855,10 @@ void LSTMOperator::apply_delta_gpu(const TensorView& input,
 
     if (input.get_shape()[0] == 0) return;
 
-    drive_cudnn_backward_({input_features, output_features, time_steps, return_seq, true},
+    const auto weight_gradients = cudnn_gate_pairs(gate_weight_gradients(), gate_recurrent_weight_gradients());
+    const auto bias_gradients = cudnn_gate_pairs(gate_bias_gradients());
+    cudnn.drive_cudnn_backward_({input_features, output_features, time_steps, return_seq, true, cudnn_config_()},
+                         {8, weight_gradients.data(), bias_gradients.data()},
                           input, sequence_output, output_delta,
                           cudnn_input_sequence, cudnn_output_sequence,
                           input_delta, sequence_delta_scratch, input_delta_scratch,

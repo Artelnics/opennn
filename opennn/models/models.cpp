@@ -11,7 +11,6 @@
 #include "opennn/network/layers/lstm_layer.h"
 #include "opennn/network/layers/recurrent_layer.h"
 #include "opennn/network/layers/scaling_layer.h"
-#include "opennn/network/layers/unscaling_layer.h"
 
 namespace opennn
 {
@@ -40,29 +39,28 @@ static void add_regression_output(Network& network,
 {
     append_dense(network, output_shape, "Identity", output_label);
 
-    network.add_layer(make_unique<Unscaling>(output_shape));
+    network.add_layer(make_unique<Scaling>(Scaling::Direction::Inverse, output_shape));
 
     network.add_layer(make_unique<Clamping>(output_shape, clamping_method));
 }
 
-template<typename MakeLayer>
+template<typename RecurrentLayer>
 static void add_forecasting_layers(Network& network,
-                                    const Shape& input_shape,
-                                    const Shape& complexity_dimensions,
-                                    const Shape& output_shape,
-                                    const string& base_label,
-                                    MakeLayer make_layer)
+                                   const Shape& input_shape,
+                                   const Shape& complexity_dimensions,
+                                   const Shape& output_shape)
 {
     network.add_layer(make_unique<Scaling>(input_shape));
     const Index layer_count = complexity_dimensions.get_rank();
 
     for (Index i = 0; i < layer_count; ++i)
     {
-        const bool last = (i == layer_count - 1);
-        auto layer = make_layer(network.get_output_shape(),
-                                Shape{complexity_dimensions[i]},
-                                last ? base_label : format("{}_{}", base_label, i + 1));
-        if (!last) layer->set_return_sequences(true);
+        auto layer = make_unique<RecurrentLayer>(network.get_output_shape(), Shape{complexity_dimensions[i]});
+        if (i + 1 < layer_count)
+        {
+            layer->set_label(format("{}_{}", layer->get_label(), i + 1));
+            layer->set_return_sequences(true);
+        }
         network.add_layer(std::move(layer));
     }
 
@@ -104,11 +102,27 @@ ClassificationNetwork::ClassificationNetwork(const Shape& input_shape,
 ForecastingNetwork::ForecastingNetwork(const Shape& input_shape,
                                        const Shape& complexity_dimensions,
                                        const Shape& output_shape)
+    : ForecastingNetwork(input_shape, complexity_dimensions, output_shape, Cell::Recurrent)
+{
+}
+
+ForecastingNetwork::ForecastingNetwork(const Shape& input_shape,
+                                       const Shape& complexity_dimensions,
+                                       const Shape& output_shape,
+                                       Cell cell)
     : Network(NetworkTask::Forecasting)
 {
-    add_forecasting_layers(*this, input_shape, complexity_dimensions, output_shape, "recurrent_layer",
-                            [](const Shape& in, const Shape& out, const string& label)
-                            { return make_unique<Recurrent>(in, out, "Tanh", label); });
+    switch (cell)
+    {
+        case Cell::Recurrent:
+            add_forecasting_layers<Recurrent>(*this, input_shape, complexity_dimensions, output_shape);
+            break;
+        case Cell::LSTM:
+            add_forecasting_layers<LSTM>(*this, input_shape, complexity_dimensions, output_shape);
+            break;
+        default:
+            throw runtime_error("ForecastingNetwork: unsupported cell.");
+    }
 
     finalize_build();
 }
@@ -118,9 +132,7 @@ ForecastingLstmNetwork::ForecastingLstmNetwork(const Shape& input_shape,
                                                const Shape& output_shape)
     : Network(NetworkTask::Forecasting)
 {
-    add_forecasting_layers(*this, input_shape, complexity_dimensions, output_shape, "lstm_layer",
-                            [](const Shape& in, const Shape& out, const string& label)
-                            { return make_unique<LSTM>(in, out, "Tanh", "Sigmoid", label); });
+    add_forecasting_layers<LSTM>(*this, input_shape, complexity_dimensions, output_shape);
 
     finalize_build();
 }
@@ -155,7 +167,7 @@ Autoencoder::Autoencoder(const Shape& input_shape,
 
     append_dense(*this, input_shape, output_activation, "output_layer");
 
-    add_layer(make_unique<Unscaling>(input_shape));
+    add_layer(make_unique<Scaling>(Scaling::Direction::Inverse, input_shape));
 
     finalize_build();
 }

@@ -263,31 +263,54 @@ bool Dense::try_wire_single_output_relu_fusion(Dense& producer, Index producer_l
     return true;
 }
 
-bool Dense::forward_propagate_with_producer(ForwardPropagation& forward_propagation, size_t layer,
-                                            Dense& producer, size_t producer_layer)
+bool Dense::fuses_with_producer(const Dense& producer, size_t producer_layer) const
 {
     const ActivationFunction activation = activation_operator.activation_function;
-    const bool fusable = combination.fuse_input_relu
+    return combination.fuse_input_relu
         && combination.input_relu_source_layer == Index(producer_layer)
         && producer.combination.fused_activation == ActivationFunction::ReLU
         && !batch_norm.active() && !gated && !tied_source
         && activation != ActivationFunction::Softmax && !activation_needs_input(activation)
         && !combination.transposed_inference_active && !producer.combination.transposed_inference_active
-        && combination.weight_scale.empty() && producer.combination.weight_scale.empty()
-        && Index(layer) != forward_propagation.binary_logits_layer;
-    if (!fusable) return false;
+        && combination.weight_scale.empty() && producer.combination.weight_scale.empty();
+}
+
+Index Dense::producer_output_bytes(const Dense& producer, size_t producer_layer,
+                                   const TensorSpec& producer_output) const
+{
+    const TensorView& weights = producer.combination.weights;
+    if (!fuses_with_producer(producer, producer_layer) || weights.get_rank() != 2) return 0;
+
+    const Index inputs = weights.get_shape()[0];
+    const Index hidden = weights.get_shape()[1];
+    return hidden > 0 ? relu_head_remembered_scratch_bytes(producer_output.shape.size() / hidden, inputs, hidden,
+                                                           producer_output.dtype)
+                      : 0;
+}
+
+bool Dense::forward_propagate_with_producer(ForwardPropagation& forward_propagation, size_t layer,
+                                            Dense& producer, size_t producer_layer)
+{
+    if (!fuses_with_producer(producer, producer_layer) || Index(layer) == forward_propagation.binary_logits_layer)
+        return false;
 
     TensorView& hidden = producer.combination.get_output(forward_propagation, producer_layer);
     if (combination.get_input(forward_propagation, layer).get_data() != hidden.get_data()) return false;
 
-    return relu_head_forward(producer.combination.get_input(forward_propagation, producer_layer),
-                             producer.combination.weights, producer.combination.bias,
-                             combination.weights, combination.bias, activation, hidden,
-                             combination.get_output(forward_propagation, layer), [&]
+    const auto in_turn = [&]
     {
         producer.forward_propagate(forward_propagation, producer_layer, ForwardPropagationMode::Inference);
         forward_propagate(forward_propagation, layer, ForwardPropagationMode::Inference);
-    });
+    };
+
+    // A hidden output planned with room only for the partials cannot take the
+    // two layers in turn, so there is nothing to time the fused kernel against.
+    const bool only_partials = forward_propagation.output_holds_only_scratch(Index(producer_layer));
+    return relu_head_forward(producer.combination.get_input(forward_propagation, producer_layer),
+                             producer.combination.weights, producer.combination.bias,
+                             combination.weights, combination.bias, activation_operator.activation_function,
+                             hidden, combination.get_output(forward_propagation, layer),
+                             only_partials ? function<void()>{} : function<void()>(in_turn));
 }
 
 void Dense::reset_single_output_relu_fusion()

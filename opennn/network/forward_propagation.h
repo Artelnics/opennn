@@ -146,6 +146,17 @@ struct ForwardPropagation
         return layer >= 0 && size_t(layer) < unwritten_outputs.size() && unwritten_outputs[size_t(layer)];
     }
 
+    // Whether that output was planned with room only for the next layer's
+    // scratch, because an earlier timing found computing through it faster.
+    bool output_holds_only_scratch(Index layer) const noexcept
+    {
+        return output_may_stay_unwritten(layer) && unwritten_outputs[size_t(layer)] == only_scratch;
+    }
+
+    // Gives such an output its full room, for a pass that has to write it
+    // after all, when the next layer cannot compute through it.
+    void restore_full_output(size_t layer);
+
     vector<vector<Index>> valid_lengths;
     vector<const int*> device_valid_lengths;
     vector<Buffer> device_valid_length_storage;
@@ -210,7 +221,9 @@ private:
     Index final_output_capacity = 0;
     Index final_output_layer = -1;
     optional<OutputWindow> output_window;
+    static constexpr uint8_t only_scratch = 2;
     vector<uint8_t> unwritten_outputs;
+    vector<Buffer> restored_outputs;
 };
 
 }

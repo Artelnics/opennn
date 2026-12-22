@@ -40,11 +40,14 @@ struct ScaleOperator : Operator
     void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
 };
 
-class Scaling : public Layer, public FeatureScalingEndpoint
+class Scaling final : public Layer, public FeatureScalingEndpoint
 {
 public:
 
+    enum class Direction { Direct, Inverse };
+
     Scaling(const Shape& = {});
+    Scaling(Direction, const Shape& = {0}, const string& label = {});
     Scaling(const Shape&, ScalerMethod);
 
     Shape get_output_shape() const noexcept override { return input_shape; }
@@ -101,9 +104,12 @@ public:
     string write_expression(const vector<string>&,
                             const vector<string>&) const override;
 
-protected:
+private:
 
-    Scaling(LayerType, bool invert);
+    void set_inverse(Index, const string&);
+    void apply_inverse_input_shape(const Shape&);
+    void read_inverse_JSON(const Json*);
+    void write_inverse_JSON(JsonWriter&) const;
 
     vector<Descriptives> descriptives;
     vector<ScalerMethod> scalers;

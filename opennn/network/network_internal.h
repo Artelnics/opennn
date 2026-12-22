@@ -18,6 +18,11 @@ namespace opennn::network_detail
 // producer's input at its own step instead.
 bool computes_through(const Layer& producer, const Layer& next);
 
+// The bytes the producer's output needs when the next layer computes through
+// it, by an earlier timing's verdict; 0 when it keeps its full room.
+Index computed_through_output_bytes(const Layer& producer, const Layer& next, size_t producer_layer,
+                                    const TensorSpec& producer_output);
+
 static inline void validate_source_indices(const vector<Index>& sources, Index layer_index, Index layers_count)
 {
     for (const Index src : sources | views::filter([](Index source) { return source >= 0; }))

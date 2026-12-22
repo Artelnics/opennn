@@ -69,21 +69,6 @@ void GeneticAlgorithm::set_initialization_method(const string& method)
     initialization_method = method;
 }
 
-void GeneticAlgorithm::set_maximum_inputs_number(const Index new_maximum_inputs_number)
-{
-    const Dataset* dataset = training ? training->get_dataset() : nullptr;
-    const Index inputs_number = dataset ? dataset->get_variables_number(VariableRole::Input) : 0;
-
-    if (inputs_number < 1)
-    {
-        // No dataset yet (e.g. from_JSON before set-up): keep the request as given.
-        maximum_inputs_number = new_maximum_inputs_number;
-        return;
-    }
-
-    maximum_inputs_number = clamp(new_maximum_inputs_number, Index(1), inputs_number);
-}
-
 void GeneticAlgorithm::set_individuals_number(const Index new_individuals_number)
 {
     throw_if(!training || !training->get_dataset(),

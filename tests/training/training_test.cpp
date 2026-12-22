@@ -41,6 +41,25 @@ TEST(Training, DefaultConstructor)
     EXPECT_EQ(training.get_dataset(), nullptr);
 }
 
+TEST(Training, RejectedLossChangePreservesConfiguration)
+{
+    TabularDataset dataset(4, {2}, {1});
+    ApproximationNetwork network({2}, {3}, {1});
+    Training training(&network, &dataset);
+    training.set_loss("MeanAbsoluteError");
+    training.get_loss()->set_regularization("L1");
+    const auto* optimizer = training.get_optimization_algorithm();
+
+    EXPECT_THROW(training.set_loss("UnknownLoss"), runtime_error);
+    EXPECT_EQ(training.get_loss()->get_error(), Loss::Error::MeanAbsoluteError);
+    EXPECT_EQ(training.get_loss()->get_regularization_method(), "L1");
+    EXPECT_EQ(optimizer->get_loss(), training.get_loss());
+
+    training.set_loss("MeanSquaredError");
+    EXPECT_EQ(training.get_loss()->get_error(), Loss::Error::MeanSquaredError);
+    EXPECT_EQ(optimizer->get_loss(), training.get_loss());
+}
+
 TEST(Training, SerializesTrainingConfiguration)
 {
     TabularDataset dataset(4, {2}, {1});
@@ -77,6 +96,18 @@ TEST(Training, SerializesTrainingConfiguration)
         EXPECT_EQ(restored_optimizer->get_maximum_epochs(), 3);
         EXPECT_FALSE(restored_optimizer->get_display());
     }
+    training.set_loss("MeanAbsoluteError");
+    const Loss* active_loss = training.get_loss();
+    const Optimizer* active_optimizer = training.get_optimization_algorithm();
+    document.get_root()["Training"]["Optimizer"]["OptimizationMethod"] = "UnknownOptimizer";
+    document.save(path);
+    EXPECT_THROW(training.from_JSON(document), runtime_error);
+    EXPECT_EQ(training.get_loss(), active_loss);
+    EXPECT_EQ(training.get_optimization_algorithm(), active_optimizer);
+    EXPECT_THROW(training.load(path), runtime_error);
+    EXPECT_EQ(training.get_loss(), active_loss);
+    EXPECT_EQ(training.get_optimization_algorithm(), active_optimizer);
+    EXPECT_EQ(training.get_loss()->get_error(), Loss::Error::MeanAbsoluteError);
     filesystem::remove(path);
 
     const JsonDocument previous =

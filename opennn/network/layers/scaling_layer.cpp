@@ -214,9 +214,8 @@ void ScaleOperator::forward_propagate(ForwardPropagation& forward_propagation, s
 }
 
 Scaling::Scaling(const Shape& new_input_shape)
-    : Scaling(LayerType::Scaling, false)
+    : Scaling(Direction::Direct, new_input_shape)
 {
-    set(new_input_shape);
 }
 
 Scaling::Scaling(const Shape& new_input_shape, const ScalerMethod method)
@@ -225,17 +224,21 @@ Scaling::Scaling(const Shape& new_input_shape, const ScalerMethod method)
     set_scalers(method);
 }
 
-Scaling::Scaling(LayerType type, bool invert)
-    : Layer(type, Trainability::Frozen)
+Scaling::Scaling(Direction direction, const Shape& shape, const string& label)
+    : Layer(direction == Direction::Inverse ? LayerType::Unscaling : LayerType::Scaling, Trainability::Frozen)
 {
-    scale_op.invert = invert;
+    scale_op.invert = direction == Direction::Inverse;
     operators = {&scale_op};
+    set(shape);
+    if (!label.empty()) set_label(label);
 }
 
 VectorR Scaling::get_standard_deviations() const { return descriptives_field(descriptives, &Descriptives::standard_deviation); }
 
 void Scaling::set(const Shape& new_input_shape)
 {
+    if (is_inverse()) return set_inverse(new_input_shape.dim_or_zero(0), "unscaling_layer");
+
     input_shape = new_input_shape;
 
     set_label("scaling_layer");
@@ -252,6 +255,7 @@ void Scaling::set(const Shape& new_input_shape)
 
 void Scaling::apply_input_shape(const Shape& new_input_shape)
 {
+    if (is_inverse()) return apply_inverse_input_shape(new_input_shape);
 
     const string previous_label = get_label();
     const vector<Descriptives> previous_descriptives = descriptives;
@@ -423,6 +427,7 @@ void Scaling::refresh_op_storage(Device device)
 
 void Scaling::read_JSON_body(const Json* scaling_layer_element)
 {
+    if (is_inverse()) return read_inverse_JSON(scaling_layer_element);
     if (!scaling_layer_element) return;
 
     const auto parse_field = [&](const string& field, float Descriptives::* member)
@@ -463,6 +468,7 @@ void Scaling::read_JSON_body(const Json* scaling_layer_element)
 
 void Scaling::write_JSON_body(JsonWriter& printer) const
 {
+    if (is_inverse()) return write_inverse_JSON(printer);
     vector<string> scaler_names(scalers.size());
     ranges::transform(scalers, scaler_names.begin(), scaler_method_to_string);
 
@@ -512,7 +518,7 @@ string Scaling::affine_expression(string_view input, const AffineMap& affine)
 string Scaling::write_expression(const vector<string>& input_names,
                                  const vector<string>& output_names) const
 {
-    return write_scaling_expression(input_names, output_names, false);
+    return write_scaling_expression(input_names, output_names, is_inverse());
 }
 
 string Scaling::write_scaling_expression(const vector<string>& input_names,

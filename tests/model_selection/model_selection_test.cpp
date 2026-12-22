@@ -76,6 +76,44 @@ TEST(ModelSelectionTest, InputSelectionConfigurationRoundTrips)
     EXPECT_EQ(Json::parse(restored_writer.c_str()).dump(), document.get_root().dump());
 }
 
+TEST(ModelSelectionTest, RunsTheConfiguredStrategiesAfterLoading)
+{
+    for (const string method : {"GrowingInputs", "GeneticAlgorithm"})
+    {
+        TabularDataset dataset(30, {2}, {1});
+        dataset.set_data_random();
+        dataset.split_samples_random();
+        ApproximationNetwork network({2}, {3}, {1});
+        Training training(&network, &dataset);
+        training.get_optimization_algorithm()->set_display(false);
+        training.get_optimization_algorithm()->set_maximum_epochs(1);
+
+        ModelSelection selection(&training);
+        JsonWriter writer;
+        selection.to_JSON(writer);
+        Json config = Json::parse(writer.c_str()).at("ModelSelection");
+        Json& neurons = config["NeuronSelection"]["GrowingNeurons"];
+        neurons.set("MaximumEpochsNumber", 1);
+        neurons.set("TrialsNumber", 1);
+        auto strategy = create_input_selection(method);
+        strategy->set(&training);
+        strategy->set_maximum_epochs(1);
+        strategy->set_maximum_inputs_number(2);
+        if (auto* genetic = dynamic_cast<GeneticAlgorithm*>(strategy.get()))
+            genetic->set_individuals_number(4);
+        JsonWriter settings;
+        strategy->to_JSON(settings);
+        Json& input = config["InputSelection"];
+        input.set("InputSelectionMethod", method);
+        input.set(method, Json::parse(settings.c_str()).at(method));
+        selection.from_JSON(JsonDocument::wrap("ModelSelection", config));
+
+        EXPECT_EQ(selection.get_input_selection_name(), method);
+        EXPECT_EQ(selection.perform_neurons_selection().optimal_neurons_number, 1);
+        EXPECT_FALSE(selection.perform_input_selection().optimal_input_variable_names.empty());
+    }
+}
+
 TEST(ModelSelectionTest, OrderedDatasetsProduceContiguousFolds)
 {
     TabularDataset dataset(8, {1}, {1});

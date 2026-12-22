@@ -21,7 +21,6 @@
 #include "opennn/models/models.h"
 #include "opennn/network/layers/dense_layer.h"
 #include "opennn/network/layers/scaling_layer.h"
-#include "opennn/network/layers/unscaling_layer.h"
 #include "opennn/core/statistics.h"
 #include "opennn/core/configuration.h"
 
@@ -336,7 +335,7 @@ unique_ptr<ApproximationNetwork> build_network()
                                Descriptives(-4.0f, 4.0f, 0.0f, 2.0f),
                                Descriptives(-1.0f, 1.0f, 0.0f, 1.0f)});
 
-    Unscaling* unscaling = static_cast<Unscaling*>(network->get_first("Unscaling"));
+    Scaling* unscaling = static_cast<Scaling*>(network->get_first("Unscaling"));
     unscaling->set_scalers(vector<string>{"MinimumMaximum", "MeanStandardDeviation"});
     unscaling->set_descriptives({Descriptives(-5.0f, 5.0f, 0.0f, 2.5f),
                                  Descriptives(1.0f, 7.0f, 4.0f, 1.25f)});
@@ -383,7 +382,7 @@ unique_ptr<ApproximationNetwork> build_degenerate_network()
     scaling->set_descriptives({Descriptives(3.0f, 3.0f, 3.0f, 0.0f),
                                Descriptives(-1.0f, 1.0f, 0.0f, 1.0f)});
 
-    Unscaling* unscaling = static_cast<Unscaling*>(network->get_first("Unscaling"));
+    Scaling* unscaling = static_cast<Scaling*>(network->get_first("Unscaling"));
     unscaling->set_scalers(vector<string>{"StandardDeviation"});
     unscaling->set_descriptives({Descriptives(7.0f, 7.0f, 7.0f, 0.0f)});
 
@@ -416,7 +415,7 @@ unique_ptr<ApproximationNetwork> build_logarithmic_network()
     scaling->set_descriptives({Descriptives(0.1f, 100.0f, 10.0f, 20.0f),
                                Descriptives(-1.0f, 1.0f, 0.0f, 1.0f)});
 
-    Unscaling* unscaling = static_cast<Unscaling*>(network->get_first("Unscaling"));
+    Scaling* unscaling = static_cast<Scaling*>(network->get_first("Unscaling"));
     unscaling->set_scalers(vector<string>{"Logarithm"});
     unscaling->set_descriptives({Descriptives(0.5f, 50.0f, 5.0f, 10.0f)});
 
@@ -1047,7 +1046,7 @@ TEST(ExpressionExecution, UnscalingEmitsTheDegenerateConstantWithoutRunningAnyth
 {
     const float constant = 7.0f;
 
-    Unscaling layer(Shape{1});
+    Scaling layer(Scaling::Direction::Inverse, Shape{1});
     layer.set_scalers("StandardDeviation");
     layer.set_descriptives({Descriptives(constant, constant, constant, 0.0f)});
 

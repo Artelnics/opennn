@@ -664,7 +664,7 @@ TEST(TextDatasetMasked, FeedsBertClassifierForward)
             token_type[size_t(b * seq + s)] = data(b, seq + s);
         }
 
-    BertForSequenceClassification model(seq, Index(bert_vocabulary.size()),
+    auto model = Bert::for_sequence_classification(seq, Index(bert_vocabulary.size()),
                                                    8,           2,                  16,
                                                    1, labels);
     model.set_parameters_random();
@@ -699,7 +699,7 @@ TEST(TextDatasetMasked, BertClassifierGradientOnCpu)
 
     const Index labels = dataset.get_features_number("Target");
 
-    BertForSequenceClassification model(seq, Index(bert_vocabulary.size()),
+    auto model = Bert::for_sequence_classification(seq, Index(bert_vocabulary.size()),
                                                    8,           2,                  16,
                                                    1, labels);
     model.set_parameters_random();
@@ -725,7 +725,7 @@ TEST(TextDatasetMasked, EvaluationSupportsMultipleInputs)
     dataset.set_sample_roles("Testing");
 
     const Index labels = dataset.get_features_number("Target");
-    BertForSequenceClassification model(
+    auto model = Bert::for_sequence_classification(
         seq, Index(bert_vocabulary.size()), 8, 2, 16, 1, labels);
     model.set_parameters_random();
 
