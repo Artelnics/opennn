@@ -659,7 +659,7 @@ TEST(ExpressionExecution, PhpForecastingMatchesNetwork)
 {
     if (!target_available(Target::PHP)) GTEST_SKIP() << target_missing(Target::PHP);
     Configuration::instance().set(Device::CPU, Type::FP32);
-    ForecastingLstmNetwork network(Shape{3, 2}, Shape{2}, Shape{1});
+    ForecastingNetwork network(Shape{3, 2}, Shape{2}, Shape{1}, ForecastingNetwork::Cell::LSTM);
     network.get_parameters_map().setLinSpaced(-0.4f, 0.5f);
     MatrixR inputs(2, 6);
     inputs << -1, 2, 0, 0.5f, 1, -2, 3, 0, 1, -1, 0.25f, 0.5f;
@@ -1029,7 +1029,7 @@ TEST(ExpressionExecution, EmbeddedLstmModelMatchesTheNetworkItCameFrom)
 {
     if (!target_available(Target::CEmbedded)) GTEST_SKIP() << target_missing(Target::CEmbedded);
 
-    ForecastingLstmNetwork network(Shape{4, 2}, Shape{3}, Shape{1});
+    ForecastingNetwork network(Shape{4, 2}, Shape{3}, Shape{1}, ForecastingNetwork::Cell::LSTM);
     network.set_parameters_random();
 
     const MatrixR inputs = forecasting_inputs();

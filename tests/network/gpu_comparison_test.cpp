@@ -1942,13 +1942,13 @@ TEST_F(GpuComparison, ForecastingLstmForward)
     inputs.setRandom();
 
     Configuration::instance().set(Device::CPU, Type::FP32);
-    ForecastingLstmNetwork cpu_network({past, features}, {6, 5}, {1});
+    ForecastingNetwork cpu_network({past, features}, {6, 5}, {1}, ForecastingNetwork::Cell::LSTM);
     cpu_network.set_parameters_random();
     const VectorR parameters = read_host_parameters(cpu_network);
     const MatrixR cpu_outputs = cpu_network.calculate_outputs(inputs);
 
     Configuration::instance().set(Device::CUDA, Type::FP32);
-    ForecastingLstmNetwork gpu_network({past, features}, {6, 5}, {1});
+    ForecastingNetwork gpu_network({past, features}, {6, 5}, {1}, ForecastingNetwork::Cell::LSTM);
     gpu_network.set_parameters(parameters);
     const MatrixR gpu_outputs = gpu_network.calculate_outputs(inputs);
 
@@ -2089,7 +2089,7 @@ TEST_F(GpuComparison, ForecastingLstmGradient)
     dataset.configure_forecasting(5);
     dataset.set_sample_roles("Training");
 
-    ForecastingLstmNetwork cpu_network(dataset.get_input_shape(), {6, 5}, dataset.get_target_shape());
+    ForecastingNetwork cpu_network(dataset.get_input_shape(), {6, 5}, dataset.get_target_shape(), ForecastingNetwork::Cell::LSTM);
     cpu_network.set_parameters_random();
     const VectorR parameters = read_host_parameters(cpu_network);
 
@@ -2098,7 +2098,7 @@ TEST_F(GpuComparison, ForecastingLstmGradient)
     const VectorR cpu_gradient = calculate_gradient(cpu_loss);
 
     Configuration::instance().set(Device::CUDA, Type::FP32);
-    ForecastingLstmNetwork gpu_network(dataset.get_input_shape(), {6, 5}, dataset.get_target_shape());
+    ForecastingNetwork gpu_network(dataset.get_input_shape(), {6, 5}, dataset.get_target_shape(), ForecastingNetwork::Cell::LSTM);
     gpu_network.set_parameters(parameters);
 
     Loss gpu_loss(&gpu_network, &dataset);
@@ -2157,7 +2157,7 @@ TEST_F(GpuComparison, ForecastingLstmFusedGradient)
     dataset.configure_forecasting(6);
     dataset.set_sample_roles("Training");
 
-    ForecastingLstmNetwork cpu_network(dataset.get_input_shape(), {64}, dataset.get_target_shape());
+    ForecastingNetwork cpu_network(dataset.get_input_shape(), {64}, dataset.get_target_shape(), ForecastingNetwork::Cell::LSTM);
     cpu_network.set_parameters_random();
     const VectorR parameters = read_host_parameters(cpu_network);
 
@@ -2166,7 +2166,7 @@ TEST_F(GpuComparison, ForecastingLstmFusedGradient)
     const VectorR cpu_gradient = calculate_gradient(cpu_loss);
 
     Configuration::instance().set(Device::CUDA, Type::FP32);
-    ForecastingLstmNetwork gpu_network(dataset.get_input_shape(), {64}, dataset.get_target_shape());
+    ForecastingNetwork gpu_network(dataset.get_input_shape(), {64}, dataset.get_target_shape(), ForecastingNetwork::Cell::LSTM);
     gpu_network.set_parameters(parameters);
 
     Loss gpu_loss(&gpu_network, &dataset);

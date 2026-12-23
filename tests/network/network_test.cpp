@@ -1331,7 +1331,6 @@ TEST(NetworkTest, ForecastingConstructor)
 TEST(NetworkTest, ForecastingLstmCellConstructor)
 {
     ForecastingNetwork network({4, 2}, {6, 3}, {1}, ForecastingNetwork::Cell::LSTM);
-    ForecastingLstmNetwork legacy({4, 2}, {6, 3}, {1});
 
     ASSERT_EQ(network.get_layers_number(), 6);
     EXPECT_EQ(network.get_task(), NetworkTask::Forecasting);
@@ -1341,15 +1340,6 @@ TEST(NetworkTest, ForecastingLstmCellConstructor)
     EXPECT_EQ(network.get_layer(2)->get_name(), "LSTM");
     EXPECT_EQ(network.get_layer(2)->get_label(), "lstm_layer");
     EXPECT_EQ(network.get_layer(2)->get_output_shape(), Shape({3}));
-    EXPECT_EQ(network.get_layer_labels(), legacy.get_layer_labels());
-
-    ASSERT_EQ(network.get_parameters_buffer_size(), legacy.get_parameters_buffer_size());
-    const VectorR parameters = VectorR::Random(network.get_parameters_buffer_size());
-    network.set_parameters(parameters);
-    legacy.set_parameters(parameters);
-    Tensor3 inputs(2, 4, 2);
-    inputs.setRandom();
-    EXPECT_TRUE(network.calculate_outputs(inputs).isApprox(legacy.calculate_outputs(inputs), 1.0e-6f));
 }
 
 TEST(NetworkTest, AnomalyDetectionSymmetricEncoderConstructor)

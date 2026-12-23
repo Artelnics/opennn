@@ -181,7 +181,7 @@ TEST_F(ModelExpressionTest, SaveCEmbeddedExpression)
 
 TEST(ModelExpressionForecastingTest, SaveCEmbeddedLstm)
 {
-    ForecastingLstmNetwork network(Shape{4, 2}, Shape{3}, Shape{1});
+    ForecastingNetwork network(Shape{4, 2}, Shape{3}, Shape{1}, ForecastingNetwork::Cell::LSTM);
 
     const ModelExpression model_expression(&network);
 
@@ -226,7 +226,7 @@ TEST(ModelExpressionForecastingTest, SaveCEmbeddedRecurrent)
 
 TEST(ModelExpressionForecastingTest, ExpressionCoversAllTimeSteps)
 {
-    ForecastingLstmNetwork network(Shape{4, 2}, Shape{3}, Shape{1});
+    ForecastingNetwork network(Shape{4, 2}, Shape{3}, Shape{1}, ForecastingNetwork::Cell::LSTM);
 
     const ModelExpression model_expression(&network);
 

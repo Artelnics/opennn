@@ -19,7 +19,7 @@ launch overhead, the optimiser -- rather than two hand-written kernels.
 
 Inference times `nn.LSTM(features, hidden) + nn.Linear(hidden, 1)` directly on
 both sides. Training, quality, and capacity retain OpenNN's full
-ForecastingLstmNetwork. OpenNN has one LSTM bias, while PyTorch exposes two
+ForecastingNetwork with LSTM cells. OpenNN has one LSTM bias, while PyTorch exposes two
 whose sum is used; the second PyTorch bias is therefore fixed at zero so the
 effective trainable parameterization is identical.
 """

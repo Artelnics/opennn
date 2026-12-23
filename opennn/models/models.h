@@ -49,16 +49,6 @@ public:
                        Cell);
 };
 
-class ForecastingLstmNetwork : public Network
-{
-
-public:
-
-    ForecastingLstmNetwork(const Shape&,
-                           const Shape&,
-                           const Shape&);
-};
-
 class Autoencoder : public Network
 {
 

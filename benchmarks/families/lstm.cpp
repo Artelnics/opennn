@@ -97,13 +97,14 @@ struct Options
     Type precision = Type::FP32;
 };
 
-unique_ptr<ForecastingLstmNetwork> build(TabularDataset& dataset, const Options& options)
+unique_ptr<ForecastingNetwork> build(TabularDataset& dataset, const Options& options)
 {
     set_seed(SEED);
 
-    auto network = make_unique<ForecastingLstmNetwork>(dataset.get_shape("Input"),
-                                                       Shape{options.hidden},
-                                                       dataset.get_shape("Target"));
+    auto network = make_unique<ForecastingNetwork>(dataset.get_shape("Input"),
+                                                   Shape{options.hidden},
+                                                   dataset.get_shape("Target"),
+                                                   ForecastingNetwork::Cell::LSTM);
     network->set_parameters_pytorch();
 
     return network;
@@ -356,7 +357,7 @@ int main(int argc, char* argv[])
         for (const Index batch : batches)
         {
             // Match PyTorch's timed nn.LSTM + nn.Linear exactly. The full
-            // ForecastingLstmNetwork remains the train/quality/capacity model;
+            // LSTM ForecastingNetwork remains the train/quality/capacity model;
             // its Scaling, Unscaling, and Clamping endpoints are deliberately
             // absent from the inference throughput graph.
             auto network = build_inference(*dataset, options);

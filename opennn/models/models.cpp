@@ -127,16 +127,6 @@ ForecastingNetwork::ForecastingNetwork(const Shape& input_shape,
     finalize_build();
 }
 
-ForecastingLstmNetwork::ForecastingLstmNetwork(const Shape& input_shape,
-                                               const Shape& complexity_dimensions,
-                                               const Shape& output_shape)
-    : Network(NetworkTask::Forecasting)
-{
-    add_forecasting_layers<LSTM>(*this, input_shape, complexity_dimensions, output_shape);
-
-    finalize_build();
-}
-
 Autoencoder::Autoencoder(const Shape& input_shape,
                                                const Shape& encoder_dimensions,
                                                const string& hidden_activation,

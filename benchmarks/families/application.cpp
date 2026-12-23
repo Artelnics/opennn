@@ -27,7 +27,7 @@ int main(int argc, char** argv)
         MatrixR input(2,28); input.setConstant(0.1f);
         auto output = network.calculate_outputs(input);
 #elif FAMILY_lstm
-        ForecastingLstmNetwork network({8,15}, {128}, {1});
+        ForecastingNetwork network({8,15}, {128}, {1}, ForecastingNetwork::Cell::LSTM);
         Tensor3 input(2,8,15); input.setConstant(0.1f);
         auto output = network.calculate_outputs(input);
 #elif FAMILY_cnn
