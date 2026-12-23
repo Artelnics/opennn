@@ -41,17 +41,6 @@ void sort_parallel_if_large(Iterator first, Iterator last, Compare compare = {})
 }
 
 template<typename Iterator, typename Compare = less<>>
-void stable_sort_parallel_if_large(Iterator first, Iterator last, Compare compare = {})
-{
-#if defined(OPENNN_HAS_PARALLEL_ALGORITHMS) && defined(__cpp_lib_parallel_algorithm)
-    if (use_parallel_algorithm(last - first))
-        stable_sort(execution::par, first, last, compare);
-    else
-#endif
-        stable_sort(first, last, compare);
-}
-
-template<typename Iterator, typename Compare = less<>>
 void nth_element_parallel_if_large(Iterator first, Iterator nth, Iterator last,
                                    Compare compare = {})
 {

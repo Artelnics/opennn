@@ -189,12 +189,6 @@ bool draw_k_hot(const Index count, const Index k,
     return true;
 }
 
-void shuffle(VectorB& vector_to_shuffle)
-{
-    lock_guard<mutex> lock(rng_mutex);
-    shuffle(vector_to_shuffle.data(), vector_to_shuffle.data() + vector_to_shuffle.size(), generator);
-}
-
 Index get_random_element(const vector<Index>& values)
 {
     throw_if(values.empty(),

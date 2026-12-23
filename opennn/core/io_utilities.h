@@ -106,41 +106,6 @@ private:
     ofstream stream_;
 };
 
-template <typename T>
-concept RawStorable = is_trivially_copyable_v<T>;
-
-bool read_binary_value(istream& stream, RawStorable auto& value)
-{
-    return bool(stream.read(reinterpret_cast<char*>(&value), sizeof(value)));
-}
-
-bool read_binary_values(istream& stream, RawStorable auto&... values)
-{
-    return (read_binary_value(stream, values) && ...);
-}
-
-void write_binary_value(FileWriter& writer, const RawStorable auto& value)
-{
-    writer.write(span(&value, 1));
-}
-
-inline bool read_binary_string(istream& stream, string& value)
-{
-    uint64_t size = 0;
-    if (!read_binary_value(stream, size)
-        || size > uint64_t(numeric_limits<streamsize>::max()))
-        return false;
-
-    value.resize(size_t(size));
-    return size == 0 || bool(stream.read(value.data(), streamsize(size)));
-}
-
-inline void write_binary_string(FileWriter& writer, const string& value)
-{
-    write_binary_value(writer, uint64_t(value.size()));
-    writer.write(span(value));
-}
-
 class FileMapping
 {
 public:

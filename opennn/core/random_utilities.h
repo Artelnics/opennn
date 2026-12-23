@@ -65,8 +65,6 @@ namespace opennn
 
     void set_random_integer(MatrixR&, Index, Index);
 
-    void shuffle(VectorB&);
-
     template<typename T>
     void shuffle_vector(vector<T>&);
 

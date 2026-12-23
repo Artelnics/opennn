@@ -170,14 +170,6 @@ vector<pair<string, Index>> get_variable_columns(const vector<Variable>&);
 // First feature index and width of every multi-feature categorical variable.
 vector<pair<Index, Index>> get_categorical_blocks(const vector<Variable>&);
 
-inline vector<Index> get_feature_dimensions(const vector<Variable>& variables)
-{
-    vector<Index> dimensions(variables.size());
-    ranges::transform(variables, dimensions.begin(),
-                      [](const Variable& variable) { return variable.get_feature_count(); });
-    return dimensions;
-}
-
 inline Index get_features_number(const vector<Variable>& variables)
 {
     Index count = 0;

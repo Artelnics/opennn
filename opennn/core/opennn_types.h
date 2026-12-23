@@ -134,7 +134,6 @@ namespace opennn {
 
 using DeviceStream = cudaStream_t;
 using DeviceEvent = cudaEvent_t;
-using DeviceGraph = cudaGraph_t;
 using DeviceGraphExec = cudaGraphExec_t;
 using BlasHandle = cublasHandle_t;
 using BlasLtHandle = cublasLtHandle_t;

@@ -101,18 +101,6 @@ inline float activation_derivative_from_output_value(ActivationFunction function
     throw runtime_error("activation_derivative_from_output_value: Softmax/GELU/GELUTanh/SiLU must be handled separately.");
 }
 
-template<typename TensorType>
-typename TensorType::PlainObject activation_forward_values(ActivationFunction function, const TensorType& values)
-{
-    return values.unaryExpr([function](float value) { return activation_forward_value(function, value); });
-}
-
-template<typename TensorType>
-typename TensorType::PlainObject activation_derivative_from_output_values(ActivationFunction function, const TensorType& values)
-{
-    return values.unaryExpr([function](float value) { return activation_derivative_from_output_value(function, value); });
-}
-
 void copy(const TensorView&, TensorView&);
 
 void add(const TensorView&, const TensorView&, TensorView&);
