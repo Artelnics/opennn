@@ -13,7 +13,6 @@ namespace opennn
 {
 
 class Json;
-class JsonWriter;
 
 inline bool link_views(span<const TensorView> views, initializer_list<TensorView*> targets)
 {
@@ -93,7 +92,7 @@ struct Operator
     virtual void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) {}
     virtual void back_propagate(ForwardPropagation&, BackPropagation&, size_t) const {}
 
-    virtual void to_JSON  (JsonWriter&) const {}
+    virtual void to_JSON  (Json&) const {}
     virtual void from_JSON(const Json*)       {}
     virtual void load_state_from_JSON(const Json*) {}
 

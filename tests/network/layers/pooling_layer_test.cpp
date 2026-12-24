@@ -374,3 +374,17 @@ TEST_P(Pooling3dLayerTest, Pooling3dBackwardGradientMatchesNumerical)
 
     EXPECT_LT((gradient - numerical_gradient).array().abs().maxCoeff(), type(1.0e-3));
 }
+
+TEST(PoolingLayerTest, FirstTokenIsSequenceSpecific)
+{
+    Pooling spatial;
+    spatial.set_pooling_method(PoolingMethod::FirstToken);
+    EXPECT_EQ(spatial.get_pooling_method(), PoolingMethod::AveragePooling);
+    const Json body = pooling_json_body({2, 2}, {1, 1}, {0, 0}, "FirstToken");
+    spatial.read_JSON_body(&body);
+    EXPECT_EQ(spatial.get_pooling_method(), PoolingMethod::AveragePooling);
+
+    Pooling3d sequence({4, 3}, PoolingMethod::FirstToken);
+    sequence.apply_input_shape({6, 3});
+    EXPECT_EQ(sequence.get_pooling_method(), PoolingMethod::FirstToken);
+}

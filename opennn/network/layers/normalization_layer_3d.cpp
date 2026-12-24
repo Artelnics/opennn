@@ -115,14 +115,14 @@ void Normalization3d::read_JSON_body(const Json* element)
     set_epsilon(read_json_float(element, "Epsilon", get_epsilon()));
 }
 
-void Normalization3d::write_JSON_body(JsonWriter& printer) const
+void Normalization3d::write_JSON_body(Json& json) const
 {
     const char* method = get_method() == NormalizationMethod::RMS ? "RMS" : "LayerNorm";
 
-    add_json_field(printer, "Method", method);
+    json.set("Method", method);
     if (get_method() != NormalizationMethod::RMS)
-        add_json_field(printer, "FuseAdd", layer_normalization.fuse_add);
-    add_json_field(printer, "Epsilon", layer_normalization.epsilon);
+        json.set("FuseAdd", layer_normalization.fuse_add);
+    json.set("Epsilon", layer_normalization.epsilon);
 }
 
 }

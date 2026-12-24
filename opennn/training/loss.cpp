@@ -4,6 +4,7 @@
 #include "opennn/training/loss.h"
 
 #include <Eigen/LU>
+#include <array>
 
 #include "opennn/core/memory_debug.h"
 #include "opennn/core/profiler.h"
@@ -579,19 +580,13 @@ static float iou_cxcywh(float cx1, float cy1, float w1, float h1,
     return inter / (w1*h1 + w2*h2 - inter + 1e-7f);
 }
 
-static void dfl_decode_box(const float* box_logits, Index reg_max, Index col, Index row, Index G,
-                            float& pred_cx, float& pred_cy, float& pred_w, float& pred_h)
+static std::array<float, 4> dfl_decode_box(const float* box_logits, Index reg_max, Index col, Index row, Index G)
 {
     const float inv_g   = 1.0f / float(G);
 
     if (reg_max <= 1)
-    {
-        pred_cx = (float(col) + box_logits[0]) * inv_g;
-        pred_cy = (float(row) + box_logits[1]) * inv_g;
-        pred_w  = box_logits[2];
-        pred_h  = box_logits[3];
-        return;
-    }
+        return {(float(col) + box_logits[0]) * inv_g, (float(row) + box_logits[1]) * inv_g,
+                box_logits[2], box_logits[3]};
 
     const float cell_cx = (float(col) + 0.5f) * inv_g;
     const float cell_cy = (float(row) + 0.5f) * inv_g;
@@ -599,10 +594,8 @@ static void dfl_decode_box(const float* box_logits, Index reg_max, Index col, In
     const float d_t = dfl_decode(box_logits + reg_max     , reg_max);
     const float d_r = dfl_decode(box_logits + 2 * reg_max , reg_max);
     const float d_b = dfl_decode(box_logits + 3 * reg_max , reg_max);
-    pred_cx = cell_cx + (d_r - d_l) * inv_g * 0.5f;
-    pred_cy = cell_cy + (d_b - d_t) * inv_g * 0.5f;
-    pred_w  = (d_l + d_r) * inv_g;
-    pred_h  = (d_t + d_b) * inv_g;
+    return {cell_cx + (d_r - d_l) * inv_g * 0.5f, cell_cy + (d_b - d_t) * inv_g * 0.5f,
+            (d_l + d_r) * inv_g, (d_t + d_b) * inv_g};
 }
 
 static TalResult tal_assign_head(const TensorView& output,
@@ -652,9 +645,7 @@ static TalResult tal_assign_head(const TensorView& output,
                     if (cx_c <= gt_x0 || cx_c >= gt_x1 || cy_c <= gt_y0 || cy_c >= gt_y1) continue;
 
                     const Index base_o = (row * G + col) * ch_out;
-                    float pred_cx, pred_cy, pred_w, pred_h;
-                    dfl_decode_box(out_n + base_o, reg_max, col, row, G,
-                                   pred_cx, pred_cy, pred_w, pred_h);
+                    const auto [pred_cx, pred_cy, pred_w, pred_h] = dfl_decode_box(out_n + base_o, reg_max, col, row, G);
                     const float cls_p = (gt_cls < C) ? out_n[base_o + box_ch + gt_cls] : 0.0f;
                     const float iou   = iou_cxcywh(pred_cx, pred_cy, pred_w, pred_h,
                                                     gt_cx,   gt_cy,   gt_w,   gt_h);
@@ -735,17 +726,14 @@ static float yolo_v8_error_kernel_tal(const TensorView& output,
                 const Index gt_id1 = tal.assign [size_t(n * cells + cell)];
                 const float q      = tal.iou_map[size_t(n * cells + cell)];
 
+                Index gt_cls = -1;
                 if (gt_id1 > 0)
                 {
                     const float* gr    = gt + (gt_id1 - 1) * 5;
-                    const Index gt_cls = Index(gr[4]) - 1;
+                    gt_cls = Index(gr[4]) - 1;
 
-                    float pred_cx, pred_cy, pred_w, pred_h;
-                    dfl_decode_box(out + base_o, reg_max, col, row, G,
-                                   pred_cx, pred_cy, pred_w, pred_h);
-                    const float ob[4] = {pred_cx, pred_cy, pred_w, pred_h};
-                    const float tb[4] = {gr[0], gr[1], gr[2], gr[3]};
-                    coord_loss += 1.0f - yolo_loss_giou_forward(ob, tb).giou;
+                    const auto predicted_box = dfl_decode_box(out + base_o, reg_max, col, row, G);
+                    coord_loss += 1.0f - yolo_loss_giou_forward(predicted_box.data(), gr).giou;
 
                     if (reg_max > 1)
                     {
@@ -768,23 +756,15 @@ static float yolo_v8_error_kernel_tal(const TensorView& output,
                             dfl_loss -= wl * logf(pf + EPSILON) + wu * logf(pc + EPSILON);
                         }
                     }
-
-                    for (Index c = 0; c < C; ++c)
-                    {
-                        const float p = out[base_o + box_ch + c];
-                        if (c == gt_cls)
-                            cls_loss -= q * logf(p + EPSILON);
-                        else
-                            cls_loss -= powf(p, lam.focal_gamma) * logf(1.0f - p + EPSILON);
-                    }
                 }
-                else
+
+                for (Index c = 0; c < C; ++c)
                 {
-                    for (Index c = 0; c < C; ++c)
-                    {
-                        const float p = out[base_o + box_ch + c];
+                    const float p = out[base_o + box_ch + c];
+                    if (c == gt_cls)
+                        cls_loss -= q * logf(p + EPSILON);
+                    else
                         cls_loss -= powf(p, lam.focal_gamma) * logf(1.0f - p + EPSILON);
-                    }
                 }
             }
     }
@@ -827,17 +807,14 @@ static void yolo_v8_gradient_kernel_tal(const TensorView& output,
                 const float box_s = lam.giou * inv_batch;
                 const float gam   = lam.focal_gamma;
 
+                Index gt_cls = -1;
                 if (gt_id1 > 0)
                 {
                     const float* gr    = gt + (gt_id1 - 1) * 5;
-                    const Index gt_cls = Index(gr[4]) - 1;
+                    gt_cls = Index(gr[4]) - 1;
 
-                    float pred_cx, pred_cy, pred_w, pred_h;
-                    dfl_decode_box(out + base_o, reg_max, col, row, G,
-                                   pred_cx, pred_cy, pred_w, pred_h);
-                    const float ob[4] = {pred_cx, pred_cy, pred_w, pred_h};
-                    const float tb[4] = {gr[0], gr[1], gr[2], gr[3]};
-                    const GIoUResult gr_res = yolo_loss_giou_grad(ob, tb);
+                    const auto predicted_box = dfl_decode_box(out + base_o, reg_max, col, row, G);
+                    const GIoUResult gr_res = yolo_loss_giou_grad(predicted_box.data(), gr);
 
                     if (reg_max > 1)
                     {
@@ -900,32 +877,20 @@ static void yolo_v8_gradient_kernel_tal(const TensorView& output,
                         delta[base_o+2] = box_s * clamp(gr_res.w_gradient, -grad_clip, grad_clip);
                         delta[base_o+3] = box_s * clamp(gr_res.h_gradient, -grad_clip, grad_clip);
                     }
-
-                    for (Index c = 0; c < C; ++c)
-                    {
-                        const float p = out[base_o + box_ch + c];
-                        float d;
-                        if (c == gt_cls)
-                        {
-                            d = -q / (p + EPSILON);
-                        }
-                        else
-                        {
-                            d = (gam > 0.0f ? -gam * powf(p, gam-1.0f) * logf(1.0f-p+EPSILON) : 0.0f)
-                                + powf(p, gam) / (1.0f-p+EPSILON);
-                        }
-                        delta[base_o + box_ch + c] = cls_s * d;
-                    }
                 }
-                else
+
+                for (Index c = 0; c < C; ++c)
                 {
-                    for (Index c = 0; c < C; ++c)
+                    const float p = out[base_o + box_ch + c];
+                    float d;
+                    if (c == gt_cls)
+                        d = -q / (p + EPSILON);
+                    else
                     {
-                        const float p = out[base_o + box_ch + c];
-                        const float d = (gam > 0.0f ? -gam * powf(p, gam-1.0f) * logf(1.0f-p+EPSILON) : 0.0f)
-                                        + powf(p, gam) / (1.0f-p+EPSILON);
-                        delta[base_o + box_ch + c] = cls_s * d;
+                        d = (gam > 0.0f ? -gam * powf(p, gam-1.0f) * logf(1.0f-p+EPSILON) : 0.0f)
+                            + powf(p, gam) / (1.0f-p+EPSILON);
                     }
+                    delta[base_o + box_ch + c] = cls_s * d;
                 }
             }
     }
@@ -1756,9 +1721,7 @@ bool Loss::back_propagate_device_metrics(const Batch& batch,
                                                results_device + 1);
     }
     else if (!output_delta_ready)
-    {
         calculate_output_deltas(batch, forward_propagation, back_propagation);
-    }
 
     back_propagation.metrics.reset();
 
@@ -2012,7 +1975,7 @@ void Loss::add_regularization_gradient(BackPropagation& back_propagation) const
     }
 }
 
-void Loss::regularization_from_JSON(const JsonDocument& document)
+void Loss::regularization_from_JSON(const Json& document)
 {
     const Json* root_element = get_json_root(document, "Regularization");
 
@@ -2021,50 +1984,47 @@ void Loss::regularization_from_JSON(const JsonDocument& document)
     set_regularization_weight(read_json_float(root_element, "RegularizationWeight", regularization_weight));
 }
 
-void Loss::regularization_to_JSON(JsonWriter& file_stream) const
+void Loss::regularization_to_JSON(Json& json) const
 {
-    file_stream.open_element("Regularization");
-    write_json(file_stream, {
+    Json& settings = json.append_object("Regularization");
+    settings.set({
         {"Type", regularization_to_string(regularization_method)},
         {"RegularizationWeight", regularization_weight}
     });
-    file_stream.close_element();
 }
 
-void Loss::to_JSON(JsonWriter& printer) const
+void Loss::to_JSON(Json& json) const
 {
 
-    printer.open_element(get_name());
-    write_json(printer, {
+    Json& settings = json.append_object(get_name());
+    settings.set({
         {"Method", get_name()},
         {"Regularization", regularization_to_string(regularization_method)},
         {"RegularizationWeight", regularization_weight}
     });
 
     if (error == Error::NormalizedSquaredError)
-        add_json_field(printer, "NormalizationCoefficient", normalization_coefficient);
+        settings.set("NormalizationCoefficient", normalization_coefficient);
 
     if (error == Error::WeightedSquaredError)
-        write_json(printer, {
+        settings.set({
             {"PositivesWeight", positives_weight},
             {"NegativesWeight", negatives_weight}
         });
 
     if (error == Error::WeightedCrossEntropy)
-        add_json_field(printer, "ClassWeights", vector_to_string(class_weights));
+        settings.set("ClassWeights", vector_to_string(class_weights));
 
     if (error == Error::MinkowskiError)
-        add_json_field(printer, "MinkowskiParameter", minkowski_parameter);
-
-    printer.close_element();
+        settings.set("MinkowskiParameter", minkowski_parameter);
 }
 
-void Loss::from_JSON(const JsonDocument& document)
+void Loss::from_JSON(const Json& document)
 {
 
-    const Json* root = document.first_child(get_name());
+    const Json* root = document.find(get_name());
     if (!root)
-        root = document.first_child("Loss");
+        root = document.find("Loss");
 
     throw_if(!root, "Loss::from_JSON error: missing Loss element.");
 

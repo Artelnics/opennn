@@ -145,7 +145,7 @@ struct Variable
     void set_type(const string& new_variable_type) { type = string_to_variable_type(new_variable_type); }
     void set_categories(const vector<string>& new_categories) { categories = new_categories; }
 
-    void to_JSON(JsonWriter&) const;
+    void to_JSON(Json&) const;
 
     bool is_binary() const noexcept { return type == VariableType::Binary; }
     bool is_categorical() const noexcept { return type == VariableType::Categorical; }

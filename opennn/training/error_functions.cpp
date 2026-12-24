@@ -579,9 +579,7 @@ void cross_entropy_3d_gradient(const TensorView& input, const TensorView& target
             gradients_flat(token_index, target_index) -= scale;
         }
         else
-        {
             gradients_flat.row(token_index).setZero();
-        }
     }
 }
 

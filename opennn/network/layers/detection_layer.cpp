@@ -279,10 +279,10 @@ void Detection::read_JSON_body(const Json* root)
     configure_operator();
 }
 
-void Detection::write_JSON_body(JsonWriter& writer) const
+void Detection::write_JSON_body(Json& json) const
 {
-    add_json_field(writer, "Anchors", anchors_to_string(detection.anchors));
-    add_json_field(writer, "ClassActivation", class_activation_map().to_string(detection.class_activation));
+    json.set("Anchors", anchors_to_string(detection.anchors));
+    json.set("ClassActivation", class_activation_map().to_string(detection.class_activation));
 }
 
 }

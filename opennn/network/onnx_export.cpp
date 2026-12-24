@@ -688,7 +688,7 @@ OnnxModel build_onnx_model(const Network& network, const vector<string>& class_n
     const vector<vector<Index>>& source_layers = network.get_source_layers();
 
     throw_if(layers.empty(), "ONNX export: the neural network has no layers.");
-    const Network::HostParametersGuard host_parameters(*const_cast<Network*>(&network));
+    const Network::HostAccess host_parameters(*const_cast<Network*>(&network));
 
 #ifndef OPENNN_NO_VISION
     if (network.get_first(LayerType::DetectionV8))

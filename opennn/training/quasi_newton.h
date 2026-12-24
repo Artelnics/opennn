@@ -27,9 +27,9 @@ public:
     explicit QuasiNewton(Loss* = nullptr);
     void set_minimum_loss_decrease(const float new_minimum_loss_decrease) { minimum_loss_decrease = new_minimum_loss_decrease; }
     TrainingResult train() override;
-    void from_JSON(const JsonDocument&) override;
+    void from_JSON(const Json&) override;
 
-    void to_JSON(JsonWriter&) const override;
+    void to_JSON(Json&) const override;
 
 private:
 

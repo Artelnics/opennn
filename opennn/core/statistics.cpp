@@ -259,9 +259,7 @@ VectorR quartiles(const VectorR& data)
     VectorR quartiles(3);
 
     if (new_size == 1)
-    {
         quartiles.setConstant(valid_data(0));
-    }
     else if (new_size == 2)
     {
         const float v0 = valid_data(0);
@@ -337,14 +335,13 @@ Histogram histogram(const VectorR& new_vector, Index bins_number)
     {
         const float value = new_vector(i);
 
-        if (!isnan(value) && !unique_set.contains(value))
-        {
-            unique_values.push_back(value);
-            unique_set.insert(value);
+        if (isnan(value) || unique_set.contains(value)) continue;
 
-            if (ssize(unique_values) > bins_number)
-                break;
-        }
+        unique_values.push_back(value);
+        unique_set.insert(value);
+
+        if (ssize(unique_values) > bins_number)
+            break;
     }
 
     const Index unique_values_number = ssize(unique_values);

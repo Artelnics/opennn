@@ -7,7 +7,6 @@
 #include <utility>
 
 #include "opennn/dataset/dataset.h"
-#include "opennn/model_selection/cross_validation.h"
 #include "opennn/model_selection/selection_utilities.h"
 #include "opennn/training/optimizer.h"
 #include "opennn/training/training.h"
@@ -74,8 +73,7 @@ InputSelectionResult GrowingInputs::perform_input_selection()
     if (dataset->has_nan())
         dataset->scrub_missing_values();
 
-    const vector<vector<Index>> fold_partition =
-        folds_number > 1 ? build_fold_partition(training, folds_number) : vector<vector<Index>>{};
+    const auto fold_partition = selection_folds(training, folds_number);
 
     if (display) logging::info() << "Performing growing input selection...\n";
 
@@ -168,7 +166,7 @@ InputSelectionResult GrowingInputs::perform_input_selection()
             ? map_feature_rows(warm_feature_ids, input_feature_ids(dataset))
             : vector<Index>{};
 
-        const CandidateEvaluation candidate_evaluation = evaluate_candidate(
+        const auto [minimum_training_error, minimum_validation_error] = evaluate_candidate(
             training, network, folds_number, fold_partition, trials_number, false,
             [&](Index trial, float training_error, float validation_error, bool improved)
             {
@@ -177,12 +175,8 @@ InputSelectionResult GrowingInputs::perform_input_selection()
 
                 if (improved && validation_error < input_selection_results.optimum_validation_error)
                 {
-                    input_selection_results.optimal_input_variables_indices = dataset->get_variable_indices(VariableRole::Input);
-                    input_selection_results.optimal_input_variable_names = dataset->get_variable_names(VariableRole::Input);
                     network->copy_parameters_host();
                     input_selection_results.optimal_parameters = network->get_parameters_map();
-                    input_selection_results.optimum_training_error = training_error;
-                    input_selection_results.optimum_validation_error = validation_error;
                 }
 
                 if (display)
@@ -204,23 +198,17 @@ InputSelectionResult GrowingInputs::perform_input_selection()
                     seed_parameters_from_snapshot(network, warm_snapshot, warm_row_map);
             });
 
-        const float minimum_training_error = candidate_evaluation.training_error;
-        const float minimum_validation_error = candidate_evaluation.validation_error;
-
-        if (folds_number > 1)
+        if (minimum_validation_error < input_selection_results.optimum_validation_error)
         {
-            if (minimum_validation_error < input_selection_results.optimum_validation_error)
-            {
-                input_selection_results.optimal_input_variables_indices = dataset->get_variable_indices(VariableRole::Input);
-                input_selection_results.optimal_input_variable_names = dataset->get_variable_names(VariableRole::Input);
-                input_selection_results.optimal_parameters = VectorR();
-                input_selection_results.optimum_training_error = minimum_training_error;
-                input_selection_results.optimum_validation_error = minimum_validation_error;
-            }
-
-            if (display)
-                logging::info() << "   " << folds_number << "-fold CV validation error " << minimum_validation_error << "\n";
+            input_selection_results.optimal_input_variables_indices = dataset->get_variable_indices(VariableRole::Input);
+            input_selection_results.optimal_input_variable_names = dataset->get_variable_names(VariableRole::Input);
+            if (folds_number > 1) input_selection_results.optimal_parameters.resize(0);
+            input_selection_results.optimum_training_error = minimum_training_error;
+            input_selection_results.optimum_validation_error = minimum_validation_error;
         }
+
+        if (display && folds_number > 1)
+            logging::info() << "   " << folds_number << "-fold CV validation error " << minimum_validation_error << "\n";
 
         if (previous_validation_error < minimum_validation_error)
         {
@@ -310,11 +298,11 @@ InputSelectionResult GrowingInputs::perform_input_selection()
     return input_selection_results;
 }
 
-void GrowingInputs::to_JSON(JsonWriter& printer) const
+void GrowingInputs::to_JSON(Json& json) const
 {
-    printer.open_element("GrowingInputs");
+    Json& settings = json.append_object("GrowingInputs");
 
-    write_json(printer, {
+    settings.set({
         {"TrialsNumber", trials_number},
         {"WarmStart", warm_start},
         {"ValidationErrorGoal", validation_error_goal},
@@ -325,11 +313,9 @@ void GrowingInputs::to_JSON(JsonWriter& printer) const
         {"MaximumTime", maximum_time},
         {"FoldsNumber", folds_number}
     });
-
-    printer.close_element();
 }
 
-void GrowingInputs::from_JSON(const JsonDocument& document)
+void GrowingInputs::from_JSON(const Json& document)
 {
     const Json* root_element = get_json_root(document, "GrowingInputs");
 

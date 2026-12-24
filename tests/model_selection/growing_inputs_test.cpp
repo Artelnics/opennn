@@ -91,9 +91,9 @@ TEST(GrowingInputsTest, InputSelectionKnownResult)
 
     EXPECT_EQ(results.optimal_input_variables_indices.size(), size_t(1));
     EXPECT_EQ(growing_inputs.get_maximum_inputs_number(), 2);
-    JsonWriter writer;
+    Json writer;
     growing_inputs.to_JSON(writer);
-    EXPECT_EQ(Json::parse(writer.c_str()).at("GrowingInputs").at("MaximumInputsNumber").as_double(), 2);
+    EXPECT_EQ(writer.at("GrowingInputs").at("MaximumInputsNumber").as_double(), 2);
     if (!results.optimal_input_variables_indices.empty())
         EXPECT_EQ(results.optimal_input_variables_indices.front(), Index(0));
 }

@@ -130,9 +130,7 @@ struct DeviceTensor
             device::copy_async(data, staged.data(), bytes, device::CopyKind::HostToDevice);
         }
         else
-        {
             device::copy_async(data, host.data(), bytes, device::CopyKind::HostToDevice);
-        }
 
         device::synchronize();
     }

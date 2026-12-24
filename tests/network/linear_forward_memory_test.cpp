@@ -128,11 +128,10 @@ public:
 
     ~CommitCap()
     {
-        if (job)
-        {
-            if (assigned) set_limit(0);   // 0 clears the limit flag
-            CloseHandle(job);
-        }
+        if (!job) return;
+
+        if (assigned) set_limit(0);   // 0 clears the limit flag
+        CloseHandle(job);
     }
 
     bool active() const { return assigned; }

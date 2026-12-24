@@ -32,11 +32,8 @@ static pair<void*, void*> prepare_kv_cache(Buffer& storage,
                                            const Index cache_bytes,
                                            const Device device)
 {
-    if (storage.byte_size() != 2 * cache_bytes
-        || storage.get_device() != device)
-    {
+    if (storage.byte_size() != 2 * cache_bytes || storage.get_device() != device)
         storage.resize_bytes(2 * cache_bytes, device);
-    }
 
     uint8_t* const base = storage.as<uint8_t>();
     return {base, base + cache_bytes};
@@ -1348,9 +1345,9 @@ void GroupedQueryAttention::read_JSON_body(const Json* element)
         new_rope_theta, new_rms_epsilon, new_use_qk_norm, get_label());
 }
 
-void GroupedQueryAttention::write_JSON_body(JsonWriter& printer) const
+void GroupedQueryAttention::write_JSON_body(Json& json) const
 {
-    write_json(printer, {
+    json.set({
         {"QueryHeads",    q_heads},
         {"KeyValueHeads", kv_heads},
         {"HeadDim",       head_dim},

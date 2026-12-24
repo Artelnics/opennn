@@ -95,9 +95,7 @@ void QuasiNewton::update_full_batch_parameters(const Batch& batch,
     }
 
     if (abs(line_search.learning_rate) > 0.0f)
-    {
         parameter_updates = training_direction * line_search.learning_rate;
-    }
     else
     {
         parameter_updates = (gradient.array().abs() >= EPSILON)
@@ -189,17 +187,15 @@ TrainingResult QuasiNewton::train()
     return train_full_batch(context, hooks);
 }
 
-void QuasiNewton::to_JSON(JsonWriter& printer) const
+void QuasiNewton::to_JSON(Json& json) const
 {
-    printer.open_element("QuasiNewton");
+    Json& settings = json.append_object("QuasiNewton");
 
-    add_json_field(printer, "MinimumLossDecrease", minimum_loss_decrease);
-    write_common_json(printer);
-
-    printer.close_element();
+    settings.set("MinimumLossDecrease", minimum_loss_decrease);
+    write_common_json(settings);
 }
 
-void QuasiNewton::from_JSON(const JsonDocument& document)
+void QuasiNewton::from_JSON(const Json& document)
 {
     const Json* root_element = get_json_root(document, "QuasiNewton");
 

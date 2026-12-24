@@ -185,10 +185,6 @@ public:
     {
         return storage_mode == StorageMode::GPUPersistantData;
     }
-    bool uses_device_residency() const noexcept
-    {
-        return is_device_resident();
-    }
     const float* get_device_data() const { return data_device.as<float>(); }
     Index get_device_data_columns() const noexcept { return device_data_columns; }
 
@@ -286,8 +282,8 @@ public:
                               float validation_ratio = 0.2f,
                               float testing_ratio = 0.2f);
 
-    virtual void from_JSON(const JsonDocument&) = 0;
-    virtual void to_JSON(JsonWriter&) const {}
+    virtual void from_JSON(const Json&) = 0;
+    virtual void to_JSON(Json&) const {}
 
     virtual bool has_nan() const { return false; }
 
@@ -427,18 +423,16 @@ protected:
 
     bool display = true;
 
-    void variables_to_JSON(JsonWriter&) const;
-    void samples_to_JSON(JsonWriter&) const;
-    void preview_data_to_JSON(JsonWriter&) const;
+    void variables_to_JSON(Json&) const;
+    void samples_to_JSON(Json&) const;
+    void preview_data_to_JSON(Json&) const;
 
     void variables_from_JSON(const Json*);
     void preview_data_from_JSON(const Json*);
 
     virtual void missing_values_from_JSON(const Json*) {}
 
-    void write_json_header(JsonWriter&, initializer_list<pair<const char*, Json>>) const;
-
-    void write_json_footer(JsonWriter&) const;
+    Json& write_dataset_json(Json&, initializer_list<pair<const char*, Json>>) const;
 
     void read_json_blocks(const Json*);
 };

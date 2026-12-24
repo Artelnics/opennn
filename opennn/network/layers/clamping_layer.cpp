@@ -226,15 +226,15 @@ void Clamping::read_JSON_body(const Json* root_element)
     refresh_op_storage(op_storage.get_device());
 }
 
-void Clamping::write_JSON_body(JsonWriter& printer) const
+void Clamping::write_JSON_body(Json& json) const
 {
     if (clamping.method == ClampingMethod::Clamping && !lower_bounds.empty())
     {
-        add_json_field(printer, "LowerBounds", vector_to_string(get_lower_bounds()));
-        add_json_field(printer, "UpperBounds", vector_to_string(get_upper_bounds()));
+        json.set("LowerBounds", vector_to_string(get_lower_bounds()));
+        json.set("UpperBounds", vector_to_string(get_upper_bounds()));
     }
 
-    add_json_field(printer, "ClampingMethod", clamping_method_map().to_string(clamping.method));
+    json.set("ClampingMethod", clamping_method_map().to_string(clamping.method));
 }
 
 string Clamping::write_expression(const vector<string>& input_names,

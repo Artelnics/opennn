@@ -115,16 +115,16 @@ void BatchNormalizationOperator::initialize_states()
     invalidate_inference_cache();
 }
 
-void BatchNormalizationOperator::to_JSON(JsonWriter& w) const
+void BatchNormalizationOperator::to_JSON(Json& w) const
 {
     if (!active()) return;
 
-    add_json_field(w, "Momentum", momentum);
+    w.set("Momentum", momentum);
 
     if (running_mean.get_data())
-        add_json_field(w, "RunningMeans", vector_to_string(running_mean.as_vector()));
+        w.set("RunningMeans", vector_to_string(running_mean.as_vector()));
     if (running_variance.get_data())
-        add_json_field(w, "RunningVariances", vector_to_string(running_variance.as_vector()));
+        w.set("RunningVariances", vector_to_string(running_variance.as_vector()));
 }
 
 void BatchNormalizationOperator::from_JSON(const Json* parent)
@@ -593,24 +593,22 @@ void BatchNormalizationOperator::apply_training_gpu(const TensorView& input,
                                  true);
     });
 
-    if (!ran)
-    {
+    if (ran) return;
 
-        CHECK_CUDNN(cudnnBatchNormalizationForwardTraining(
-            device::get_cudnn_handle(),
-            CUDNN_BATCHNORM_SPATIAL,
-            &one, &zero,
-            input.get_descriptor(),  input.get_data(),
-            output.get_descriptor(), output.get_data(),
-            gamma.get_descriptor(),  gamma.get_data(), beta.get_data(),
-            double(momentum),
-            running_mean.get_data(), running_variance.get_data(),
-            BN_EPSILON,
-            mean.get_data(),
-            inverse_variance.get_data()));
-        if (fuse_add)  add(output, residual, output);
-        if (fuse_relu) activation_forward(output, ActivationFunction::ReLU);
-    }
+    CHECK_CUDNN(cudnnBatchNormalizationForwardTraining(
+        device::get_cudnn_handle(),
+        CUDNN_BATCHNORM_SPATIAL,
+        &one, &zero,
+        input.get_descriptor(),  input.get_data(),
+        output.get_descriptor(), output.get_data(),
+        gamma.get_descriptor(),  gamma.get_data(), beta.get_data(),
+        double(momentum),
+        running_mean.get_data(), running_variance.get_data(),
+        BN_EPSILON,
+        mean.get_data(),
+        inverse_variance.get_data()));
+    if (fuse_add)  add(output, residual, output);
+    if (fuse_relu) activation_forward(output, ActivationFunction::ReLU);
 }
 
 void BatchNormalizationOperator::apply_delta_own_kernel_gpu(

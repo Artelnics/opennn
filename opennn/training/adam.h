@@ -36,9 +36,9 @@ public:
 
     void on_epoch_begin(Index, OptimizerData&) override;
 
-    void from_JSON(const JsonDocument&) override;
+    void from_JSON(const Json&) override;
 
-    void to_JSON(JsonWriter&) const override;
+    void to_JSON(Json&) const override;
 
 private:
 

@@ -130,6 +130,42 @@ void expect_mosaic_sources(YoloDataset& dataset, Index primary, Index only_sourc
 
 }
 
+TEST(YoloDataset, LetterboxRoundTripsCachedBoxesWithOddPadding)
+{
+    for (const auto& [width, height] : {std::pair{8, 5}, std::pair{5, 8}, std::pair{7, 4}})
+    {
+        SCOPED_TRACE(testing::Message() << width << " x " << height);
+        TempDir directory{"opennn_yolo_letterbox_"};
+        const auto images = directory.path / "images";
+        const auto labels = directory.path / "labels";
+        filesystem::create_directories(images);
+        filesystem::create_directories(labels);
+        write_bmp_24(images / "sample.bmp", width, height, 255, 255, 255);
+        ofstream(labels / "sample.txt") << "0 0.5 0.5 0.25 0.25\n";
+
+        YoloDataset dataset(images, labels, {8, 8, 3}, 1, 1, {{0.25f, 0.25f}});
+        vector<float> target(size_t(dataset.get_target_shape().size()));
+        dataset.fill_targets({0}, {}, target.data(), FillMode::Inference);
+        const std::array<float, 6> candidate{target[0], target[1], target[2], target[3], 1, 0};
+        const auto detections = decode_yolo_detections(candidate, height, width, 8, 8);
+        ASSERT_EQ(detections.size(), 1u);
+        EXPECT_NEAR(detections[0].center_x, width * 0.5f, 1e-5f);
+        EXPECT_NEAR(detections[0].center_y, height * 0.5f, 1e-5f);
+        EXPECT_NEAR(detections[0].width, width * 0.25f, 1e-5f);
+        EXPECT_NEAR(detections[0].height, height * 0.25f, 1e-5f);
+
+        vector<float> pixels(8 * 8 * 3);
+        dataset.fill_inputs({0}, {}, pixels.data(), FillMode::Inference);
+        // All three source sizes leave one leading and two trailing rows or columns.
+        const int stride = width > height ? 8 * 3 : 3;
+        const auto pixel = [&](int pos) { return pixels[pos * stride]; };
+        EXPECT_FLOAT_EQ(pixel(0), 0.0f);
+        EXPECT_GT(pixel(1), 0.0f);
+        EXPECT_GT(pixel(5), 0.0f);
+        EXPECT_FLOAT_EQ(pixel(6), 0.0f);
+    }
+}
+
 TEST(YoloDataset, MosaicUsesOnlyCurrentTrainingImagesAndBoxes)
 {
     for (auto storage : {Dataset::StorageMode::BinaryFile, Dataset::StorageMode::Matrix})
@@ -158,8 +194,7 @@ TEST(YoloDataset, MosaicUsesOnlyCurrentTrainingImagesAndBoxes)
         expect_mosaic_sources(dataset, 1, 1);
         base.set_sample_roles({"Validation", "Validation", "Training", "Validation", "Validation"});
         expect_mosaic_sources(dataset, 2, 2);
-        JsonDocument saved;
-        saved.set_root(Json::parse(augmentation_json(dataset)));
+        Json saved = Json::parse(augmentation_json(dataset));
         base.set_sample_role(2, SampleRole::Validation);
         base.set_sample_role(4, SampleRole::Training);
         expect_mosaic_sources(dataset, 4, 4);
@@ -287,8 +322,7 @@ TEST(YoloDataset, AugmentationJsonRoundTripsAndRejectsInvalidPolicies)
     policy.cutout_max_size_ratio = 0.75f;
     policy.factor = 4;
     source.set_augmentation_policy(policy);
-    JsonDocument document;
-    document.set_root(Json::parse(augmentation_json(source)));
+    Json document = Json::parse(augmentation_json(source));
     YoloDataset restored;
     restored.set_display(false);
     restored.from_JSON(document);
@@ -297,7 +331,7 @@ TEST(YoloDataset, AugmentationJsonRoundTripsAndRejectsInvalidPolicies)
     EXPECT_EQ(restored.get_augmentation_policy().factor, 4);
     EXPECT_EQ(restored.get_augmentation_factor(), 4);
     EXPECT_EQ(read_augmented_sample(restored), read_augmented_sample(source));
-    auto& json_source = document.get_root()["YoloDataset"]["DataSource"];
+    auto& json_source = document["YoloDataset"]["DataSource"];
     erase_if(json_source.as_object(), [](const auto& field)
     {
         return field.first == "AugCutoutCount" || field.first == "AugCutoutMaxSizeRatio"
@@ -810,7 +844,7 @@ TEST(YoloDataset, SerializationRestoresTargetLayoutsWithoutExistingCaches)
             return targets;
         };
 
-        JsonDocument document;
+        Json document;
         Shape expected_shape;
         Shape anchor_shape;
         vector<float> expected_targets;
@@ -838,9 +872,7 @@ TEST(YoloDataset, SerializationRestoresTargetLayoutsWithoutExistingCaches)
                 const vector<float> first_box(expected_targets.begin(), expected_targets.begin() + 5);
                 EXPECT_EQ(first_box, (vector<float>{0.25f, 0.75f, 0.4f, 0.6f, 2.0f}));
             }
-            JsonWriter writer;
-            source.to_JSON(writer);
-            document.set_root(Json::parse(writer.c_str()));
+            source.to_JSON(document);
         }
 
         // A fresh source cache must obtain custom anchors and head settings from JSON.
@@ -850,7 +882,7 @@ TEST(YoloDataset, SerializationRestoresTargetLayoutsWithoutExistingCaches)
         YoloDataset restored;
         restored.set_display(false);
         restored.set_v8_mode(true);
-        restored.from_JSON(document);
+        restored.from_JSON(Json::parse(document.dump()));
         EXPECT_EQ(restored.get_anchors(), anchors);
         EXPECT_EQ(restored.is_multi_scale(), multi_head);
         EXPECT_EQ(restored.get_target_shape(), expected_shape);

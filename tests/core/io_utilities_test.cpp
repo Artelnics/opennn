@@ -17,38 +17,18 @@
 #include <unistd.h>
 #endif
 
+#include "tests/common/test_helpers.h"
 #include "opennn/core/io_utilities.h"
 #include "opennn/core/json.h"
 
 using namespace opennn;
+using opennn_test::write_text_file;
 
 namespace
 {
 
-filesystem::path make_temp_path(const string& name)
-{
-    return filesystem::temp_directory_path()
-         / ("opennn_io_utilities_test_" + to_string(::getpid()) + "_" + name);
-}
-
-void write_text_file(const filesystem::path& path, const string& content)
-{
-    ofstream stream(path, ios::binary | ios::trunc);
-    stream.write(content.data(), streamsize(content.size()));
-    stream.close();
-}
-
-void remove_quietly(const filesystem::path& path)
-{
-    error_code ec;
-    filesystem::remove(path, ec);
-}
-
 template<typename T>
 concept HasPublicJsonKind = requires(T value) { value.kind; };
-
-template<typename T>
-concept HasPublicJsonDocumentRoot = requires(T value) { value.root; };
 
 class DownloadFixture
 {
@@ -157,14 +137,9 @@ TEST(IoUtilitiesTest, InterruptedDownloadRetriesAndPublishesOnlyCompleteFiles)
 #else
     if (system("curl --version >/dev/null 2>&1") != 0) GTEST_SKIP() << "curl is unavailable.";
 #endif
-    const filesystem::path folder = make_temp_path("download with spaces");
-    filesystem::create_directory(folder);
-    const filesystem::path path = folder / "model.bin";
-    const ScopeExit cleanup([&]
-    {
-        remove_quietly(path);
-        remove_quietly(folder);
-    });
+    opennn_test::TempDir dir("opennn download with spaces ");
+    const auto& folder = dir.path;
+    const auto path = folder / "model.bin";
     ASSERT_TRUE(filesystem::is_empty(folder));
 
     DownloadFixture server;
@@ -185,7 +160,6 @@ TEST(IoUtilitiesTest, InterruptedDownloadRetriesAndPublishesOnlyCompleteFiles)
 TEST(JsonTest, PayloadDeterminesKind)
 {
     static_assert(!HasPublicJsonKind<Json>);
-    static_assert(!HasPublicJsonDocumentRoot<JsonDocument>);
 
     Json value(3);
     EXPECT_EQ(value.get_kind(), Json::Kind::Number);
@@ -244,22 +218,18 @@ TEST(JsonTest, IntegerConversionRejectsNonfiniteAndOutOfRangeNumbers)
 
 TEST(IoUtilitiesTest, FileWriterReaderRoundTrip)
 {
-    const filesystem::path tmp = make_temp_path("rw.tmp");
-    const filesystem::path final = make_temp_path("rw.bin");
-
-    remove_quietly(tmp);
-    remove_quietly(final);
+    opennn_test::TempDir dir("opennn_io_");
+    const auto final = dir.path / "rw.bin";
 
     const vector<uint8_t> payload = {1, 2, 3, 4, 5, 250, 128, 0, 255};
 
     {
-        FileWriter writer;
-        writer.open(tmp);
+        FileWriter writer(final);
         writer.write(span(payload));
-        writer.finish_with_rename(final);
+        EXPECT_FALSE(filesystem::exists(final));
+        writer.commit();
     }
 
-    EXPECT_FALSE(filesystem::exists(tmp));
     ASSERT_TRUE(filesystem::exists(final));
 
     {
@@ -275,14 +245,12 @@ TEST(IoUtilitiesTest, FileWriterReaderRoundTrip)
         reader.close();
         EXPECT_FALSE(reader.is_open());
     }
-
-    remove_quietly(final);
 }
 
 TEST(IoUtilitiesTest, FileReaderReadAtOffset)
 {
-    const filesystem::path path = make_temp_path("offset.bin");
-    remove_quietly(path);
+    opennn_test::TempDir dir("opennn_io_");
+    const auto path = dir.path / "offset.bin";
 
     const string content = "ABCDEFGHIJ";
     write_text_file(path, content);
@@ -297,15 +265,12 @@ TEST(IoUtilitiesTest, FileReaderReadAtOffset)
     EXPECT_EQ(string(chunk.data(), chunk.size()), "EFG");
 
     reader.close();
-    remove_quietly(path);
 }
 
 TEST(IoUtilitiesTest, ReadInt32BatchSupportsConcurrentMixedWidths)
 {
-    const filesystem::path tmp = make_temp_path("int32_batch.tmp");
-    const filesystem::path path = make_temp_path("int32_batch.bin");
-    remove_quietly(tmp);
-    remove_quietly(path);
+    opennn_test::TempDir dir("opennn_io_");
+    const auto path = dir.path / "int32_batch.bin";
 
     constexpr Index rows = 5;
     constexpr Index columns = 6;
@@ -314,10 +279,9 @@ TEST(IoUtilitiesTest, ReadInt32BatchSupportsConcurrentMixedWidths)
         for (Index column = 0; column < columns; ++column)
             records[size_t(row * columns + column)] = int32_t(row * 100 + column);
 
-    FileWriter writer;
-    writer.open(tmp);
+    FileWriter writer(path);
     writer.write(span(records));
-    writer.finish_with_rename(path);
+    writer.commit();
 
     FileReader reader;
     reader.open(path);
@@ -347,15 +311,13 @@ TEST(IoUtilitiesTest, ReadInt32BatchSupportsConcurrentMixedWidths)
     }
 
     reader.close();
-    remove_quietly(path);
 }
 
 TEST(IoUtilitiesTest, ReadTextFileAndValidateCurrentCache)
 {
-    const filesystem::path source = make_temp_path("source.txt");
-    const filesystem::path cache = make_temp_path("cache.bin");
-    remove_quietly(source);
-    remove_quietly(cache);
+    opennn_test::TempDir dir("opennn_io_");
+    const auto source = dir.path / "source.txt";
+    const auto cache = dir.path / "cache.bin";
 
     write_text_file(source, "source");
     write_text_file(cache, "cache");
@@ -369,55 +331,91 @@ TEST(IoUtilitiesTest, ReadTextFileAndValidateCurrentCache)
 
     filesystem::last_write_time(source, cache_time + chrono::seconds(1));
     EXPECT_FALSE(is_file_current(cache, {source}, 5));
-
-    remove_quietly(source);
-    remove_quietly(cache);
 }
 
-TEST(IoUtilitiesTest, FileWriterDiscardsTmpWhenNotFinalized)
+TEST(IoUtilitiesTest, ConcurrentWritersPublishOnlyCompleteFilesWhileReadersStayOpen)
 {
-    const filesystem::path tmp = make_temp_path("discard.tmp");
-    remove_quietly(tmp);
+    opennn_test::TempDir dir("opennn_concurrent_writer_");
+    const auto path = dir.path / "data.bin";
+    write_text_file(path, "old");
 
+    FileReader reader;
+    reader.open(path);
+    const string_view old_view = reader.view();
+
+    const auto abandoned = dir.path / ".opennn-write-123";
+    filesystem::create_directory(abandoned);
+    write_text_file(abandoned / "owner", "");
+    write_text_file(abandoned / "payload", "interrupted");
+    FileWriter first(path), second(path);
+    EXPECT_FALSE(filesystem::exists(abandoned));
+    first.write(span(string_view("new")));
+    second.write(span(string_view("another")));
+    EXPECT_EQ(read_text_file(path), "old");
+    second.commit();
+    EXPECT_EQ(read_text_file(path), "another");
+
+    first.write(span(string_view(" value")));
+    first.commit();
+    EXPECT_EQ(read_text_file(path), "new value");
+    EXPECT_EQ(old_view, "old");
+    std::array<char, 3> bytes;
+    reader.read_at(span(bytes), 0);
+    EXPECT_EQ(string_view(bytes.data(), bytes.size()), "old");
+    EXPECT_EQ(distance(filesystem::directory_iterator(dir.path), filesystem::directory_iterator{}), 1);
+}
+
+TEST(IoUtilitiesTest, AbortedAndFailedCommitsDiscardOnlyTheirOwnTemporary)
+{
+    opennn_test::TempDir dir("opennn_aborted_writer_");
+    const auto path = dir.path / "data.bin";
+    write_text_file(path, "old");
+    FileWriter first(path);
+    first.write(span(string_view("complete")));
     {
-        FileWriter writer;
-        writer.open(tmp);
-        const char data[] = "partial";
-        writer.write(span(data));
+        FileWriter abandoned(path);
+        abandoned.write(span(string_view("partial")));
+        EXPECT_THROW(abandoned.open(path), runtime_error);
     }
+    EXPECT_EQ(read_text_file(path), "old");
+    first.commit();
+    EXPECT_EQ(read_text_file(path), "complete");
 
-    EXPECT_FALSE(filesystem::exists(tmp));
-    remove_quietly(tmp);
+    const auto unavailable = dir.path / "occupied";
+    filesystem::create_directory(unavailable);
+    {
+        FileWriter failed(unavailable);
+        failed.write(span(string_view("partial")));
+        EXPECT_THROW(failed.commit(), runtime_error);
+    }
+    EXPECT_TRUE(filesystem::is_directory(unavailable));
+    EXPECT_EQ(distance(filesystem::directory_iterator(dir.path), filesystem::directory_iterator{}), 2);
 }
 
-TEST(IoUtilitiesTest, FileMappingMapsContent)
+TEST(IoUtilitiesTest, FileViewSurvivesMovesAndReaderCanReopen)
 {
-    const filesystem::path path = make_temp_path("mapping.txt");
-    remove_quietly(path);
-
-    const string content = "mapped content here";
-    write_text_file(path, content);
-
-    FileMapping mapping;
-    ASSERT_TRUE(mapping.map(path));
-    ASSERT_EQ(mapping.size(), content.size());
-
-    const string mapped(mapping.data(), mapping.size());
-    EXPECT_EQ(mapped, content);
-
-    mapping.reset();
-    EXPECT_EQ(mapping.size(), size_t(0));
-
-    remove_quietly(path);
-}
-
-TEST(IoUtilitiesTest, FileMappingFailsOnMissing)
-{
-    const filesystem::path path = make_temp_path("does_not_exist.txt");
-    remove_quietly(path);
-
-    FileMapping mapping;
-    EXPECT_FALSE(mapping.map(path));
+    opennn_test::TempDir dir("opennn_reader_view_");
+    auto path = dir.path / "text";
+    auto empty = dir.path / "empty";
+    write_text_file(path, "mapped text");
+    write_text_file(empty, "");
+    FileReader reader;
+    reader.open(path);
+    auto view = reader.view();
+    ASSERT_EQ(view, "mapped text");
+    EXPECT_EQ(reader.view().data(), view.data());
+    FileReader moved(std::move(reader));
+    FileReader final;
+    final.open(empty);
+    EXPECT_TRUE(final.view().empty());
+    final = std::move(moved);
+    EXPECT_EQ(final.view().data(), view.data());
+    EXPECT_FALSE(moved.is_open());
+    EXPECT_FALSE(reader.is_open());
+    final.open(empty);
+    EXPECT_TRUE(final.view().empty());
+    EXPECT_THROW(final.open(dir.path / "missing"), runtime_error);
+    EXPECT_FALSE(final.is_open());
 }
 
 TEST(IoUtilitiesTest, DiskSpaceCheckSaysWhatDoesNotFitAndWhere)

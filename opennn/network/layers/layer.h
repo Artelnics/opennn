@@ -138,17 +138,17 @@ public:
             op->back_propagate(forward_propagation, back_propagation, i);
     }
 
-    virtual void from_JSON(const JsonDocument&);
+    virtual void from_JSON(const Json&);
 
     virtual void read_JSON_body(const Json*) {}
 
     virtual void on_loaded() {}
 
-    virtual void load_state_from_JSON(const JsonDocument&);
+    virtual void load_state_from_JSON(const Json&);
 
-    virtual void to_JSON(JsonWriter&) const;
+    virtual void to_JSON(Json&) const;
 
-    virtual void write_JSON_body(JsonWriter&) const {}
+    virtual void write_JSON_body(Json&) const {}
 
     virtual string write_expression(const vector<string>&  ,
                                     const vector<string>&  ) const { return {}; }

@@ -109,7 +109,7 @@ public:
     Dense* drelu_producer = nullptr;
 
     void read_JSON_body(const Json*) override;
-    void write_JSON_body(JsonWriter&) const override;
+    void write_JSON_body(Json&) const override;
     void on_loaded() override { configure_operators(); }
 
     string write_expression(const vector<string>&,

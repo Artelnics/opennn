@@ -277,22 +277,20 @@ void Adam::update_parameters(BackPropagation& back_propagation,
     }
 }
 
-void Adam::to_JSON(JsonWriter& printer) const
+void Adam::to_JSON(Json& json) const
 {
-    printer.open_element("Adam");
+    Json& settings = json.append_object("Adam");
 
-    add_json_field(printer, "BatchSize", batch_size);
-    add_json_field(printer, "LearningRate", learning_rate);
-    add_json_field(printer, "Beta1", beta_1);
-    add_json_field(printer, "Beta2", beta_2);
-    add_json_field(printer, "Epsilon", epsilon);
-    add_json_field(printer, "BF16FirstMoment", bf16_first_moment);
-    write_common_json(printer);
-
-    printer.close_element();
+    settings.set("BatchSize", batch_size);
+    settings.set("LearningRate", learning_rate);
+    settings.set("Beta1", beta_1);
+    settings.set("Beta2", beta_2);
+    settings.set("Epsilon", epsilon);
+    settings.set("BF16FirstMoment", bf16_first_moment);
+    write_common_json(settings);
 }
 
-void Adam::from_JSON(const JsonDocument& document)
+void Adam::from_JSON(const Json& document)
 {
     const Json* root_element = get_json_root(document, "Adam");
 

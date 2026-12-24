@@ -66,7 +66,7 @@ public:
     void apply_input_shape(const Shape&) override;
 
     void read_JSON_body(const Json*) override;
-    void write_JSON_body(JsonWriter&) const override;
+    void write_JSON_body(Json&) const override;
 
 private:
 

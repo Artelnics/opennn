@@ -282,28 +282,24 @@ CudaAllocationGrowthGuard::CudaAllocationGrowthGuard(
     : active(enabled && is_cuda_build()),
       guard_matmul_plans(active && forbid_matmul_plan_creation)
 {
-    if (active)
-    {
-        previous = cuda_allocation_growth_forbidden();
-        set_cuda_allocation_growth_forbidden(true);
-        if (guard_matmul_plans)
-        {
-            previous_matmul_plan_guard =
-                cuda_matmul_plan_creation_forbidden_runtime.exchange(
-                    true, memory_order_relaxed);
-        }
-    }
+    if (!active) return;
+
+    previous = cuda_allocation_growth_forbidden_runtime.exchange(true, memory_order_relaxed);
+
+    if (guard_matmul_plans)
+        previous_matmul_plan_guard =
+            cuda_matmul_plan_creation_forbidden_runtime.exchange(true, memory_order_relaxed);
 }
 
 CudaAllocationGrowthGuard::~CudaAllocationGrowthGuard() noexcept
 {
-    if (active)
-    {
-        set_cuda_allocation_growth_forbidden(previous);
-        if (guard_matmul_plans)
-            cuda_matmul_plan_creation_forbidden_runtime.store(
-                previous_matmul_plan_guard, memory_order_relaxed);
-    }
+    if (!active) return;
+
+    cuda_allocation_growth_forbidden_runtime.store(previous, memory_order_relaxed);
+
+    if (guard_matmul_plans)
+        cuda_matmul_plan_creation_forbidden_runtime.store(
+            previous_matmul_plan_guard, memory_order_relaxed);
 }
 
 void set_zero(void* data, Index byte_count, Device device_type)

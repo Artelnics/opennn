@@ -133,12 +133,12 @@ public:
     void add_regularization_gradient(BackPropagation&) const;
     void add_regularization_gradient(const TensorView&) const;
 
-    void from_JSON(const JsonDocument&);
+    void from_JSON(const Json&);
 
-    void to_JSON(JsonWriter&) const;
+    void to_JSON(Json&) const;
 
-    void regularization_from_JSON(const JsonDocument&);
-    void regularization_to_JSON(JsonWriter&) const;
+    void regularization_from_JSON(const Json&);
+    void regularization_to_JSON(Json&) const;
 
     const string& get_name() const noexcept { return name; }
 

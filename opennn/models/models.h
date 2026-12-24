@@ -201,10 +201,6 @@ public:
                               PoolingMethod pooling_method = PoolingMethod::AveragePooling);
 
     Prediction classify(string_view);
-    MatrixR calculate_text_outputs(const Tensor<string, 1>&);
-
-    void set_tokenizer(unique_ptr<TokenizerOperator>);
-    const TokenizerOperator* get_tokenizer() const;
 };
 
 class Transformer final : public Network
@@ -228,7 +224,6 @@ public:
     Index get_decoder_sequence_length() const { return get_layer("decoder_embedding")->get_input_shape()[0]; }
 
     void set_dropout_rate(const float);
-    void set_attention_sdpa_min_sequence_length(Index);
 
     void set_input_vocabulary(const vector<string>&);
     void set_target_vocabulary(const vector<string>&);
@@ -263,11 +258,6 @@ public:
     Index get_sequence_length() const { return get_layer("embedding")->get_input_shape()[0]; }
 
     void set_dropout_rate(const float);
-    void set_attention_sdpa_auto(bool new_sdpa_auto);
-
-    void set_tokenizer(unique_ptr<TokenizerOperator>);
-    void set_vocabulary(const vector<string>&);
-    const TokenizerOperator* get_tokenizer() const;
 
 };
 

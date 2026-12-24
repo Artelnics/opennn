@@ -5,6 +5,7 @@
 
 #include "opennn/network/layers/layer.h"
 #include "opennn/network/operators/operator.h"
+#include "opennn/network/operators/pooling_method.h"
 
 #ifdef OPENNN_HAS_CUDA
 struct MaxPoolGeometry;
@@ -29,7 +30,8 @@ void pooling_2d_backward(const TensorView&, const TensorView&,
 
 struct PoolOperator : Operator
 {
-    enum Method { Max, Average };
+    using Method = PoolingMethod;
+    static constexpr Method Max = Method::MaxPooling, Average = Method::AveragePooling;
 
     Index input_height = 0;
     Index input_width = 0;
@@ -74,16 +76,6 @@ private:
 #endif
 };
 
-enum class PoolingMethod
-{
-    MaxPooling,
-    AveragePooling,
-    FirstToken
-};
-
-const string& pooling_method_to_string(PoolingMethod);
-PoolingMethod string_to_pooling_method(const string&);
-
 class Pooling final : public Layer
 {
 public:
@@ -112,7 +104,7 @@ public:
     Index get_padding_width() const noexcept { return pool.padding_width; }
 
     PoolingMethod get_pooling_method() const noexcept
-    { return pool.method == PoolOperator::Max ? PoolingMethod::MaxPooling : PoolingMethod::AveragePooling; }
+    { return pool.method; }
 
     bool is_passthrough() const noexcept;
 
@@ -137,7 +129,7 @@ public:
 
     void read_JSON_body(const Json*) override;
     string write_expression(const vector<string>&, const vector<string>&) const override;
-    void write_JSON_body(JsonWriter&) const override;
+    void write_JSON_body(Json&) const override;
 
 private:
 

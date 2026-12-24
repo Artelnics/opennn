@@ -151,11 +151,11 @@ void SGD::on_epoch_begin(Index epoch, OptimizerData& optimizer_data)
 #endif
 }
 
-void SGD::to_JSON(JsonWriter& printer) const
+void SGD::to_JSON(Json& json) const
 {
-    printer.open_element("SGD");
+    Json& settings = json.append_object("SGD");
 
-    write_json(printer, {
+    settings.set({
         {"BatchSize", batch_size},
         {"InitialLearningRate", initial_learning_rate},
         {"InitialDecay", initial_decay},
@@ -163,12 +163,10 @@ void SGD::to_JSON(JsonWriter& printer) const
         {"Nesterov", nesterov},
         {"ApplyMomentum", momentum > 0.0f}
     });
-    write_common_json(printer);
-
-    printer.close_element();
+    write_common_json(settings);
 }
 
-void SGD::from_JSON(const JsonDocument& document)
+void SGD::from_JSON(const Json& document)
 {
     const Json* root_element = get_json_root(document, "SGD");
 

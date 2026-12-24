@@ -65,7 +65,7 @@ public:
     void set_class_activation(ClassActivation new_class_activation) { detection.class_activation = new_class_activation; }
 
     void read_JSON_body(const Json*) override;
-    void write_JSON_body(JsonWriter&) const override;
+    void write_JSON_body(Json&) const override;
 
 private:
 

@@ -266,11 +266,10 @@ TEST(TextDatasetClassification, BinaryStorageDoesNotPretendDeviceResidency)
 
     dataset.set_storage_mode(Dataset::StorageMode::GPUPersistantData);
     EXPECT_TRUE(dataset.requests_device_residency());
-    EXPECT_FALSE(dataset.uses_device_residency());
+    EXPECT_FALSE(dataset.is_device_resident());
 
     dataset.enable_device_residency();
     EXPECT_FALSE(dataset.is_device_resident());
-    EXPECT_FALSE(dataset.uses_device_residency());
 
     remove_language_file(file_path);
 }
@@ -295,7 +294,7 @@ TEST(TextDatasetClassification, MatrixStorageAfterReadingIsRefused)
     remove_language_file(file_path);
 }
 
-TEST(TextDatasetClassification, CsvReaderPreservesQuotedSeparators)
+TEST(TextDatasetClassification, CsvFilePreservesQuotedSeparators)
 {
     const string file_path = temp_language_file(
         "opennn_language_quoted.txt",
@@ -318,7 +317,7 @@ TEST(TextDatasetClassification, CsvReaderPreservesQuotedSeparators)
     remove_language_file(file_path);
 }
 
-TEST(TextDatasetClassification, CsvReaderAcceptsUnbalancedQuotes)
+TEST(TextDatasetClassification, CsvFileAcceptsUnbalancedQuotes)
 {
     const string file_path = temp_language_file(
         "opennn_language_stray_quote.txt",
@@ -494,10 +493,9 @@ TEST(TextDatasetNextToken, UsesLoadedBytePairTokenizer)
     EXPECT_EQ(dataset.get_vocabulary()[3], "ab");
     EXPECT_GT(dataset.get_samples_number(), 0);
 
-    JsonWriter saved;
+    Json saved;
     dataset.to_JSON(saved);
-    JsonDocument document;
-    document.set_root(Json::parse(saved.c_str()));
+    Json document = saved;
     TextDataset loaded;
     loaded.from_JSON(document);
     ASSERT_NE(loaded.get_tokenizer(), nullptr);
@@ -806,10 +804,9 @@ TEST(TextDatasetClassification, JsonRestoresSplitAndVariableMetadata)
         dataset.set_sample_role(1, SampleRole::None);
         dataset.set_sample_role(2, SampleRole::Validation);
         dataset.set_variable_names({"review", "sentiment"});
-        JsonWriter saved;
+        Json saved;
         dataset.to_JSON(saved);
-        JsonDocument document;
-        document.set_root(Json::parse(saved.c_str()));
+        Json document = saved;
         TextDataset restored;
         restored.from_JSON(document);
         EXPECT_EQ(restored.get_variable_names(), dataset.get_variable_names());
@@ -820,7 +817,7 @@ TEST(TextDatasetClassification, JsonRestoresSplitAndVariableMetadata)
         if (storage == Dataset::StorageMode::Matrix)
             EXPECT_TRUE(restored.get_data().isApprox(dataset.get_data()));
 
-        document.get_root()["Dataset"]["DataSource"]["Path"] = path + ".missing";
+        document["Dataset"]["DataSource"]["Path"] = path + ".missing";
         TextDataset deployment;
         deployment.from_JSON(document);
         EXPECT_EQ(deployment.get_samples_number(), 0);
@@ -840,10 +837,9 @@ TEST(TextDatasetClassification, JsonRejectsChangedClassMappings)
     original.set_storage_mode(Dataset::StorageMode::Matrix);
     original.read_txt(path);
     ASSERT_EQ(original.get_vocabulary(VariableRole::Target), (vector<string>{"a", "b", "c"}));
-    JsonWriter saved;
+    Json saved;
     original.to_JSON(saved);
-    JsonDocument document;
-    document.set_root(Json::parse(saved.c_str()));
+    Json document = saved;
 
     temp_language_file(name, "same\tc\nsame\tc\nsame\tc\nsame\tb\nsame\tb\nsame\ta\n");
     TextDataset restored;
@@ -1057,16 +1053,15 @@ TEST(TextDatasetClassification, SeveralTextColumnsSurviveCacheAndJson)
     EXPECT_EQ(cached.get_sample_ids(), dataset.get_sample_ids());
     EXPECT_EQ(cached.get_vocabulary(), dataset.get_vocabulary());
 
-    JsonWriter saved;
+    Json saved;
     dataset.to_JSON(saved);
-    JsonDocument document;
-    document.set_root(Json::parse(saved.c_str()));
+    Json document = saved;
     TextDataset restored;
     ASSERT_NO_THROW(restored.from_JSON(document));
     EXPECT_EQ(restored.get_text_columns(), dataset.get_text_columns());
     EXPECT_EQ(restored.get_sample_ids(), dataset.get_sample_ids());
 
-    document.get_root()["Dataset"]["DataSource"]["Path"] = path + ".missing";
+    document["Dataset"]["DataSource"]["Path"] = path + ".missing";
     TextDataset deployment;
     deployment.from_JSON(document);
     EXPECT_EQ(deployment.get_text_columns(), dataset.get_text_columns());
@@ -1188,15 +1183,14 @@ TEST(TextDatasetClassification, ColumnRolesKeyTheCacheAndTravelInJson)
     EXPECT_EQ(column_summary(cached), column_summary(declared));
     EXPECT_EQ(cached.get_vocabulary(), declared.get_vocabulary());
 
-    JsonWriter saved;
+    Json saved;
     declared.to_JSON(saved);
-    JsonDocument document;
-    document.set_root(Json::parse(saved.c_str()));
+    Json document = saved;
     TextDataset restored;
     ASSERT_NO_THROW(restored.from_JSON(document));
     EXPECT_EQ(column_summary(restored), column_summary(declared));
 
-    document.get_root()["Dataset"]["DataSource"]["Path"] = path + ".missing";
+    document["Dataset"]["DataSource"]["Path"] = path + ".missing";
     TextDataset deployment;
     deployment.from_JSON(document);
     EXPECT_EQ(deployment.get_text_columns(), (vector<string>{"review"}));
@@ -1337,10 +1331,9 @@ TEST(TextDatasetClassification, WordsOutsideTrainingAreReadAsUnknown)
         EXPECT_EQ(training_tokenizer->token_to_id("zebra"), unknown);
         EXPECT_EQ(training_tokenizer->token_to_id("phone"), phone);
 
-        JsonWriter saved;
+        Json saved;
         dataset.to_JSON(saved);
-        JsonDocument document;
-        document.set_root(Json::parse(saved.c_str()));
+        Json document = saved;
         TextDataset restored;
         restored.from_JSON(document);
         vector<float> restored_tokens(features.size());

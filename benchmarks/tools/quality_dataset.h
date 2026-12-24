@@ -41,7 +41,7 @@ public:
             variables.emplace_back("decoder", "Decoder", VariableType::Numeric, "None");
     }
 
-    void from_JSON(const JsonDocument&) override { throw runtime_error("Use the quality data manifest"); }
+    void from_JSON(const Json&) override { throw runtime_error("Use the quality data manifest"); }
     bool supports_bf16_inputs() const override { return decoder_shape.empty(); }
     FeatureScaling prepare_training_scaling(VariableRole, const FeatureScaling& requested, Index) override
     { return requested; } // prepared tensors; retain ResNet's fixed /255 scaling

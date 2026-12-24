@@ -4,6 +4,7 @@
 #include "tests/common/pch.h"
 
 #include "opennn/core/configuration.h"
+#include "opennn/core/tensor_operations.h"
 #include "opennn/core/tensor_types.h"
 #include "opennn/network/forward_propagation.h"
 #include "opennn/network/layers/dense_layer.h"
@@ -11,17 +12,33 @@
 
 using namespace opennn;
 
-// The CPU dense forward has two kernels behind one door: a row-blocked schedule
-// over single-threaded MKL, and Eigen's tensor contraction with the bias and the
-// ReLU carried in its output kernel. Which one runs depends on the shape - the
-// contraction is taken only above OPENNN_GEMM_CONTRACT_FLOPS, 8e9 by default -
-// so a network small enough to be convenient never exercises it, and until this
-// test existed nothing in the suite did. The batch here is chosen to be just
-// over that line: 8192 * 1024 * 1024 = 8.6e9.
+namespace
+{
+
+// Selects a BLAS for one test and puts the previous one back.
+struct ScopedBlas
+{
+    explicit ScopedBlas(Blas blas) : previous(Configuration::instance().get_blas())
+    {
+        Configuration::instance().set_blas(blas);
+    }
+
+    ~ScopedBlas() { Configuration::instance().set_blas(previous); }
+
+    Blas previous;
+};
+
+// A dense ReLU forward large enough for the CPU to share it out over threads,
+// against the definition. Under Blas::Mkl the rows go to the workers in guided
+// shares, each running its GEMM and then the bias and the ReLU on its own rows
+// (blocked_linear_forward in tensor_operations.cpp), so a share placed at the
+// wrong offset shows up past the first rows: the rows checked are spread over
+// the whole batch, the last one included. Nothing else in the suite selects
+// MKL.
 //
-// A contraction sums in a different order than a GEMM does, so this asks for
+// MKL and Eigen sum in their own order, not the reference's, so this asks for
 // agreement with the definition to a tolerance, not to the bit.
-TEST(ContractionForwardTest, LargeBatchDenseForwardMatchesTheDefinition)
+void expect_large_batch_forward_matches_the_definition()
 {
     const Index batch = 8192;
     const Index inputs_number = 1024;
@@ -64,11 +81,12 @@ TEST(ContractionForwardTest, LargeBatchDenseForwardMatchesTheDefinition)
     ASSERT_EQ(weights.cols(), outputs_number);
 
     // Only a few rows: the reference is the whole point, so it is computed the
-    // slow, obvious way, and the kernel is uniform across rows.
-    const Index checked_rows = 8;
+    // slow, obvious way.
+    const Index checked_rows = 16;
 
-    for (Index row = 0; row < checked_rows; ++row)
+    for (Index checked = 0; checked < checked_rows; ++checked)
     {
+        const Index row = checked * (batch - 1) / (checked_rows - 1);
         const MatrixR reference = (inputs_host.row(row) * weights).eval();
 
         for (Index column = 0; column < outputs_number; ++column)
@@ -80,4 +98,22 @@ TEST(ContractionForwardTest, LargeBatchDenseForwardMatchesTheDefinition)
                 << "row " << row << " column " << column;
         }
     }
+}
+
+} // namespace
+
+TEST(LargeBatchDenseForwardTest, EigenMatchesTheDefinition)
+{
+    const ScopedBlas blas(Blas::Eigen);
+
+    expect_large_batch_forward_matches_the_definition();
+}
+
+TEST(LargeBatchDenseForwardTest, MklMatchesTheDefinition)
+{
+    if (!blas_mkl_available()) GTEST_SKIP() << "this build has no MKL kernels";
+
+    const ScopedBlas blas(Blas::Mkl);
+
+    expect_large_batch_forward_matches_the_definition();
 }

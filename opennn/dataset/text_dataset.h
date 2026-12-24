@@ -88,8 +88,8 @@ public:
     using Dataset::set_storage_mode;
     void set_storage_mode(StorageMode) override;
     void enable_device_residency() override;
-    void to_JSON(JsonWriter&) const override;
-    void from_JSON(const JsonDocument&) override;
+    void to_JSON(Json&) const override;
+    void from_JSON(const Json&) override;
 
     void fill_inputs(const vector<Index>&, const vector<Index>&, float*, FillMode,
                      ColumnContiguity = ColumnContiguity::Unknown) const override;
@@ -144,7 +144,7 @@ private:
     void on_sample_roles_changed() noexcept override;
     TrainingVocabulary fit_training_vocabulary(const TokenizerOperator&, VariableRole) const;
     const TrainingVocabulary& get_training_vocabulary(VariableRole) const;
-    void write_configuration(JsonWriter&) const;
+    void write_configuration(Json&) const;
     void read_configuration(const Json*);
     bool load_cache(const filesystem::path&);
     void save_cache(const filesystem::path&) const;

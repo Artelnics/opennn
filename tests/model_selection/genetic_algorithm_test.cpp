@@ -27,17 +27,14 @@ TEST(GeneticAlgorithmTest, InitializationMethodRoundTripAndLegacyDefault)
     for (const string method : {"Random", "Correlations"})
     {
         algorithm.set_initialization_method(method);
-        JsonWriter writer;
-        algorithm.to_JSON(writer);
-        JsonDocument document;
-        document.set_root(Json::parse(writer.c_str()));
+        Json document;
+        algorithm.to_JSON(document);
         GeneticAlgorithm restored(&training);
-        restored.from_JSON(document);
+        restored.from_JSON(Json::parse(document.dump()));
         EXPECT_EQ(restored.get_initialization_method(), method);
     }
     EXPECT_THROW(algorithm.set_initialization_method("Unknown"), runtime_error);
-    JsonDocument legacy;
-    legacy.set_root(Json::parse(R"({"GeneticAlgorithm":{"PopulationSize":40,"ElitismSize":10,"MutationRate":0.1,"ValidationErrorGoal":0,"MinimumInputsNumber":1,"MaximumInputsNumber":1,"MaximumGenerationsNumber":10,"MaximumTime":3600}})"));
+    Json legacy = Json::parse(R"({"GeneticAlgorithm":{"PopulationSize":40,"ElitismSize":10,"MutationRate":0.1,"ValidationErrorGoal":0,"MinimumInputsNumber":1,"MaximumInputsNumber":1,"MaximumGenerationsNumber":10,"MaximumTime":3600}})");
     algorithm.from_JSON(legacy);
     EXPECT_EQ(algorithm.get_initialization_method(), "Correlations");
 }

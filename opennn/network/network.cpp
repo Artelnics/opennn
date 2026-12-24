@@ -245,8 +245,8 @@ void Network::extend_from(Network& backbone, Index last_layer, const function<vo
     const Index states_count = get_states_size();
     build_head();
 
-    const HostParametersGuard parameters_guard(*this);
-    const HostStatesGuard states_guard(*this);
+    const HostAccess parameters_guard(*this);
+    const auto states_guard = HostAccess::for_states(*this);
     if (weights_count) get_parameters_map().head(weights_count) = backbone.parameter_store.master.as_vector().head(weights_count);
     if (states_count) states.as_vector().head(states_count) = backbone.states.as_vector().head(states_count);
 }
@@ -260,8 +260,8 @@ void Network::configure_layers(const function<void(Layer&)>& apply)
     if (forward_before == get_forward_specs(1) && backward_before == get_backward_specs(1))
         return;
 
-    const HostParametersGuard parameters_guard(*this);
-    const HostStatesGuard states_guard(*this);
+    const HostAccess parameters_guard(*this);
+    const auto states_guard = HostAccess::for_states(*this);
     const VectorR saved_parameters = parameter_store.master.as_vector();
     const VectorR saved_states = states.as_vector();
     compile(config);
@@ -760,8 +760,8 @@ void Network::initialize_parameters(void (Operator::*initializer)())
 {
     mark_parameters_changed();
 
-    const HostParametersGuard guard(*this);
-    const HostStatesGuard states_guard(*this);
+    const HostAccess guard(*this);
+    const auto states_guard = HostAccess::for_states(*this);
 
     for (const auto& layer : layers)
         for (Operator* op : layer->get_operators())
@@ -1276,13 +1276,9 @@ Network::ParameterSlotTotals Network::for_each_parameter_slot(
                 totals.fp32_elements += get_aligned_size(slot.scale_channels);
             }
             else if (dtype == Type::BF16)
-            {
                 totals.bf16_elements += aligned;
-            }
             else
-            {
                 totals.fp32_elements += aligned;
-            }
         }
     }
 

@@ -539,11 +539,8 @@ TEST(ImageDataset, LoadingAugmentationDisablesDeviceResidency)
     policy.reflection_axis_x = true;
     configured_dataset.set_augmentation_policy(policy);
 
-    JsonWriter writer;
-    configured_dataset.to_JSON(writer);
-
-    JsonDocument document;
-    document.set_root(Json::parse(writer.c_str()));
+    Json document;
+    configured_dataset.to_JSON(document);
 
     ImageDataset resident_dataset(fixture.root);
     resident_dataset.set_storage_mode(Dataset::StorageMode::GPUPersistantData);
@@ -654,9 +651,8 @@ TEST(ImageDataset, AugmentationPolicyValidationIsAtomicAndAppliesToJson)
     for (const char* field : {"RandomRotationMinimum", "RandomHorizontalTranslationMinimum",
                              "RandomVerticalTranslationMinimum"})
     {
-        JsonDocument document;
-        document.set_root(Json::parse(original));
-        document.get_root()["Dataset"]["DataSource"].set(field, 1.0f);
+        Json document = Json::parse(original);
+        document["Dataset"]["DataSource"].set(field, 1.0f);
         EXPECT_THROW(dataset.from_JSON(document), runtime_error);
     }
 }
@@ -694,13 +690,12 @@ TEST(ImageDataset, AugmentationFactorIsBoundedByDistinctTransformations)
     dataset.set_augmentation_policy(policy);
     EXPECT_EQ(dataset.get_augmentation_factor(), Dataset::MAX_AUGMENTATION_FACTOR);
 
-    JsonDocument document;
-    document.set_root(Json::parse(augmentation_json(dataset)));
+    Json document = Json::parse(augmentation_json(dataset));
     dataset.set_augmentation_policy({});
     EXPECT_EQ(dataset.get_augmentation_factor(), 0);
     dataset.from_JSON(document);
     EXPECT_EQ(dataset.get_augmentation_factor(), Dataset::MAX_AUGMENTATION_FACTOR);
-    document.get_root()["Dataset"]["DataSource"].set("AugmentationFactor", Dataset::MAX_AUGMENTATION_FACTOR + 1);
+    document["Dataset"]["DataSource"].set("AugmentationFactor", Dataset::MAX_AUGMENTATION_FACTOR + 1);
     EXPECT_THROW(dataset.from_JSON(document), runtime_error);
 }
 

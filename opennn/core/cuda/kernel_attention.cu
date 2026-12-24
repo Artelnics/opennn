@@ -323,9 +323,7 @@ __global__ void rope_apply_kernel(const int seq, const int model_dim, const int 
             out[base_e] = static_cast<T>(static_cast<float>(in[base_e]) * cr[d] + SIGN * partner * sr[d]);
         }
         else
-        {
             out[base_e] = in[base_e];
-        }
     }
 }
 

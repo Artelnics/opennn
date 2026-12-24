@@ -35,7 +35,7 @@ public:
     Index get_vocabulary_size() const { return tokenizer ? tokenizer->get_vocabulary_size() : 0; }
 
     void read_JSON_body(const Json*) override;
-    void write_JSON_body(JsonWriter&) const override;
+    void write_JSON_body(Json&) const override;
 
 private:
 

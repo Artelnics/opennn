@@ -68,12 +68,12 @@ void Tokenizer::read_JSON_body(const Json* tokenizer_layer_element)
         read_json_string(tokenizer_layer_element, "TokenizerKind")));
 }
 
-void Tokenizer::write_JSON_body(JsonWriter& printer) const
+void Tokenizer::write_JSON_body(Json& json) const
 {
-    write_json(printer, {{"Role", variable_role_to_string(variable_role)}});
+    json.set("Role", variable_role_to_string(variable_role));
 
     if (tokenizer)
-        write_json(printer, {{"TokenizerKind", tokenizer->get_kind()}});
+        json.set("TokenizerKind", tokenizer->get_kind());
 }
 
 }

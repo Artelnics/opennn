@@ -150,9 +150,9 @@ void Upsampling::read_JSON_body(const Json* root)
     set_scale_factor(read_json_index(root, "ScaleFactor"));
 }
 
-void Upsampling::write_JSON_body(JsonWriter& writer) const
+void Upsampling::write_JSON_body(Json& json) const
 {
-    add_json_field(writer, "ScaleFactor", upsampling.scale_factor);
+    json.set("ScaleFactor", upsampling.scale_factor);
 }
 
 }

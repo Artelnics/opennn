@@ -199,14 +199,14 @@ unique_ptr<Layer> make_serializable_layer(LayerType type)
 
 string serialize_layer(const Layer& layer)
 {
-    JsonWriter writer;
+    Json writer;
     layer.to_JSON(writer);
-    return writer.c_str();
+    return writer.dump();
 }
 
-void expect_nondefault_fields(const LayerType type, const JsonDocument& document)
+void expect_nondefault_fields(const LayerType type, const Json& document)
 {
-    const Json* root = document.first_child(layer_type_to_string(type));
+    const Json* root = document.find(layer_type_to_string(type));
     ASSERT_NE(root, nullptr);
     ASSERT_TRUE(root->has("Trainable"));
     EXPECT_FALSE(read_json_bool(root, "Trainable"));
@@ -286,8 +286,8 @@ TEST(LayerRegistryTest, AliasesConstructConfiguredComponents)
     legacy_bounding_body.set("BoundingMethod", "Bounding");
     legacy_bounding_body.set("LowerBounds", "-2 -1");
     legacy_bounding_body.set("UpperBounds", "3 4");
-    const JsonDocument legacy_bounding_document =
-        JsonDocument::wrap("Bounding", std::move(legacy_bounding_body));
+    const Json legacy_bounding_document =
+        Json::wrap("Bounding", std::move(legacy_bounding_body));
 
     legacy_bounding->from_JSON(legacy_bounding_document);
     const auto* restored_clamping =
@@ -299,10 +299,9 @@ TEST(LayerRegistryTest, AliasesConstructConfiguredComponents)
     EXPECT_FLOAT_EQ(restored_clamping->get_upper_bounds()(1), 4.0f);
 
     const string migrated_json = serialize_layer(*restored_clamping);
-    JsonDocument migrated_document;
-    migrated_document.set_root(Json::parse(migrated_json));
-    EXPECT_EQ(migrated_document.first_child("Bounding"), nullptr);
-    const Json* migrated_root = migrated_document.first_child("Clamping");
+    Json migrated_document = Json::parse(migrated_json);
+    EXPECT_EQ(migrated_document.find("Bounding"), nullptr);
+    const Json* migrated_root = migrated_document.find("Clamping");
     ASSERT_NE(migrated_root, nullptr);
     EXPECT_EQ(migrated_root->find("BoundingMethod"), nullptr);
     EXPECT_EQ(read_json_string(migrated_root, "ClampingMethod"), "Clamping");
@@ -323,11 +322,10 @@ TEST(LayerRegistryTest, AliasesConstructConfiguredComponents)
     EXPECT_EQ(configured_normalization->get_method(), NormalizationMethod::RMS);
 
     const string rms_json = serialize_layer(*rms_normalization);
-    JsonDocument rms_document;
-    rms_document.set_root(Json::parse(rms_json));
+    Json rms_document = Json::parse(rms_json);
 
-    EXPECT_EQ(rms_document.first_child("RMSNormalization3d"), nullptr);
-    const Json* rms_root = rms_document.first_child("Normalization3d");
+    EXPECT_EQ(rms_document.find("RMSNormalization3d"), nullptr);
+    const Json* rms_root = rms_document.find("Normalization3d");
     ASSERT_NE(rms_root, nullptr);
     EXPECT_EQ(read_json_string(rms_root, "Method"), "RMS");
 
@@ -341,8 +339,8 @@ TEST(LayerRegistryTest, AliasesConstructConfiguredComponents)
     Json legacy_body = *rms_root;
     erase_if(legacy_body.as_object(),
              [](const auto& field) { return field.first == "Method"; });
-    const JsonDocument legacy_document =
-        JsonDocument::wrap("RMSNormalization3d", std::move(legacy_body));
+    const Json legacy_document =
+        Json::wrap("RMSNormalization3d", std::move(legacy_body));
 
     const unique_ptr<Layer> legacy_restored = create_layer("RMSNormalization3d");
     legacy_restored->from_JSON(legacy_document);
@@ -382,8 +380,7 @@ TEST(LayerRegistryTest, EveryLayerStateRoundTripsThroughJSONAndTheFactory)
         if (original->get_is_trainable()) original->set_is_trainable(false);
 
         const string original_json = serialize_layer(*original);
-        JsonDocument document;
-        document.set_root(Json::parse(original_json));
+        Json document = Json::parse(original_json);
         expect_nondefault_fields(type, document);
 
         const unique_ptr<Layer> restored = create_layer(name);

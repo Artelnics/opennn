@@ -201,7 +201,7 @@ void Batch::set(const Index new_batch_size,
         input.type == Type::BF16
         && !host_bf16_input_cast
         && storage != BatchStorage::HostOnly
-        && !dataset->uses_device_residency();
+        && !dataset->is_device_resident();
 
     const Index fp32_staging_bytes = needs_fp32_staging
         ? input.shape.size() * Index(sizeof(float))
@@ -216,7 +216,7 @@ void Batch::set(const Index new_batch_size,
         format("samples={}", batch_size));
 
     const bool may_use_device_gather =
-        dataset->uses_device_residency();
+        dataset->is_device_resident();
 
     const Index gather_indices_bytes = may_use_device_gather
         ? batch_size * Index(sizeof(int))
@@ -508,11 +508,10 @@ void Batch::record_h2d_done(DeviceStream stream)
 
 void Batch::wait_h2d_complete()
 {
-    if (h2d_done_recorded)
-    {
-        device::synchronize_event(h2d_done_event.get());
-        h2d_done_recorded = false;
-    }
+    if (!h2d_done_recorded) return;
+
+    device::synchronize_event(h2d_done_event.get());
+    h2d_done_recorded = false;
 }
 
 void Batch::wait_h2d_on_compute_stream()

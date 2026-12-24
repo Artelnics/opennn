@@ -28,9 +28,9 @@ public:
 
     string get_input_selection_name() const { return input_selection ? input_selection->get_name() : string(); }
 
-    void from_JSON(const JsonDocument&);
+    void from_JSON(const Json&);
 
-    void to_JSON(JsonWriter&) const;
+    void to_JSON(Json&) const;
 
     void save(const filesystem::path&) const;
     void load(const filesystem::path&);

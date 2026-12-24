@@ -5,8 +5,10 @@
 
 #include "opennn/core/opennn_types.h"
 
+#include <cstdio>
 #include <type_traits>
 #include <functional>
+#include <memory>
 
 namespace opennn
 {
@@ -40,8 +42,8 @@ public:
 
     FileReader(const FileReader&)            = delete;
     FileReader& operator=(const FileReader&) = delete;
-    FileReader(FileReader&&)                 = delete;
-    FileReader& operator=(FileReader&&)      = delete;
+    FileReader(FileReader&&) noexcept;
+    FileReader& operator=(FileReader&&) noexcept;
 
     void open(const filesystem::path&);
     void close();
@@ -57,8 +59,16 @@ public:
     }
 
     uint64_t file_size() const;
+    // The full-file view survives moves and remains valid until close() or open().
+    string_view view() { return load_view(true); }
+    string_view open_view(const filesystem::path&);
 
 private:
+    bool open_file(const filesystem::path&, bool allow_shared_writer);
+    string_view load_view(bool allow_mapping);
+
+    string_view contents_;
+    unique_ptr<char[]> buffer_;
 #if defined(_WIN32)
     void* handle_ = nullptr;
 #else
@@ -81,6 +91,7 @@ class FileWriter
 {
 public:
     FileWriter() = default;
+    explicit FileWriter(const filesystem::path& destination) : FileWriter() { open(destination); }
     ~FileWriter();
 
     FileWriter(const FileWriter&)            = delete;
@@ -99,39 +110,15 @@ public:
         write(span<const std::byte>(as_bytes(buffer)));
     }
 
-    void finish_with_rename(const filesystem::path&);
+    void commit();
+    static void discard_abandoned(const filesystem::path& directory);
 
 private:
+    void discard();
+    filesystem::path destination_;
     filesystem::path tmp_path_;
     ofstream stream_;
-};
-
-class FileMapping
-{
-public:
-    FileMapping() = default;
-    ~FileMapping();
-
-    FileMapping(const FileMapping&)            = delete;
-    FileMapping& operator=(const FileMapping&) = delete;
-    FileMapping(FileMapping&&) noexcept;
-    FileMapping& operator=(FileMapping&&) noexcept;
-
-    bool map(const filesystem::path&);
-    void reset();
-
-    const char* data() const { return data_; }
-    size_t      size() const { return size_; }
-
-private:
-    const char* data_ = nullptr;
-    size_t      size_ = 0;
-#if defined(_WIN32)
-    void* file_handle_    = nullptr;
-    void* mapping_handle_ = nullptr;
-#else
-    int fd_ = -1;
-#endif
+    std::FILE* owner_ = nullptr;
 };
 
 }

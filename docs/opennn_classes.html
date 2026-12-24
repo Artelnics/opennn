@@ -1,0 +1,1345 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>OpenNN: diagrama de clases</title>
+<style>
+  :root { --ink:#1f2a37; --muted:#6b7684; --line:#d5dbe3; --accent:#2f6fde; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; font-family:"Segoe UI", system-ui, sans-serif; color:var(--ink); background:#f6f8fa; }
+  header { display:flex; gap:10px; align-items:center; padding:8px 14px; background:#fff; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0 10px 0 0; font-weight:600; }
+  input[type=search] { width:220px; padding:6px 10px; border:1px solid var(--line); border-radius:6px; font:inherit; }
+  button { min-width:36px; padding:6px 10px; border:1px solid var(--line); background:#fff; border-radius:6px; font:inherit; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  .zoom { display:flex; align-items:center; gap:4px; }
+  .zoom button { font-size:16px; line-height:1; padding:5px 10px; }
+  #pct { width:52px; text-align:center; font-size:13px; color:var(--muted); }
+  label { font-size:13px; color:var(--muted); display:flex; align-items:center; gap:4px; cursor:pointer; }
+  .legend { display:flex; gap:12px; align-items:center; font-size:12px; color:var(--muted); margin-left:auto; }
+  .legend svg { vertical-align:middle; }
+  body { display:flex; flex-direction:column; }
+  main { position:relative; flex:1; min-height:0; }
+  #view { position:absolute; inset:0; overflow:auto; }
+  #view > svg { display:block; margin:0 auto; }
+  #panel { position:absolute; right:22px; top:12px; width:300px; max-height:calc(100% - 24px); overflow:auto; background:#fff;
+           border:1px solid var(--line); border-radius:8px; padding:12px 14px; font-size:13px; box-shadow:0 2px 8px rgba(0,0,0,.08); display:none; }
+  #panel h2 { font-size:15px; margin:0 0 2px; }
+  #panel .file { color:var(--muted); font-size:12px; margin-bottom:8px; word-break:break-all; }
+  #panel h3 { font-size:12px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:10px 0 4px; font-weight:600; }
+  #panel a { color:var(--accent); text-decoration:none; cursor:pointer; margin-right:8px; display:inline-block; }
+  #panel a:hover { text-decoration:underline; }
+  #panel .close { float:right; border:none; min-width:0; padding:0 4px; color:var(--muted); }
+  .node, .edge { transition:opacity .15s; }
+  .dim { opacity:.12; }
+  .node.sel path, .node.sel polygon { stroke:var(--accent); stroke-width:2.5px; }
+  .node { cursor:pointer; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>OpenNN · Diagrama de clases</h1>
+  <span style="font-size:12px;color:#475569">95 clases · dev · ebf29171c · copia de trabajo</span>
+  <div class="zoom">
+    <button id="out" title="Alejar (tecla −)">−</button>
+    <span id="pct">100 %</span>
+    <button id="in" title="Acercar (tecla +)">+</button>
+    <button id="one" title="Tamaño real">100 %</button>
+    <button id="width" title="Ajustar al ancho de la ventana">Ancho</button>
+    <button id="all" title="Ver el diagrama entero">Todo</button>
+  </div>
+  <input type="search" id="search" placeholder="Buscar una clase…" list="names">
+  <datalist id="names"></datalist>
+  <label><input type="checkbox" id="showCompose" checked> composición</label>
+  <label><input type="checkbox" id="showAssoc" checked> punteros</label>
+  <div class="legend">
+    <span><svg width="44" height="12"><line x1="2" y1="6" x2="32" y2="6" stroke="#5b6b7f"/><polygon points="32,1 42,6 32,11" fill="#fff" stroke="#5b6b7f"/></svg> hereda de</span>
+    <span><svg width="44" height="12"><polygon points="2,6 8,2 14,6 8,10" fill="#8a6d3b"/><line x1="14" y1="6" x2="42" y2="6" stroke="#8a6d3b"/></svg> contiene</span>
+    <span><svg width="44" height="12"><line x1="2" y1="6" x2="34" y2="6" stroke="#9aa6b5" stroke-dasharray="4,3"/><polyline points="32,2 40,6 32,10" fill="none" stroke="#9aa6b5"/></svg> apunta a</span>
+  </div>
+</header>
+<main>
+  <div id="view"><svg width="886pt" height="2300pt"
+ viewBox="0.00 0.00 886.00 2300.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 2296.32)">
+<title>OpenNN</title>
+<polygon fill="white" stroke="none" points="-4,4 -4,-2296.32 882.26,-2296.32 882.26,4 -4,4"/>
+<text xml:space="preserve" text-anchor="middle" x="341.75" y="-2269.32" font-family="Segoe UI" font-size="20.00">OpenNN · Diagrama de clases · 95 clases · dev · ebf29171c · copia de trabajo</text>
+<g id="c_core" class="cluster">
+<title>cluster_core</title>
+<path fill="#eef2f7" stroke="#b8c2cf" d="M20,-2026.32C20,-2026.32 804.12,-2026.32 804.12,-2026.32 810.12,-2026.32 816.12,-2032.32 816.12,-2038.32 816.12,-2038.32 816.12,-2237.32 816.12,-2237.32 816.12,-2243.32 810.12,-2249.32 804.12,-2249.32 804.12,-2249.32 20,-2249.32 20,-2249.32 14,-2249.32 8,-2243.32 8,-2237.32 8,-2237.32 8,-2038.32 8,-2038.32 8,-2032.32 14,-2026.32 20,-2026.32"/>
+<text xml:space="preserve" text-anchor="middle" x="792.75" y="-2230.12" font-family="Segoe UI" font-size="16.00">core</text>
+</g>
+<g id="c_dataset" class="cluster">
+<title>cluster_dataset</title>
+<path fill="#eaf5ec" stroke="#b8c2cf" d="M511.95,-393.32C511.95,-393.32 800.37,-393.32 800.37,-393.32 806.37,-393.32 812.37,-399.32 812.37,-405.32 812.37,-405.32 812.37,-604.32 812.37,-604.32 812.37,-610.32 806.37,-616.32 800.37,-616.32 800.37,-616.32 511.95,-616.32 511.95,-616.32 505.95,-616.32 499.95,-610.32 499.95,-604.32 499.95,-604.32 499.95,-405.32 499.95,-405.32 499.95,-399.32 505.95,-393.32 511.95,-393.32"/>
+<text xml:space="preserve" text-anchor="middle" x="778.5" y="-597.12" font-family="Segoe UI" font-size="16.00">dataset</text>
+</g>
+<g id="c_network" class="cluster">
+<title>cluster_network</title>
+<path fill="#eef0fb" stroke="#b8c2cf" d="M30.88,-1169.32C30.88,-1169.32 805.75,-1169.32 805.75,-1169.32 811.75,-1169.32 817.75,-1175.32 817.75,-1181.32 817.75,-1181.32 817.75,-2006.32 817.75,-2006.32 817.75,-2012.32 811.75,-2018.32 805.75,-2018.32 805.75,-2018.32 30.88,-2018.32 30.88,-2018.32 24.88,-2018.32 18.88,-2012.32 18.88,-2006.32 18.88,-2006.32 18.88,-1181.32 18.88,-1181.32 18.88,-1175.32 24.88,-1169.32 30.88,-1169.32"/>
+<text xml:space="preserve" text-anchor="middle" x="781.25" y="-1999.12" font-family="Segoe UI" font-size="16.00">network</text>
+</g>
+<g id="c_network_layers" class="cluster">
+<title>cluster_network_layers</title>
+<path fill="none" stroke="#9aa6b5" stroke-dasharray="5,2" d="M71.39,-1207.32C71.39,-1207.32 796.25,-1207.32 796.25,-1207.32 802.25,-1207.32 808.25,-1213.32 808.25,-1219.32 808.25,-1219.32 808.25,-1670.32 808.25,-1670.32 808.25,-1676.32 802.25,-1682.32 796.25,-1682.32 796.25,-1682.32 71.39,-1682.32 71.39,-1682.32 65.39,-1682.32 59.39,-1676.32 59.39,-1670.32 59.39,-1670.32 59.39,-1219.32 59.39,-1219.32 59.39,-1213.32 65.39,-1207.32 71.39,-1207.32"/>
+<text xml:space="preserve" text-anchor="middle" x="784.12" y="-1665.97" font-family="Segoe UI" font-size="13.00">layers</text>
+</g>
+<g id="c_network_operators" class="cluster">
+<title>cluster_network_operators</title>
+<path fill="none" stroke="#9aa6b5" stroke-dasharray="5,2" d="M44.38,-1720.32C44.38,-1720.32 797.75,-1720.32 797.75,-1720.32 803.75,-1720.32 809.75,-1726.32 809.75,-1732.32 809.75,-1732.32 809.75,-1814.32 809.75,-1814.32 809.75,-1820.32 803.75,-1826.32 797.75,-1826.32 797.75,-1826.32 44.38,-1826.32 44.38,-1826.32 38.38,-1826.32 32.38,-1820.32 32.38,-1814.32 32.38,-1814.32 32.38,-1732.32 32.38,-1732.32 32.38,-1726.32 38.38,-1720.32 44.38,-1720.32"/>
+<text xml:space="preserve" text-anchor="middle" x="774.37" y="-1809.97" font-family="Segoe UI" font-size="13.00">operators</text>
+</g>
+<g id="c_models" class="cluster">
+<title>cluster_models</title>
+<path fill="#fbf0e6" stroke="#b8c2cf" d="M261.66,-969.32C261.66,-969.32 805.62,-969.32 805.62,-969.32 811.62,-969.32 817.62,-975.32 817.62,-981.32 817.62,-981.32 817.62,-1149.32 817.62,-1149.32 817.62,-1155.32 811.62,-1161.32 805.62,-1161.32 805.62,-1161.32 261.66,-1161.32 261.66,-1161.32 255.66,-1161.32 249.66,-1155.32 249.66,-1149.32 249.66,-1149.32 249.66,-981.32 249.66,-981.32 249.66,-975.32 255.66,-969.32 261.66,-969.32"/>
+<text xml:space="preserve" text-anchor="middle" x="783.75" y="-1142.12" font-family="Segoe UI" font-size="16.00">models</text>
+</g>
+<g id="c_training" class="cluster">
+<title>cluster_training</title>
+<path fill="#fbeef0" stroke="#b8c2cf" d="M65,-241.32C65,-241.32 780.87,-241.32 780.87,-241.32 786.87,-241.32 792.87,-247.32 792.87,-253.32 792.87,-253.32 792.87,-373.32 792.87,-373.32 792.87,-379.32 786.87,-385.32 780.87,-385.32 780.87,-385.32 65,-385.32 65,-385.32 59,-385.32 53,-379.32 53,-373.32 53,-373.32 53,-253.32 53,-253.32 53,-247.32 59,-241.32 65,-241.32"/>
+<text xml:space="preserve" text-anchor="middle" x="757.87" y="-366.12" font-family="Segoe UI" font-size="16.00">training</text>
+</g>
+<g id="c_evaluation" class="cluster">
+<title>cluster_evaluation</title>
+<path fill="#f3eefb" stroke="#b8c2cf" d="M710.36,-165.32C710.36,-165.32 775.11,-165.32 775.11,-165.32 781.11,-165.32 787.11,-171.32 787.11,-177.32 787.11,-177.32 787.11,-221.32 787.11,-221.32 787.11,-227.32 781.11,-233.32 775.11,-233.32 775.11,-233.32 710.36,-233.32 710.36,-233.32 704.36,-233.32 698.36,-227.32 698.36,-221.32 698.36,-221.32 698.36,-177.32 698.36,-177.32 698.36,-171.32 704.36,-165.32 710.36,-165.32"/>
+<text xml:space="preserve" text-anchor="middle" x="742.73" y="-214.12" font-family="Segoe UI" font-size="16.00">evaluation</text>
+</g>
+<g id="c_model_selection" class="cluster">
+<title>cluster_model_selection</title>
+<path fill="#eef8f8" stroke="#b8c2cf" d="M275.16,-27.32C275.16,-27.32 789.5,-27.32 789.5,-27.32 795.5,-27.32 801.5,-33.32 801.5,-39.32 801.5,-39.32 801.5,-145.32 801.5,-145.32 801.5,-151.32 795.5,-157.32 789.5,-157.32 789.5,-157.32 275.16,-157.32 275.16,-157.32 269.16,-157.32 263.16,-151.32 263.16,-145.32 263.16,-145.32 263.16,-39.32 263.16,-39.32 263.16,-33.32 269.16,-27.32 275.16,-27.32"/>
+<text xml:space="preserve" text-anchor="middle" x="736.5" y="-138.12" font-family="Segoe UI" font-size="16.00">model_selection</text>
+</g>
+<g id="c_response_optimization" class="cluster">
+<title>cluster_response_optimization</title>
+<path fill="#f8f6e8" stroke="#b8c2cf" d="M255.28,-699.32C255.28,-699.32 804.87,-699.32 804.87,-699.32 810.87,-699.32 816.87,-705.32 816.87,-711.32 816.87,-711.32 816.87,-786.32 816.87,-786.32 816.87,-792.32 810.87,-798.32 804.87,-798.32 804.87,-798.32 255.28,-798.32 255.28,-798.32 249.28,-798.32 243.28,-792.32 243.28,-786.32 243.28,-786.32 243.28,-711.32 243.28,-711.32 243.28,-705.32 249.28,-699.32 255.28,-699.32"/>
+<text xml:space="preserve" text-anchor="middle" x="729" y="-779.12" font-family="Segoe UI" font-size="16.00">response_optimization</text>
+</g>
+<!-- Configuration -->
+<g id="n_Configuration" class="node">
+<title>Configuration</title>
+<path fill="white" stroke="#5b6b7f" d="M778.42,-2118.12C778.42,-2118.12 708.04,-2118.12 708.04,-2118.12 704.44,-2118.12 700.84,-2114.52 700.84,-2110.92 700.84,-2110.92 700.84,-2103.72 700.84,-2103.72 700.84,-2100.12 704.44,-2096.52 708.04,-2096.52 708.04,-2096.52 778.42,-2096.52 778.42,-2096.52 782.02,-2096.52 785.62,-2100.12 785.62,-2103.72 785.62,-2103.72 785.62,-2110.92 785.62,-2110.92 785.62,-2114.52 782.02,-2118.12 778.42,-2118.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-2104.37" font-family="Segoe UI" font-size="11.00">Configuration</text>
+</g>
+<!-- CublasMathModeGuard -->
+<g id="n_CublasMathModeGuard" class="node">
+<title>CublasMathModeGuard</title>
+<path fill="white" stroke="#5b6b7f" d="M594.14,-2118.12C594.14,-2118.12 475.76,-2118.12 475.76,-2118.12 472.16,-2118.12 468.56,-2114.52 468.56,-2110.92 468.56,-2110.92 468.56,-2103.72 468.56,-2103.72 468.56,-2100.12 472.16,-2096.52 475.76,-2096.52 475.76,-2096.52 594.14,-2096.52 594.14,-2096.52 597.74,-2096.52 601.34,-2100.12 601.34,-2103.72 601.34,-2103.72 601.34,-2110.92 601.34,-2110.92 601.34,-2114.52 597.74,-2118.12 594.14,-2118.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-2104.37" font-family="Segoe UI" font-size="11.00">CublasMathModeGuard</text>
+</g>
+<!-- Configuration&#45;&gt;CublasMathModeGuard -->
+<!-- CublasPointerModeGuard -->
+<g id="n_CublasPointerModeGuard" class="node">
+<title>CublasPointerModeGuard</title>
+<path fill="white" stroke="#5b6b7f" d="M379.86,-2118.12C379.86,-2118.12 250.98,-2118.12 250.98,-2118.12 247.38,-2118.12 243.78,-2114.52 243.78,-2110.92 243.78,-2110.92 243.78,-2103.72 243.78,-2103.72 243.78,-2100.12 247.38,-2096.52 250.98,-2096.52 250.98,-2096.52 379.86,-2096.52 379.86,-2096.52 383.46,-2096.52 387.06,-2100.12 387.06,-2103.72 387.06,-2103.72 387.06,-2110.92 387.06,-2110.92 387.06,-2114.52 383.46,-2118.12 379.86,-2118.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-2104.37" font-family="Segoe UI" font-size="11.00">CublasPointerModeGuard</text>
+</g>
+<!-- CublasMathModeGuard&#45;&gt;CublasPointerModeGuard -->
+<!-- CudaAllocationGrowthGuard -->
+<g id="n_CudaAllocationGrowthGuard" class="node">
+<title>CudaAllocationGrowthGuard</title>
+<path fill="white" stroke="#5b6b7f" d="M165.58,-2118.12C165.58,-2118.12 23.2,-2118.12 23.2,-2118.12 19.6,-2118.12 16,-2114.52 16,-2110.92 16,-2110.92 16,-2103.72 16,-2103.72 16,-2100.12 19.6,-2096.52 23.2,-2096.52 23.2,-2096.52 165.58,-2096.52 165.58,-2096.52 169.18,-2096.52 172.78,-2100.12 172.78,-2103.72 172.78,-2103.72 172.78,-2110.92 172.78,-2110.92 172.78,-2114.52 169.18,-2118.12 165.58,-2118.12"/>
+<text xml:space="preserve" text-anchor="middle" x="94.39" y="-2104.37" font-family="Segoe UI" font-size="11.00">CudaAllocationGrowthGuard</text>
+</g>
+<!-- CublasPointerModeGuard&#45;&gt;CudaAllocationGrowthGuard -->
+<!-- CudaBlockCacheBypass -->
+<g id="n_CudaBlockCacheBypass" class="node">
+<title>CudaBlockCacheBypass</title>
+<path fill="white" stroke="#5b6b7f" d="M800.92,-2149.12C800.92,-2149.12 685.54,-2149.12 685.54,-2149.12 681.94,-2149.12 678.34,-2145.52 678.34,-2141.92 678.34,-2141.92 678.34,-2134.72 678.34,-2134.72 678.34,-2131.12 681.94,-2127.52 685.54,-2127.52 685.54,-2127.52 800.92,-2127.52 800.92,-2127.52 804.52,-2127.52 808.12,-2131.12 808.12,-2134.72 808.12,-2134.72 808.12,-2141.92 808.12,-2141.92 808.12,-2145.52 804.52,-2149.12 800.92,-2149.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-2135.37" font-family="Segoe UI" font-size="11.00">CudaBlockCacheBypass</text>
+</g>
+<!-- CudaEvent -->
+<g id="n_CudaEvent" class="node">
+<title>CudaEvent</title>
+<path fill="white" stroke="#5b6b7f" d="M561.89,-2149.12C561.89,-2149.12 508.01,-2149.12 508.01,-2149.12 504.41,-2149.12 500.81,-2145.52 500.81,-2141.92 500.81,-2141.92 500.81,-2134.72 500.81,-2134.72 500.81,-2131.12 504.41,-2127.52 508.01,-2127.52 508.01,-2127.52 561.89,-2127.52 561.89,-2127.52 565.49,-2127.52 569.09,-2131.12 569.09,-2134.72 569.09,-2134.72 569.09,-2141.92 569.09,-2141.92 569.09,-2145.52 565.49,-2149.12 561.89,-2149.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-2135.37" font-family="Segoe UI" font-size="11.00">CudaEvent</text>
+</g>
+<!-- CudaBlockCacheBypass&#45;&gt;CudaEvent -->
+<!-- CudaGraphWorkspaceScope -->
+<g id="n_CudaGraphWorkspaceScope" class="node">
+<title>CudaGraphWorkspaceScope</title>
+<path fill="white" stroke="#5b6b7f" d="M385.86,-2149.12C385.86,-2149.12 244.98,-2149.12 244.98,-2149.12 241.38,-2149.12 237.78,-2145.52 237.78,-2141.92 237.78,-2141.92 237.78,-2134.72 237.78,-2134.72 237.78,-2131.12 241.38,-2127.52 244.98,-2127.52 244.98,-2127.52 385.86,-2127.52 385.86,-2127.52 389.46,-2127.52 393.06,-2131.12 393.06,-2134.72 393.06,-2134.72 393.06,-2141.92 393.06,-2141.92 393.06,-2145.52 389.46,-2149.12 385.86,-2149.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-2135.37" font-family="Segoe UI" font-size="11.00">CudaGraphWorkspaceScope</text>
+</g>
+<!-- CudaEvent&#45;&gt;CudaGraphWorkspaceScope -->
+<!-- EnumMap -->
+<g id="n_EnumMap" class="node">
+<title>EnumMap</title>
+<path fill="white" stroke="#5b6b7f" d="M120.2,-2149.12C120.2,-2149.12 68.58,-2149.12 68.58,-2149.12 64.98,-2149.12 61.38,-2145.52 61.38,-2141.92 61.38,-2141.92 61.38,-2134.72 61.38,-2134.72 61.38,-2131.12 64.98,-2127.52 68.58,-2127.52 68.58,-2127.52 120.2,-2127.52 120.2,-2127.52 123.8,-2127.52 127.41,-2131.12 127.41,-2134.72 127.41,-2134.72 127.41,-2141.92 127.41,-2141.92 127.41,-2145.52 123.8,-2149.12 120.2,-2149.12"/>
+<text xml:space="preserve" text-anchor="middle" x="94.39" y="-2135.37" font-family="Segoe UI" font-size="11.00">EnumMap</text>
+</g>
+<!-- CudaGraphWorkspaceScope&#45;&gt;EnumMap -->
+<!-- FeatureScalingEndpoint -->
+<g id="n_FeatureScalingEndpoint" class="node">
+<title>FeatureScalingEndpoint</title>
+<path fill="white" stroke="#5b6b7f" d="M153.58,-2056.12C153.58,-2056.12 35.2,-2056.12 35.2,-2056.12 31.6,-2056.12 28,-2052.52 28,-2048.92 28,-2048.92 28,-2041.72 28,-2041.72 28,-2038.12 31.6,-2034.52 35.2,-2034.52 35.2,-2034.52 153.58,-2034.52 153.58,-2034.52 157.18,-2034.52 160.78,-2038.12 160.78,-2041.72 160.78,-2041.72 160.78,-2048.92 160.78,-2048.92 160.78,-2052.52 157.18,-2056.12 153.58,-2056.12"/>
+<text xml:space="preserve" text-anchor="middle" x="94.39" y="-2042.37" font-family="Segoe UI" font-size="11.00">FeatureScalingEndpoint</text>
+</g>
+<!-- FileReader -->
+<g id="n_FileReader" class="node">
+<title>FileReader</title>
+<path fill="white" stroke="#5b6b7f" d="M770.17,-2056.12C770.17,-2056.12 716.29,-2056.12 716.29,-2056.12 712.69,-2056.12 709.09,-2052.52 709.09,-2048.92 709.09,-2048.92 709.09,-2041.72 709.09,-2041.72 709.09,-2038.12 712.69,-2034.52 716.29,-2034.52 716.29,-2034.52 770.17,-2034.52 770.17,-2034.52 773.77,-2034.52 777.37,-2038.12 777.37,-2041.72 777.37,-2041.72 777.37,-2048.92 777.37,-2048.92 777.37,-2052.52 773.77,-2056.12 770.17,-2056.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-2042.37" font-family="Segoe UI" font-size="11.00">FileReader</text>
+</g>
+<!-- FileWriter -->
+<g id="n_FileWriter" class="node">
+<title>FileWriter</title>
+<path fill="white" stroke="#5b6b7f" d="M768.67,-2180.12C768.67,-2180.12 717.79,-2180.12 717.79,-2180.12 714.19,-2180.12 710.59,-2176.52 710.59,-2172.92 710.59,-2172.92 710.59,-2165.72 710.59,-2165.72 710.59,-2162.12 714.19,-2158.52 717.79,-2158.52 717.79,-2158.52 768.67,-2158.52 768.67,-2158.52 772.27,-2158.52 775.87,-2162.12 775.87,-2165.72 775.87,-2165.72 775.87,-2172.92 775.87,-2172.92 775.87,-2176.52 772.27,-2180.12 768.67,-2180.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-2166.37" font-family="Segoe UI" font-size="11.00">FileWriter</text>
+</g>
+<!-- Json -->
+<g id="n_Json" class="node">
+<title>Json</title>
+<path fill="white" stroke="#5b6b7f" d="M554.75,-2180.12C554.75,-2180.12 515.15,-2180.12 515.15,-2180.12 511.55,-2180.12 507.95,-2176.52 507.95,-2172.92 507.95,-2172.92 507.95,-2165.72 507.95,-2165.72 507.95,-2162.12 511.55,-2158.52 515.15,-2158.52 515.15,-2158.52 554.75,-2158.52 554.75,-2158.52 558.35,-2158.52 561.95,-2162.12 561.95,-2165.72 561.95,-2165.72 561.95,-2172.92 561.95,-2172.92 561.95,-2176.52 558.35,-2180.12 554.75,-2180.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-2166.37" font-family="Segoe UI" font-size="11.00">Json</text>
+</g>
+<!-- FileWriter&#45;&gt;Json -->
+<!-- Line -->
+<g id="n_Line" class="node">
+<title>Line</title>
+<path fill="white" stroke="#5b6b7f" d="M335.22,-2180.12C335.22,-2180.12 295.62,-2180.12 295.62,-2180.12 292.02,-2180.12 288.42,-2176.52 288.42,-2172.92 288.42,-2172.92 288.42,-2165.72 288.42,-2165.72 288.42,-2162.12 292.02,-2158.52 295.62,-2158.52 295.62,-2158.52 335.22,-2158.52 335.22,-2158.52 338.82,-2158.52 342.42,-2162.12 342.42,-2165.72 342.42,-2165.72 342.42,-2172.92 342.42,-2172.92 342.42,-2176.52 338.82,-2180.12 335.22,-2180.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-2166.37" font-family="Segoe UI" font-size="11.00">Line</text>
+</g>
+<!-- Json&#45;&gt;Line -->
+<!-- PinnedBuffer -->
+<g id="n_PinnedBuffer" class="node">
+<title>PinnedBuffer</title>
+<path fill="white" stroke="#5b6b7f" d="M127.33,-2180.12C127.33,-2180.12 61.45,-2180.12 61.45,-2180.12 57.85,-2180.12 54.25,-2176.52 54.25,-2172.92 54.25,-2172.92 54.25,-2165.72 54.25,-2165.72 54.25,-2162.12 57.85,-2158.52 61.45,-2158.52 61.45,-2158.52 127.33,-2158.52 127.33,-2158.52 130.93,-2158.52 134.53,-2162.12 134.53,-2165.72 134.53,-2165.72 134.53,-2172.92 134.53,-2172.92 134.53,-2176.52 130.93,-2180.12 127.33,-2180.12"/>
+<text xml:space="preserve" text-anchor="middle" x="94.39" y="-2166.37" font-family="Segoe UI" font-size="11.00">PinnedBuffer</text>
+</g>
+<!-- Line&#45;&gt;PinnedBuffer -->
+<!-- RandomStream -->
+<g id="n_RandomStream" class="node">
+<title>RandomStream</title>
+<path fill="white" stroke="#5b6b7f" d="M782.17,-2211.12C782.17,-2211.12 704.29,-2211.12 704.29,-2211.12 700.69,-2211.12 697.09,-2207.52 697.09,-2203.92 697.09,-2203.92 697.09,-2196.72 697.09,-2196.72 697.09,-2193.12 700.69,-2189.52 704.29,-2189.52 704.29,-2189.52 782.17,-2189.52 782.17,-2189.52 785.77,-2189.52 789.37,-2193.12 789.37,-2196.72 789.37,-2196.72 789.37,-2203.92 789.37,-2203.92 789.37,-2207.52 785.77,-2211.12 782.17,-2211.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-2197.37" font-family="Segoe UI" font-size="11.00">RandomStream</text>
+</g>
+<!-- ScopeExit -->
+<g id="n_ScopeExit" class="node">
+<title>ScopeExit</title>
+<path fill="white" stroke="#5b6b7f" d="M560.39,-2211.12C560.39,-2211.12 509.51,-2211.12 509.51,-2211.12 505.91,-2211.12 502.31,-2207.52 502.31,-2203.92 502.31,-2203.92 502.31,-2196.72 502.31,-2196.72 502.31,-2193.12 505.91,-2189.52 509.51,-2189.52 509.51,-2189.52 560.39,-2189.52 560.39,-2189.52 563.99,-2189.52 567.59,-2193.12 567.59,-2196.72 567.59,-2196.72 567.59,-2203.92 567.59,-2203.92 567.59,-2207.52 563.99,-2211.12 560.39,-2211.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-2197.37" font-family="Segoe UI" font-size="11.00">ScopeExit</text>
+</g>
+<!-- RandomStream&#45;&gt;ScopeExit -->
+<!-- ScopedTimer -->
+<g id="n_ScopedTimer" class="node">
+<title>ScopedTimer</title>
+<path fill="white" stroke="#5b6b7f" d="M349.86,-2211.12C349.86,-2211.12 280.98,-2211.12 280.98,-2211.12 277.38,-2211.12 273.78,-2207.52 273.78,-2203.92 273.78,-2203.92 273.78,-2196.72 273.78,-2196.72 273.78,-2193.12 277.38,-2189.52 280.98,-2189.52 280.98,-2189.52 349.86,-2189.52 349.86,-2189.52 353.46,-2189.52 357.06,-2193.12 357.06,-2196.72 357.06,-2196.72 357.06,-2203.92 357.06,-2203.92 357.06,-2207.52 353.46,-2211.12 349.86,-2211.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-2197.37" font-family="Segoe UI" font-size="11.00">ScopedTimer</text>
+</g>
+<!-- ScopeExit&#45;&gt;ScopedTimer -->
+<!-- Stats -->
+<g id="n_Stats" class="node">
+<title>Stats</title>
+<path fill="white" stroke="#5b6b7f" d="M114.19,-2211.12C114.19,-2211.12 74.59,-2211.12 74.59,-2211.12 70.99,-2211.12 67.39,-2207.52 67.39,-2203.92 67.39,-2203.92 67.39,-2196.72 67.39,-2196.72 67.39,-2193.12 70.99,-2189.52 74.59,-2189.52 74.59,-2189.52 114.19,-2189.52 114.19,-2189.52 117.79,-2189.52 121.39,-2193.12 121.39,-2196.72 121.39,-2196.72 121.39,-2203.92 121.39,-2203.92 121.39,-2207.52 117.79,-2211.12 114.19,-2211.12"/>
+<text xml:space="preserve" text-anchor="middle" x="94.39" y="-2197.37" font-family="Segoe UI" font-size="11.00">Stats</text>
+</g>
+<!-- ScopedTimer&#45;&gt;Stats -->
+<!-- StreamCapture -->
+<g id="n_StreamCapture" class="node">
+<title>StreamCapture</title>
+<path fill="white" stroke="#5b6b7f" d="M780.67,-2087.12C780.67,-2087.12 705.79,-2087.12 705.79,-2087.12 702.19,-2087.12 698.59,-2083.52 698.59,-2079.92 698.59,-2079.92 698.59,-2072.72 698.59,-2072.72 698.59,-2069.12 702.19,-2065.52 705.79,-2065.52 705.79,-2065.52 780.67,-2065.52 780.67,-2065.52 784.27,-2065.52 787.87,-2069.12 787.87,-2072.72 787.87,-2072.72 787.87,-2079.92 787.87,-2079.92 787.87,-2083.52 784.27,-2087.12 780.67,-2087.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-2073.37" font-family="Segoe UI" font-size="11.00">StreamCapture</text>
+</g>
+<!-- ThreadSafeQueue -->
+<g id="n_ThreadSafeQueue" class="node">
+<title>ThreadSafeQueue</title>
+<path fill="white" stroke="#5b6b7f" d="M579.89,-2072.12C579.89,-2072.12 490.01,-2072.12 490.01,-2072.12 486.41,-2072.12 482.81,-2068.52 482.81,-2064.92 482.81,-2064.92 482.81,-2057.72 482.81,-2057.72 482.81,-2054.12 486.41,-2050.52 490.01,-2050.52 490.01,-2050.52 579.89,-2050.52 579.89,-2050.52 583.49,-2050.52 587.09,-2054.12 587.09,-2057.72 587.09,-2057.72 587.09,-2064.92 587.09,-2064.92 587.09,-2068.52 583.49,-2072.12 579.89,-2072.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-2058.37" font-family="Segoe UI" font-size="11.00">ThreadSafeQueue</text>
+</g>
+<!-- StreamCapture&#45;&gt;ThreadSafeQueue -->
+<!-- TrainingArenaPlan -->
+<g id="n_TrainingArenaPlan" class="node">
+<title>TrainingArenaPlan</title>
+<path fill="white" stroke="#5b6b7f" d="M359.99,-1977.12C359.99,-1977.12 270.86,-1977.12 270.86,-1977.12 267.26,-1977.12 263.66,-1973.52 263.66,-1969.92 263.66,-1969.92 263.66,-1962.72 263.66,-1962.72 263.66,-1959.12 267.26,-1955.52 270.86,-1955.52 270.86,-1955.52 359.99,-1955.52 359.99,-1955.52 363.59,-1955.52 367.19,-1959.12 367.19,-1962.72 367.19,-1962.72 367.19,-1969.92 367.19,-1969.92 367.19,-1973.52 363.59,-1977.12 359.99,-1977.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-1963.37" font-family="Segoe UI" font-size="11.00">TrainingArenaPlan</text>
+</g>
+<!-- ThreadSafeQueue&#45;&gt;TrainingArenaPlan -->
+<!-- CsvFile -->
+<g id="n_CsvFile" class="node">
+<title>CsvFile</title>
+<path fill="white" stroke="#5b6b7f" d="M763.03,-423.12C763.03,-423.12 723.43,-423.12 723.43,-423.12 719.83,-423.12 716.23,-419.52 716.23,-415.92 716.23,-415.92 716.23,-408.72 716.23,-408.72 716.23,-405.12 719.83,-401.52 723.43,-401.52 723.43,-401.52 763.03,-401.52 763.03,-401.52 766.63,-401.52 770.23,-405.12 770.23,-408.72 770.23,-408.72 770.23,-415.92 770.23,-415.92 770.23,-419.52 766.63,-423.12 763.03,-423.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-409.37" font-family="Segoe UI" font-size="11.00">CsvFile</text>
+</g>
+<!-- CsvFile&#45;&gt;FileReader -->
+<g id="e_c_CsvFile_FileReader" class="edge">
+<title>CsvFile&#45;&gt;FileReader</title>
+<path fill="none" stroke="#8a6d3b" d="M780.85,-408.54C804.61,-408.44 833.84,-412.97 850.25,-432.82 878.26,-466.71 876.89,-1980.84 850.25,-2015.82 833.55,-2037.75 802.11,-2044.38 777.61,-2045.97"/>
+<polygon fill="#8a6d3b" stroke="#8a6d3b" points="780.87,-408.54 776.18,-411.89 771.28,-408.85 775.97,-405.5 780.87,-408.54"/>
+</g>
+<!-- Dataset -->
+<g id="n_Dataset" class="node">
+<title>Dataset</title>
+<path fill="white" stroke="#5b6b7f" d="M554.75,-516.12C554.75,-516.12 515.15,-516.12 515.15,-516.12 511.55,-516.12 507.95,-512.52 507.95,-508.92 507.95,-508.92 507.95,-501.72 507.95,-501.72 507.95,-498.12 511.55,-494.52 515.15,-494.52 515.15,-494.52 554.75,-494.52 554.75,-494.52 558.35,-494.52 561.95,-498.12 561.95,-501.72 561.95,-501.72 561.95,-508.92 561.95,-508.92 561.95,-512.52 558.35,-516.12 554.75,-516.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-502.37" font-family="Segoe UI" font-size="11.00">Dataset</text>
+</g>
+<!-- ImageDataset -->
+<g id="n_ImageDataset" class="node">
+<title>ImageDataset</title>
+<path fill="white" stroke="#5b6b7f" d="M778.04,-454.12C778.04,-454.12 708.42,-454.12 708.42,-454.12 704.82,-454.12 701.22,-450.52 701.22,-446.92 701.22,-446.92 701.22,-439.72 701.22,-439.72 701.22,-436.12 704.82,-432.52 708.42,-432.52 708.42,-432.52 778.04,-432.52 778.04,-432.52 781.64,-432.52 785.25,-436.12 785.25,-439.72 785.25,-439.72 785.25,-446.92 785.25,-446.92 785.25,-450.52 781.64,-454.12 778.04,-454.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-440.37" font-family="Segoe UI" font-size="11.00">ImageDataset</text>
+</g>
+<!-- ImageDataset&#45;&gt;FileReader -->
+<g id="e_c_ImageDataset_FileReader" class="edge">
+<title>ImageDataset&#45;&gt;FileReader</title>
+<path fill="none" stroke="#8a6d3b" d="M796.32,-440.18C816.28,-442.01 837.27,-448.13 850.25,-463.82 877.71,-497.05 876.37,-1981.53 850.25,-2015.82 833.55,-2037.75 802.11,-2044.38 777.61,-2045.97"/>
+<polygon fill="#8a6d3b" stroke="#8a6d3b" points="796.19,-440.18 791.22,-443.1 786.6,-439.64 791.58,-436.71 796.19,-440.18"/>
+</g>
+<!-- ImageDataset&#45;&gt;Dataset -->
+<g id="e_i_ImageDataset_Dataset" class="edge">
+<title>ImageDataset&#45;&gt;Dataset</title>
+<path fill="none" stroke="#5b6b7f" d="M700.94,-452.92C692.92,-454.93 684.6,-457.11 676.84,-459.32 641.71,-469.34 602.2,-482.4 573.99,-492.04"/>
+<polygon fill="none" stroke="#5b6b7f" points="572.83,-488.36 563.68,-495.58 575.34,-495.64 572.83,-488.36"/>
+</g>
+<!-- SegmentationDataset -->
+<g id="n_SegmentationDataset" class="node">
+<title>SegmentationDataset</title>
+<path fill="white" stroke="#5b6b7f" d="M797.17,-485.12C797.17,-485.12 689.29,-485.12 689.29,-485.12 685.69,-485.12 682.09,-481.52 682.09,-477.92 682.09,-477.92 682.09,-470.72 682.09,-470.72 682.09,-467.12 685.69,-463.52 689.29,-463.52 689.29,-463.52 797.17,-463.52 797.17,-463.52 800.77,-463.52 804.37,-467.12 804.37,-470.72 804.37,-470.72 804.37,-477.92 804.37,-477.92 804.37,-481.52 800.77,-485.12 797.17,-485.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-471.37" font-family="Segoe UI" font-size="11.00">SegmentationDataset</text>
+</g>
+<!-- SegmentationDataset&#45;&gt;Dataset -->
+<g id="e_i_SegmentationDataset_Dataset" class="edge">
+<title>SegmentationDataset&#45;&gt;Dataset</title>
+<path fill="none" stroke="#5b6b7f" d="M681.73,-483.41C647.09,-488.62 604.67,-494.99 574.53,-499.52"/>
+<polygon fill="none" stroke="#5b6b7f" points="574.23,-495.67 563.93,-501.12 575.38,-503.29 574.23,-495.67"/>
+</g>
+<!-- TabularDataset -->
+<g id="n_TabularDataset" class="node">
+<title>TabularDataset</title>
+<path fill="white" stroke="#5b6b7f" d="M779.92,-516.12C779.92,-516.12 706.54,-516.12 706.54,-516.12 702.94,-516.12 699.34,-512.52 699.34,-508.92 699.34,-508.92 699.34,-501.72 699.34,-501.72 699.34,-498.12 702.94,-494.52 706.54,-494.52 706.54,-494.52 779.92,-494.52 779.92,-494.52 783.52,-494.52 787.12,-498.12 787.12,-501.72 787.12,-501.72 787.12,-508.92 787.12,-508.92 787.12,-512.52 783.52,-516.12 779.92,-516.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-502.37" font-family="Segoe UI" font-size="11.00">TabularDataset</text>
+</g>
+<!-- TabularDataset&#45;&gt;FileReader -->
+<g id="e_c_TabularDataset_FileReader" class="edge">
+<title>TabularDataset&#45;&gt;FileReader</title>
+<path fill="none" stroke="#8a6d3b" d="M797.97,-502.34C817.43,-504.35 837.63,-510.56 850.25,-525.82 876.61,-557.72 875.32,-1982.9 850.25,-2015.82 833.55,-2037.75 802.11,-2044.38 777.61,-2045.97"/>
+<polygon fill="#8a6d3b" stroke="#8a6d3b" points="798.07,-502.35 793.07,-505.22 788.5,-501.7 793.5,-498.83 798.07,-502.35"/>
+</g>
+<!-- TabularDataset&#45;&gt;Dataset -->
+<g id="e_i_TabularDataset_Dataset" class="edge">
+<title>TabularDataset&#45;&gt;Dataset</title>
+<path fill="none" stroke="#5b6b7f" d="M698.99,-505.32C662.16,-505.32 609.74,-505.32 574.37,-505.32"/>
+<polygon fill="none" stroke="#5b6b7f" points="574.68,-501.47 563.68,-505.32 574.68,-509.17 574.68,-501.47"/>
+</g>
+<!-- TextDataset -->
+<g id="n_TextDataset" class="node">
+<title>TextDataset</title>
+<path fill="white" stroke="#5b6b7f" d="M772.42,-547.12C772.42,-547.12 714.04,-547.12 714.04,-547.12 710.44,-547.12 706.84,-543.52 706.84,-539.92 706.84,-539.92 706.84,-532.72 706.84,-532.72 706.84,-529.12 710.44,-525.52 714.04,-525.52 714.04,-525.52 772.42,-525.52 772.42,-525.52 776.02,-525.52 779.62,-529.12 779.62,-532.72 779.62,-532.72 779.62,-539.92 779.62,-539.92 779.62,-543.52 776.02,-547.12 772.42,-547.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-533.37" font-family="Segoe UI" font-size="11.00">TextDataset</text>
+</g>
+<!-- TextDataset&#45;&gt;FileReader -->
+<g id="e_c_TextDataset_FileReader" class="edge">
+<title>TextDataset&#45;&gt;FileReader</title>
+<path fill="none" stroke="#8a6d3b" d="M790.27,-532.75C811.94,-533.86 835.95,-539.53 850.25,-556.82 876.07,-588.06 874.8,-1983.58 850.25,-2015.82 833.55,-2037.75 802.11,-2044.38 777.61,-2045.97"/>
+<polygon fill="#8a6d3b" stroke="#8a6d3b" points="790.38,-532.76 785.52,-535.86 780.78,-532.57 785.64,-529.46 790.38,-532.76"/>
+</g>
+<!-- TextDataset&#45;&gt;Dataset -->
+<g id="e_i_TextDataset_Dataset" class="edge">
+<title>TextDataset&#45;&gt;Dataset</title>
+<path fill="none" stroke="#5b6b7f" d="M706.77,-530.99C669.93,-525.46 612.45,-516.82 574.5,-511.12"/>
+<polygon fill="none" stroke="#5b6b7f" points="575.39,-507.35 563.94,-509.53 574.24,-514.97 575.39,-507.35"/>
+</g>
+<!-- TokenizerOperator -->
+<g id="n_TokenizerOperator" class="node">
+<title>TokenizerOperator</title>
+<path fill="white" stroke="#5b6b7f" d="M141.21,-1761.12C141.21,-1761.12 47.57,-1761.12 47.57,-1761.12 43.98,-1761.12 40.38,-1757.52 40.38,-1753.92 40.38,-1753.92 40.38,-1746.72 40.38,-1746.72 40.38,-1743.12 43.98,-1739.52 47.57,-1739.52 47.57,-1739.52 141.21,-1739.52 141.21,-1739.52 144.81,-1739.52 148.41,-1743.12 148.41,-1746.72 148.41,-1746.72 148.41,-1753.92 148.41,-1753.92 148.41,-1757.52 144.81,-1761.12 141.21,-1761.12"/>
+<text xml:space="preserve" text-anchor="middle" x="94.39" y="-1747.37" font-family="Segoe UI" font-size="11.00">TokenizerOperator</text>
+</g>
+<!-- TextDataset&#45;&gt;TokenizerOperator -->
+<g id="e_c_TextDataset_TokenizerOperator" class="edge">
+<title>TextDataset&#45;&gt;TokenizerOperator</title>
+<path fill="none" stroke="#8a6d3b" d="M696.49,-540.82C689.2,-543.31 682.28,-546.97 676.84,-552.32 595.61,-632.23 666.5,-700.34 611.84,-800.32 563.44,-888.85 509.26,-880.38 458.06,-967.32 411.49,-1046.4 459.75,-1100.27 393.06,-1163.32 341.11,-1212.44 284.62,-1151.31 237.78,-1205.32 82.31,-1384.62 334.67,-1561.79 172.78,-1735.32 166.34,-1742.23 157.75,-1746.5 148.63,-1749.06"/>
+<polygon fill="#8a6d3b" stroke="#8a6d3b" points="696.42,-540.84 700.23,-536.5 705.69,-538.34 701.89,-542.68 696.42,-540.84"/>
+</g>
+<!-- YoloDataset -->
+<g id="n_YoloDataset" class="node">
+<title>YoloDataset</title>
+<path fill="white" stroke="#5b6b7f" d="M773.55,-578.12C773.55,-578.12 712.91,-578.12 712.91,-578.12 709.32,-578.12 705.72,-574.52 705.72,-570.92 705.72,-570.92 705.72,-563.72 705.72,-563.72 705.72,-560.12 709.32,-556.52 712.91,-556.52 712.91,-556.52 773.55,-556.52 773.55,-556.52 777.14,-556.52 780.75,-560.12 780.75,-563.72 780.75,-563.72 780.75,-570.92 780.75,-570.92 780.75,-574.52 777.14,-578.12 773.55,-578.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-564.37" font-family="Segoe UI" font-size="11.00">YoloDataset</text>
+</g>
+<!-- YoloDataset&#45;&gt;FileReader -->
+<g id="e_c_YoloDataset_FileReader" class="edge">
+<title>YoloDataset&#45;&gt;FileReader</title>
+<path fill="none" stroke="#8a6d3b" d="M764.61,-585.47C790.66,-609.13 833.29,-653.27 850.25,-701.82 874.32,-770.74 894.48,-1957.75 850.25,-2015.82 833.55,-2037.75 802.11,-2044.38 777.61,-2045.97"/>
+<polygon fill="#8a6d3b" stroke="#8a6d3b" points="764.64,-585.5 758.93,-584.7 757.46,-579.12 763.18,-579.92 764.64,-585.5"/>
+</g>
+<!-- YoloDataset&#45;&gt;Dataset -->
+<g id="e_i_YoloDataset_Dataset" class="edge">
+<title>YoloDataset&#45;&gt;Dataset</title>
+<path fill="none" stroke="#5b6b7f" d="M705.44,-558.84C696.08,-556.54 686.06,-553.95 676.84,-551.32 641.71,-541.3 602.2,-528.25 573.99,-518.6"/>
+<polygon fill="none" stroke="#5b6b7f" points="575.34,-515 563.68,-515.06 572.83,-522.28 575.34,-515"/>
+</g>
+<!-- Activation -->
+<g id="n_Activation" class="node">
+<title>Activation</title>
+<path fill="white" stroke="#5b6b7f" d="M341.24,-1480.12C341.24,-1480.12 289.61,-1480.12 289.61,-1480.12 286.01,-1480.12 282.41,-1476.52 282.41,-1472.92 282.41,-1472.92 282.41,-1465.72 282.41,-1465.72 282.41,-1462.12 286.01,-1458.52 289.61,-1458.52 289.61,-1458.52 341.24,-1458.52 341.24,-1458.52 344.84,-1458.52 348.44,-1462.12 348.44,-1465.72 348.44,-1465.72 348.44,-1472.92 348.44,-1472.92 348.44,-1476.52 344.84,-1480.12 341.24,-1480.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-1466.37" font-family="Segoe UI" font-size="11.00">Activation</text>
+</g>
+<!-- Layer -->
+<g id="n_Layer" class="node">
+<title>Layer</title>
+<path fill="white" stroke="#5b6b7f" d="M114.19,-1427.12C114.19,-1427.12 74.59,-1427.12 74.59,-1427.12 70.99,-1427.12 67.39,-1423.52 67.39,-1419.92 67.39,-1419.92 67.39,-1412.72 67.39,-1412.72 67.39,-1409.12 70.99,-1405.52 74.59,-1405.52 74.59,-1405.52 114.19,-1405.52 114.19,-1405.52 117.79,-1405.52 121.39,-1409.12 121.39,-1412.72 121.39,-1412.72 121.39,-1419.92 121.39,-1419.92 121.39,-1423.52 117.79,-1427.12 114.19,-1427.12"/>
+<text xml:space="preserve" text-anchor="middle" x="94.39" y="-1413.37" font-family="Segoe UI" font-size="11.00">Layer</text>
+</g>
+<!-- Activation&#45;&gt;Layer -->
+<g id="e_i_Activation_Layer" class="edge">
+<title>Activation&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M282.23,-1462.27C268.48,-1459.13 252.29,-1455.25 237.78,-1451.32 208.61,-1443.42 202.1,-1438.65 172.78,-1431.32 160.13,-1428.16 146.18,-1425.27 133.65,-1422.9"/>
+<polygon fill="none" stroke="#5b6b7f" points="134.7,-1419.17 123.18,-1420.97 133.3,-1426.75 134.7,-1419.17"/>
+</g>
+<!-- Addition -->
+<g id="n_Addition" class="node">
+<title>Addition</title>
+<path fill="white" stroke="#5b6b7f" d="M557.77,-1491.12C557.77,-1491.12 512.13,-1491.12 512.13,-1491.12 508.54,-1491.12 504.94,-1487.52 504.94,-1483.92 504.94,-1483.92 504.94,-1476.72 504.94,-1476.72 504.94,-1473.12 508.54,-1469.52 512.13,-1469.52 512.13,-1469.52 557.77,-1469.52 557.77,-1469.52 561.37,-1469.52 564.97,-1473.12 564.97,-1476.72 564.97,-1476.72 564.97,-1483.92 564.97,-1483.92 564.97,-1487.52 561.37,-1491.12 557.77,-1491.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-1477.37" font-family="Segoe UI" font-size="11.00">Addition</text>
+</g>
+<!-- Addition&#45;&gt;Layer -->
+<g id="e_i_Addition_Layer" class="edge">
+<title>Addition&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M504.59,-1483.29C439.74,-1489.43 286.22,-1501.57 237.78,-1484.32 202.66,-1471.82 206.54,-1447.12 172.78,-1431.32 160.79,-1425.71 146.81,-1422.2 134.05,-1420"/>
+<polygon fill="none" stroke="#5b6b7f" points="134.76,-1416.21 123.32,-1418.43 133.65,-1423.83 134.76,-1416.21"/>
+</g>
+<!-- C2PSA -->
+<g id="n_C2PSA" class="node">
+<title>C2PSA</title>
+<path fill="white" stroke="#5b6b7f" d="M763.03,-1512.12C763.03,-1512.12 723.43,-1512.12 723.43,-1512.12 719.83,-1512.12 716.23,-1508.52 716.23,-1504.92 716.23,-1504.92 716.23,-1497.72 716.23,-1497.72 716.23,-1494.12 719.83,-1490.52 723.43,-1490.52 723.43,-1490.52 763.03,-1490.52 763.03,-1490.52 766.63,-1490.52 770.23,-1494.12 770.23,-1497.72 770.23,-1497.72 770.23,-1504.92 770.23,-1504.92 770.23,-1508.52 766.63,-1512.12 763.03,-1512.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-1498.37" font-family="Segoe UI" font-size="11.00">C2PSA</text>
+</g>
+<!-- C2PSA&#45;&gt;Layer -->
+<g id="e_i_C2PSA_Layer" class="edge">
+<title>C2PSA&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M715.79,-1501.89C618.27,-1503.84 282.17,-1509.19 237.78,-1491.32 201.31,-1476.64 207.86,-1449.07 172.78,-1431.32 160.87,-1425.3 146.81,-1421.69 133.96,-1419.52"/>
+<polygon fill="none" stroke="#5b6b7f" points="134.57,-1415.72 123.14,-1418.02 133.5,-1423.35 134.57,-1415.72"/>
+</g>
+<!-- Clamping -->
+<g id="n_Clamping" class="node">
+<title>Clamping</title>
+<path fill="white" stroke="#5b6b7f" d="M340.49,-1533.12C340.49,-1533.12 290.36,-1533.12 290.36,-1533.12 286.76,-1533.12 283.16,-1529.52 283.16,-1525.92 283.16,-1525.92 283.16,-1518.72 283.16,-1518.72 283.16,-1515.12 286.76,-1511.52 290.36,-1511.52 290.36,-1511.52 340.49,-1511.52 340.49,-1511.52 344.09,-1511.52 347.69,-1515.12 347.69,-1518.72 347.69,-1518.72 347.69,-1525.92 347.69,-1525.92 347.69,-1529.52 344.09,-1533.12 340.49,-1533.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-1519.37" font-family="Segoe UI" font-size="11.00">Clamping</text>
+</g>
+<!-- Clamping&#45;&gt;Layer -->
+<g id="e_i_Clamping_Layer" class="edge">
+<title>Clamping&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M282.95,-1519.34C268.42,-1516.89 251.4,-1512.43 237.78,-1504.32 200.45,-1482.1 210.54,-1452.81 172.78,-1431.32 160.97,-1424.6 146.68,-1420.84 133.62,-1418.75"/>
+<polygon fill="none" stroke="#5b6b7f" points="134.48,-1414.98 123.08,-1417.41 133.51,-1422.62 134.48,-1414.98"/>
+</g>
+<!-- Concatenation -->
+<g id="n_Concatenation" class="node">
+<title>Concatenation</title>
+<path fill="white" stroke="#5b6b7f" d="M571.64,-1544.12C571.64,-1544.12 498.26,-1544.12 498.26,-1544.12 494.66,-1544.12 491.06,-1540.52 491.06,-1536.92 491.06,-1536.92 491.06,-1529.72 491.06,-1529.72 491.06,-1526.12 494.66,-1522.52 498.26,-1522.52 498.26,-1522.52 571.64,-1522.52 571.64,-1522.52 575.24,-1522.52 578.84,-1526.12 578.84,-1529.72 578.84,-1529.72 578.84,-1536.92 578.84,-1536.92 578.84,-1540.52 575.24,-1544.12 571.64,-1544.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-1530.37" font-family="Segoe UI" font-size="11.00">Concatenation</text>
+</g>
+<!-- Concatenation&#45;&gt;Layer -->
+<g id="e_i_Concatenation_Layer" class="edge">
+<title>Concatenation&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M490.72,-1539.09C419.17,-1547.78 279.85,-1560.87 237.78,-1537.32 189.56,-1510.33 218.2,-1462.8 172.78,-1431.32 161.53,-1423.52 147.25,-1419.53 134.04,-1417.56"/>
+<polygon fill="none" stroke="#5b6b7f" points="134.68,-1413.75 123.33,-1416.39 133.84,-1421.41 134.68,-1413.75"/>
+</g>
+<!-- Convolutional -->
+<g id="n_Convolutional" class="node">
+<title>Convolutional</title>
+<path fill="white" stroke="#5b6b7f" d="M778.8,-1565.12C778.8,-1565.12 707.66,-1565.12 707.66,-1565.12 704.07,-1565.12 700.47,-1561.52 700.47,-1557.92 700.47,-1557.92 700.47,-1550.72 700.47,-1550.72 700.47,-1547.12 704.07,-1543.52 707.66,-1543.52 707.66,-1543.52 778.8,-1543.52 778.8,-1543.52 782.39,-1543.52 786,-1547.12 786,-1550.72 786,-1550.72 786,-1557.92 786,-1557.92 786,-1561.52 782.39,-1565.12 778.8,-1565.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-1551.37" font-family="Segoe UI" font-size="11.00">Convolutional</text>
+</g>
+<!-- Convolutional&#45;&gt;Layer -->
+<g id="e_i_Convolutional_Layer" class="edge">
+<title>Convolutional&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M700.3,-1554.87C582.78,-1556.27 257.49,-1559.05 237.78,-1547.32 187,-1517.09 220.68,-1465.94 172.78,-1431.32 161.6,-1423.24 147.23,-1419.2 133.91,-1417.27"/>
+<polygon fill="none" stroke="#5b6b7f" points="134.44,-1413.45 123.11,-1416.15 133.65,-1421.11 134.44,-1413.45"/>
+</g>
+<!-- Dense -->
+<g id="n_Dense" class="node">
+<title>Dense</title>
+<path fill="white" stroke="#5b6b7f" d="M335.22,-1237.12C335.22,-1237.12 295.62,-1237.12 295.62,-1237.12 292.02,-1237.12 288.42,-1233.52 288.42,-1229.92 288.42,-1229.92 288.42,-1222.72 288.42,-1222.72 288.42,-1219.12 292.02,-1215.52 295.62,-1215.52 295.62,-1215.52 335.22,-1215.52 335.22,-1215.52 338.82,-1215.52 342.42,-1219.12 342.42,-1222.72 342.42,-1222.72 342.42,-1229.92 342.42,-1229.92 342.42,-1233.52 338.82,-1237.12 335.22,-1237.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-1223.37" font-family="Segoe UI" font-size="11.00">Dense</text>
+</g>
+<!-- Dense&#45;&gt;Layer -->
+<g id="e_i_Dense_Layer" class="edge">
+<title>Dense&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M287.94,-1226.64C271.78,-1228.15 251.63,-1232.55 237.78,-1244.32 180.24,-1293.23 231.27,-1353.55 172.78,-1401.32 161.91,-1410.2 147.32,-1414.38 133.74,-1416.19"/>
+<polygon fill="none" stroke="#5b6b7f" points="133.81,-1412.31 123.2,-1417.12 134.49,-1419.98 133.81,-1412.31"/>
+</g>
+<!-- Detection -->
+<g id="n_Detection" class="node">
+<title>Detection</title>
+<path fill="white" stroke="#5b6b7f" d="M340.86,-1586.12C340.86,-1586.12 289.98,-1586.12 289.98,-1586.12 286.38,-1586.12 282.78,-1582.52 282.78,-1578.92 282.78,-1578.92 282.78,-1571.72 282.78,-1571.72 282.78,-1568.12 286.38,-1564.52 289.98,-1564.52 289.98,-1564.52 340.86,-1564.52 340.86,-1564.52 344.46,-1564.52 348.06,-1568.12 348.06,-1571.72 348.06,-1571.72 348.06,-1578.92 348.06,-1578.92 348.06,-1582.52 344.46,-1586.12 340.86,-1586.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-1572.37" font-family="Segoe UI" font-size="11.00">Detection</text>
+</g>
+<!-- Detection&#45;&gt;Layer -->
+<g id="e_i_Detection_Layer" class="edge">
+<title>Detection&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M282.32,-1573.86C267.48,-1571.76 250.39,-1567.16 237.78,-1557.32 188.1,-1518.56 223.21,-1469.1 172.78,-1431.32 161.74,-1423.05 147.4,-1418.97 134.06,-1417.06"/>
+<polygon fill="none" stroke="#5b6b7f" points="134.56,-1413.24 123.24,-1415.97 133.8,-1420.9 134.56,-1413.24"/>
+</g>
+<!-- DetectionHeadEndpoint -->
+<g id="n_DetectionHeadEndpoint" class="node">
+<title>DetectionHeadEndpoint</title>
+<path fill="white" stroke="#5b6b7f" d="M154.71,-1712.12C154.71,-1712.12 34.07,-1712.12 34.07,-1712.12 30.47,-1712.12 26.88,-1708.52 26.88,-1704.92 26.88,-1704.92 26.88,-1697.72 26.88,-1697.72 26.88,-1694.12 30.47,-1690.52 34.07,-1690.52 34.07,-1690.52 154.71,-1690.52 154.71,-1690.52 158.31,-1690.52 161.91,-1694.12 161.91,-1697.72 161.91,-1697.72 161.91,-1704.92 161.91,-1704.92 161.91,-1708.52 158.31,-1712.12 154.71,-1712.12"/>
+<text xml:space="preserve" text-anchor="middle" x="94.39" y="-1698.37" font-family="Segoe UI" font-size="11.00">DetectionHeadEndpoint</text>
+</g>
+<!-- Detection&#45;&gt;DetectionHeadEndpoint -->
+<g id="e_i_Detection_DetectionHeadEndpoint" class="edge">
+<title>Detection&#45;&gt;DetectionHeadEndpoint</title>
+<path fill="none" stroke="#5b6b7f" d="M282.53,-1576.65C267.91,-1578.54 250.94,-1582.64 237.78,-1591.32 198.65,-1617.14 212.35,-1651.14 172.26,-1682.97"/>
+<polygon fill="none" stroke="#5b6b7f" points="170.15,-1679.75 163.43,-1689.27 174.62,-1686.02 170.15,-1679.75"/>
+</g>
+<!-- DetectionV8 -->
+<g id="n_DetectionV8" class="node">
+<title>DetectionV8</title>
+<path fill="white" stroke="#5b6b7f" d="M347.24,-1617.12C347.24,-1617.12 283.61,-1617.12 283.61,-1617.12 280.01,-1617.12 276.41,-1613.52 276.41,-1609.92 276.41,-1609.92 276.41,-1602.72 276.41,-1602.72 276.41,-1599.12 280.01,-1595.52 283.61,-1595.52 283.61,-1595.52 347.24,-1595.52 347.24,-1595.52 350.84,-1595.52 354.44,-1599.12 354.44,-1602.72 354.44,-1602.72 354.44,-1609.92 354.44,-1609.92 354.44,-1613.52 350.84,-1617.12 347.24,-1617.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-1603.37" font-family="Segoe UI" font-size="11.00">DetectionV8</text>
+</g>
+<!-- DetectionV8&#45;&gt;Layer -->
+<g id="e_i_DetectionV8_Layer" class="edge">
+<title>DetectionV8&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M276.15,-1605.55C262.77,-1603.53 248.44,-1599.19 237.78,-1590.32 179.11,-1541.48 231.8,-1479.75 172.78,-1431.32 161.93,-1422.42 147.34,-1418.24 133.76,-1416.43"/>
+<polygon fill="none" stroke="#5b6b7f" points="134.51,-1412.63 123.21,-1415.5 133.83,-1420.3 134.51,-1412.63"/>
+</g>
+<!-- DetectionV8&#45;&gt;DetectionHeadEndpoint -->
+<g id="e_i_DetectionV8_DetectionHeadEndpoint" class="edge">
+<title>DetectionV8&#45;&gt;DetectionHeadEndpoint</title>
+<path fill="none" stroke="#5b6b7f" d="M275.96,-1610.07C263.28,-1612.41 249.45,-1616.19 237.78,-1622.32 202.44,-1640.89 208.02,-1665.57 172.78,-1684.32 172.13,-1684.66 171.48,-1685 170.83,-1685.33"/>
+<polygon fill="none" stroke="#5b6b7f" points="169.71,-1681.62 161.12,-1689.5 172.75,-1688.69 169.71,-1681.62"/>
+</g>
+<!-- Embedding -->
+<g id="n_Embedding" class="node">
+<title>Embedding</title>
+<path fill="white" stroke="#5b6b7f" d="M564.89,-1248.12C564.89,-1248.12 505.01,-1248.12 505.01,-1248.12 501.41,-1248.12 497.81,-1244.52 497.81,-1240.92 497.81,-1240.92 497.81,-1233.72 497.81,-1233.72 497.81,-1230.12 501.41,-1226.52 505.01,-1226.52 505.01,-1226.52 564.89,-1226.52 564.89,-1226.52 568.49,-1226.52 572.09,-1230.12 572.09,-1233.72 572.09,-1233.72 572.09,-1240.92 572.09,-1240.92 572.09,-1244.52 568.49,-1248.12 564.89,-1248.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-1234.37" font-family="Segoe UI" font-size="11.00">Embedding</text>
+</g>
+<!-- Embedding&#45;&gt;Layer -->
+<g id="e_i_Embedding_Layer" class="edge">
+<title>Embedding&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M497.43,-1238.54C420.56,-1241.23 248.28,-1248.04 237.78,-1255.32 179.41,-1295.8 228.38,-1357.12 172.78,-1401.32 161.9,-1409.97 147.48,-1414.12 134.03,-1415.97"/>
+<polygon fill="none" stroke="#5b6b7f" points="133.69,-1412.14 123.09,-1416.98 134.4,-1419.81 133.69,-1412.14"/>
+</g>
+<!-- Flatten -->
+<g id="n_Flatten" class="node">
+<title>Flatten</title>
+<path fill="white" stroke="#5b6b7f" d="M763.03,-1269.12C763.03,-1269.12 723.43,-1269.12 723.43,-1269.12 719.83,-1269.12 716.23,-1265.52 716.23,-1261.92 716.23,-1261.92 716.23,-1254.72 716.23,-1254.72 716.23,-1251.12 719.83,-1247.52 723.43,-1247.52 723.43,-1247.52 763.03,-1247.52 763.03,-1247.52 766.63,-1247.52 770.23,-1251.12 770.23,-1254.72 770.23,-1254.72 770.23,-1261.92 770.23,-1261.92 770.23,-1265.52 766.63,-1269.12 763.03,-1269.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-1255.37" font-family="Segoe UI" font-size="11.00">Flatten</text>
+</g>
+<!-- Flatten&#45;&gt;Layer -->
+<g id="e_i_Flatten_Layer" class="edge">
+<title>Flatten&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M715.97,-1257.87C615.22,-1256.22 258.04,-1251.34 237.78,-1264.32 181.03,-1300.68 226.04,-1360.02 172.78,-1401.32 161.88,-1409.77 147.57,-1413.9 134.22,-1415.79"/>
+<polygon fill="none" stroke="#5b6b7f" points="133.94,-1411.95 123.36,-1416.84 134.68,-1419.61 133.94,-1411.95"/>
+</g>
+<!-- GroupedQueryAttention -->
+<g id="n_GroupedQueryAttention" class="node">
+<title>GroupedQueryAttention</title>
+<path fill="white" stroke="#5b6b7f" d="M376.11,-1290.12C376.11,-1290.12 254.73,-1290.12 254.73,-1290.12 251.13,-1290.12 247.53,-1286.52 247.53,-1282.92 247.53,-1282.92 247.53,-1275.72 247.53,-1275.72 247.53,-1272.12 251.13,-1268.52 254.73,-1268.52 254.73,-1268.52 376.11,-1268.52 376.11,-1268.52 379.71,-1268.52 383.31,-1272.12 383.31,-1275.72 383.31,-1275.72 383.31,-1282.92 383.31,-1282.92 383.31,-1286.52 379.71,-1290.12 376.11,-1290.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-1276.37" font-family="Segoe UI" font-size="11.00">GroupedQueryAttention</text>
+</g>
+<!-- GroupedQueryAttention&#45;&gt;Layer -->
+<g id="e_i_GroupedQueryAttention_Layer" class="edge">
+<title>GroupedQueryAttention&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M249.62,-1290.52C245.44,-1292.45 241.45,-1294.7 237.78,-1297.32 193.46,-1329.06 217.71,-1370.46 172.78,-1401.32 161.5,-1409.07 147.21,-1413.06 134,-1415.03"/>
+<polygon fill="none" stroke="#5b6b7f" points="133.81,-1411.18 123.29,-1416.21 134.65,-1418.83 133.81,-1411.18"/>
+</g>
+<!-- LSTM -->
+<g id="n_LSTM" class="node">
+<title>LSTM</title>
+<path fill="white" stroke="#5b6b7f" d="M554.75,-1301.12C554.75,-1301.12 515.15,-1301.12 515.15,-1301.12 511.55,-1301.12 507.95,-1297.52 507.95,-1293.92 507.95,-1293.92 507.95,-1286.72 507.95,-1286.72 507.95,-1283.12 511.55,-1279.52 515.15,-1279.52 515.15,-1279.52 554.75,-1279.52 554.75,-1279.52 558.35,-1279.52 561.95,-1283.12 561.95,-1286.72 561.95,-1286.72 561.95,-1293.92 561.95,-1293.92 561.95,-1297.52 558.35,-1301.12 554.75,-1301.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-1287.37" font-family="Segoe UI" font-size="11.00">LSTM</text>
+</g>
+<!-- LSTM&#45;&gt;Layer -->
+<g id="e_i_LSTM_Layer" class="edge">
+<title>LSTM&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M507.6,-1291.3C437.23,-1294 249.45,-1301.78 237.78,-1308.32 193.79,-1332.97 215.07,-1373.85 172.78,-1401.32 161.3,-1408.78 146.98,-1412.7 133.78,-1414.71"/>
+<polygon fill="none" stroke="#5b6b7f" points="133.6,-1410.85 123.11,-1415.93 134.48,-1418.5 133.6,-1410.85"/>
+</g>
+<!-- MultiHeadAttention -->
+<g id="n_MultiHeadAttention" class="node">
+<title>MultiHeadAttention</title>
+<path fill="white" stroke="#5b6b7f" d="M793.05,-1322.12C793.05,-1322.12 693.41,-1322.12 693.41,-1322.12 689.82,-1322.12 686.22,-1318.52 686.22,-1314.92 686.22,-1314.92 686.22,-1307.72 686.22,-1307.72 686.22,-1304.12 689.82,-1300.52 693.41,-1300.52 693.41,-1300.52 793.05,-1300.52 793.05,-1300.52 796.64,-1300.52 800.25,-1304.12 800.25,-1307.72 800.25,-1307.72 800.25,-1314.92 800.25,-1314.92 800.25,-1318.52 796.64,-1322.12 793.05,-1322.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-1308.37" font-family="Segoe UI" font-size="11.00">MultiHeadAttention</text>
+</g>
+<!-- MultiHeadAttention&#45;&gt;Layer -->
+<g id="e_i_MultiHeadAttention_Layer" class="edge">
+<title>MultiHeadAttention&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M686.06,-1310.68C558.72,-1309.42 257.53,-1307.49 237.78,-1317.32 195.52,-1338.37 212.98,-1376.57 172.78,-1401.32 161.21,-1408.44 146.98,-1412.3 133.88,-1414.35"/>
+<polygon fill="none" stroke="#5b6b7f" points="133.77,-1410.48 123.31,-1415.63 134.69,-1418.13 133.77,-1410.48"/>
+</g>
+<!-- NonMaxSuppression -->
+<g id="n_NonMaxSuppression" class="node">
+<title>NonMaxSuppression</title>
+<path fill="white" stroke="#5b6b7f" d="M367.49,-1343.12C367.49,-1343.12 263.36,-1343.12 263.36,-1343.12 259.76,-1343.12 256.16,-1339.52 256.16,-1335.92 256.16,-1335.92 256.16,-1328.72 256.16,-1328.72 256.16,-1325.12 259.76,-1321.52 263.36,-1321.52 263.36,-1321.52 367.49,-1321.52 367.49,-1321.52 371.09,-1321.52 374.69,-1325.12 374.69,-1328.72 374.69,-1328.72 374.69,-1335.92 374.69,-1335.92 374.69,-1339.52 371.09,-1343.12 367.49,-1343.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-1329.37" font-family="Segoe UI" font-size="11.00">NonMaxSuppression</text>
+</g>
+<!-- NonMaxSuppression&#45;&gt;Layer -->
+<g id="e_i_NonMaxSuppression_Layer" class="edge">
+<title>NonMaxSuppression&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M255.75,-1343.29C249.55,-1345.27 243.45,-1347.6 237.78,-1350.32 204.68,-1366.23 206.18,-1386.07 172.78,-1401.32 160.74,-1406.82 146.74,-1410.31 133.99,-1412.51"/>
+<polygon fill="none" stroke="#5b6b7f" points="133.59,-1408.68 123.27,-1414.1 134.72,-1416.3 133.59,-1408.68"/>
+</g>
+<!-- Normalization3d -->
+<g id="n_Normalization3d" class="node">
+<title>Normalization3d</title>
+<path fill="white" stroke="#5b6b7f" d="M577.64,-1354.12C577.64,-1354.12 492.26,-1354.12 492.26,-1354.12 488.66,-1354.12 485.06,-1350.52 485.06,-1346.92 485.06,-1346.92 485.06,-1339.72 485.06,-1339.72 485.06,-1336.12 488.66,-1332.52 492.26,-1332.52 492.26,-1332.52 577.64,-1332.52 577.64,-1332.52 581.24,-1332.52 584.84,-1336.12 584.84,-1339.72 584.84,-1339.72 584.84,-1346.92 584.84,-1346.92 584.84,-1350.52 581.24,-1354.12 577.64,-1354.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-1340.37" font-family="Segoe UI" font-size="11.00">Normalization3d</text>
+</g>
+<!-- Normalization3d&#45;&gt;Layer -->
+<g id="e_i_Normalization3d_Layer" class="edge">
+<title>Normalization3d&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M484.75,-1345C406.62,-1347.87 260.62,-1354.1 237.78,-1361.32 205.44,-1371.55 204.39,-1389.01 172.78,-1401.32 160.54,-1406.09 146.59,-1409.39 133.95,-1411.66"/>
+<polygon fill="none" stroke="#5b6b7f" points="133.59,-1407.82 123.34,-1413.35 134.81,-1415.42 133.59,-1407.82"/>
+</g>
+<!-- Pooling -->
+<g id="n_Pooling" class="node">
+<title>Pooling</title>
+<path fill="white" stroke="#5b6b7f" d="M763.8,-1375.12C763.8,-1375.12 722.66,-1375.12 722.66,-1375.12 719.07,-1375.12 715.47,-1371.52 715.47,-1367.92 715.47,-1367.92 715.47,-1360.72 715.47,-1360.72 715.47,-1357.12 719.07,-1353.52 722.66,-1353.52 722.66,-1353.52 763.8,-1353.52 763.8,-1353.52 767.39,-1353.52 771,-1357.12 771,-1360.72 771,-1360.72 771,-1367.92 771,-1367.92 771,-1371.52 767.39,-1375.12 763.8,-1375.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-1361.37" font-family="Segoe UI" font-size="11.00">Pooling</text>
+</g>
+<!-- Pooling&#45;&gt;Layer -->
+<g id="e_i_Pooling_Layer" class="edge">
+<title>Pooling&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M715.26,-1363.96C617.39,-1362.76 284.27,-1359.51 237.78,-1370.32 206.61,-1377.57 203.18,-1391.31 172.78,-1401.32 160.3,-1405.43 146.3,-1408.57 133.67,-1410.88"/>
+<polygon fill="none" stroke="#5b6b7f" points="133.3,-1407.04 123.1,-1412.68 134.59,-1414.63 133.3,-1407.04"/>
+</g>
+<!-- Pooling3d -->
+<g id="n_Pooling3d" class="node">
+<title>Pooling3d</title>
+<path fill="white" stroke="#5b6b7f" d="M342.36,-1396.12C342.36,-1396.12 288.48,-1396.12 288.48,-1396.12 284.88,-1396.12 281.28,-1392.52 281.28,-1388.92 281.28,-1388.92 281.28,-1381.72 281.28,-1381.72 281.28,-1378.12 284.88,-1374.52 288.48,-1374.52 288.48,-1374.52 342.36,-1374.52 342.36,-1374.52 345.96,-1374.52 349.56,-1378.12 349.56,-1381.72 349.56,-1381.72 349.56,-1388.92 349.56,-1388.92 349.56,-1392.52 345.96,-1396.12 342.36,-1396.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-1382.37" font-family="Segoe UI" font-size="11.00">Pooling3d</text>
+</g>
+<!-- Pooling3d&#45;&gt;Layer -->
+<g id="e_i_Pooling3d_Layer" class="edge">
+<title>Pooling3d&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M281.15,-1390.03C241.57,-1395.63 175.6,-1404.97 133.85,-1410.88"/>
+<polygon fill="none" stroke="#5b6b7f" points="133.58,-1407.03 123.23,-1412.38 134.66,-1414.65 133.58,-1407.03"/>
+</g>
+<!-- Recurrent -->
+<g id="n_Recurrent" class="node">
+<title>Recurrent</title>
+<path fill="white" stroke="#5b6b7f" d="M559.64,-1417.12C559.64,-1417.12 510.26,-1417.12 510.26,-1417.12 506.66,-1417.12 503.06,-1413.52 503.06,-1409.92 503.06,-1409.92 503.06,-1402.72 503.06,-1402.72 503.06,-1399.12 506.66,-1395.52 510.26,-1395.52 510.26,-1395.52 559.64,-1395.52 559.64,-1395.52 563.24,-1395.52 566.84,-1399.12 566.84,-1402.72 566.84,-1402.72 566.84,-1409.92 566.84,-1409.92 566.84,-1413.52 563.24,-1417.12 559.64,-1417.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-1403.37" font-family="Segoe UI" font-size="11.00">Recurrent</text>
+</g>
+<!-- Recurrent&#45;&gt;Layer -->
+<g id="e_i_Recurrent_Layer" class="edge">
+<title>Recurrent&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M502.82,-1406.87C448.86,-1407.84 334.44,-1409.98 237.78,-1412.32 202.62,-1413.17 162.58,-1414.31 133.93,-1415.16"/>
+<polygon fill="none" stroke="#5b6b7f" points="134.03,-1411.3 123.14,-1415.48 134.25,-1419 134.03,-1411.3"/>
+</g>
+<!-- Scaling -->
+<g id="n_Scaling" class="node">
+<title>Scaling</title>
+<path fill="white" stroke="#5b6b7f" d="M335.22,-1648.12C335.22,-1648.12 295.62,-1648.12 295.62,-1648.12 292.02,-1648.12 288.42,-1644.52 288.42,-1640.92 288.42,-1640.92 288.42,-1633.72 288.42,-1633.72 288.42,-1630.12 292.02,-1626.52 295.62,-1626.52 295.62,-1626.52 335.22,-1626.52 335.22,-1626.52 338.82,-1626.52 342.42,-1630.12 342.42,-1633.72 342.42,-1633.72 342.42,-1640.92 342.42,-1640.92 342.42,-1644.52 338.82,-1648.12 335.22,-1648.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-1634.37" font-family="Segoe UI" font-size="11.00">Scaling</text>
+</g>
+<!-- Scaling&#45;&gt;FeatureScalingEndpoint -->
+<g id="e_i_Scaling_FeatureScalingEndpoint" class="edge">
+<title>Scaling&#45;&gt;FeatureScalingEndpoint</title>
+<path fill="none" stroke="#5b6b7f" d="M301.3,-1648.53C284.76,-1663.21 256.25,-1690.38 237.78,-1718.32 168.53,-1823.06 119.65,-1967.04 102.31,-2022.38"/>
+<polygon fill="none" stroke="#5b6b7f" points="98.68,-2021.1 99.12,-2032.74 106.04,-2023.36 98.68,-2021.1"/>
+</g>
+<!-- Scaling&#45;&gt;Layer -->
+<g id="e_i_Scaling_Layer" class="edge">
+<title>Scaling&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M288.09,-1638.1C271.79,-1637.2 251.43,-1633.38 237.78,-1621.32 170.89,-1562.24 240.09,-1489.92 172.78,-1431.32 162.11,-1422.03 147.44,-1417.8 133.74,-1416.05"/>
+<polygon fill="none" stroke="#5b6b7f" points="134.36,-1412.24 123.08,-1415.2 133.74,-1419.92 134.36,-1412.24"/>
+</g>
+<!-- Tokenizer -->
+<g id="n_Tokenizer" class="node">
+<title>Tokenizer</title>
+<path fill="white" stroke="#5b6b7f" d="M340.11,-1438.12C340.11,-1438.12 290.73,-1438.12 290.73,-1438.12 287.13,-1438.12 283.53,-1434.52 283.53,-1430.92 283.53,-1430.92 283.53,-1423.72 283.53,-1423.72 283.53,-1420.12 287.13,-1416.52 290.73,-1416.52 290.73,-1416.52 340.11,-1416.52 340.11,-1416.52 343.71,-1416.52 347.31,-1420.12 347.31,-1423.72 347.31,-1423.72 347.31,-1430.92 347.31,-1430.92 347.31,-1434.52 343.71,-1438.12 340.11,-1438.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-1424.37" font-family="Segoe UI" font-size="11.00">Tokenizer</text>
+</g>
+<!-- Tokenizer&#45;&gt;Layer -->
+<g id="e_i_Tokenizer_Layer" class="edge">
+<title>Tokenizer&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M283.04,-1425.75C243.7,-1423.77 176.28,-1420.38 133.87,-1418.25"/>
+<polygon fill="none" stroke="#5b6b7f" points="134.26,-1414.42 123.08,-1417.71 133.88,-1422.11 134.26,-1414.42"/>
+</g>
+<!-- Tokenizer&#45;&gt;TokenizerOperator -->
+<g id="e_c_Tokenizer_TokenizerOperator" class="edge">
+<title>Tokenizer&#45;&gt;TokenizerOperator</title>
+<path fill="none" stroke="#8a6d3b" d="M273.03,-1433.82C260.13,-1437.77 246.91,-1444.12 237.78,-1454.32 152.33,-1549.87 265.03,-1646.32 172.78,-1735.32 166.18,-1741.69 157.74,-1745.75 148.86,-1748.28"/>
+<polygon fill="#8a6d3b" stroke="#8a6d3b" points="273.07,-1433.81 276.89,-1429.49 282.35,-1431.37 278.52,-1435.68 273.07,-1433.81"/>
+</g>
+<!-- Upsampling -->
+<g id="n_Upsampling" class="node">
+<title>Upsampling</title>
+<path fill="white" stroke="#5b6b7f" d="M774.3,-1459.12C774.3,-1459.12 712.16,-1459.12 712.16,-1459.12 708.57,-1459.12 704.97,-1455.52 704.97,-1451.92 704.97,-1451.92 704.97,-1444.72 704.97,-1444.72 704.97,-1441.12 708.57,-1437.52 712.16,-1437.52 712.16,-1437.52 774.3,-1437.52 774.3,-1437.52 777.89,-1437.52 781.5,-1441.12 781.5,-1444.72 781.5,-1444.72 781.5,-1451.92 781.5,-1451.92 781.5,-1455.52 777.89,-1459.12 774.3,-1459.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-1445.37" font-family="Segoe UI" font-size="11.00">Upsampling</text>
+</g>
+<!-- Upsampling&#45;&gt;Layer -->
+<g id="e_i_Upsampling_Layer" class="edge">
+<title>Upsampling&#45;&gt;Layer</title>
+<path fill="none" stroke="#5b6b7f" d="M704.78,-1450.03C620.9,-1453.38 411.7,-1459.11 237.78,-1442.32 227.56,-1441.33 172.36,-1431.01 133.78,-1423.68"/>
+<polygon fill="none" stroke="#5b6b7f" points="134.68,-1419.93 123.15,-1421.65 133.24,-1427.49 134.68,-1419.93"/>
+</g>
+<!-- BytePairTokenizer -->
+<g id="n_BytePairTokenizer" class="node">
+<title>BytePairTokenizer</title>
+<path fill="white" stroke="#5b6b7f" d="M359.61,-1753.12C359.61,-1753.12 271.23,-1753.12 271.23,-1753.12 267.63,-1753.12 264.03,-1749.52 264.03,-1745.92 264.03,-1745.92 264.03,-1738.72 264.03,-1738.72 264.03,-1735.12 267.63,-1731.52 271.23,-1731.52 271.23,-1731.52 359.61,-1731.52 359.61,-1731.52 363.21,-1731.52 366.81,-1735.12 366.81,-1738.72 366.81,-1738.72 366.81,-1745.92 366.81,-1745.92 366.81,-1749.52 363.21,-1753.12 359.61,-1753.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-1739.37" font-family="Segoe UI" font-size="11.00">BytePairTokenizer</text>
+</g>
+<!-- BytePairTokenizer&#45;&gt;TokenizerOperator -->
+<g id="e_i_BytePairTokenizer_TokenizerOperator" class="edge">
+<title>BytePairTokenizer&#45;&gt;TokenizerOperator</title>
+<path fill="none" stroke="#5b6b7f" d="M263.62,-1744.18C233.03,-1745.29 193.76,-1746.73 160.85,-1747.93"/>
+<polygon fill="none" stroke="#5b6b7f" points="160.95,-1744.07 150.1,-1748.32 161.23,-1751.77 160.95,-1744.07"/>
+</g>
+<!-- CudnnRnnState -->
+<g id="n_CudnnRnnState" class="node">
+<title>CudnnRnnState</title>
+<path fill="white" stroke="#5b6b7f" d="M132.96,-1792.12C132.96,-1792.12 55.82,-1792.12 55.82,-1792.12 52.22,-1792.12 48.63,-1788.52 48.63,-1784.92 48.63,-1784.92 48.63,-1777.72 48.63,-1777.72 48.63,-1774.12 52.23,-1770.52 55.82,-1770.52 55.82,-1770.52 132.96,-1770.52 132.96,-1770.52 136.56,-1770.52 140.16,-1774.12 140.16,-1777.72 140.16,-1777.72 140.16,-1784.92 140.16,-1784.92 140.16,-1788.52 136.56,-1792.12 132.96,-1792.12"/>
+<text xml:space="preserve" text-anchor="middle" x="94.39" y="-1778.37" font-family="Segoe UI" font-size="11.00">CudnnRnnState</text>
+</g>
+<!-- Qwen3Tokenizer -->
+<g id="n_Qwen3Tokenizer" class="node">
+<title>Qwen3Tokenizer</title>
+<path fill="white" stroke="#5b6b7f" d="M576.89,-1750.12C576.89,-1750.12 493.01,-1750.12 493.01,-1750.12 489.41,-1750.12 485.81,-1746.52 485.81,-1742.92 485.81,-1742.92 485.81,-1735.72 485.81,-1735.72 485.81,-1732.12 489.41,-1728.52 493.01,-1728.52 493.01,-1728.52 576.89,-1728.52 576.89,-1728.52 580.49,-1728.52 584.09,-1732.12 584.09,-1735.72 584.09,-1735.72 584.09,-1742.92 584.09,-1742.92 584.09,-1746.52 580.49,-1750.12 576.89,-1750.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-1736.37" font-family="Segoe UI" font-size="11.00">Qwen3Tokenizer</text>
+</g>
+<!-- Qwen3Tokenizer&#45;&gt;BytePairTokenizer -->
+<g id="e_i_Qwen3Tokenizer_BytePairTokenizer" class="edge">
+<title>Qwen3Tokenizer&#45;&gt;BytePairTokenizer</title>
+<path fill="none" stroke="#5b6b7f" d="M485.4,-1739.99C454.07,-1740.42 412.99,-1740.99 379.18,-1741.46"/>
+<polygon fill="none" stroke="#5b6b7f" points="379.55,-1737.6 368.6,-1741.6 379.65,-1745.3 379.55,-1737.6"/>
+</g>
+<!-- WordLevelTokenizer -->
+<g id="n_WordLevelTokenizer" class="node">
+<title>WordLevelTokenizer</title>
+<path fill="white" stroke="#5b6b7f" d="M585.89,-1781.12C585.89,-1781.12 484.01,-1781.12 484.01,-1781.12 480.41,-1781.12 476.81,-1777.52 476.81,-1773.92 476.81,-1773.92 476.81,-1766.72 476.81,-1766.72 476.81,-1763.12 480.41,-1759.52 484.01,-1759.52 484.01,-1759.52 585.89,-1759.52 585.89,-1759.52 589.49,-1759.52 593.09,-1763.12 593.09,-1766.72 593.09,-1766.72 593.09,-1773.92 593.09,-1773.92 593.09,-1777.52 589.49,-1781.12 585.89,-1781.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-1767.37" font-family="Segoe UI" font-size="11.00">WordLevelTokenizer</text>
+</g>
+<!-- WordLevelTokenizer&#45;&gt;TokenizerOperator -->
+<g id="e_i_WordLevelTokenizer_TokenizerOperator" class="edge">
+<title>WordLevelTokenizer&#45;&gt;TokenizerOperator</title>
+<path fill="none" stroke="#5b6b7f" d="M476.34,-1767.88C416.65,-1765.33 320.68,-1761.18 237.78,-1757.32 212.73,-1756.16 185.2,-1754.82 161.08,-1753.62"/>
+<polygon fill="none" stroke="#5b6b7f" points="161.49,-1749.79 150.32,-1753.09 161.11,-1757.48 161.49,-1749.79"/>
+</g>
+<!-- WordPieceTokenizer -->
+<g id="n_WordPieceTokenizer" class="node">
+<title>WordPieceTokenizer</title>
+<path fill="white" stroke="#5b6b7f" d="M794.55,-1792.12C794.55,-1792.12 691.91,-1792.12 691.91,-1792.12 688.32,-1792.12 684.72,-1788.52 684.72,-1784.92 684.72,-1784.92 684.72,-1777.72 684.72,-1777.72 684.72,-1774.12 688.32,-1770.52 691.91,-1770.52 691.91,-1770.52 794.55,-1770.52 794.55,-1770.52 798.14,-1770.52 801.75,-1774.12 801.75,-1777.72 801.75,-1777.72 801.75,-1784.92 801.75,-1784.92 801.75,-1788.52 798.14,-1792.12 794.55,-1792.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-1778.37" font-family="Segoe UI" font-size="11.00">WordPieceTokenizer</text>
+</g>
+<!-- WordPieceTokenizer&#45;&gt;TokenizerOperator -->
+<g id="e_i_WordPieceTokenizer_TokenizerOperator" class="edge">
+<title>WordPieceTokenizer&#45;&gt;TokenizerOperator</title>
+<path fill="none" stroke="#5b6b7f" d="M684.47,-1783.47C661.83,-1784.22 635.62,-1784.96 611.84,-1785.32 543.5,-1786.37 526.33,-1788.61 458.06,-1785.32 353.84,-1780.3 233.35,-1767.22 160.83,-1758.55"/>
+<polygon fill="none" stroke="#5b6b7f" points="161.62,-1754.77 150.24,-1757.27 160.7,-1762.41 161.62,-1754.77"/>
+</g>
+<!-- ChatSession -->
+<g id="n_ChatSession" class="node">
+<title>ChatSession</title>
+<path fill="white" stroke="#5b6b7f" d="M773.92,-1856.12C773.92,-1856.12 712.54,-1856.12 712.54,-1856.12 708.94,-1856.12 705.34,-1852.52 705.34,-1848.92 705.34,-1848.92 705.34,-1841.72 705.34,-1841.72 705.34,-1838.12 708.94,-1834.52 712.54,-1834.52 712.54,-1834.52 773.92,-1834.52 773.92,-1834.52 777.52,-1834.52 781.12,-1838.12 781.12,-1841.72 781.12,-1841.72 781.12,-1848.92 781.12,-1848.92 781.12,-1852.52 777.52,-1856.12 773.92,-1856.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-1842.37" font-family="Segoe UI" font-size="11.00">ChatSession</text>
+</g>
+<!-- ChatSession&#45;&gt;TokenizerOperator -->
+<g id="e_a_ChatSession_TokenizerOperator" class="edge">
+<title>ChatSession&#45;&gt;TokenizerOperator</title>
+<path fill="none" stroke="#9aa6b5" stroke-dasharray="5,2" d="M705.11,-1841.01C621.48,-1831.13 412.03,-1805.57 237.78,-1777.32 211.46,-1773.05 182.52,-1767.69 157.65,-1762.87"/>
+<polygon fill="#9aa6b5" stroke="#9aa6b5" points="149.88,-1761.36 158.42,-1759.36 152.61,-1761.89 157.74,-1762.89 157.74,-1762.89 157.74,-1762.89 152.61,-1761.89 157.05,-1766.42 149.88,-1761.36"/>
+</g>
+<!-- ChatTemplate -->
+<g id="n_ChatTemplate" class="node">
+<title>ChatTemplate</title>
+<path fill="white" stroke="#5b6b7f" d="M778.05,-1887.12C778.05,-1887.12 708.41,-1887.12 708.41,-1887.12 704.82,-1887.12 701.22,-1883.52 701.22,-1879.92 701.22,-1879.92 701.22,-1872.72 701.22,-1872.72 701.22,-1869.12 704.82,-1865.52 708.41,-1865.52 708.41,-1865.52 778.05,-1865.52 778.05,-1865.52 781.64,-1865.52 785.25,-1869.12 785.25,-1872.72 785.25,-1872.72 785.25,-1879.92 785.25,-1879.92 785.25,-1883.52 781.64,-1887.12 778.05,-1887.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-1873.37" font-family="Segoe UI" font-size="11.00">ChatTemplate</text>
+</g>
+<!-- ChatSession&#45;&gt;ChatTemplate -->
+<g id="e_c_ChatSession_ChatTemplate" class="edge">
+<title>ChatSession&#45;&gt;ChatTemplate</title>
+<path fill="none" stroke="#8a6d3b" d="M743.23,-1864.88C743.23,-1864.97 743.23,-1865.06 743.23,-1865.15"/>
+<polygon fill="#8a6d3b" stroke="#8a6d3b" points="743.23,-1866.96 740.03,-1862.16 743.23,-1857.36 746.43,-1862.16 743.23,-1866.96"/>
+</g>
+<!-- Network -->
+<g id="n_Network" class="node">
+<title>Network</title>
+<path fill="white" stroke="#5b6b7f" d="M116.83,-1199.12C116.83,-1199.12 71.95,-1199.12 71.95,-1199.12 68.35,-1199.12 64.75,-1195.52 64.75,-1191.92 64.75,-1191.92 64.75,-1184.72 64.75,-1184.72 64.75,-1181.12 68.35,-1177.52 71.95,-1177.52 71.95,-1177.52 116.83,-1177.52 116.83,-1177.52 120.43,-1177.52 124.03,-1181.12 124.03,-1184.72 124.03,-1184.72 124.03,-1191.92 124.03,-1191.92 124.03,-1195.52 120.43,-1199.12 116.83,-1199.12"/>
+<text xml:space="preserve" text-anchor="middle" x="94.39" y="-1185.37" font-family="Segoe UI" font-size="11.00">Network</text>
+</g>
+<!-- ChatSession&#45;&gt;Network -->
+<g id="e_a_ChatSession_Network" class="edge">
+<title>ChatSession&#45;&gt;Network</title>
+<path fill="none" stroke="#9aa6b5" stroke-dasharray="5,2" d="M704.99,-1850.04C600.01,-1862.44 304.93,-1890.91 237.78,-1828.32 135.96,-1733.41 265.53,-1309.12 172.78,-1205.32 163.01,-1194.38 147.95,-1189.61 133.7,-1187.76"/>
+<polygon fill="#9aa6b5" stroke="#9aa6b5" points="125.73,-1187.04 134.02,-1184.17 128.5,-1187.29 133.7,-1187.76 133.7,-1187.76 133.7,-1187.76 128.5,-1187.29 133.38,-1191.34 125.73,-1187.04"/>
+</g>
+<!-- GenerationParser -->
+<g id="n_GenerationParser" class="node">
+<title>GenerationParser</title>
+<path fill="white" stroke="#5b6b7f" d="M786.3,-1918.12C786.3,-1918.12 700.16,-1918.12 700.16,-1918.12 696.57,-1918.12 692.97,-1914.52 692.97,-1910.92 692.97,-1910.92 692.97,-1903.72 692.97,-1903.72 692.97,-1900.12 696.57,-1896.52 700.16,-1896.52 700.16,-1896.52 786.3,-1896.52 786.3,-1896.52 789.89,-1896.52 793.5,-1900.12 793.5,-1903.72 793.5,-1903.72 793.5,-1910.92 793.5,-1910.92 793.5,-1914.52 789.89,-1918.12 786.3,-1918.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-1904.37" font-family="Segoe UI" font-size="11.00">GenerationParser</text>
+</g>
+<!-- GenerationParser&#45;&gt;TokenizerOperator -->
+<g id="e_a_GenerationParser_TokenizerOperator" class="edge">
+<title>GenerationParser&#45;&gt;TokenizerOperator</title>
+<path fill="none" stroke="#9aa6b5" stroke-dasharray="5,2" d="M694.04,-1918.58C598.81,-1937.99 383.13,-1967.68 237.78,-1878.32 188.75,-1848.18 219.47,-1799.97 172.78,-1766.32 167.99,-1762.87 162.63,-1760.13 157.02,-1757.96"/>
+<polygon fill="#9aa6b5" stroke="#9aa6b5" points="149.82,-1755.55 158.55,-1754.67 152.46,-1756.43 157.41,-1758.08 157.41,-1758.08 157.41,-1758.08 152.46,-1756.43 156.27,-1761.5 149.82,-1755.55"/>
+</g>
+<!-- ModelExpression -->
+<g id="n_ModelExpression" class="node">
+<title>ModelExpression</title>
+<path fill="white" stroke="#5b6b7f" d="M786.67,-1949.12C786.67,-1949.12 699.79,-1949.12 699.79,-1949.12 696.19,-1949.12 692.59,-1945.52 692.59,-1941.92 692.59,-1941.92 692.59,-1934.72 692.59,-1934.72 692.59,-1931.12 696.19,-1927.52 699.79,-1927.52 699.79,-1927.52 786.67,-1927.52 786.67,-1927.52 790.27,-1927.52 793.87,-1931.12 793.87,-1934.72 793.87,-1934.72 793.87,-1941.92 793.87,-1941.92 793.87,-1945.52 790.27,-1949.12 786.67,-1949.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-1935.37" font-family="Segoe UI" font-size="11.00">ModelExpression</text>
+</g>
+<!-- ModelExpression&#45;&gt;Network -->
+<g id="e_a_ModelExpression_Network" class="edge">
+<title>ModelExpression&#45;&gt;Network</title>
+<path fill="none" stroke="#9aa6b5" stroke-dasharray="5,2" d="M692.39,-1928.81C687,-1927 681.71,-1924.86 676.84,-1922.32 642.76,-1904.58 647.52,-1879.57 611.84,-1865.32 534.58,-1834.46 298.35,-1907.34 237.78,-1850.32 132.89,-1751.58 268.58,-1312.91 172.78,-1205.32 162.86,-1194.18 147.45,-1189.42 132.98,-1187.65"/>
+<polygon fill="#9aa6b5" stroke="#9aa6b5" points="125.37,-1187 133.64,-1184.09 128.14,-1187.24 133.34,-1187.68 133.34,-1187.68 133.34,-1187.68 128.14,-1187.24 133.03,-1191.27 125.37,-1187"/>
+</g>
+<!-- Network&#45;&gt;Layer -->
+<g id="e_c_Network_Layer" class="edge">
+<title>Network&#45;&gt;Layer</title>
+<path fill="none" stroke="#8a6d3b" d="M94.39,-1209.91C94.39,-1275.04 94.39,-1340.18 94.39,-1405.31"/>
+<polygon fill="#8a6d3b" stroke="#8a6d3b" points="94.39,-1209.96 91.19,-1205.16 94.39,-1200.36 97.59,-1205.16 94.39,-1209.96"/>
+</g>
+<!-- ParameterStore -->
+<g id="n_ParameterStore" class="node">
+<title>ParameterStore</title>
+<path fill="white" stroke="#5b6b7f" d="M782.17,-1980.12C782.17,-1980.12 704.29,-1980.12 704.29,-1980.12 700.69,-1980.12 697.09,-1976.52 697.09,-1972.92 697.09,-1972.92 697.09,-1965.72 697.09,-1965.72 697.09,-1962.12 700.69,-1958.52 704.29,-1958.52 704.29,-1958.52 782.17,-1958.52 782.17,-1958.52 785.77,-1958.52 789.37,-1962.12 789.37,-1965.72 789.37,-1965.72 789.37,-1972.92 789.37,-1972.92 789.37,-1976.52 785.77,-1980.12 782.17,-1980.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-1966.37" font-family="Segoe UI" font-size="11.00">ParameterStore</text>
+</g>
+<!-- Network&#45;&gt;ParameterStore -->
+<g id="e_c_Network_ParameterStore" class="edge">
+<title>Network&#45;&gt;ParameterStore</title>
+<path fill="none" stroke="#8a6d3b" d="M134.63,-1187.85C148.61,-1189.78 163.24,-1194.59 172.78,-1205.32 270.52,-1315.33 139.43,-1754.86 237.78,-1864.32 298.91,-1932.36 584.28,-1958.7 696.62,-1966.54"/>
+<polygon fill="#8a6d3b" stroke="#8a6d3b" points="134.62,-1187.85 129.55,-1190.6 125.06,-1186.97 130.13,-1184.22 134.62,-1187.85"/>
+</g>
+<!-- TrainingArenaPlan&#45;&gt;CudnnRnnState -->
+<!-- ApproximationNetwork -->
+<g id="n_ApproximationNetwork" class="node">
+<title>ApproximationNetwork</title>
+<path fill="white" stroke="#5b6b7f" d="M594.14,-1030.12C594.14,-1030.12 475.76,-1030.12 475.76,-1030.12 472.16,-1030.12 468.56,-1026.52 468.56,-1022.92 468.56,-1022.92 468.56,-1015.72 468.56,-1015.72 468.56,-1012.12 472.16,-1008.52 475.76,-1008.52 475.76,-1008.52 594.14,-1008.52 594.14,-1008.52 597.74,-1008.52 601.34,-1012.12 601.34,-1015.72 601.34,-1015.72 601.34,-1022.92 601.34,-1022.92 601.34,-1026.52 597.74,-1030.12 594.14,-1030.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-1016.37" font-family="Segoe UI" font-size="11.00">ApproximationNetwork</text>
+</g>
+<!-- ApproximationNetwork&#45;&gt;Network -->
+<g id="e_i_ApproximationNetwork_Network" class="edge">
+<title>ApproximationNetwork&#45;&gt;Network</title>
+<path fill="none" stroke="#5b6b7f" d="M468.35,-1030.29C464.78,-1031.76 461.32,-1033.43 458.06,-1035.32 420.48,-1057.12 431.54,-1088.16 393.06,-1108.32 331.47,-1140.58 304.91,-1109.23 237.78,-1127.32 198.3,-1137.96 155.48,-1157.48 127.23,-1171.58"/>
+<polygon fill="none" stroke="#5b6b7f" points="125.84,-1167.97 117.77,-1176.38 129.32,-1174.83 125.84,-1167.97"/>
+</g>
+<!-- Autoencoder -->
+<g id="n_Autoencoder" class="node">
+<title>Autoencoder</title>
+<path fill="white" stroke="#5b6b7f" d="M776.55,-1123.12C776.55,-1123.12 709.91,-1123.12 709.91,-1123.12 706.32,-1123.12 702.72,-1119.52 702.72,-1115.92 702.72,-1115.92 702.72,-1108.72 702.72,-1108.72 702.72,-1105.12 706.32,-1101.52 709.91,-1101.52 709.91,-1101.52 776.55,-1101.52 776.55,-1101.52 780.14,-1101.52 783.75,-1105.12 783.75,-1108.72 783.75,-1108.72 783.75,-1115.92 783.75,-1115.92 783.75,-1119.52 780.14,-1123.12 776.55,-1123.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-1109.37" font-family="Segoe UI" font-size="11.00">Autoencoder</text>
+</g>
+<!-- Autoencoder&#45;&gt;Network -->
+<g id="e_i_Autoencoder_Network" class="edge">
+<title>Autoencoder&#45;&gt;Network</title>
+<path fill="none" stroke="#5b6b7f" d="M702.46,-1108.19C693.36,-1105.79 684.21,-1102.07 676.84,-1096.32 628.08,-1058.3 664.58,-1005.6 611.84,-973.32 540.94,-929.93 310.89,-930.75 237.78,-970.32 159.64,-1012.62 117.55,-1118.48 102.22,-1165.36"/>
+<polygon fill="none" stroke="#5b6b7f" points="98.59,-1164.07 98.97,-1175.72 105.93,-1166.37 98.59,-1164.07"/>
+</g>
+<!-- Bert -->
+<g id="n_Bert" class="node">
+<title>Bert</title>
+<path fill="white" stroke="#5b6b7f" d="M335.22,-1011.12C335.22,-1011.12 295.62,-1011.12 295.62,-1011.12 292.02,-1011.12 288.42,-1007.52 288.42,-1003.92 288.42,-1003.92 288.42,-996.72 288.42,-996.72 288.42,-993.12 292.02,-989.52 295.62,-989.52 295.62,-989.52 335.22,-989.52 335.22,-989.52 338.82,-989.52 342.42,-993.12 342.42,-996.72 342.42,-996.72 342.42,-1003.92 342.42,-1003.92 342.42,-1007.52 338.82,-1011.12 335.22,-1011.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-997.37" font-family="Segoe UI" font-size="11.00">Bert</text>
+</g>
+<!-- Bert&#45;&gt;Network -->
+<g id="e_i_Bert_Network" class="edge">
+<title>Bert&#45;&gt;Network</title>
+<path fill="none" stroke="#5b6b7f" d="M288,-1001.5C272.44,-1003.21 252.91,-1007.2 237.78,-1016.32 175.17,-1054.07 127.53,-1129.54 106.79,-1166.68"/>
+<polygon fill="none" stroke="#5b6b7f" points="103.61,-1164.46 101.73,-1175.96 110.37,-1168.14 103.61,-1164.46"/>
+</g>
+<!-- ClassificationNetwork -->
+<g id="n_ClassificationNetwork" class="node">
+<title>ClassificationNetwork</title>
+<path fill="white" stroke="#5b6b7f" d="M589.27,-999.12C589.27,-999.12 480.63,-999.12 480.63,-999.12 477.04,-999.12 473.44,-995.52 473.44,-991.92 473.44,-991.92 473.44,-984.72 473.44,-984.72 473.44,-981.12 477.04,-977.52 480.64,-977.52 480.64,-977.52 589.27,-977.52 589.27,-977.52 592.87,-977.52 596.47,-981.12 596.47,-984.72 596.47,-984.72 596.47,-991.92 596.47,-991.92 596.47,-995.52 592.87,-999.12 589.27,-999.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-985.37" font-family="Segoe UI" font-size="11.00">ClassificationNetwork</text>
+</g>
+<!-- ClassificationNetwork&#45;&gt;Network -->
+<g id="e_i_ClassificationNetwork_Network" class="edge">
+<title>ClassificationNetwork&#45;&gt;Network</title>
+<path fill="none" stroke="#5b6b7f" d="M473.18,-981.11C398.62,-973.38 277.24,-964.8 237.78,-985.32 163.55,-1023.92 119.96,-1120.92 103.27,-1165.39"/>
+<polygon fill="none" stroke="#5b6b7f" points="99.65,-1164.08 99.54,-1175.73 106.9,-1166.69 99.65,-1164.08"/>
+</g>
+<!-- Darknet -->
+<g id="n_Darknet" class="node">
+<title>Darknet</title>
+<path fill="white" stroke="#5b6b7f" d="M763.42,-1092.12C763.42,-1092.12 723.04,-1092.12 723.04,-1092.12 719.44,-1092.12 715.84,-1088.52 715.84,-1084.92 715.84,-1084.92 715.84,-1077.72 715.84,-1077.72 715.84,-1074.12 719.44,-1070.52 723.04,-1070.52 723.04,-1070.52 763.42,-1070.52 763.42,-1070.52 767.02,-1070.52 770.62,-1074.12 770.62,-1077.72 770.62,-1077.72 770.62,-1084.92 770.62,-1084.92 770.62,-1088.52 767.02,-1092.12 763.42,-1092.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-1078.37" font-family="Segoe UI" font-size="11.00">Darknet</text>
+</g>
+<!-- Darknet&#45;&gt;Network -->
+<g id="e_i_Darknet_Network" class="edge">
+<title>Darknet&#45;&gt;Network</title>
+<path fill="none" stroke="#5b6b7f" d="M715.48,-1079.87C702.66,-1077.99 687.77,-1073.93 676.84,-1065.32 627.34,-1026.33 665.65,-972.11 611.84,-939.32 576.35,-917.69 273.73,-918.47 237.78,-939.32 151.58,-989.33 113.14,-1113.31 100.46,-1165.05"/>
+<polygon fill="none" stroke="#5b6b7f" points="96.75,-1164.03 98.01,-1175.62 104.25,-1165.77 96.75,-1164.03"/>
+</g>
+<!-- ForecastingNetwork -->
+<g id="n_ForecastingNetwork" class="node">
+<title>ForecastingNetwork</title>
+<path fill="white" stroke="#5b6b7f" d="M365.99,-1042.12C365.99,-1042.12 264.86,-1042.12 264.86,-1042.12 261.26,-1042.12 257.66,-1038.52 257.66,-1034.92 257.66,-1034.92 257.66,-1027.72 257.66,-1027.72 257.66,-1024.12 261.26,-1020.52 264.86,-1020.52 264.86,-1020.52 365.99,-1020.52 365.99,-1020.52 369.59,-1020.52 373.19,-1024.12 373.19,-1027.72 373.19,-1027.72 373.19,-1034.92 373.19,-1034.92 373.19,-1038.52 369.59,-1042.12 365.99,-1042.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-1028.37" font-family="Segoe UI" font-size="11.00">ForecastingNetwork</text>
+</g>
+<!-- ForecastingNetwork&#45;&gt;Network -->
+<g id="e_i_ForecastingNetwork_Network" class="edge">
+<title>ForecastingNetwork&#45;&gt;Network</title>
+<path fill="none" stroke="#5b6b7f" d="M257.44,-1039.36C250.6,-1041.43 243.89,-1044.04 237.78,-1047.32 181.86,-1077.38 133.31,-1136.23 110.04,-1167.55"/>
+<polygon fill="none" stroke="#5b6b7f" points="107.13,-1165 103.78,-1176.17 113.36,-1169.53 107.13,-1165"/>
+</g>
+<!-- ImageClassificationNetwork -->
+<g id="n_ImageClassificationNetwork" class="node">
+<title>ImageClassificationNetwork</title>
+<path fill="white" stroke="#5b6b7f" d="M604.64,-1123.12C604.64,-1123.12 465.26,-1123.12 465.26,-1123.12 461.66,-1123.12 458.06,-1119.52 458.06,-1115.92 458.06,-1115.92 458.06,-1108.72 458.06,-1108.72 458.06,-1105.12 461.66,-1101.52 465.26,-1101.52 465.26,-1101.52 604.64,-1101.52 604.64,-1101.52 608.24,-1101.52 611.84,-1105.12 611.84,-1108.72 611.84,-1108.72 611.84,-1115.92 611.84,-1115.92 611.84,-1119.52 608.24,-1123.12 604.64,-1123.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-1109.37" font-family="Segoe UI" font-size="11.00">ImageClassificationNetwork</text>
+</g>
+<!-- ImageClassificationNetwork&#45;&gt;Network -->
+<g id="e_i_ImageClassificationNetwork_Network" class="edge">
+<title>ImageClassificationNetwork&#45;&gt;Network</title>
+<path fill="none" stroke="#5b6b7f" d="M509.09,-1123.59C481.4,-1135.61 434.99,-1154.14 393.06,-1163.32 303.1,-1183.02 194.72,-1187.42 136.76,-1188.27"/>
+<polygon fill="none" stroke="#5b6b7f" points="136.97,-1184.41 126.02,-1188.39 137.06,-1192.11 136.97,-1184.41"/>
+</g>
+<!-- Qwen3 -->
+<g id="n_Qwen3" class="node">
+<title>Qwen3</title>
+<path fill="white" stroke="#5b6b7f" d="M763.03,-1061.12C763.03,-1061.12 723.43,-1061.12 723.43,-1061.12 719.83,-1061.12 716.23,-1057.52 716.23,-1053.92 716.23,-1053.92 716.23,-1046.72 716.23,-1046.72 716.23,-1043.12 719.83,-1039.52 723.43,-1039.52 723.43,-1039.52 763.03,-1039.52 763.03,-1039.52 766.63,-1039.52 770.23,-1043.12 770.23,-1046.72 770.23,-1046.72 770.23,-1053.92 770.23,-1053.92 770.23,-1057.52 766.63,-1061.12 763.03,-1061.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-1047.37" font-family="Segoe UI" font-size="11.00">Qwen3</text>
+</g>
+<!-- Qwen3&#45;&gt;Network -->
+<g id="e_i_Qwen3_Network" class="edge">
+<title>Qwen3&#45;&gt;Network</title>
+<path fill="none" stroke="#5b6b7f" d="M715.97,-1048.71C703.12,-1046.79 688.05,-1042.75 676.84,-1034.32 630.52,-999.52 661.99,-950.33 611.84,-921.32 575.86,-900.51 273.42,-899.94 237.78,-921.32 146.82,-975.9 110.76,-1110.49 99.59,-1164.92"/>
+<polygon fill="none" stroke="#5b6b7f" points="95.81,-1164.19 97.51,-1175.72 103.37,-1165.65 95.81,-1164.19"/>
+</g>
+<!-- ResNet -->
+<g id="n_ResNet" class="node">
+<title>ResNet</title>
+<path fill="white" stroke="#5b6b7f" d="M335.22,-1073.12C335.22,-1073.12 295.62,-1073.12 295.62,-1073.12 292.02,-1073.12 288.42,-1069.52 288.42,-1065.92 288.42,-1065.92 288.42,-1058.72 288.42,-1058.72 288.42,-1055.12 292.02,-1051.52 295.62,-1051.52 295.62,-1051.52 335.22,-1051.52 335.22,-1051.52 338.82,-1051.52 342.42,-1055.12 342.42,-1058.72 342.42,-1058.72 342.42,-1065.92 342.42,-1065.92 342.42,-1069.52 338.82,-1073.12 335.22,-1073.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-1059.37" font-family="Segoe UI" font-size="11.00">ResNet</text>
+</g>
+<!-- ResNet&#45;&gt;Network -->
+<g id="e_i_ResNet_Network" class="edge">
+<title>ResNet&#45;&gt;Network</title>
+<path fill="none" stroke="#5b6b7f" d="M287.95,-1064.86C272.74,-1067.04 253.58,-1071.04 237.78,-1078.32 188.47,-1101.04 140.49,-1143.61 114.75,-1168.61"/>
+<polygon fill="none" stroke="#5b6b7f" points="112.21,-1165.71 107.1,-1176.18 117.63,-1171.18 112.21,-1165.71"/>
+</g>
+<!-- TextClassificationNetwork -->
+<g id="n_TextClassificationNetwork" class="node">
+<title>TextClassificationNetwork</title>
+<path fill="white" stroke="#5b6b7f" d="M599.02,-1092.12C599.02,-1092.12 470.88,-1092.12 470.88,-1092.12 467.29,-1092.12 463.69,-1088.52 463.69,-1084.92 463.69,-1084.92 463.69,-1077.72 463.69,-1077.72 463.69,-1074.12 467.29,-1070.52 470.89,-1070.52 470.89,-1070.52 599.02,-1070.52 599.02,-1070.52 602.62,-1070.52 606.22,-1074.12 606.22,-1077.72 606.22,-1077.72 606.22,-1084.92 606.22,-1084.92 606.22,-1088.52 602.62,-1092.12 599.02,-1092.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-1078.37" font-family="Segoe UI" font-size="11.00">TextClassificationNetwork</text>
+</g>
+<!-- TextClassificationNetwork&#45;&gt;Network -->
+<g id="e_i_TextClassificationNetwork_Network" class="edge">
+<title>TextClassificationNetwork&#45;&gt;Network</title>
+<path fill="none" stroke="#5b6b7f" d="M470.77,-1092.5C466.4,-1093.92 462.12,-1095.52 458.06,-1097.32 425.46,-1111.76 426.16,-1131.09 393.06,-1144.32 328.39,-1170.17 306.67,-1155.1 237.78,-1165.32 203.63,-1170.39 164.96,-1176.67 136.54,-1181.39"/>
+<polygon fill="none" stroke="#5b6b7f" points="135.97,-1177.58 125.76,-1183.19 137.24,-1185.17 135.97,-1177.58"/>
+</g>
+<!-- TextGenerationNetwork -->
+<g id="n_TextGenerationNetwork" class="node">
+<title>TextGenerationNetwork</title>
+<path fill="white" stroke="#5b6b7f" d="M802.42,-1030.12C802.42,-1030.12 684.04,-1030.12 684.04,-1030.12 680.44,-1030.12 676.84,-1026.52 676.84,-1022.92 676.84,-1022.92 676.84,-1015.72 676.84,-1015.72 676.84,-1012.12 680.44,-1008.52 684.04,-1008.52 684.04,-1008.52 802.42,-1008.52 802.42,-1008.52 806.02,-1008.52 809.62,-1012.12 809.62,-1015.72 809.62,-1015.72 809.62,-1022.92 809.62,-1022.92 809.62,-1026.52 806.02,-1030.12 802.42,-1030.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-1016.37" font-family="Segoe UI" font-size="11.00">TextGenerationNetwork</text>
+</g>
+<!-- TextGenerationNetwork&#45;&gt;Network -->
+<g id="e_i_TextGenerationNetwork_Network" class="edge">
+<title>TextGenerationNetwork&#45;&gt;Network</title>
+<path fill="none" stroke="#5b6b7f" d="M684.74,-1008.03C681.97,-1006.64 679.32,-1005.07 676.84,-1003.32 633.84,-972.96 658.1,-929.43 611.84,-904.32 575.31,-884.5 273.13,-881.47 237.78,-903.32 141.95,-962.57 108.47,-1107.98 98.79,-1164.92"/>
+<polygon fill="none" stroke="#5b6b7f" points="95.02,-1164.14 97.1,-1175.6 102.62,-1165.34 95.02,-1164.14"/>
+</g>
+<!-- Transformer -->
+<g id="n_Transformer" class="node">
+<title>Transformer</title>
+<path fill="white" stroke="#5b6b7f" d="M345.74,-1104.12C345.74,-1104.12 285.11,-1104.12 285.11,-1104.12 281.51,-1104.12 277.91,-1100.52 277.91,-1096.92 277.91,-1096.92 277.91,-1089.72 277.91,-1089.72 277.91,-1086.12 281.51,-1082.52 285.11,-1082.52 285.11,-1082.52 345.74,-1082.52 345.74,-1082.52 349.34,-1082.52 352.94,-1086.12 352.94,-1089.72 352.94,-1089.72 352.94,-1096.92 352.94,-1096.92 352.94,-1100.52 349.34,-1104.12 345.74,-1104.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-1090.37" font-family="Segoe UI" font-size="11.00">Transformer</text>
+</g>
+<!-- Transformer&#45;&gt;Network -->
+<g id="e_i_Transformer_Network" class="edge">
+<title>Transformer&#45;&gt;Network</title>
+<path fill="none" stroke="#5b6b7f" d="M277.57,-1099.9C264.76,-1102.73 250.43,-1106.51 237.78,-1111.32 195.76,-1127.29 150.66,-1153.37 122.73,-1170.68"/>
+<polygon fill="none" stroke="#5b6b7f" points="120.76,-1167.37 113.5,-1176.49 124.86,-1173.89 120.76,-1167.37"/>
+</g>
+<!-- Vgg -->
+<g id="n_Vgg" class="node">
+<title>Vgg</title>
+<path fill="white" stroke="#5b6b7f" d="M554.75,-1061.12C554.75,-1061.12 515.15,-1061.12 515.15,-1061.12 511.55,-1061.12 507.95,-1057.52 507.95,-1053.92 507.95,-1053.92 507.95,-1046.72 507.95,-1046.72 507.95,-1043.12 511.55,-1039.52 515.15,-1039.52 515.15,-1039.52 554.75,-1039.52 554.75,-1039.52 558.35,-1039.52 561.95,-1043.12 561.95,-1046.72 561.95,-1046.72 561.95,-1053.92 561.95,-1053.92 561.95,-1057.52 558.35,-1061.12 554.75,-1061.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-1047.37" font-family="Segoe UI" font-size="11.00">Vgg</text>
+</g>
+<!-- Vgg&#45;&gt;Network -->
+<g id="e_i_Vgg_Network" class="edge">
+<title>Vgg&#45;&gt;Network</title>
+<path fill="none" stroke="#5b6b7f" d="M507.52,-1052.44C492.38,-1054.48 473.41,-1058.48 458.06,-1066.32 423.32,-1084.07 428.43,-1108.85 393.06,-1125.32 329.93,-1154.72 305.88,-1131.76 237.78,-1146.32 203.09,-1153.74 164.54,-1165.32 136.32,-1174.44"/>
+<polygon fill="none" stroke="#5b6b7f" points="135.2,-1170.76 125.94,-1177.84 137.6,-1178.08 135.2,-1170.76"/>
+</g>
+<!-- Yolo -->
+<g id="n_Yolo" class="node">
+<title>Yolo</title>
+<path fill="white" stroke="#5b6b7f" d="M763.03,-999.12C763.03,-999.12 723.43,-999.12 723.43,-999.12 719.83,-999.12 716.23,-995.52 716.23,-991.92 716.23,-991.92 716.23,-984.72 716.23,-984.72 716.23,-981.12 719.83,-977.52 723.43,-977.52 723.43,-977.52 763.03,-977.52 763.03,-977.52 766.63,-977.52 770.23,-981.12 770.23,-984.72 770.23,-984.72 770.23,-991.92 770.23,-991.92 770.23,-995.52 766.63,-999.12 763.03,-999.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-985.37" font-family="Segoe UI" font-size="11.00">Yolo</text>
+</g>
+<!-- Yolo&#45;&gt;Network -->
+<g id="e_i_Yolo_Network" class="edge">
+<title>Yolo&#45;&gt;Network</title>
+<path fill="none" stroke="#5b6b7f" d="M732.88,-977.16C713.24,-954.72 665.1,-904.68 611.84,-886.32 533.25,-859.23 307.98,-841.81 237.78,-886.32 137.39,-949.97 106.47,-1105.43 98.14,-1164.77"/>
+<polygon fill="none" stroke="#5b6b7f" points="94.33,-1164.19 96.74,-1175.59 101.97,-1165.17 94.33,-1164.19"/>
+</g>
+<!-- Adam -->
+<g id="n_Adam" class="node">
+<title>Adam</title>
+<path fill="white" stroke="#5b6b7f" d="M335.22,-271.12C335.22,-271.12 295.62,-271.12 295.62,-271.12 292.02,-271.12 288.42,-267.52 288.42,-263.92 288.42,-263.92 288.42,-256.72 288.42,-256.72 288.42,-253.12 292.02,-249.52 295.62,-249.52 295.62,-249.52 335.22,-249.52 335.22,-249.52 338.82,-249.52 342.42,-253.12 342.42,-256.72 342.42,-256.72 342.42,-263.92 342.42,-263.92 342.42,-267.52 338.82,-271.12 335.22,-271.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-257.37" font-family="Segoe UI" font-size="11.00">Adam</text>
+</g>
+<!-- Optimizer -->
+<g id="n_Optimizer" class="node">
+<title>Optimizer</title>
+<path fill="white" stroke="#5b6b7f" d="M120.58,-297.12C120.58,-297.12 68.2,-297.12 68.2,-297.12 64.6,-297.12 61,-293.52 61,-289.92 61,-289.92 61,-282.72 61,-282.72 61,-279.12 64.6,-275.52 68.2,-275.52 68.2,-275.52 120.58,-275.52 120.58,-275.52 124.18,-275.52 127.78,-279.12 127.78,-282.72 127.78,-282.72 127.78,-289.92 127.78,-289.92 127.78,-293.52 124.18,-297.12 120.58,-297.12"/>
+<text xml:space="preserve" text-anchor="middle" x="94.39" y="-283.37" font-family="Segoe UI" font-size="11.00">Optimizer</text>
+</g>
+<!-- Adam&#45;&gt;Optimizer -->
+<g id="e_i_Adam_Optimizer" class="edge">
+<title>Adam&#45;&gt;Optimizer</title>
+<path fill="none" stroke="#5b6b7f" d="M288,-263.46C251.37,-267.81 184.64,-275.73 140.15,-281.01"/>
+<polygon fill="none" stroke="#5b6b7f" points="139.93,-277.16 129.46,-282.28 140.84,-284.8 139.93,-277.16"/>
+</g>
+<!-- LevenbergMarquardt -->
+<g id="n_LevenbergMarquardt" class="node">
+<title>LevenbergMarquardt</title>
+<path fill="white" stroke="#5b6b7f" d="M587.76,-282.12C587.76,-282.12 482.14,-282.12 482.14,-282.12 478.54,-282.12 474.94,-278.52 474.94,-274.92 474.94,-274.92 474.94,-267.72 474.94,-267.72 474.94,-264.12 478.54,-260.52 482.14,-260.52 482.14,-260.52 587.76,-260.52 587.76,-260.52 591.37,-260.52 594.97,-264.12 594.97,-267.72 594.97,-267.72 594.97,-274.92 594.97,-274.92 594.97,-278.52 591.37,-282.12 587.76,-282.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-268.37" font-family="Segoe UI" font-size="11.00">LevenbergMarquardt</text>
+</g>
+<!-- LevenbergMarquardt&#45;&gt;Optimizer -->
+<g id="e_i_LevenbergMarquardt_Optimizer" class="edge">
+<title>LevenbergMarquardt&#45;&gt;Optimizer</title>
+<path fill="none" stroke="#5b6b7f" d="M474.8,-273.34C386.1,-276.38 220.54,-282.04 140.72,-284.77"/>
+<polygon fill="none" stroke="#5b6b7f" points="140.59,-280.92 129.72,-285.15 140.85,-288.62 140.59,-280.92"/>
+</g>
+<!-- Loss -->
+<g id="n_Loss" class="node">
+<title>Loss</title>
+<path fill="white" stroke="#5b6b7f" d="M763.03,-277.12C763.03,-277.12 723.43,-277.12 723.43,-277.12 719.83,-277.12 716.23,-273.52 716.23,-269.92 716.23,-269.92 716.23,-262.72 716.23,-262.72 716.23,-259.12 719.83,-255.52 723.43,-255.52 723.43,-255.52 763.03,-255.52 763.03,-255.52 766.63,-255.52 770.23,-259.12 770.23,-262.72 770.23,-262.72 770.23,-269.92 770.23,-269.92 770.23,-273.52 766.63,-277.12 763.03,-277.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-263.37" font-family="Segoe UI" font-size="11.00">Loss</text>
+</g>
+<!-- Loss&#45;&gt;Dataset -->
+<g id="e_a_Loss_Dataset" class="edge">
+<title>Loss&#45;&gt;Dataset</title>
+<path fill="none" stroke="#9aa6b5" stroke-dasharray="5,2" d="M715.77,-270.97C703.02,-274.22 688.1,-279.59 676.84,-288.32 674.52,-290.12 581.81,-434.03 548.07,-486.47"/>
+<polygon fill="#9aa6b5" stroke="#9aa6b5" points="543.84,-493.04 545.15,-484.37 545.35,-490.71 548.17,-486.32 548.17,-486.32 548.17,-486.32 545.35,-490.71 551.2,-488.26 543.84,-493.04"/>
+</g>
+<!-- Loss&#45;&gt;Network -->
+<g id="e_a_Loss_Network" class="edge">
+<title>Loss&#45;&gt;Network</title>
+<path fill="none" stroke="#9aa6b5" stroke-dasharray="5,2" d="M715.73,-268.86C702.17,-271.55 686.53,-277.07 676.84,-288.32 568.77,-413.86 723.5,-532.97 611.84,-655.32 564.08,-707.65 513.5,-653.2 458.06,-697.32 410.3,-735.34 441.1,-780.65 393.06,-818.32 336.98,-862.3 291.93,-811.99 237.78,-858.32 138.29,-943.46 106.23,-1110.77 97.9,-1168.32"/>
+<polygon fill="#9aa6b5" stroke="#9aa6b5" points="96.85,-1175.96 94.38,-1167.55 97.23,-1173.21 97.94,-1168.04 97.94,-1168.04 97.94,-1168.04 97.23,-1173.21 101.51,-1168.53 96.85,-1175.96"/>
+</g>
+<!-- Optimizer&#45;&gt;Loss -->
+<g id="e_a_Optimizer_Loss" class="edge">
+<title>Optimizer&#45;&gt;Loss</title>
+<path fill="none" stroke="#9aa6b5" stroke-dasharray="5,2" d="M128.08,-288.04C209.8,-291.97 429.46,-300.23 611.84,-286.32 644.32,-283.84 680.96,-277.95 707.11,-273.19"/>
+<polygon fill="#9aa6b5" stroke="#9aa6b5" points="714.7,-271.79 707.49,-276.78 711.96,-272.3 706.83,-273.24 706.83,-273.24 706.83,-273.24 711.96,-272.3 706.17,-269.7 714.7,-271.79"/>
+</g>
+<!-- QuasiNewton -->
+<g id="n_QuasiNewton" class="node">
+<title>QuasiNewton</title>
+<path fill="white" stroke="#5b6b7f" d="M777.67,-314.12C777.67,-314.12 708.79,-314.12 708.79,-314.12 705.19,-314.12 701.59,-310.52 701.59,-306.92 701.59,-306.92 701.59,-299.72 701.59,-299.72 701.59,-296.12 705.19,-292.52 708.79,-292.52 708.79,-292.52 777.67,-292.52 777.67,-292.52 781.27,-292.52 784.87,-296.12 784.87,-299.72 784.87,-299.72 784.87,-306.92 784.87,-306.92 784.87,-310.52 781.27,-314.12 777.67,-314.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-300.37" font-family="Segoe UI" font-size="11.00">QuasiNewton</text>
+</g>
+<!-- QuasiNewton&#45;&gt;Optimizer -->
+<g id="e_i_QuasiNewton_Optimizer" class="edge">
+<title>QuasiNewton&#45;&gt;Optimizer</title>
+<path fill="none" stroke="#5b6b7f" d="M701.34,-303.33C615.46,-303.2 409.98,-302.13 237.78,-295.32 205.16,-294.03 168.38,-291.68 140.37,-289.71"/>
+<polygon fill="none" stroke="#5b6b7f" points="140.93,-285.89 129.68,-288.94 140.38,-293.57 140.93,-285.89"/>
+</g>
+<!-- SGD -->
+<g id="n_SGD" class="node">
+<title>SGD</title>
+<path fill="white" stroke="#5b6b7f" d="M335.22,-335.12C335.22,-335.12 295.62,-335.12 295.62,-335.12 292.02,-335.12 288.42,-331.52 288.42,-327.92 288.42,-327.92 288.42,-320.72 288.42,-320.72 288.42,-317.12 292.02,-313.52 295.62,-313.52 295.62,-313.52 335.22,-313.52 335.22,-313.52 338.82,-313.52 342.42,-317.12 342.42,-320.72 342.42,-320.72 342.42,-327.92 342.42,-327.92 342.42,-331.52 338.82,-335.12 335.22,-335.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-321.37" font-family="Segoe UI" font-size="11.00">SGD</text>
+</g>
+<!-- SGD&#45;&gt;Optimizer -->
+<g id="e_i_SGD_Optimizer" class="edge">
+<title>SGD&#45;&gt;Optimizer</title>
+<path fill="none" stroke="#5b6b7f" d="M288,-319.74C251.37,-313.38 184.64,-301.81 140.15,-294.09"/>
+<polygon fill="none" stroke="#5b6b7f" points="140.95,-290.32 129.45,-292.23 139.63,-297.9 140.95,-290.32"/>
+</g>
+<!-- Training -->
+<g id="n_Training" class="node">
+<title>Training</title>
+<path fill="white" stroke="#5b6b7f" d="M763.79,-346.12C763.79,-346.12 722.67,-346.12 722.67,-346.12 719.07,-346.12 715.47,-342.52 715.47,-338.92 715.47,-338.92 715.47,-331.72 715.47,-331.72 715.47,-328.12 719.07,-324.52 722.67,-324.52 722.67,-324.52 763.79,-324.52 763.79,-324.52 767.39,-324.52 771,-328.12 771,-331.72 771,-331.72 771,-338.92 771,-338.92 771,-342.52 767.39,-346.12 763.79,-346.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-332.37" font-family="Segoe UI" font-size="11.00">Training</text>
+</g>
+<!-- Training&#45;&gt;Dataset -->
+<g id="e_a_Training_Dataset" class="edge">
+<title>Training&#45;&gt;Dataset</title>
+<path fill="none" stroke="#9aa6b5" stroke-dasharray="5,2" d="M728.7,-346.48C693.44,-375.53 598.58,-453.71 556.52,-488.37"/>
+<polygon fill="#9aa6b5" stroke="#9aa6b5" points="550.47,-493.35 554.36,-485.49 552.62,-491.58 556.65,-488.26 556.65,-488.26 556.65,-488.26 552.62,-491.58 558.94,-491.04 550.47,-493.35"/>
+</g>
+<!-- Training&#45;&gt;Network -->
+<g id="e_a_Training_Network" class="edge">
+<title>Training&#45;&gt;Network</title>
+<path fill="none" stroke="#9aa6b5" stroke-dasharray="5,2" d="M723.63,-346.55C708.75,-356.5 688.52,-372.36 676.84,-391.32 613.47,-494.21 696.2,-568.81 611.84,-655.32 562.38,-706.05 513.5,-653.2 458.06,-697.32 410.3,-735.34 441.21,-780.8 393.06,-818.32 336.93,-862.06 291.96,-811.19 237.78,-857.32 137.82,-942.43 106.06,-1110.44 97.86,-1168.23"/>
+<polygon fill="#9aa6b5" stroke="#9aa6b5" points="96.82,-1175.91 94.32,-1167.5 97.2,-1173.16 97.89,-1167.98 97.89,-1167.98 97.89,-1167.98 97.2,-1173.16 101.46,-1168.46 96.82,-1175.91"/>
+</g>
+<!-- Training&#45;&gt;Loss -->
+<g id="e_c_Training_Loss" class="edge">
+<title>Training&#45;&gt;Loss</title>
+<path fill="none" stroke="#8a6d3b" d="M781.8,-338.71C805.41,-338.47 834.1,-333.53 850.25,-313.82 873.75,-285.12 809.36,-273.2 770.44,-268.72"/>
+<polygon fill="#8a6d3b" stroke="#8a6d3b" points="781.87,-338.72 777.01,-341.83 772.27,-338.55 777.12,-335.43 781.87,-338.72"/>
+</g>
+<!-- Training&#45;&gt;Optimizer -->
+<g id="e_c_Training_Optimizer" class="edge">
+<title>Training&#45;&gt;Optimizer</title>
+<path fill="none" stroke="#8a6d3b" d="M704.8,-340.31C620.55,-350.51 409.95,-370.32 237.78,-339.32 193.65,-331.37 145.34,-310.61 117.86,-297.56"/>
+<polygon fill="#8a6d3b" stroke="#8a6d3b" points="704.71,-340.32 709.08,-336.55 714.24,-339.14 709.87,-342.9 704.71,-340.32"/>
+</g>
+<!-- Evaluation -->
+<g id="n_Evaluation" class="node">
+<title>Evaluation</title>
+<path fill="white" stroke="#5b6b7f" d="M769.42,-195.12C769.42,-195.12 717.04,-195.12 717.04,-195.12 713.44,-195.12 709.84,-191.52 709.84,-187.92 709.84,-187.92 709.84,-180.72 709.84,-180.72 709.84,-177.12 713.44,-173.52 717.04,-173.52 717.04,-173.52 769.42,-173.52 769.42,-173.52 773.02,-173.52 776.62,-177.12 776.62,-180.72 776.62,-180.72 776.62,-187.92 776.62,-187.92 776.62,-191.52 773.02,-195.12 769.42,-195.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-181.37" font-family="Segoe UI" font-size="11.00">Evaluation</text>
+</g>
+<!-- Evaluation&#45;&gt;Dataset -->
+<g id="e_a_Evaluation_Dataset" class="edge">
+<title>Evaluation&#45;&gt;Dataset</title>
+<path fill="none" stroke="#9aa6b5" stroke-dasharray="5,2" d="M725.03,-195.44C710.6,-205.48 690.26,-221.39 676.84,-239.32 633.78,-296.83 645.82,-324.02 611.84,-387.32 592.16,-423.99 564.94,-464.27 549.02,-487.01"/>
+<polygon fill="#9aa6b5" stroke="#9aa6b5" points="544.59,-493.29 546.26,-484.68 546.19,-491.02 549.2,-486.76 549.2,-486.76 549.2,-486.76 546.19,-491.02 552.14,-488.83 544.59,-493.29"/>
+</g>
+<!-- Evaluation&#45;&gt;Network -->
+<g id="e_a_Evaluation_Network" class="edge">
+<title>Evaluation&#45;&gt;Network</title>
+<path fill="none" stroke="#9aa6b5" stroke-dasharray="5,2" d="M722.66,-195.46C707.64,-205.08 687.69,-220.4 676.84,-239.32 591.82,-387.58 727.85,-492.82 611.84,-618.32 563.98,-670.1 512.16,-612.1 458.06,-657.32 404.5,-702.1 449.22,-758.85 393.06,-800.32 337.09,-841.66 292.54,-777.39 237.78,-820.32 122.89,-910.38 100.61,-1105.5 96.37,-1168.37"/>
+<polygon fill="#9aa6b5" stroke="#9aa6b5" points="95.9,-1176.07 92.79,-1167.87 96.07,-1173.29 96.38,-1168.09 96.38,-1168.09 96.38,-1168.09 96.07,-1173.29 99.98,-1168.3 95.9,-1176.07"/>
+</g>
+<!-- GeneticAlgorithm -->
+<g id="n_GeneticAlgorithm" class="node">
+<title>GeneticAlgorithm</title>
+<path fill="white" stroke="#5b6b7f" d="M579.89,-57.12C579.89,-57.12 490.01,-57.12 490.01,-57.12 486.41,-57.12 482.81,-53.52 482.81,-49.92 482.81,-49.92 482.81,-42.72 482.81,-42.72 482.81,-39.12 486.41,-35.52 490.01,-35.52 490.01,-35.52 579.89,-35.52 579.89,-35.52 583.49,-35.52 587.09,-39.12 587.09,-42.72 587.09,-42.72 587.09,-49.92 587.09,-49.92 587.09,-53.52 583.49,-57.12 579.89,-57.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-43.37" font-family="Segoe UI" font-size="11.00">GeneticAlgorithm</text>
+</g>
+<!-- InputSelection -->
+<g id="n_InputSelection" class="node">
+<title>InputSelection</title>
+<path fill="white" stroke="#5b6b7f" d="M352.49,-67.12C352.49,-67.12 278.36,-67.12 278.36,-67.12 274.76,-67.12 271.16,-63.52 271.16,-59.92 271.16,-59.92 271.16,-52.72 271.16,-52.72 271.16,-49.12 274.76,-45.52 278.36,-45.52 278.36,-45.52 352.49,-45.52 352.49,-45.52 356.09,-45.52 359.69,-49.12 359.69,-52.72 359.69,-52.72 359.69,-59.92 359.69,-59.92 359.69,-63.52 356.09,-67.12 352.49,-67.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-53.37" font-family="Segoe UI" font-size="11.00">InputSelection</text>
+</g>
+<!-- GeneticAlgorithm&#45;&gt;InputSelection -->
+<g id="e_i_GeneticAlgorithm_InputSelection" class="edge">
+<title>GeneticAlgorithm&#45;&gt;InputSelection</title>
+<path fill="none" stroke="#5b6b7f" d="M482.4,-48.69C449.17,-50.22 405.97,-52.2 371.98,-53.77"/>
+<polygon fill="none" stroke="#5b6b7f" points="372.23,-49.9 361.42,-54.25 372.58,-57.59 372.23,-49.9"/>
+</g>
+<!-- GrowingInputs -->
+<g id="n_GrowingInputs" class="node">
+<title>GrowingInputs</title>
+<path fill="white" stroke="#5b6b7f" d="M780.67,-57.12C780.67,-57.12 705.79,-57.12 705.79,-57.12 702.19,-57.12 698.59,-53.52 698.59,-49.92 698.59,-49.92 698.59,-42.72 698.59,-42.72 698.59,-39.12 702.19,-35.52 705.79,-35.52 705.79,-35.52 780.67,-35.52 780.67,-35.52 784.27,-35.52 787.87,-39.12 787.87,-42.72 787.87,-42.72 787.87,-49.92 787.87,-49.92 787.87,-53.52 784.27,-57.12 780.67,-57.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-43.37" font-family="Segoe UI" font-size="11.00">GrowingInputs</text>
+</g>
+<!-- GrowingInputs&#45;&gt;InputSelection -->
+<g id="e_i_GrowingInputs_InputSelection" class="edge">
+<title>GrowingInputs&#45;&gt;InputSelection</title>
+<path fill="none" stroke="#5b6b7f" d="M698.28,-52.65C673.05,-55.96 640.73,-59.67 611.84,-61.32 528.58,-66.09 431.93,-62.79 372.48,-59.74"/>
+<polygon fill="none" stroke="#5b6b7f" points="372.71,-55.9 361.52,-59.16 372.3,-63.59 372.71,-55.9"/>
+</g>
+<!-- GrowingNeurons -->
+<g id="n_GrowingNeurons" class="node">
+<title>GrowingNeurons</title>
+<path fill="white" stroke="#5b6b7f" d="M786.29,-88.12C786.29,-88.12 700.17,-88.12 700.17,-88.12 696.57,-88.12 692.97,-84.52 692.97,-80.92 692.97,-80.92 692.97,-73.72 692.97,-73.72 692.97,-70.12 696.57,-66.52 700.17,-66.52 700.17,-66.52 786.29,-66.52 786.29,-66.52 789.89,-66.52 793.5,-70.12 793.5,-73.72 793.5,-73.72 793.5,-80.92 793.5,-80.92 793.5,-84.52 789.89,-88.12 786.29,-88.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-74.37" font-family="Segoe UI" font-size="11.00">GrowingNeurons</text>
+</g>
+<!-- GrowingNeurons&#45;&gt;Training -->
+<g id="e_a_GrowingNeurons_Training" class="edge">
+<title>GrowingNeurons&#45;&gt;Training</title>
+<path fill="none" stroke="#9aa6b5" stroke-dasharray="5,2" d="M793.9,-73.98C814.58,-75.53 836.75,-81.49 850.25,-97.82 880.83,-134.82 880.66,-276.69 850.25,-313.82 833.81,-333.88 804.37,-338.64 780.53,-338.72"/>
+<polygon fill="#9aa6b5" stroke="#9aa6b5" points="772.59,-338.56 780.66,-335.12 775.37,-338.62 780.58,-338.72 780.58,-338.72 780.58,-338.72 775.37,-338.62 780.51,-342.32 772.59,-338.56"/>
+</g>
+<!-- InputSelection&#45;&gt;Training -->
+<g id="e_a_InputSelection_Training" class="edge">
+<title>InputSelection&#45;&gt;Training</title>
+<path fill="none" stroke="#9aa6b5" stroke-dasharray="5,2" d="M338.67,-45.16C392.28,-20.04 530.2,33.89 611.84,-31.32 714.02,-112.95 585.83,-224.39 676.84,-318.32 684.56,-326.29 695.49,-330.69 706.21,-333.07"/>
+<polygon fill="#9aa6b5" stroke="#9aa6b5" points="713.89,-334.42 705.39,-336.58 711.16,-333.94 706.02,-333.03 706.02,-333.03 706.02,-333.03 711.16,-333.94 706.64,-329.49 713.89,-334.42"/>
+</g>
+<!-- ModelSelection -->
+<g id="n_ModelSelection" class="node">
+<title>ModelSelection</title>
+<path fill="white" stroke="#5b6b7f" d="M783.67,-119.12C783.67,-119.12 702.79,-119.12 702.79,-119.12 699.19,-119.12 695.59,-115.52 695.59,-111.92 695.59,-111.92 695.59,-104.72 695.59,-104.72 695.59,-101.12 699.19,-97.52 702.79,-97.52 702.79,-97.52 783.67,-97.52 783.67,-97.52 787.27,-97.52 790.87,-101.12 790.87,-104.72 790.87,-104.72 790.87,-111.92 790.87,-111.92 790.87,-115.52 787.27,-119.12 783.67,-119.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-105.37" font-family="Segoe UI" font-size="11.00">ModelSelection</text>
+</g>
+<!-- ModelSelection&#45;&gt;Training -->
+<g id="e_a_ModelSelection_Training" class="edge">
+<title>ModelSelection&#45;&gt;Training</title>
+<path fill="none" stroke="#9aa6b5" stroke-dasharray="5,2" d="M783.95,-119.55C807.8,-128.46 835.97,-143.54 850.25,-167.82 883.14,-223.75 891.36,-263.62 850.25,-313.82 833.81,-333.88 804.37,-338.64 780.53,-338.72"/>
+<polygon fill="#9aa6b5" stroke="#9aa6b5" points="772.59,-338.56 780.66,-335.12 775.37,-338.62 780.58,-338.72 780.58,-338.72 780.58,-338.72 775.37,-338.62 780.51,-342.32 772.59,-338.56"/>
+</g>
+<!-- ModelSelection&#45;&gt;GrowingNeurons -->
+<g id="e_c_ModelSelection_GrowingNeurons" class="edge">
+<title>ModelSelection&#45;&gt;GrowingNeurons</title>
+<path fill="none" stroke="#8a6d3b" d="M743.23,-88.73C743.23,-88.64 743.23,-88.55 743.23,-88.46"/>
+<polygon fill="#8a6d3b" stroke="#8a6d3b" points="743.23,-86.65 746.43,-91.45 743.23,-96.25 740.03,-91.45 743.23,-86.65"/>
+</g>
+<!-- ModelSelection&#45;&gt;InputSelection -->
+<g id="e_c_ModelSelection_InputSelection" class="edge">
+<title>ModelSelection&#45;&gt;InputSelection</title>
+<path fill="none" stroke="#8a6d3b" d="M685.06,-101.34C598.88,-90.82 437.53,-71.11 360.09,-61.65"/>
+<polygon fill="#8a6d3b" stroke="#8a6d3b" points="685.02,-101.33 690.17,-98.74 694.55,-102.5 689.4,-105.09 685.02,-101.33"/>
+</g>
+<!-- DomainContraction -->
+<g id="n_DomainContraction" class="node">
+<title>DomainContraction</title>
+<path fill="white" stroke="#5b6b7f" d="M584.02,-739.12C584.02,-739.12 485.88,-739.12 485.88,-739.12 482.29,-739.12 478.69,-735.52 478.69,-731.92 478.69,-731.92 478.69,-724.72 478.69,-724.72 478.69,-721.12 482.29,-717.52 485.89,-717.52 485.89,-717.52 584.02,-717.52 584.02,-717.52 587.62,-717.52 591.22,-721.12 591.22,-724.72 591.22,-724.72 591.22,-731.92 591.22,-731.92 591.22,-735.52 587.62,-739.12 584.02,-739.12"/>
+<text xml:space="preserve" text-anchor="middle" x="534.95" y="-725.37" font-family="Segoe UI" font-size="11.00">DomainContraction</text>
+</g>
+<!-- ResponseOptimization -->
+<g id="n_ResponseOptimization" class="node">
+<title>ResponseOptimization</title>
+<path fill="white" stroke="#5b6b7f" d="M372.36,-749.12C372.36,-749.12 258.48,-749.12 258.48,-749.12 254.88,-749.12 251.28,-745.52 251.28,-741.92 251.28,-741.92 251.28,-734.72 251.28,-734.72 251.28,-731.12 254.88,-727.52 258.48,-727.52 258.48,-727.52 372.36,-727.52 372.36,-727.52 375.96,-727.52 379.56,-731.12 379.56,-734.72 379.56,-734.72 379.56,-741.92 379.56,-741.92 379.56,-745.52 375.96,-749.12 372.36,-749.12"/>
+<text xml:space="preserve" text-anchor="middle" x="315.42" y="-735.37" font-family="Segoe UI" font-size="11.00">ResponseOptimization</text>
+</g>
+<!-- DomainContraction&#45;&gt;ResponseOptimization -->
+<g id="e_i_DomainContraction_ResponseOptimization" class="edge">
+<title>DomainContraction&#45;&gt;ResponseOptimization</title>
+<path fill="none" stroke="#5b6b7f" d="M478.21,-730.88C452.01,-732.09 420.36,-733.54 392.03,-734.85"/>
+<polygon fill="none" stroke="#5b6b7f" points="392.03,-730.99 381.21,-735.34 392.38,-738.68 392.03,-730.99"/>
+</g>
+<!-- FeasibilityRepairSystem -->
+<g id="n_FeasibilityRepairSystem" class="node">
+<title>FeasibilityRepairSystem</title>
+<path fill="white" stroke="#5b6b7f" d="M801.67,-729.12C801.67,-729.12 684.79,-729.12 684.79,-729.12 681.19,-729.12 677.59,-725.52 677.59,-721.92 677.59,-721.92 677.59,-714.72 677.59,-714.72 677.59,-711.12 681.19,-707.52 684.79,-707.52 684.79,-707.52 801.67,-707.52 801.67,-707.52 805.27,-707.52 808.87,-711.12 808.87,-714.72 808.87,-714.72 808.87,-721.92 808.87,-721.92 808.87,-725.52 805.27,-729.12 801.67,-729.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-715.37" font-family="Segoe UI" font-size="11.00">FeasibilityRepairSystem</text>
+</g>
+<!-- FeasibilityRepairSystem&#45;&gt;Network -->
+<g id="e_a_FeasibilityRepairSystem_Network" class="edge">
+<title>FeasibilityRepairSystem&#45;&gt;Network</title>
+<path fill="none" stroke="#9aa6b5" stroke-dasharray="5,2" d="M682.86,-707.02C624.37,-698.26 533.13,-690.96 458.06,-713.32 451.05,-715.41 242.48,-851.73 237.78,-857.32 154.05,-956.93 112.38,-1113.2 99.7,-1168.29"/>
+<polygon fill="#9aa6b5" stroke="#9aa6b5" points="97.99,-1175.89 96.23,-1167.3 98.6,-1173.18 99.74,-1168.09 99.74,-1168.09 99.74,-1168.09 98.6,-1173.18 103.26,-1168.88 97.99,-1175.89"/>
+</g>
+<!-- GeneticResponse -->
+<g id="n_GeneticResponse" class="node">
+<title>GeneticResponse</title>
+<path fill="white" stroke="#5b6b7f" d="M786.67,-760.12C786.67,-760.12 699.79,-760.12 699.79,-760.12 696.19,-760.12 692.59,-756.52 692.59,-752.92 692.59,-752.92 692.59,-745.72 692.59,-745.72 692.59,-742.12 696.19,-738.52 699.79,-738.52 699.79,-738.52 786.67,-738.52 786.67,-738.52 790.27,-738.52 793.87,-742.12 793.87,-745.72 793.87,-745.72 793.87,-752.92 793.87,-752.92 793.87,-756.52 790.27,-760.12 786.67,-760.12"/>
+<text xml:space="preserve" text-anchor="middle" x="743.23" y="-746.37" font-family="Segoe UI" font-size="11.00">GeneticResponse</text>
+</g>
+<!-- GeneticResponse&#45;&gt;ResponseOptimization -->
+<g id="e_i_GeneticResponse_ResponseOptimization" class="edge">
+<title>GeneticResponse&#45;&gt;ResponseOptimization</title>
+<path fill="none" stroke="#5b6b7f" d="M692.18,-748.48C635.41,-747.47 540.07,-745.63 458.06,-743.32 436.68,-742.72 413.48,-741.95 392.17,-741.19"/>
+<polygon fill="none" stroke="#5b6b7f" points="392.51,-737.35 381.38,-740.81 392.24,-745.05 392.51,-737.35"/>
+</g>
+<!-- ResponseOptimization&#45;&gt;Network -->
+<g id="e_a_ResponseOptimization_Network" class="edge">
+<title>ResponseOptimization&#45;&gt;Network</title>
+<path fill="none" stroke="#9aa6b5" stroke-dasharray="5,2" d="M269.92,-749.6C258.21,-754.38 246.45,-761.05 237.78,-770.32 125.48,-890.44 101.4,-1102.71 96.55,-1168.39"/>
+<polygon fill="#9aa6b5" stroke="#9aa6b5" points="96.03,-1176.1 92.98,-1167.87 96.21,-1173.32 96.57,-1168.12 96.57,-1168.12 96.57,-1168.12 96.21,-1173.32 100.16,-1168.36 96.03,-1176.1"/>
+</g>
+</g>
+</svg>
+</div>
+  <div id="panel"></div>
+</main>
+<script>
+const G = {"nodes": {"Configuration": {"name": "Configuration", "kind": "class", "module": "core", "sub": "", "file": "core/configuration.h", "line": 64, "namespace": "opennn"}, "CudaGraphWorkspaceScope": {"name": "CudaGraphWorkspaceScope", "kind": "class", "module": "core", "sub": "", "file": "core/device_backend.h", "line": 171, "namespace": "opennn::device"}, "CudaAllocationGrowthGuard": {"name": "CudaAllocationGrowthGuard", "kind": "class", "module": "core", "sub": "", "file": "core/device_backend.h", "line": 215, "namespace": "opennn::device"}, "CudaBlockCacheBypass": {"name": "CudaBlockCacheBypass", "kind": "class", "module": "core", "sub": "", "file": "core/device_backend.h", "line": 238, "namespace": "opennn::device"}, "CublasPointerModeGuard": {"name": "CublasPointerModeGuard", "kind": "class", "module": "core", "sub": "", "file": "core/device_backend.h", "line": 259, "namespace": "opennn::device"}, "CublasMathModeGuard": {"name": "CublasMathModeGuard", "kind": "class", "module": "core", "sub": "", "file": "core/device_backend.h", "line": 276, "namespace": "opennn::device"}, "PinnedBuffer": {"name": "PinnedBuffer", "kind": "class", "module": "core", "sub": "", "file": "core/device_backend.h", "line": 294, "namespace": "opennn::device"}, "CudaEvent": {"name": "CudaEvent", "kind": "class", "module": "core", "sub": "", "file": "core/device_backend.h", "line": 338, "namespace": "opennn::device"}, "StreamCapture": {"name": "StreamCapture", "kind": "class", "module": "core", "sub": "", "file": "core/device_backend.h", "line": 370, "namespace": "opennn::device"}, "EnumMap": {"name": "EnumMap", "kind": "class", "module": "core", "sub": "", "file": "core/enum_map.h", "line": 14, "namespace": "opennn"}, "FileReader": {"name": "FileReader", "kind": "class", "module": "core", "sub": "", "file": "core/io_utilities.h", "line": 37, "namespace": "opennn"}, "FileWriter": {"name": "FileWriter", "kind": "class", "module": "core", "sub": "", "file": "core/io_utilities.h", "line": 90, "namespace": "opennn"}, "Json": {"name": "Json", "kind": "class", "module": "core", "sub": "", "file": "core/json.h", "line": 23, "namespace": "opennn"}, "Line": {"name": "Line", "kind": "class", "module": "core", "sub": "", "file": "core/log.h", "line": 47, "namespace": "opennn::logging"}, "ScopeExit": {"name": "ScopeExit", "kind": "class", "module": "core", "sub": "", "file": "core/opennn_types.h", "line": 276, "namespace": "opennn"}, "Stats": {"name": "Stats", "kind": "class", "module": "core", "sub": "", "file": "core/profiler.h", "line": 42, "namespace": "opennn::profiler"}, "ScopedTimer": {"name": "ScopedTimer", "kind": "class", "module": "core", "sub": "", "file": "core/profiler.h", "line": 229, "namespace": "opennn::profiler"}, "RandomStream": {"name": "RandomStream", "kind": "class", "module": "core", "sub": "", "file": "core/random_utilities.h", "line": 15, "namespace": "opennn"}, "FeatureScalingEndpoint": {"name": "FeatureScalingEndpoint", "kind": "class", "module": "core", "sub": "", "file": "core/scaling.h", "line": 27, "namespace": "opennn"}, "ThreadSafeQueue": {"name": "ThreadSafeQueue", "kind": "class", "module": "core", "sub": "", "file": "core/thread_safe_queue.h", "line": 15, "namespace": "opennn"}, "Dataset": {"name": "Dataset", "kind": "class", "module": "dataset", "sub": "", "file": "dataset/dataset.h", "line": 47, "namespace": "opennn"}, "CsvFile": {"name": "CsvFile", "kind": "class", "module": "dataset", "sub": "", "file": "dataset/field_parsing.h", "line": 12, "namespace": "opennn"}, "ImageDataset": {"name": "ImageDataset", "kind": "class", "module": "dataset", "sub": "", "file": "dataset/image_dataset.h", "line": 29, "namespace": "opennn"}, "SegmentationDataset": {"name": "SegmentationDataset", "kind": "class", "module": "dataset", "sub": "", "file": "dataset/segmentation_dataset.h", "line": 19, "namespace": "opennn"}, "TabularDataset": {"name": "TabularDataset", "kind": "class", "module": "dataset", "sub": "", "file": "dataset/tabular_dataset.h", "line": 17, "namespace": "opennn"}, "TextDataset": {"name": "TextDataset", "kind": "class", "module": "dataset", "sub": "", "file": "dataset/text_dataset.h", "line": 15, "namespace": "opennn"}, "YoloDataset": {"name": "YoloDataset", "kind": "class", "module": "dataset", "sub": "", "file": "dataset/yolo_dataset.h", "line": 70, "namespace": "opennn"}, "Evaluation": {"name": "Evaluation", "kind": "class", "module": "evaluation", "sub": "", "file": "evaluation/evaluation.h", "line": 26, "namespace": "opennn"}, "GeneticAlgorithm": {"name": "GeneticAlgorithm", "kind": "class", "module": "model_selection", "sub": "", "file": "model_selection/genetic_algorithm.h", "line": 11, "namespace": "opennn"}, "GrowingInputs": {"name": "GrowingInputs", "kind": "class", "module": "model_selection", "sub": "", "file": "model_selection/growing_inputs.h", "line": 11, "namespace": "opennn"}, "GrowingNeurons": {"name": "GrowingNeurons", "kind": "class", "module": "model_selection", "sub": "", "file": "model_selection/growing_neurons.h", "line": 14, "namespace": "opennn"}, "InputSelection": {"name": "InputSelection", "kind": "class", "module": "model_selection", "sub": "", "file": "model_selection/input_selection.h", "line": 19, "namespace": "opennn"}, "ModelSelection": {"name": "ModelSelection", "kind": "class", "module": "model_selection", "sub": "", "file": "model_selection/model_selection.h", "line": 14, "namespace": "opennn"}, "ApproximationNetwork": {"name": "ApproximationNetwork", "kind": "class", "module": "models", "sub": "", "file": "models/models.h", "line": 13, "namespace": "opennn"}, "ClassificationNetwork": {"name": "ClassificationNetwork", "kind": "class", "module": "models", "sub": "", "file": "models/models.h", "line": 24, "namespace": "opennn"}, "ForecastingNetwork": {"name": "ForecastingNetwork", "kind": "class", "module": "models", "sub": "", "file": "models/models.h", "line": 35, "namespace": "opennn"}, "Autoencoder": {"name": "Autoencoder", "kind": "class", "module": "models", "sub": "", "file": "models/models.h", "line": 52, "namespace": "opennn"}, "ImageClassificationNetwork": {"name": "ImageClassificationNetwork", "kind": "class", "module": "models", "sub": "", "file": "models/models.h", "line": 65, "namespace": "opennn"}, "ResNet": {"name": "ResNet", "kind": "class", "module": "models", "sub": "", "file": "models/models.h", "line": 83, "namespace": "opennn"}, "Vgg": {"name": "Vgg", "kind": "class", "module": "models", "sub": "", "file": "models/models.h", "line": 109, "namespace": "opennn"}, "Darknet": {"name": "Darknet", "kind": "class", "module": "models", "sub": "", "file": "models/models.h", "line": 121, "namespace": "opennn"}, "Yolo": {"name": "Yolo", "kind": "class", "module": "models", "sub": "", "file": "models/models.h", "line": 142, "namespace": "opennn"}, "TextClassificationNetwork": {"name": "TextClassificationNetwork", "kind": "class", "module": "models", "sub": "", "file": "models/models.h", "line": 183, "namespace": "opennn"}, "Transformer": {"name": "Transformer", "kind": "class", "module": "models", "sub": "", "file": "models/models.h", "line": 206, "namespace": "opennn"}, "TextGenerationNetwork": {"name": "TextGenerationNetwork", "kind": "class", "module": "models", "sub": "", "file": "models/models.h", "line": 237, "namespace": "opennn"}, "Qwen3": {"name": "Qwen3", "kind": "class", "module": "models", "sub": "", "file": "models/models.h", "line": 264, "namespace": "opennn"}, "Bert": {"name": "Bert", "kind": "class", "module": "models", "sub": "", "file": "models/models.h", "line": 317, "namespace": "opennn"}, "ChatTemplate": {"name": "ChatTemplate", "kind": "class", "module": "network", "sub": "", "file": "network/chat.h", "line": 107, "namespace": "opennn"}, "GenerationParser": {"name": "GenerationParser", "kind": "class", "module": "network", "sub": "", "file": "network/chat.h", "line": 141, "namespace": "opennn"}, "ChatSession": {"name": "ChatSession", "kind": "class", "module": "network", "sub": "", "file": "network/chat.h", "line": 184, "namespace": "opennn"}, "DetectionHeadEndpoint": {"name": "DetectionHeadEndpoint", "kind": "class", "module": "network", "sub": "", "file": "network/detection_head.h", "line": 75, "namespace": "opennn"}, "Activation": {"name": "Activation", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/activation_layer.h", "line": 12, "namespace": "opennn"}, "Addition": {"name": "Addition", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/addition_layer.h", "line": 18, "namespace": "opennn"}, "C2PSA": {"name": "C2PSA", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/c2psa_layer.h", "line": 12, "namespace": "opennn"}, "Clamping": {"name": "Clamping", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/clamping_layer.h", "line": 26, "namespace": "opennn"}, "Concatenation": {"name": "Concatenation", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/concatenation_layer.h", "line": 20, "namespace": "opennn"}, "Convolutional": {"name": "Convolutional", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/convolutional_layer.h", "line": 15, "namespace": "opennn"}, "Dense": {"name": "Dense", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/dense_layer.h", "line": 16, "namespace": "opennn"}, "Detection": {"name": "Detection", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/detection_layer.h", "line": 32, "namespace": "opennn"}, "DetectionV8": {"name": "DetectionV8", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/detection_v8_layer.h", "line": 26, "namespace": "opennn"}, "Embedding": {"name": "Embedding", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/embedding_layer.h", "line": 13, "namespace": "opennn"}, "Flatten": {"name": "Flatten", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/flatten_layer.h", "line": 11, "namespace": "opennn"}, "GroupedQueryAttention": {"name": "GroupedQueryAttention", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/grouped_query_attention_layer.h", "line": 112, "namespace": "opennn"}, "Layer": {"name": "Layer", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/layer.h", "line": 39, "namespace": "opennn"}, "LSTM": {"name": "LSTM", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/lstm_layer.h", "line": 201, "namespace": "opennn"}, "MultiHeadAttention": {"name": "MultiHeadAttention", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/multihead_attention_layer.h", "line": 14, "namespace": "opennn"}, "NonMaxSuppression": {"name": "NonMaxSuppression", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/non_max_suppression_layer.h", "line": 32, "namespace": "opennn"}, "Normalization3d": {"name": "Normalization3d", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/normalization_layer_3d.h", "line": 12, "namespace": "opennn"}, "Pooling": {"name": "Pooling", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/pooling_layer.h", "line": 79, "namespace": "opennn"}, "Pooling3d": {"name": "Pooling3d", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/pooling_layer_3d.h", "line": 12, "namespace": "opennn"}, "Recurrent": {"name": "Recurrent", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/recurrent_layer.h", "line": 129, "namespace": "opennn"}, "Scaling": {"name": "Scaling", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/scaling_layer.h", "line": 43, "namespace": "opennn"}, "Tokenizer": {"name": "Tokenizer", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/tokenizer_layer.h", "line": 13, "namespace": "opennn"}, "Upsampling": {"name": "Upsampling", "kind": "class", "module": "network", "sub": "layers", "file": "network/layers/upsampling_layer.h", "line": 25, "namespace": "opennn"}, "ModelExpression": {"name": "ModelExpression", "kind": "class", "module": "network", "sub": "", "file": "network/model_expression.h", "line": 15, "namespace": "opennn"}, "ParameterStore": {"name": "ParameterStore", "kind": "class", "module": "network", "sub": "", "file": "network/network.h", "line": 23, "namespace": "opennn::detail"}, "Network": {"name": "Network", "kind": "class", "module": "network", "sub": "", "file": "network/network.h", "line": 86, "namespace": "opennn"}, "CudnnRnnState": {"name": "CudnnRnnState", "kind": "class", "module": "network", "sub": "operators", "file": "network/operators/cudnn_rnn.h", "line": 55, "namespace": "opennn"}, "TokenizerOperator": {"name": "TokenizerOperator", "kind": "class", "module": "network", "sub": "operators", "file": "network/operators/tokenizer_operator.h", "line": 34, "namespace": "opennn"}, "WordLevelTokenizer": {"name": "WordLevelTokenizer", "kind": "class", "module": "network", "sub": "operators", "file": "network/operators/tokenizer_operator.h", "line": 91, "namespace": "opennn"}, "WordPieceTokenizer": {"name": "WordPieceTokenizer", "kind": "class", "module": "network", "sub": "operators", "file": "network/operators/tokenizer_operator.h", "line": 109, "namespace": "opennn"}, "BytePairTokenizer": {"name": "BytePairTokenizer", "kind": "class", "module": "network", "sub": "operators", "file": "network/operators/tokenizer_operator.h", "line": 145, "namespace": "opennn"}, "Qwen3Tokenizer": {"name": "Qwen3Tokenizer", "kind": "class", "module": "network", "sub": "operators", "file": "network/operators/tokenizer_operator.h", "line": 197, "namespace": "opennn"}, "TrainingArenaPlan": {"name": "TrainingArenaPlan", "kind": "class", "module": "network", "sub": "", "file": "network/training_arena_plan.h", "line": 17, "namespace": "opennn"}, "DomainContraction": {"name": "DomainContraction", "kind": "class", "module": "response_optimization", "sub": "", "file": "response_optimization/domain_contraction.h", "line": 11, "namespace": "opennn"}, "FeasibilityRepairSystem": {"name": "FeasibilityRepairSystem", "kind": "class", "module": "response_optimization", "sub": "", "file": "response_optimization/feasibility_repair_system.h", "line": 11, "namespace": "opennn"}, "GeneticResponse": {"name": "GeneticResponse", "kind": "class", "module": "response_optimization", "sub": "", "file": "response_optimization/genetic_response.h", "line": 11, "namespace": "opennn"}, "ResponseOptimization": {"name": "ResponseOptimization", "kind": "class", "module": "response_optimization", "sub": "", "file": "response_optimization/response_optimization.h", "line": 15, "namespace": "opennn"}, "Adam": {"name": "Adam", "kind": "class", "module": "training", "sub": "", "file": "training/adam.h", "line": 13, "namespace": "opennn"}, "LevenbergMarquardt": {"name": "LevenbergMarquardt", "kind": "class", "module": "training", "sub": "", "file": "training/levenberg_marquardt.h", "line": 35, "namespace": "opennn"}, "Loss": {"name": "Loss", "kind": "class", "module": "training", "sub": "", "file": "training/loss.h", "line": 18, "namespace": "opennn"}, "Optimizer": {"name": "Optimizer", "kind": "class", "module": "training", "sub": "", "file": "training/optimizer.h", "line": 36, "namespace": "opennn"}, "QuasiNewton": {"name": "QuasiNewton", "kind": "class", "module": "training", "sub": "", "file": "training/quasi_newton.h", "line": 11, "namespace": "opennn"}, "SGD": {"name": "SGD", "kind": "class", "module": "training", "sub": "", "file": "training/sgd.h", "line": 13, "namespace": "opennn"}, "Training": {"name": "Training", "kind": "class", "module": "training", "sub": "", "file": "training/training.h", "line": 12, "namespace": "opennn"}}, "inherit": [["Activation", "Layer"], ["Adam", "Optimizer"], ["Addition", "Layer"], ["ApproximationNetwork", "Network"], ["Autoencoder", "Network"], ["Bert", "Network"], ["BytePairTokenizer", "TokenizerOperator"], ["C2PSA", "Layer"], ["Clamping", "Layer"], ["ClassificationNetwork", "Network"], ["Concatenation", "Layer"], ["Convolutional", "Layer"], ["Darknet", "Network"], ["Dense", "Layer"], ["Detection", "DetectionHeadEndpoint"], ["Detection", "Layer"], ["DetectionV8", "DetectionHeadEndpoint"], ["DetectionV8", "Layer"], ["DomainContraction", "ResponseOptimization"], ["Embedding", "Layer"], ["Flatten", "Layer"], ["ForecastingNetwork", "Network"], ["GeneticAlgorithm", "InputSelection"], ["GeneticResponse", "ResponseOptimization"], ["GroupedQueryAttention", "Layer"], ["GrowingInputs", "InputSelection"], ["ImageClassificationNetwork", "Network"], ["ImageDataset", "Dataset"], ["LSTM", "Layer"], ["LevenbergMarquardt", "Optimizer"], ["MultiHeadAttention", "Layer"], ["NonMaxSuppression", "Layer"], ["Normalization3d", "Layer"], ["Pooling", "Layer"], ["Pooling3d", "Layer"], ["QuasiNewton", "Optimizer"], ["Qwen3", "Network"], ["Qwen3Tokenizer", "BytePairTokenizer"], ["Recurrent", "Layer"], ["ResNet", "Network"], ["SGD", "Optimizer"], ["Scaling", "FeatureScalingEndpoint"], ["Scaling", "Layer"], ["SegmentationDataset", "Dataset"], ["TabularDataset", "Dataset"], ["TextClassificationNetwork", "Network"], ["TextDataset", "Dataset"], ["TextGenerationNetwork", "Network"], ["Tokenizer", "Layer"], ["Transformer", "Network"], ["Upsampling", "Layer"], ["Vgg", "Network"], ["WordLevelTokenizer", "TokenizerOperator"], ["WordPieceTokenizer", "TokenizerOperator"], ["Yolo", "Network"], ["YoloDataset", "Dataset"]], "compose": [["ChatSession", "ChatTemplate"], ["CsvFile", "FileReader"], ["ImageDataset", "FileReader"], ["ModelSelection", "GrowingNeurons"], ["ModelSelection", "InputSelection"], ["Network", "Layer"], ["Network", "ParameterStore"], ["TabularDataset", "FileReader"], ["TextDataset", "FileReader"], ["TextDataset", "TokenizerOperator"], ["Tokenizer", "TokenizerOperator"], ["Training", "Loss"], ["Training", "Optimizer"], ["YoloDataset", "FileReader"]], "assoc": [["ChatSession", "Network"], ["ChatSession", "TokenizerOperator"], ["Evaluation", "Dataset"], ["Evaluation", "Network"], ["FeasibilityRepairSystem", "Network"], ["GenerationParser", "TokenizerOperator"], ["GrowingNeurons", "Training"], ["InputSelection", "Training"], ["Loss", "Dataset"], ["Loss", "Network"], ["ModelExpression", "Network"], ["ModelSelection", "Training"], ["Optimizer", "Loss"], ["ResponseOptimization", "Network"], ["Training", "Dataset"], ["Training", "Network"]]};
+const view = document.getElementById("view");
+const svg = view.querySelector("svg");
+svg.removeAttribute("width"); svg.removeAttribute("height");
+const vb = svg.viewBox.baseVal;
+const pct = document.getElementById("pct");
+
+// Zoom = the drawing's size; moving around is the page's own scroll.
+let z = 1;
+function setZoom(nz, cx, cy) {             // cx, cy: point in the view that stays put
+  nz = Math.min(6, Math.max(0.01, nz));
+  const r = view.getBoundingClientRect();
+  if (cx === undefined) { cx = r.width / 2; cy = r.height / 2; }
+  const before = svg.getBoundingClientRect();
+  const px = (r.left + cx - before.left) / z, py = (r.top + cy - before.top) / z;
+  z = nz;
+  svg.style.width = vb.width * z + "px"; svg.style.height = vb.height * z + "px";
+  const after = svg.getBoundingClientRect();
+  view.scrollLeft += after.left + px * z - r.left - cx; view.scrollTop += after.top + py * z - r.top - cy;
+  pct.textContent = Math.round(z * 100) + " %";
+}
+const fitWidth = () => setZoom((view.clientWidth - 20) / vb.width, 0, 0);
+const fitAll = () => setZoom(Math.min((view.clientWidth - 20) / vb.width, (view.clientHeight - 20) / vb.height), 0, 0);
+document.getElementById("in").onclick = () => setZoom(z * 1.25);
+document.getElementById("out").onclick = () => setZoom(z / 1.25);
+document.getElementById("one").onclick = () => setZoom(1);
+document.getElementById("width").onclick = fitWidth;
+document.getElementById("all").onclick = fitAll;
+// Ctrl + wheel and the touchpad pinch zoom around the pointer; plain wheel scrolls.
+view.addEventListener("wheel", e => {
+  if (!e.ctrlKey) return;
+  e.preventDefault();
+  const r = view.getBoundingClientRect();
+  setZoom(z * Math.exp(-e.deltaY * 0.01), e.clientX - r.left, e.clientY - r.top);
+}, {passive:false});
+window.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT") return;
+  if (e.key === "+" || e.key === "=") setZoom(z * 1.25);
+  if (e.key === "-") setZoom(z / 1.25);
+  if (e.key === "Escape") clear();
+});
+// Drag with the mouse to move, as on a map.
+let drag = null, moved = false;
+view.addEventListener("pointerdown", e => {
+  if (e.button !== 0 || e.target.closest("#panel")) return;
+  drag = {x:e.clientX, y:e.clientY, l:view.scrollLeft, t:view.scrollTop}; moved = false;
+});
+window.addEventListener("pointermove", e => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  if (Math.abs(dx) + Math.abs(dy) > 4) { moved = true; view.style.cursor = "grabbing"; }
+  view.scrollLeft = drag.l - dx; view.scrollTop = drag.t - dy;
+});
+window.addEventListener("pointerup", () => { drag = null; view.style.cursor = ""; });
+
+// relations
+const rel = {};
+for (const n in G.nodes) rel[n] = {bases:[], derived:[], contains:[], containedBy:[], uses:[], usedBy:[]};
+for (const [a,b] of G.inherit) { rel[a].bases.push(b); rel[b].derived.push(a); }
+for (const [a,b] of G.compose) { rel[a].contains.push(b); rel[b].containedBy.push(a); }
+for (const [a,b] of G.assoc) { rel[a].uses.push(b); rel[b].usedBy.push(a); }
+const closure = (n, key, acc = new Set()) => { for (const m of rel[n][key]) if (!acc.has(m)) { acc.add(m); closure(m, key, acc); } return acc; };
+const nodeEl = n => document.getElementById("n_" + n);
+const edges = [...svg.querySelectorAll("g.edge")];
+const panel = document.getElementById("panel");
+
+function select(n) {
+  const keep = new Set([n, ...closure(n, "bases"), ...closure(n, "derived"), ...rel[n].contains, ...rel[n].containedBy,
+                        ...rel[n].uses, ...rel[n].usedBy]);
+  for (const g of svg.querySelectorAll("g.node")) {
+    const name = g.querySelector("title").textContent;
+    g.classList.toggle("dim", !keep.has(name)); g.classList.toggle("sel", name === n);
+  }
+  for (const e of edges) {
+    const kind = e.id.split("_")[1];
+    const t = e.querySelector("title").textContent.split("->").map(x => x.trim());
+    e.classList.toggle("dim", !((t[0] === n || t[1] === n) || (kind === "i" && keep.has(t[0]) && keep.has(t[1]))));
+  }
+  const list = (title, xs) => xs.length ? `<h3>${title}</h3>` + xs.sort().map(x => `<a data-n="${x}">${x}</a>`).join("") : "";
+  const r = rel[n], d = G.nodes[n];
+  panel.innerHTML = `<button class="close" title="Cerrar">✕</button><h2>${n}</h2>` +
+    `<div class="file">${d.namespace} · ${d.file}:${d.line}</div>` +
+    list("Hereda de", r.bases) + list("Clases derivadas", r.derived) + list("Contiene", r.contains) +
+    list("Está contenida en", r.containedBy) + list("Apunta a", r.uses) + list("La apuntan", r.usedBy);
+  panel.style.display = "block";
+  panel.querySelector(".close").onclick = clear;
+  panel.querySelectorAll("a").forEach(a => a.onclick = () => { select(a.dataset.n); center(a.dataset.n); });
+}
+function clear() {
+  svg.querySelectorAll(".dim, .sel").forEach(g => g.classList.remove("dim", "sel"));
+  panel.style.display = "none";
+}
+function center(n) {
+  if (z < 1) setZoom(1);
+  const nb = nodeEl(n).getBoundingClientRect(), r = view.getBoundingClientRect();
+  view.scrollLeft += nb.left + nb.width / 2 - (r.left + r.width / 2);
+  view.scrollTop += nb.top + nb.height / 2 - (r.top + r.height / 2);
+}
+svg.querySelectorAll("g.node").forEach(g => g.addEventListener("click", e => {
+  if (moved) return; e.stopPropagation(); select(g.querySelector("title").textContent);
+}));
+view.addEventListener("click", e => { if (!moved && !e.target.closest("g.node")) clear(); });
+
+const names = Object.keys(G.nodes).sort();
+document.getElementById("names").innerHTML = names.map(n => `<option value="${n}">`).join("");
+const search = document.getElementById("search");
+search.addEventListener("change", () => {
+  const q = search.value.trim().toLowerCase();
+  const n = names.find(x => x.toLowerCase() === q) || names.find(x => x.toLowerCase().includes(q));
+  if (n) { select(n); center(n); }
+});
+const toggle = (box, kind) => box.addEventListener("change", () =>
+  edges.filter(e => e.id.startsWith("e_" + kind + "_")).forEach(e => e.classList.toggle("hidden", !box.checked)));
+toggle(document.getElementById("showCompose"), "c");
+toggle(document.getElementById("showAssoc"), "a");
+setZoom(Math.max(1, (view.clientWidth - 20) / vb.width), 0, 0);   // readable from the start
+view.scrollTop = 0;
+</script>
+</body>
+</html>

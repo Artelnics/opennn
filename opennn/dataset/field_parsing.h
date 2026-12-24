@@ -6,35 +6,19 @@
 #include "opennn/core/opennn_types.h"
 #include "opennn/core/io_utilities.h"
 
-#include <utility>
-
 namespace opennn
 {
 
-class CsvReader
+class CsvFile
 {
 public:
+    static CsvFile load(const filesystem::path&, const function<void(string_view)>& validate = {});
 
-    struct Result
-    {
-        FileMapping         mapping;
-        string              buffer;
-        vector<string_view> lines;
-        bool                has_quotes = false;
-    };
-
-    explicit CsvReader(function<void(string_view)> new_line_validator = {})
-        : line_validator(std::move(new_line_validator))
-    {
-    }
-
-    Result read(const filesystem::path&) const;
+    vector<string_view> lines;
+    bool has_quotes = false;
 
 private:
-
-    function<void(string_view)> line_validator;
-
-    void parse(Result&, string_view) const;
+    FileReader reader;
 };
 
 struct NumberFormat

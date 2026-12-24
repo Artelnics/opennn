@@ -500,9 +500,7 @@ void Dataset::set_default_variable_roles()
         Variable& variable = variables[i];
 
         if (is_one_of(variable.type, VariableType::Constant, VariableType::DateTime))
-        {
             variable.set_role("None");
-        }
         else
         {
             variable.set_role("Target");
@@ -816,61 +814,52 @@ void Dataset::set_codification(const string& new_codification_string)
     codification = codification_map().from_string(new_codification_string);
 }
 
-void Dataset::variables_to_JSON(JsonWriter &printer) const
+void Dataset::variables_to_JSON(Json &json) const
 {
     const Index variables_number = get_variables_number();
 
-    printer.open_element("Variables");
-    add_json_field(printer, "VariablesNumber", variables_number);
+    Json& variables_json = json.append_object("Variables");
+    variables_json.set("VariablesNumber", variables_number);
 
-    printer.begin_array("Variable");
+    Json& variable_items = variables_json.append_member("Variable", Json::make_array());
     for (Index i = 0; i < variables_number; ++i)
     {
-        printer.begin_array_object();
-        variables[i].to_JSON(printer);
-        printer.end_array_object();
+        Json& item = variable_items.push_back(Json::make_object());
+        variables[i].to_JSON(item);
     }
-    printer.end_array();
-
-    printer.close_element();
 }
 
-void Dataset::samples_to_JSON(JsonWriter &printer) const
+void Dataset::samples_to_JSON(Json &json) const
 {
-    printer.open_element("Samples");
+    Json& samples_json = json.append_object("Samples");
 
-    add_json_field(printer, "SamplesNumber", get_samples_number());
+    samples_json.set("SamplesNumber", get_samples_number());
 
     if (has_sample_ids)
-        add_json_field(printer, "SamplesId", vector_to_string(sample_ids, get_separator_string()));
+        samples_json.set("SamplesId", vector_to_string(sample_ids, get_separator_string()));
 
     vector<Index> sample_roles_vector(get_samples_number());
     ranges::transform(sample_roles, sample_roles_vector.begin(),
                       [](SampleRole r) { return static_cast<Index>(r); });
 
-    add_json_field(printer, "SampleRoles", vector_to_string(sample_roles_vector));
-    printer.close_element();
+    samples_json.set("SampleRoles", vector_to_string(sample_roles_vector));
 }
 
-void Dataset::preview_data_to_JSON(JsonWriter &printer) const
+void Dataset::preview_data_to_JSON(Json &json) const
 {
-    printer.open_element("PreviewData");
+    Json& preview = json.append_object("PreviewData");
 
-    add_json_field(printer, "PreviewSize", data_file_preview.size());
+    preview.set("PreviewSize", data_file_preview.size());
 
     const vector<string> vector_data_file_preview = convert_string_vector(data_file_preview, ",");
 
-    printer.begin_array("Row");
+    Json& rows = preview.append_member("Row", Json::make_array());
     for (Index i = 0; i < ssize(data_file_preview); ++i)
     {
-        printer.begin_array_object();
-        add_json_field(printer, "Text", vector_data_file_preview[size_t(i)]);
-        add_json_field(printer, "Cells", json_array(data_file_preview[size_t(i)]));
-        printer.end_array_object();
+        Json& item = rows.push_back(Json::make_object());
+        item.set("Text", vector_data_file_preview[size_t(i)]);
+        item.set("Cells", json_array(data_file_preview[size_t(i)]));
     }
-    printer.end_array();
-
-    printer.close_element();
 }
 
 void Dataset::variables_from_JSON(const Json *variables_element)
@@ -932,24 +921,14 @@ void Dataset::preview_data_from_JSON(const Json *preview_data_element)
     });
 }
 
-void Dataset::write_json_header(JsonWriter& printer,
-                                initializer_list<pair<const char*, Json>> data_source_fields) const
+Json& Dataset::write_dataset_json(Json& parent,
+                                  initializer_list<pair<const char*, Json>> data_source_fields) const
 {
-    printer.open_element("Dataset");
-
-    printer.open_element("DataSource");
-    write_json(printer, data_source_fields);
-    printer.close_element();
-
-    variables_to_JSON(printer);
-    samples_to_JSON(printer);
-}
-
-void Dataset::write_json_footer(JsonWriter& printer) const
-{
-    add_json_field(printer, "Display", display);
-
-    printer.close_element();
+    Json& dataset = parent.append_object("Dataset");
+    dataset.append_object("DataSource").set(data_source_fields);
+    variables_to_JSON(dataset);
+    samples_to_JSON(dataset);
+    return dataset;
 }
 
 void Dataset::read_json_blocks(const Json* dataset_element)
@@ -972,7 +951,7 @@ void Dataset::save(const filesystem::path& file_name) const
 
 void Dataset::load(const filesystem::path& file_name)
 {
-    from_JSON(load_json_file(file_name));
+    from_JSON(Json::load(file_name));
 }
 
 void Dataset::read_data_file_preview(const vector<string_view>& all_lines, char file_separator, bool has_quotes)
@@ -1061,9 +1040,7 @@ void Dataset::check_separators(string_view line) const
         if (delimiter_characters.find(character) == string::npos) continue;
 
         if (character == ',' && i > 0 && is_digit_at(i - 1) && is_digit_at(i + 1))
-        {
             decimal_comma_found = true;
-        }
         else if (!conflict_found)
         {
             conflict_found = true;

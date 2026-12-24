@@ -407,9 +407,9 @@ void MultiHeadAttention::read_JSON_body(const Json* root_element)
     set_sdpa_min_sequence_length(Index(read_json_index(root_element, "SdpaMinSequenceLength", sdpa_min_sequence_length)));
 }
 
-void MultiHeadAttention::write_JSON_body(JsonWriter& printer) const
+void MultiHeadAttention::write_JSON_body(Json& json) const
 {
-    write_json(printer, {
+    json.set({
         {"SourceSequenceLength", source_sequence_length},
         {"CrossAttention", cross_attention},
         {"HeadsNumber", heads_number},

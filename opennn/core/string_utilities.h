@@ -52,9 +52,7 @@ namespace opennn
             return {first + consumed, out_of_range ? errc::result_out_of_range : errc{}};
         }
         else
-        {
             return std::from_chars(first, last, value);
-        }
     }
 #endif
 
@@ -199,8 +197,7 @@ namespace opennn
     bool contains(const vector<string>&, string_view);
     bool contains(initializer_list<string_view>, string_view);
     bool starts_with_any(string_view, initializer_list<string_view>);
-    bool env_flag_enabled(const char*) noexcept;
-    bool env_flag_enabled(const char*, bool default_value) noexcept;
+    bool env_flag_enabled(const char*, bool default_value = false) noexcept;
     long long env_int_or(const char*, long long default_value) noexcept;
 
 }

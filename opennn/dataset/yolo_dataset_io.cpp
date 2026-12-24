@@ -331,59 +331,6 @@ vector<array<float, 2>> calculate_yolo_anchors(const vector<vector<YoloDataset::
     return anchors;
 }
 
-Tensor3 letterbox_image(const Tensor3& image,
-                        Index target_height,
-                        Index target_width,
-                        float& scale,
-                        Index& offset_x,
-                        Index& offset_y)
-{
-    const Index original_height = image.dimension(0);
-    const Index original_width = image.dimension(1);
-    const Index channels = image.dimension(2);
-
-    scale = min(float(target_width) / float(original_width),
-                float(target_height) / float(original_height));
-
-    const Index scaled_width = max<Index>(1, Index(round(float(original_width) * scale)));
-    const Index scaled_height = max<Index>(1, Index(round(float(original_height) * scale)));
-
-    offset_x = (target_width - scaled_width) / 2;
-    offset_y = (target_height - scaled_height) / 2;
-
-    Tensor3 output(target_height, target_width, channels);
-    output.setZero();
-
-    const Tensor3 resized = resize_image(image, scaled_height, scaled_width);
-
-    output.slice(array<Index, 3>{offset_y, offset_x, 0},
-                 array<Index, 3>{scaled_height, scaled_width, channels}) = resized;
-
-    return output;
-}
-
-void adjust_boxes_to_letterbox(vector<YoloDataset::Box>& boxes,
-                               Index original_height,
-                               Index original_width,
-                               Index target_height,
-                               Index target_width,
-                               float scale,
-                               Index offset_x,
-                               Index offset_y)
-{
-    for (auto& box : boxes)
-    {
-        const float x_abs = box.x * float(original_width);
-        const float y_abs = box.y * float(original_height);
-        const float w_abs = box.w * float(original_width);
-        const float h_abs = box.h * float(original_height);
-
-        box.x = (x_abs * scale + float(offset_x)) / float(target_width);
-        box.y = (y_abs * scale + float(offset_y)) / float(target_height);
-        box.w = w_abs * scale / float(target_width);
-        box.h = h_abs * scale / float(target_height);
-    }
-}
 string_view read_voc_element(string_view xml,
                              string_view open_tag,
                              string_view close_tag,
@@ -723,9 +670,7 @@ bool YoloDataset::try_rebuild_target_from_boxes(const vector<array<float, 2>>& r
         target_record_floats = grid_size * grid_size * boxes_per_cell * (5 + classes_number);
 
         filesystem::create_directories(target_cache_path.parent_path());
-        const filesystem::path target_tmp_path = target_cache_path.string() + ".tmp";
-        FileWriter target_writer;
-        target_writer.open(target_tmp_path);
+        FileWriter target_writer(target_cache_path);
 
         const YoloTargetCacheHeader target_header = make_target_cache_header(
             grid_size, boxes_per_cell, classes_number, uint64_t(n_samples),
@@ -742,7 +687,7 @@ bool YoloDataset::try_rebuild_target_from_boxes(const vector<array<float, 2>>& r
                         classes_number, target_buf.data());
             target_writer.write(span(target_buf));
         }
-        target_writer.finish_with_rename(target_cache_path);
+        target_writer.commit();
 
         target_cache_reader.open(target_cache_path);
         anchors            = new_anchors;
@@ -898,6 +843,7 @@ void YoloDataset::build_cache(const vector<array<float, 2>>& requested_anchors)
     Index max_class_id = -1;
 
     filesystem::create_directories(image_cache_path.parent_path());
+    FileWriter::discard_abandoned(image_cache_path.parent_path());
 
     // The three files are written again whole: remove the old ones, and any left
     // by a run killed while writing them, so their space counts as free.
@@ -918,9 +864,7 @@ void YoloDataset::build_cache(const vector<array<float, 2>>& requested_anchors)
                                    + sizeof(YoloTargetCacheHeader) + samples * target_floats * sizeof(float),
                                    "the image cache");
 
-    const filesystem::path image_tmp_path = image_cache_path.string() + ".tmp";
-    FileWriter image_writer;
-    image_writer.open(image_tmp_path);
+    FileWriter image_writer(image_cache_path);
 
     YoloImageCacheHeader image_header{};
     memcpy(image_header.magic, YOLO_IMAGE_MAGIC, 8);
@@ -950,22 +894,18 @@ void YoloDataset::build_cache(const vector<array<float, 2>>& requested_anchors)
                  "YoloDataset: channel mismatch in {} (got {} channels, expected {})",
                         image_paths[i].string(), image.dimension(2), input_shape[2]);
 
-        float scale = 1.0f;
-        Index offset_x = 0;
-        Index offset_y = 0;
-        const Tensor3 prepared = letterbox_image(image, input_shape[0], input_shape[1],
-                                                 scale, offset_x, offset_y);
+        const YoloLetterbox letterbox(image.dimension(0), image.dimension(1), input_shape[0], input_shape[1]);
+        const Tensor3 prepared = letterbox.prepare_image(image);
 
         const filesystem::path label_path = label_path_for_image(labels_directory, image_paths[i]);
         labels[i] = read_yolo_boxes(label_path);
-        for (const Box& box : labels[i])
+        for (Box& box : labels[i])
+        {
             validate_yolo_class_id(box.class_id,
                 class_names.empty() ? Index(-1) : ssize(class_names), label_path);
-        adjust_boxes_to_letterbox(labels[i], image.dimension(0), image.dimension(1),
-                                  input_shape[0], input_shape[1], scale, offset_x, offset_y);
-
-        for (const Box& box : labels[i])
+            letterbox.project_box(box.x, box.y, box.w, box.h);
             max_class_id = max(max_class_id, box.class_id);
+        }
 
         Map<Array<uint8_t, Dynamic, 1>>(pixels.data(), image_record_bytes) =
             (Map<const Array<float, Dynamic, 1>>(prepared.data(), image_record_bytes)
@@ -977,7 +917,7 @@ void YoloDataset::build_cache(const vector<array<float, 2>>& requested_anchors)
             display_progress_bar(Index(i + 1), ssize(image_paths));
     }
 
-    image_writer.finish_with_rename(image_cache_path);
+    image_writer.commit();
 
     classes_number = class_names.empty() ? max_class_id + 1 : ssize(class_names);
     throw_if(classes_number <= 0,
@@ -994,9 +934,7 @@ void YoloDataset::build_cache(const vector<array<float, 2>>& requested_anchors)
 
     target_record_floats = grid_size * grid_size * boxes_per_cell * (5 + classes_number);
 
-    const filesystem::path target_tmp_path = target_cache_path.string() + ".tmp";
-    FileWriter target_writer;
-    target_writer.open(target_tmp_path);
+    FileWriter target_writer(target_cache_path);
 
     const YoloTargetCacheHeader target_header = make_target_cache_header(
         grid_size, boxes_per_cell, classes_number, uint64_t(image_paths.size()),
@@ -1012,11 +950,9 @@ void YoloDataset::build_cache(const vector<array<float, 2>>& requested_anchors)
         target_writer.write(span(target));
     }
 
-    target_writer.finish_with_rename(target_cache_path);
+    target_writer.commit();
 
-    const filesystem::path boxes_tmp_path = boxes_cache_path.string() + ".tmp";
-    FileWriter boxes_writer;
-    boxes_writer.open(boxes_tmp_path);
+    FileWriter boxes_writer(boxes_cache_path);
 
     uint64_t total_boxes = 0;
     for (const auto& sample_boxes : labels) total_boxes += sample_boxes.size();
@@ -1044,7 +980,7 @@ void YoloDataset::build_cache(const vector<array<float, 2>>& requested_anchors)
             boxes_writer.write(span(&rec, 1));
         }
 
-    boxes_writer.finish_with_rename(boxes_cache_path);
+    boxes_writer.commit();
 
     image_cache_reader.open(image_cache_path);
     target_cache_reader.open(target_cache_path);
@@ -1117,11 +1053,11 @@ void YoloDataset::load_cache_to_ram()
     images_ram = std::move(loaded_images);
     targets_ram = std::move(loaded_targets);
 }
-void YoloDataset::to_JSON(JsonWriter& printer) const
+void YoloDataset::to_JSON(Json& json) const
 {
-    printer.open_element("YoloDataset");
-    printer.open_element("DataSource");
-    write_json(printer, {
+    Json& dataset_json = json.append_object("YoloDataset");
+    Json& source_json = dataset_json.append_object("DataSource");
+    source_json.set({
         {"ImagesPath", images_directory.string()},
         {"LabelsPath", labels_directory.string()},
         {"StorageMode", get_storage_mode_string()},
@@ -1144,22 +1080,18 @@ void YoloDataset::to_JSON(JsonWriter& printer) const
         {"AugCutoutMaxSizeRatio", augmentation_policy.cutout_max_size_ratio},
         {"AugFactor",     augmentation_policy.factor}
     });
-    printer.begin_array("MultiScaleHeads");
+    Json& heads_json = source_json.append_member("MultiScaleHeads", Json::make_array());
     for (size_t head = 0; head < head_grid_sizes.size(); ++head)
     {
-        printer.begin_array_object();
-        write_json(printer, {{"GridSize", head_grid_sizes[head]},
+        Json& item = heads_json.push_back(Json::make_object());
+        item.set({{"GridSize", head_grid_sizes[head]},
                              {"Anchors", anchors_to_json(head_anchors[head])}});
-        printer.end_array_object();
     }
-    printer.end_array();
-    printer.close_element();
-    variables_to_JSON(printer);
-    samples_to_JSON(printer);
-    printer.close_element();
+    variables_to_JSON(dataset_json);
+    samples_to_JSON(dataset_json);
 }
 
-void YoloDataset::from_JSON(const JsonDocument& document)
+void YoloDataset::from_JSON(const Json& document)
 {
     const Json* yolo_element = get_json_root(document, "YoloDataset");
     const Json* source = require_json_field(yolo_element, "DataSource");
@@ -1190,8 +1122,7 @@ void YoloDataset::from_JSON(const JsonDocument& document)
                    ? read_json_string(source, "StorageMode")
                    : "BinaryFile");
 
-    if (source->has("DisplayConfidenceThreshold"))
-        display_confidence_threshold = read_json_float(source, "DisplayConfidenceThreshold");
+    display_confidence_threshold = read_json_float(source, "DisplayConfidenceThreshold", display_confidence_threshold);
 
     AugmentationPolicy parsed_policy;
     parsed_policy.enabled    = source->has("AugEnabled")    ? (read_json_index(source, "AugEnabled")    != 0) : false;

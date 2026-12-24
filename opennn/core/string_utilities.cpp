@@ -74,18 +74,14 @@ void for_each_quoted_field(string_view line, char separator, string& scratch, Em
         {
         case Phase::Leading:
             if (character == '"')
-            {
                 phase = Phase::Quoted;
-            }
             else if (character != separator)
             {
                 scratch.push_back(character);
                 phase = Phase::Bare;
             }
             else if (!close_field())
-            {
                 return;
-            }
             break;
 
         case Phase::Bare:
@@ -99,9 +95,7 @@ void for_each_quoted_field(string_view line, char separator, string& scratch, Em
 
         case Phase::Quoted:
             if (character != '"')
-            {
                 scratch.push_back(character);
-            }
             else if (i + 1 < line.size() && line[i + 1] == '"')
             {
                 // A doubled quote inside a quoted field stands for one literal quote.
@@ -109,9 +103,7 @@ void for_each_quoted_field(string_view line, char separator, string& scratch, Em
                 ++i;
             }
             else
-            {
                 phase = scratch.size() == closed_bytes ? Phase::Leading : Phase::Bare;
-            }
             break;
         }
     }
@@ -262,9 +254,7 @@ string ascii_lowercase(string_view text)
 void append_utf8(string& output, uint32_t codepoint)
 {
     if (codepoint <= 0x7F)
-    {
         output.push_back(static_cast<char>(codepoint));
-    }
     else if (codepoint <= 0x7FF)
     {
         output.push_back(static_cast<char>(0xC0 | (codepoint >> 6)));
@@ -320,9 +310,7 @@ void replace_all_word_appearances(string& text, const string& to_replace, const 
             position += replace_with.length();
         }
         else
-        {
             ++position;
-        }
     }
 }
 
@@ -415,11 +403,6 @@ bool starts_with_any(string_view text, initializer_list<string_view> prefixes)
                           {
                               return text.starts_with(prefix);
                           });
-}
-
-bool env_flag_enabled(const char* name) noexcept
-{
-    return env_flag_enabled(name, false);
 }
 
 bool env_flag_enabled(const char* name, bool default_value) noexcept

@@ -46,7 +46,7 @@ public:
     void set_scale_factor(Index);
 
     void read_JSON_body(const Json*) override;
-    void write_JSON_body(JsonWriter&) const override;
+    void write_JSON_body(Json&) const override;
 
 private:
 

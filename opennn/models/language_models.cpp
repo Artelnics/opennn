@@ -221,11 +221,6 @@ void Transformer::set_dropout_rate(const float new_dropout_rate)
                                      "decoder_internal_dense", "decoder_external_dense"});
 }
 
-void Transformer::set_attention_sdpa_min_sequence_length(Index new_threshold)
-{
-    Network::set_attention_sdpa_min_sequence_length(new_threshold);
-}
-
 TextGenerationNetwork::TextGenerationNetwork()
     : Network(NetworkTask::LanguageModeling)
 {
@@ -601,11 +596,6 @@ void TextGenerationNetwork::set_dropout_rate(const float new_dropout_rate)
                                     {"internal_dense", "external_dense"});
 }
 
-void TextGenerationNetwork::set_attention_sdpa_auto(bool new_sdpa_auto)
-{
-    Network::set_attention_sdpa_auto(new_sdpa_auto);
-}
-
 Transformer::Transformer(const filesystem::path& path)
     : Network(path, NetworkTask::LanguageModeling)
 {
@@ -663,31 +653,6 @@ void TextGenerationNetwork::load_pretrained(const filesystem::path& data_directo
     load_parameters_binary(data_directory / GPT2_WEIGHTS_FILE);
 }
 
-void TextGenerationNetwork::set_tokenizer(unique_ptr<TokenizerOperator> new_tokenizer)
-{
-    Network::set_tokenizer(std::move(new_tokenizer));
-}
-
-void TextGenerationNetwork::set_vocabulary(const vector<string>& new_vocabulary)
-{
-    Network::set_vocabulary(new_vocabulary);
-}
-
-const TokenizerOperator* TextGenerationNetwork::get_tokenizer() const
-{
-    return Network::get_tokenizer();
-}
-
-void TextClassificationNetwork::set_tokenizer(unique_ptr<TokenizerOperator> new_tokenizer)
-{
-    Network::set_tokenizer(std::move(new_tokenizer));
-}
-
-const TokenizerOperator* TextClassificationNetwork::get_tokenizer() const
-{
-    return Network::get_tokenizer();
-}
-
 TextClassificationNetwork::Prediction TextClassificationNetwork::classify(
     const string_view document)
 {
@@ -724,12 +689,6 @@ TextClassificationNetwork::Prediction TextClassificationNetwork::classify(
     }
 
     return {categories[size_t(category_index)], confidence};
-}
-
-MatrixR TextClassificationNetwork::calculate_text_outputs(
-    const Tensor<string, 1>& input_documents)
-{
-    return Network::calculate_text_outputs(input_documents);
 }
 
 Bert Bert::for_sequence_classification(Index sequence_length, Index vocabulary_size,

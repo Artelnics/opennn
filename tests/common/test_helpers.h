@@ -46,9 +46,7 @@ inline bool logical_parameters_are_approx(
             if(size > 0
                && !left.segment(offset, size).isApprox(
                       right.segment(offset, size), tolerance))
-            {
                 return false;
-            }
             offset += opennn::get_aligned_size(size);
         }
 
@@ -77,6 +75,8 @@ void write_label(const std::filesystem::path& path,
                  float centre_y,
                  float width,
                  float height);
+
+void write_text_file(const std::filesystem::path&, std::string_view content);
 
 // A class-names file, one name per line.
 void write_classes(const std::filesystem::path& path,

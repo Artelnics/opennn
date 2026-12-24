@@ -116,37 +116,31 @@ TrainingResult Training::train()
     return optimizer->train();
 }
 
-void Training::to_JSON(JsonWriter& printer) const
+void Training::to_JSON(Json& json) const
 {
     throw_if(!loss || !optimizer,
              "Training::to_JSON: the loss and the optimizer must be set.");
 
-    printer.open_element("Training");
+    Json& training_json = json.append_object("Training");
 
-    printer.open_element("Loss");
+    Json& loss_json = training_json.append_object("Loss");
 
-    add_json_field(printer, "Error", loss->get_name());
+    loss_json.set("Error", loss->get_name());
 
-    loss->to_JSON(printer);
+    loss->to_JSON(loss_json);
 
-    loss->regularization_to_JSON(printer);
+    loss->regularization_to_JSON(loss_json);
 
-    printer.close_element();
+    Json& optimizer_json = training_json.append_object("Optimizer");
 
-    printer.open_element("Optimizer");
+    optimizer_json.set("OptimizationMethod", optimizer->get_name());
 
-    add_json_field(printer, "OptimizationMethod", optimizer->get_name());
+    optimizer->to_JSON(optimizer_json);
 
-    optimizer->to_JSON(printer);
-
-    printer.close_element();
-
-    add_json_field(printer, "Display", optimizer->get_display());
-
-    printer.close_element();
+    training_json.set("Display", optimizer->get_display());
 }
 
-void Training::from_JSON(const JsonDocument& document)
+void Training::from_JSON(const Json& document)
 {
     const Json* root_element = get_json_root(document, "Training");
 
@@ -157,14 +151,15 @@ void Training::from_JSON(const JsonDocument& document)
     const Json* loss_element = require_json_field(root_element, "Loss");
     const string loss_method = read_json_string(loss_element, "Error");
     restored.set_loss(loss_method);
-    restored.loss->from_JSON(JsonDocument::wrap(loss_method, loss_element->at(loss_method)));
-    if (const Json* regularization = loss_element->find("Regularization"))
-        restored.loss->regularization_from_JSON(JsonDocument::wrap("Regularization", *regularization));
+    require_json_field(loss_element, loss_method);
+    restored.loss->from_JSON(*loss_element);
+    if (loss_element->has("Regularization"))
+        restored.loss->regularization_from_JSON(*loss_element);
 
     const Json* optimizer_element = require_json_field(root_element, "Optimizer");
     const string method = read_json_string(optimizer_element, "OptimizationMethod");
     restored.set_optimization_algorithm(method);
-    restored.optimizer->from_JSON(JsonDocument::wrap(method, optimizer_element->at(method)));
+    restored.optimizer->from_JSON(*optimizer_element);
     restored.optimizer->set_display(read_json_bool(root_element, "Display"));
 
     loss.swap(restored.loss);
@@ -178,7 +173,7 @@ void Training::save(const filesystem::path& file_name) const
 
 void Training::load(const filesystem::path& file_name)
 {
-    from_JSON(load_json_file(file_name));
+    from_JSON(Json::load(file_name));
 }
 
 }

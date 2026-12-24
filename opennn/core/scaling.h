@@ -30,7 +30,7 @@ namespace opennn
         virtual ~FeatureScalingEndpoint() = default;
 
         virtual VariableRole get_scaling_role() const noexcept = 0;
-        virtual FeatureScaling get_feature_scaling() const = 0;
+        virtual const FeatureScaling& get_feature_scaling() const = 0;
         virtual void set_feature_scaling(const FeatureScaling&) = 0;
     };
 

@@ -34,10 +34,6 @@
 #include <string>
 #include <vector>
 
-#ifdef __linux__
-#include <unistd.h>
-#endif
-
 #include "opennn/core/configuration.h"
 #include "opennn/core/tensor_operations.h"
 #include "opennn/core/random_utilities.h"
@@ -50,25 +46,13 @@
 #include "opennn/training/adam.h"
 #include "opennn/training/training.h"
 
-#include "../tools/process_memory.h"
+#include "../tools/family_driver.h"
 
 using namespace opennn;
 using clock_type = chrono::steady_clock;
 
 namespace
 {
-
-double resident_mb()
-{
-#ifdef __linux__
-    // statm reports pages; the second field is resident.
-    ifstream statm("/proc/self/statm");
-    long total = 0, resident = 0;
-    if (statm >> total >> resident)
-        return double(resident) * double(sysconf(_SC_PAGESIZE)) / (1024.0 * 1024.0);
-#endif
-    return 0.0;
-}
 
 constexpr Index SEED = 42;
 
@@ -95,18 +79,6 @@ unique_ptr<ImageDataset> open_dataset(const string& path, const Options& options
     return options.image_size > 0
         ? make_unique<ImageDataset>(path, Shape{options.image_size, options.image_size, 3})
         : make_unique<ImageDataset>(path);
-}
-
-vector<Index> parse_batches(const string& text)
-{
-    vector<Index> batches;
-    stringstream stream(text);
-
-    for (string item; getline(stream, item, ',');)
-        if (!item.empty())
-            batches.push_back(stoll(item));
-
-    return batches;
 }
 
 Options parse_options(int argc, char* argv[], int first)
@@ -161,7 +133,7 @@ int main(int argc, char* argv[])
         if (argc < 4) return usage();
 
         const Index epochs = argc > 4 ? stoll(argv[4]) : 1;
-        const vector<Index> batches = parse_batches(argc > 5 ? argv[5] : "128");
+        const vector<Index> batches = opennn_bench::parse_batches(argc > 5 ? argv[5] : "128");
         const Options options = parse_options(argc, argv, 6);
 
         Configuration::instance().set(options.device, options.precision);
@@ -171,8 +143,7 @@ int main(int argc, char* argv[])
             const char* const autotune = getenv("OPENNN_CONV_AUTOTUNE");
             device::set_conv_autotune(!autotune || string(autotune) != "0");
         }
-        cout << "baseline_rss_mib=" << resident_mb() << "\n";
-        report_anonymous_baseline();
+        report_process_baseline();
         cout << "engine=opennn\nmode=" << mode
              << "\ndevice=" << (options.device == Device::CPU ? "cpu" : "cuda") << "\n";
 
@@ -204,42 +175,9 @@ int main(int argc, char* argv[])
 
             Training training(network.get(), dataset.get());
             auto* adam = configure(training, batch);
-            adam->set_cuda_graph(graph);
-            adam->set_maximum_epochs(warmup + epochs);
-
-            const auto unix_now = []
-            {
-                return chrono::duration<double>(
-                    chrono::system_clock::now().time_since_epoch()).count();
-            };
-
             vector<double> epoch_seconds;
-            auto previous_mark = clock_type::now();
-
-            adam->post_epoch_callback = [&](Index epoch, float, float, Network*)
-            {
-                const auto now = clock_type::now();
-                const double elapsed = chrono::duration<double>(now - previous_mark).count();
-                previous_mark = now;
-
-                if (epoch == warmup - 1)
-                    cout << "TIMED_START_UNIX=" << fixed << setprecision(3)
-                         << unix_now() << "\n" << defaultfloat;
-                else if (epoch >= warmup)
-                    epoch_seconds.push_back(elapsed);
-
-                if (epoch == warmup + epochs - 1)
-                    cout << "TIMED_END_UNIX=" << fixed << setprecision(3)
-                         << unix_now() << "\n" << defaultfloat;
-            };
-
-            training.train();
-
-            if (Index(epoch_seconds.size()) != epochs)
-            {
-                cerr << "epoch timing marks missing\n";
+            if (!opennn_bench::time_training_epochs(training, *adam, graph, warmup, epochs, epoch_seconds))
                 return 1;
-            }
 
             sort(epoch_seconds.begin(), epoch_seconds.end());
             const double median_epoch_s = epoch_seconds[epoch_seconds.size() / 2];
@@ -262,7 +200,7 @@ int main(int argc, char* argv[])
         if (argc < 3) return usage();
 
         const Index reps = argc > 3 ? stoll(argv[3]) : 1;
-        const vector<Index> batches = parse_batches(argc > 4 ? argv[4] : "128");
+        const vector<Index> batches = opennn_bench::parse_batches(argc > 4 ? argv[4] : "128");
         const Options options = parse_options(argc, argv, 5);
 
         Configuration::instance().set(options.device, options.precision);
@@ -276,8 +214,7 @@ int main(int argc, char* argv[])
             device::set_conv_workspace_cap(stoll(workspace_mb ? workspace_mb : "16")
                                            * 1024 * 1024);
         }
-        cout << "baseline_rss_mib=" << resident_mb() << "\n";
-        report_anonymous_baseline();
+        report_process_baseline();
         cout << "engine=opennn\nmode=infer\ndevice="
              << (options.device == Device::CPU ? "cpu" : "cuda") << "\n";
         cout << "conv_autotune=" << (device::conv_autotune_enabled() ? "on" : "off") << "\n";
@@ -383,17 +320,7 @@ int main(int argc, char* argv[])
         const Index batch = argc > 3 ? stoll(argv[3]) : 128;
         const Options options = parse_options(argc, argv, 4);
 
-        Configuration::instance().set(options.device, options.precision);
-        cout << "baseline_rss_mib=" << resident_mb() << "\n";
-        report_anonymous_baseline();
-        cout << "engine=opennn\nmode=capacity\ndevice="
-             << (options.device == Device::CPU ? "cpu" : "cuda")
-             << "\nbatch=" << batch << "\n";
-
-        // One attempt, then exit: an out-of-memory fault leaves the CUDA
-        // context unusable, so a second attempt here would measure the wreck
-        // of the first.
-        try
+        return opennn_bench::run_capacity(options.device, options.precision, batch, [&]
         {
             auto dataset = open_dataset(argv[2], options);
             dataset->set_sample_roles("Training");
@@ -404,20 +331,10 @@ int main(int argc, char* argv[])
             Training training(network.get(), dataset.get());
             configure(training, batch)->set_maximum_epochs(1);
             training.train();
-        }
-        catch (const exception& error)
-        {
-            cout << "fits=0\nreason=" << error.what() << "\nRESULT=ERROR\n" << flush;
-            return 1;
-        }
-
-        cout << "fits=1\nRESULT=OK\n" << flush;
-        return 0;
+        });
     }
     else
-    {
         return usage();
-    }
 
     // OPENNN_MEMORY_DEBUG=1 attributes the resident set member by member.
     if (memory_debug::enabled()) memory_debug::print(cout);

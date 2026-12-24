@@ -8,10 +8,50 @@
 namespace opennn
 {
 
+TEST(JsonTest, InPlaceWritesPreserveMemberOrderAndRepeatedNames)
+{
+    Json root;
+    root.append_object("layer").set("index", 1);
+    root.append_member("layer", Json::make_array()).push_back(Json::make_object()).set("index", 2);
+    root.set("empty", Json::make_array());
+
+    const std::string expected = R"({"layer":{"index":1},"layer":[{"index":2}],"empty":[]})";
+    EXPECT_EQ(root.dump(0), expected);
+    EXPECT_EQ(Json::parse(expected).dump(0), expected);
+    root.set("layer", 3);
+    EXPECT_EQ(root.dump(0), R"({"layer":3,"layer":[{"index":2}],"empty":[]})");
+}
+
+TEST(JsonTest, FieldReadersUseDefaultsOnlyForAbsentFields)
+{
+    const Json root = Json::parse(R"({"count":7,"count":9,"empty":null})");
+    EXPECT_EQ(read_json_index(&root, "count"), 7);
+    EXPECT_EQ(read_json_index(&root, "count", -1), 7);
+    EXPECT_EQ(read_json_index(&root, "missing"), 0);
+    EXPECT_EQ(read_json_index(&root, "missing", -1), -1);
+    EXPECT_EQ(read_json_index(&root, "empty", -1), 0);
+    EXPECT_TRUE(read_json_bool(nullptr, "flag", true));
+    EXPECT_FALSE(read_json_bool(&root, "empty", true));
+    EXPECT_FLOAT_EQ(read_json_float(nullptr, "ratio"), 0.0f);
+    EXPECT_EQ(read_json_string(&root, "missing", "unknown"), "unknown");
+    EXPECT_EQ(read_json_string(&root, "empty", "unknown"), "");
+}
+
 TEST(JsonTest, AcceptsStrictNumbers)
 {
     for (const std::string_view text : {"0", "-0", "12", "-12.5", "1e3", "1E-3"})
         EXPECT_NO_THROW(Json::parse(text));
+}
+
+TEST(JsonTest, RequiresMatchingContainerDelimitersAndSeparators)
+{
+    const Json nested = Json::parse(R"( [ { "a" : [ ] }, { }, [ true , null ] ] )");
+    EXPECT_EQ(nested.dump(0), R"([{"a":[]},{},[true,null]])");
+
+    for (const std::string_view text : {"[", "{", "[}", "{]", "[1}", R"({"a":1])",
+                                        "[1 2]", R"({"a":1 "b":2})", R"({"a" 1})",
+                                        "[1,]", R"({"a":1,})"})
+        EXPECT_THROW(Json::parse(text), std::runtime_error) << text;
 }
 
 TEST(JsonTest, RejectsNonstandardNumbers)

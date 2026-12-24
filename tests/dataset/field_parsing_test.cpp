@@ -5,33 +5,12 @@
 
 #include <array>
 
+#include "tests/common/test_helpers.h"
+
 #include "opennn/dataset/field_parsing.h"
 
 using namespace opennn;
-
-namespace
-{
-
-filesystem::path make_temp_path(const string& name)
-{
-    return filesystem::temp_directory_path()
-         / ("opennn_field_parsing_test_" + to_string(::getpid()) + "_" + name);
-}
-
-void write_text_file(const filesystem::path& path, const string& content)
-{
-    ofstream stream(path, ios::binary | ios::trunc);
-    stream.write(content.data(), streamsize(content.size()));
-    stream.close();
-}
-
-void remove_quietly(const filesystem::path& path)
-{
-    error_code ec;
-    filesystem::remove(path, ec);
-}
-
-}
+using opennn_test::write_text_file;
 
 TEST(FieldParsingTest, IsNumericStringBasic)
 {
@@ -300,127 +279,124 @@ TEST(FieldParsingTest, DateToTimestampMeridiem)
     EXPECT_EQ(date_to_timestamp("2020-06-15 1:00 PM", 0, Ymd), expected_timestamp(13));
 }
 
-TEST(FieldParsingTest, CsvReaderCommaSeparated)
+TEST(FieldParsingTest, CsvFileCommaSeparated)
 {
-    const filesystem::path path = make_temp_path("comma.csv");
-    remove_quietly(path);
+    opennn_test::TempDir dir("opennn_csv_");
+    const auto path = dir.path / "comma.csv";
 
     write_text_file(path, "a,b,c\n1,2,3\n4,5,6\n");
 
-    CsvReader reader;
-    const CsvReader::Result result = reader.read(path);
+    const CsvFile result = CsvFile::load(path);
 
     ASSERT_EQ(result.lines.size(), size_t(3));
     EXPECT_EQ(string(result.lines[0]), "a,b,c");
     EXPECT_EQ(string(result.lines[1]), "1,2,3");
     EXPECT_EQ(string(result.lines[2]), "4,5,6");
-
-    remove_quietly(path);
 }
 
-TEST(FieldParsingTest, CsvReaderEmptyFile)
+TEST(FieldParsingTest, CsvFileEmptyFile)
 {
-    const filesystem::path path = make_temp_path("empty.csv");
-    remove_quietly(path);
+    opennn_test::TempDir dir("opennn_csv_");
+    const auto path = dir.path / "empty.csv";
     write_text_file(path, "");
 
-    const CsvReader::Result result = CsvReader().read(path);
+    const CsvFile result = CsvFile::load(path);
     EXPECT_TRUE(result.lines.empty());
-
-    remove_quietly(path);
 }
 
-TEST(FieldParsingTest, CsvReaderSkipsBlankLinesAndCarriageReturns)
+TEST(FieldParsingTest, CsvFileSkipsBlankLinesAndCarriageReturns)
 {
-    const filesystem::path path = make_temp_path("blanks.csv");
-    remove_quietly(path);
+    opennn_test::TempDir dir("opennn_csv_");
+    const auto path = dir.path / "blanks.csv";
 
     write_text_file(path, "x,y\r\n\r\n1,2\r\n   \n3,4\r\n");
 
-    CsvReader reader;
-    const CsvReader::Result result = reader.read(path);
+    const CsvFile result = CsvFile::load(path);
 
     ASSERT_EQ(result.lines.size(), size_t(3));
     EXPECT_EQ(string(result.lines[0]), "x,y");
     EXPECT_EQ(string(result.lines[1]), "1,2");
     EXPECT_EQ(string(result.lines[2]), "3,4");
-
-    remove_quietly(path);
 }
 
-TEST(FieldParsingTest, CsvReaderPreservesQuotedFieldsForTokenizer)
+TEST(FieldParsingTest, CsvFilePreservesQuotedFieldsForTokenizer)
 {
-    const filesystem::path path = make_temp_path("quoted.csv");
-    remove_quietly(path);
+    opennn_test::TempDir dir("opennn_csv_");
+    const auto path = dir.path / "quoted.csv";
 
     write_text_file(path, "name,note\n\"hello, world\",ok\n\"a;b\",plain\n");
 
-    CsvReader reader;
-    const CsvReader::Result result = reader.read(path);
+    const CsvFile result = CsvFile::load(path);
 
     ASSERT_EQ(result.lines.size(), size_t(3));
     EXPECT_EQ(string(result.lines[0]), "name,note");
     EXPECT_EQ(string(result.lines[1]), "\"hello, world\",ok");
     EXPECT_EQ(string(result.lines[2]), "\"a;b\",plain");
-
-    remove_quietly(path);
 }
 
-TEST(FieldParsingTest, CsvReaderStripsBom)
+TEST(FieldParsingTest, CsvFileStripsBom)
 {
-    const filesystem::path path = make_temp_path("bom.csv");
-    remove_quietly(path);
+    opennn_test::TempDir dir("opennn_csv_");
+    const auto path = dir.path / "bom.csv";
 
     write_text_file(path, "\xEF\xBB\xBF" "h1,h2\n10,20\n");
 
-    CsvReader reader;
-    const CsvReader::Result result = reader.read(path);
+    CsvFile result;
+    {
+        CsvFile source = CsvFile::load(path);
+        result = std::move(source);
+    }
 
     ASSERT_EQ(result.lines.size(), size_t(2));
     EXPECT_EQ(string(result.lines[0]), "h1,h2");
     EXPECT_EQ(string(result.lines[1]), "10,20");
-
-    remove_quietly(path);
 }
 
-TEST(FieldParsingTest, CsvReaderPreservesSemicolonLines)
+#ifdef _WIN32
+TEST(FieldParsingTest, CsvFileCanReadAFileOpenForEditing)
 {
-    const filesystem::path path = make_temp_path("semicolon.csv");
-    remove_quietly(path);
+    opennn_test::TempDir dir("opennn_csv_");
+    const auto path = dir.path / "shared.csv";
+    fstream editor(path, ios::in | ios::out | ios::binary | ios::trunc);
+    ASSERT_TRUE(editor.is_open());
+    editor << "x,y\n1,2\n" << flush;
+    auto csv = CsvFile::load(path);
+    editor.seekp(0);
+    editor << "a,b\n3,4\n" << flush;
+    EXPECT_EQ(csv.lines, (vector<string_view>{"x,y", "1,2"}));
+}
+#endif
+
+TEST(FieldParsingTest, CsvFilePreservesSemicolonLines)
+{
+    opennn_test::TempDir dir("opennn_csv_");
+    const auto path = dir.path / "semicolon.csv";
 
     write_text_file(path, "a;b;c\n7;8;9\n");
 
-    CsvReader reader;
-    const CsvReader::Result result = reader.read(path);
+    const CsvFile result = CsvFile::load(path);
 
     ASSERT_EQ(result.lines.size(), size_t(2));
     EXPECT_EQ(string(result.lines[0]), "a;b;c");
     EXPECT_EQ(string(result.lines[1]), "7;8;9");
-
-    remove_quietly(path);
 }
 
-TEST(FieldParsingTest, CsvReaderLineValidatorRuns)
+TEST(FieldParsingTest, CsvFileLineValidatorRuns)
 {
-    const filesystem::path path = make_temp_path("validator.csv");
-    remove_quietly(path);
+    opennn_test::TempDir dir("opennn_csv_");
+    const auto path = dir.path / "validator.csv";
 
     write_text_file(path, "row1\nrow2\nrow3\n");
 
     Index validated_count = 0;
 
-    CsvReader reader([&validated_count](string_view) { ++validated_count; });
-    const CsvReader::Result result = reader.read(path);
+    const CsvFile result = CsvFile::load(path, [&](string_view) { ++validated_count; });
 
     ASSERT_EQ(result.lines.size(), size_t(3));
     EXPECT_EQ(validated_count, Index(3));
-
-    remove_quietly(path);
 }
 
-TEST(FieldParsingTest, CsvReaderEmptyPathThrows)
+TEST(FieldParsingTest, CsvFileEmptyPathThrows)
 {
-    CsvReader reader;
-
-    EXPECT_THROW((void)reader.read(filesystem::path()), runtime_error);
+    EXPECT_THROW((void)CsvFile::load(filesystem::path()), runtime_error);
 }

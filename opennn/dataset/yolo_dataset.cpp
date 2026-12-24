@@ -329,87 +329,64 @@ void apply_geometric_to_boxes(vector<YoloDataset::Box>& boxes,
 }
 
 
-namespace
+YoloLetterbox::YoloLetterbox(Index source_height, Index source_width, Index target_height, Index target_width)
+    : original_height(source_height), original_width(source_width),
+      network_height(target_height), network_width(target_width)
 {
-
-struct LetterboxUnwarp
-{
-    float scale;
-    float offset_x;
-    float offset_y;
-    float original_width;
-    float original_height;
-    float network_width;
-    float network_height;
-};
-
-LetterboxUnwarp make_letterbox_unwarp(Index original_height, Index original_width,
-                                      Index network_height, Index network_width)
-{
-    LetterboxUnwarp unwarp;
-    unwarp.scale = min(float(network_width)  / float(original_width),
-                       float(network_height) / float(original_height));
-    const float scaled_width  = float(original_width)  * unwarp.scale;
-    const float scaled_height = float(original_height) * unwarp.scale;
-    unwarp.offset_x = (float(network_width)  - scaled_width)  * 0.5f;
-    unwarp.offset_y = (float(network_height) - scaled_height) * 0.5f;
-    unwarp.original_width  = float(original_width);
-    unwarp.original_height = float(original_height);
-    unwarp.network_width   = float(network_width);
-    unwarp.network_height  = float(network_height);
-    return unwarp;
+    throw_if(original_height <= 0 || original_width <= 0 || network_height <= 0 || network_width <= 0,
+             "YOLO letterbox dimensions must be positive.");
+    scale = min(float(network_width) / float(original_width), float(network_height) / float(original_height));
+    scaled_height = max<Index>(1, Index(round(float(original_height) * scale)));
+    scaled_width = max<Index>(1, Index(round(float(original_width) * scale)));
+    offset_y = (network_height - scaled_height) / 2;
+    offset_x = (network_width - scaled_width) / 2;
 }
 
-YoloDetection unwarp_candidate(const float* candidate, const LetterboxUnwarp& unwarp)
+Tensor3 YoloLetterbox::prepare_image(const Tensor3& image, float padding) const
 {
-    const float cx_net_px = candidate[0] * unwarp.network_width;
-    const float cy_net_px = candidate[1] * unwarp.network_height;
-    const float w_net_px  = candidate[2] * unwarp.network_width;
-    const float h_net_px  = candidate[3] * unwarp.network_height;
+    throw_if(image.dimension(0) != original_height || image.dimension(1) != original_width,
+             "YOLO letterbox source dimensions do not match the image.");
+    const Index channels = image.dimension(2);
+    Tensor3 output(network_height, network_width, channels);
+    output.setConstant(padding);
+    output.slice(array<Index, 3>{offset_y, offset_x, 0}, array<Index, 3>{scaled_height, scaled_width, channels})
+        = resize_image(image, scaled_height, scaled_width);
+    return output;
+}
 
+void YoloLetterbox::project_box(float& x, float& y, float& w, float& h) const
+{
+    x = (x * float(original_width) * scale + float(offset_x)) / float(network_width);
+    y = (y * float(original_height) * scale + float(offset_y)) / float(network_height);
+    w = w * float(original_width) * scale / float(network_width);
+    h = h * float(original_height) * scale / float(network_height);
+}
+
+YoloDetection YoloLetterbox::decode_box(const float* candidate) const
+{
     YoloDetection detection;
-    detection.center_x = clamp((cx_net_px - unwarp.offset_x) / unwarp.scale, 0.0f, unwarp.original_width);
-    detection.center_y = clamp((cy_net_px - unwarp.offset_y) / unwarp.scale, 0.0f, unwarp.original_height);
-    detection.width    = w_net_px / unwarp.scale;
-    detection.height   = h_net_px / unwarp.scale;
-    detection.score    = candidate[4];
+    detection.center_x = clamp((candidate[0] * float(network_width) - float(offset_x)) / scale, 0.0f, float(original_width));
+    detection.center_y = clamp((candidate[1] * float(network_height) - float(offset_y)) / scale, 0.0f, float(original_height));
+    detection.width = candidate[2] * float(network_width) / scale;
+    detection.height = candidate[3] * float(network_height) / scale;
+    detection.score = candidate[4];
     detection.class_id = Index(candidate[5]);
     return detection;
 }
 
-bool valid_decode_dimensions(Index original_height, Index original_width,
-                             Index network_height, Index network_width)
+namespace
 {
-    return original_height > 0 && original_width > 0
-        && network_height > 0 && network_width > 0;
-}
 
 vector<YoloDetection> nms_and_unwarp(vector<array<float, 6>>& candidates,
-                                     Index original_height, Index original_width,
-                                     Index network_height, Index network_width,
+                                     const YoloLetterbox& letterbox,
                                      float iou_threshold)
 {
-    ranges::sort(candidates, greater<>{}, [](const array<float, 6>& c) { return c[4]; });
+    suppress_yolo_overlaps(candidates, iou_threshold);
 
-    vector<array<float, 6>> kept;
-    kept.reserve(candidates.size());
-    for (const array<float, 6>& candidate : candidates)
-    {
-        const bool suppressed = ranges::any_of(kept, [&](const array<float, 6>& kept_candidate)
-        {
-            return Index(kept_candidate[5]) == Index(candidate[5])
-                && yolo_box_iou(candidate, kept_candidate) > iou_threshold;
-        });
-        if (!suppressed) kept.push_back(candidate);
-    }
-
-    const LetterboxUnwarp unwarp = make_letterbox_unwarp(original_height, original_width,
-                                                         network_height, network_width);
-
-    vector<YoloDetection> detections(kept.size());
-    ranges::transform(kept, detections.begin(),
-                      [&unwarp](const array<float, 6>& candidate)
-                      { return unwarp_candidate(candidate.data(), unwarp); });
+    vector<YoloDetection> detections(candidates.size());
+    ranges::transform(candidates, detections.begin(),
+                      [&letterbox](const array<float, 6>& candidate)
+                      { return letterbox.decode_box(candidate.data()); });
 
     return detections;
 }
@@ -424,8 +401,7 @@ vector<YoloDetection> decode_yolo_fpn_detections(const vector<YoloFpnHead>& head
                                                  float confidence_threshold,
                                                  float iou_threshold)
 {
-    if (!valid_decode_dimensions(original_height, original_width, network_height, network_width))
-        throw runtime_error("decode_yolo_fpn_detections: dimensions must be positive.");
+    const YoloLetterbox letterbox(original_height, original_width, network_height, network_width);
 
     vector<array<float, 6>> candidates;
 
@@ -474,8 +450,7 @@ vector<YoloDetection> decode_yolo_fpn_detections(const vector<YoloFpnHead>& head
             }
     }
 
-    return nms_and_unwarp(candidates, original_height, original_width,
-                          network_height, network_width, iou_threshold);
+    return nms_and_unwarp(candidates, letterbox, iou_threshold);
 }
 
 vector<YoloDetection> decode_yolo_v8_fpn_detections(const vector<YoloFpnHead>& heads,
@@ -487,8 +462,7 @@ vector<YoloDetection> decode_yolo_v8_fpn_detections(const vector<YoloFpnHead>& h
                                                      float iou_threshold,
                                                      Index reg_max)
 {
-    if (!valid_decode_dimensions(original_height, original_width, network_height, network_width))
-        throw runtime_error("decode_yolo_v8_fpn_detections: dimensions must be positive.");
+    const YoloLetterbox letterbox(original_height, original_width, network_height, network_width);
 
     const Index box_ch = 4 * max(reg_max, Index(1));
 
@@ -546,8 +520,7 @@ vector<YoloDetection> decode_yolo_v8_fpn_detections(const vector<YoloFpnHead>& h
             }
     }
 
-    return nms_and_unwarp(candidates, original_height, original_width,
-                          network_height, network_width, iou_threshold);
+    return nms_and_unwarp(candidates, letterbox, iou_threshold);
 }
 
 vector<YoloDetection> decode_yolo_detections(span<const float> nms_output,
@@ -556,15 +529,11 @@ vector<YoloDetection> decode_yolo_detections(span<const float> nms_output,
                                              Index network_height,
                                              Index network_width)
 {
-    if (!valid_decode_dimensions(original_height, original_width, network_height, network_width))
-        throw runtime_error("decode_yolo_detections: dimensions must be positive.");
+    const YoloLetterbox letterbox(original_height, original_width, network_height, network_width);
     throw_if(nms_output.size() % 6 != 0,
              "decode_yolo_detections: output size must be a multiple of 6.");
 
     const Index max_boxes = Index(nms_output.size() / 6);
-
-    const LetterboxUnwarp unwarp = make_letterbox_unwarp(original_height, original_width,
-                                                         network_height, network_width);
 
     vector<YoloDetection> detections;
     detections.reserve(max_boxes);
@@ -575,7 +544,7 @@ vector<YoloDetection> decode_yolo_detections(span<const float> nms_output,
 
         if (row[4] <= 0.0f) break;
 
-        detections.push_back(unwarp_candidate(row, unwarp));
+        detections.push_back(letterbox.decode_box(row));
     }
 
     return detections;

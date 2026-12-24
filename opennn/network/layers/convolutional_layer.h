@@ -128,7 +128,7 @@ public:
 
     void read_JSON_body(const Json*) override;
     string write_expression(const vector<string>&, const vector<string>&) const override;
-    void write_JSON_body(JsonWriter&) const override;
+    void write_JSON_body(Json&) const override;
     void on_loaded() override { update_convolution_operator(); }
 
     void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;

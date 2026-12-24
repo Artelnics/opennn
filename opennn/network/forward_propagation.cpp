@@ -1070,13 +1070,13 @@ void ForwardPropagation::set_active_sequence_length(Index length)
 
     const auto shrink_sequence = [this, length](TensorView& view)
     {
-        if (!view.empty() && view.get_rank() >= 2
-            && view.get_shape()[1] == sequence_capacity)
-        {
-            Shape active_shape = view.get_shape();
-            active_shape.set_dimension(1, length);
-            view = view.reshape_prefix(active_shape);
-        }
+        if (view.empty() || view.get_rank() < 2
+            || view.get_shape()[1] != sequence_capacity)
+            return;
+
+        Shape active_shape = view.get_shape();
+        active_shape.set_dimension(1, length);
+        view = view.reshape_prefix(active_shape);
     };
 
     for (auto& layer_slots : slots)

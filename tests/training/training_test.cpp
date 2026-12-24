@@ -72,12 +72,10 @@ TEST(Training, SerializesTrainingConfiguration)
     optimizer->set_maximum_epochs(3);
     optimizer->set_display(false);
 
-    JsonWriter writer;
-    training.to_JSON(writer);
-    JsonDocument document;
-    document.set_root(Json::parse(writer.c_str()));
-    ASSERT_TRUE(document.get_root().has("Training"));
-    EXPECT_FALSE(document.get_root().has("TrainingStrategy"));
+    Json document;
+    training.to_JSON(document);
+    ASSERT_TRUE(document.has("Training"));
+    EXPECT_FALSE(document.has("TrainingStrategy"));
 
     const filesystem::path path = filesystem::temp_directory_path() / "opennn_training_name_test.json";
     training.save(path);
@@ -99,7 +97,7 @@ TEST(Training, SerializesTrainingConfiguration)
     training.set_loss("MeanAbsoluteError");
     const Loss* active_loss = training.get_loss();
     const Optimizer* active_optimizer = training.get_optimization_algorithm();
-    document.get_root()["Training"]["Optimizer"]["OptimizationMethod"] = "UnknownOptimizer";
+    document["Training"]["Optimizer"]["OptimizationMethod"] = "UnknownOptimizer";
     document.save(path);
     EXPECT_THROW(training.from_JSON(document), runtime_error);
     EXPECT_EQ(training.get_loss(), active_loss);
@@ -110,8 +108,8 @@ TEST(Training, SerializesTrainingConfiguration)
     EXPECT_EQ(training.get_loss()->get_error(), Loss::Error::MeanAbsoluteError);
     filesystem::remove(path);
 
-    const JsonDocument previous =
-        JsonDocument::wrap("TrainingStrategy", document.get_root().at("Training"));
+    const Json previous =
+        Json::wrap("TrainingStrategy", document.at("Training"));
     EXPECT_THROW(training.from_JSON(previous), runtime_error);
 }
 
@@ -125,16 +123,14 @@ TEST(Training, SerializesRenamedOptimizers)
         Training training(&network, &dataset);
         training.set_optimization_algorithm(name);
         training.get_optimization_algorithm()->set_maximum_epochs(7);
-        JsonWriter writer;
-        training.to_JSON(writer);
-        JsonDocument document;
-        document.set_root(Json::parse(writer.c_str()));
-        const Json& optimizer_json = document.get_root().at("Training").at("Optimizer");
+        Json document;
+        training.to_JSON(document);
+        const Json& optimizer_json = document.at("Training").at("Optimizer");
         EXPECT_EQ(optimizer_json.at("OptimizationMethod").as_string(), name);
         EXPECT_TRUE(optimizer_json.has(name));
 
         Training restored(&network, &dataset);
-        restored.from_JSON(document);
+        restored.from_JSON(Json::parse(document.dump()));
         const Optimizer* optimizer = restored.get_optimization_algorithm();
         EXPECT_EQ(optimizer->get_name(), name);
         EXPECT_EQ(optimizer->get_maximum_epochs(), 7);

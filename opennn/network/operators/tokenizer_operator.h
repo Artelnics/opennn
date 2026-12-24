@@ -69,7 +69,7 @@ public:
     virtual string_view get_kind() const = 0;
     virtual uint64_t fingerprint() const;
 
-    void to_JSON(JsonWriter&) const override;
+    void to_JSON(Json&) const override;
     void from_JSON(const Json*) override;
 
 protected:
@@ -102,7 +102,7 @@ public:
     string_view get_kind() const override { return "WordLevel"; }
     uint64_t fingerprint() const override;
 
-    void to_JSON(JsonWriter&) const override;
+    void to_JSON(Json&) const override;
     void from_JSON(const Json*) override;
 };
 
@@ -128,7 +128,7 @@ public:
     string_view get_kind() const override { return "WordPiece"; }
     uint64_t fingerprint() const override;
 
-    void to_JSON(JsonWriter&) const override;
+    void to_JSON(Json&) const override;
     void from_JSON(const Json*) override;
 
 private:
@@ -172,7 +172,7 @@ public:
     string_view get_kind() const override { return "BytePair"; }
     uint64_t fingerprint() const override;
 
-    void to_JSON(JsonWriter&) const override;
+    void to_JSON(Json&) const override;
     void from_JSON(const Json*) override;
 
     static constexpr string_view PAD_TOKEN = "[PAD]";

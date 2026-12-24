@@ -23,6 +23,11 @@ void validate_selection_training(const Training* training,
              "{} requires validation samples or cross-validation to rank candidates.", algorithm);
 }
 
+vector<vector<Index>> selection_folds(Training* training, Index folds_number)
+{
+    return folds_number > 1 ? build_fold_partition(training, folds_number) : vector<vector<Index>>{};
+}
+
 CandidateEvaluation evaluate_candidate(Training* training,
                                        Network* network,
                                        const Index folds_number,
@@ -37,10 +42,7 @@ CandidateEvaluation evaluate_candidate(Training* training,
     if (folds_number > 1)
     {
         const FoldEvaluation fold_evaluation = evaluate_folds(training, fold_partition);
-        evaluation.training_error = fold_evaluation.training_error;
-        evaluation.validation_error = fold_evaluation.validation_error;
-
-        return evaluation;
+        return {fold_evaluation.training_error, fold_evaluation.validation_error};
     }
 
     for (Index trial = 0; trial < trials_number; ++trial)
@@ -173,9 +175,7 @@ void finalize_selected_model(Training* training,
                              const char* selected_label)
 {
     if (optimal_parameters.size() == network->get_parameters_buffer_size())
-    {
         network->set_parameters(optimal_parameters);
-    }
     else if (folds_number > 1)
     {
         if (display) logging::info() << "Refitting the final model on all development samples.\n";
@@ -212,7 +212,7 @@ void apply_input_scaling(Network* network, FeatureScaling input_scaling)
         if (!endpoint || endpoint->get_scaling_role() != VariableRole::Input)
             continue;
 
-        const FeatureScaling current = endpoint->get_feature_scaling();
+        const FeatureScaling& current = endpoint->get_feature_scaling();
         input_scaling.min_range = current.min_range;
         input_scaling.max_range = current.max_range;
         return endpoint->set_feature_scaling(input_scaling);

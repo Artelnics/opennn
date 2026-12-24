@@ -22,6 +22,20 @@ struct YoloDetection
     Index class_id = 0;
 };
 
+struct YoloLetterbox
+{
+    YoloLetterbox(Index source_height, Index source_width, Index target_height, Index target_width);
+
+    Tensor3 prepare_image(const Tensor3&, float padding = 0.0f) const;
+    // Map normalized source coordinates to normalized network coordinates.
+    void project_box(float& x, float& y, float& w, float& h) const;
+    YoloDetection decode_box(const float* candidate) const;
+
+    Index original_height, original_width, network_height, network_width;
+    Index scaled_height, scaled_width, offset_y, offset_x;
+    float scale;
+};
+
 vector<YoloDetection> decode_yolo_detections(span<const float>,
                                              Index,
                                              Index,
@@ -111,8 +125,8 @@ public:
     void set_storage_mode(StorageMode) override;
     void enable_device_residency() override;
 
-    void from_JSON(const JsonDocument&) override;
-    void to_JSON(JsonWriter&) const override;
+    void from_JSON(const Json&) override;
+    void to_JSON(Json&) const override;
 
     // Detection inputs are normalized to [0, 1] in both training and inference.
     void fill_inputs(const vector<Index>&,

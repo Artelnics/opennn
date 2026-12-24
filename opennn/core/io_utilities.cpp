@@ -13,41 +13,77 @@
     #define WIN32_LEAN_AND_MEAN
     #endif
     #include <windows.h>
+    #include <share.h>
 #else
     #include <fcntl.h>
     #include <unistd.h>
     #include <sys/stat.h>
     #include <sys/types.h>
     #include <sys/mman.h>
+    #include <sys/file.h>
     #include <cerrno>
 #endif
 
 namespace opennn
 {
 
+namespace
+{
+
+const filesystem::path writer_prefix(".opennn-write-");
+
+filesystem::path reserve_temporary_path(const filesystem::path& destination, const filesystem::path& prefix)
+{
+    const filesystem::path parent = destination.parent_path();
+    if (!parent.empty()) filesystem::create_directories(parent);
+    for (;;)
+    {
+        auto directory = parent / prefix;
+        directory += to_string(random_device{}());
+        const auto payload = directory / "payload";
+        if (directory != destination && filesystem::create_directory(directory)) return payload;
+    }
+}
+
+// A live writer holds this lock from before it creates the payload until after
+// publication or rollback. The OS releases it even if the process is killed.
+std::FILE* lock_owner(const filesystem::path& directory, bool create)
+{
+    const auto path = directory / "owner";
+#if defined(_WIN32)
+    return ::_wfsopen(path.c_str(), create ? L"w+bN" : L"r+bN", _SH_DENYRW);
+#else
+    std::FILE* owner = std::fopen(path.c_str(), create ? "w+b" : "r+b");
+    struct stat status{};
+    if (owner && (::fcntl(::fileno(owner), F_SETFD, FD_CLOEXEC) != 0
+                  || ::flock(::fileno(owner), LOCK_EX | LOCK_NB) != 0
+                  || ::fstat(::fileno(owner), &status) != 0 || !status.st_nlink))
+    {
+        std::fclose(owner);
+        return nullptr;
+    }
+    return owner;
+#endif
+}
+
+void discard_temporary_path(const filesystem::path& temporary, std::FILE* owner = nullptr)
+{
+    if (temporary.empty()) return;
+    error_code ignored;
+    filesystem::remove(temporary, ignored);
+    const auto directory = temporary.parent_path();
+    if (owner) std::fclose(owner);
+    filesystem::remove(directory / "owner", ignored);
+    filesystem::remove(directory, ignored);
+}
+
+}
+
 void download_if_missing(const filesystem::path& path, const string& url)
 {
     if (filesystem::exists(path)) return;
-
-    if (path.has_parent_path())
-        filesystem::create_directories(path.parent_path());
-
-    filesystem::path staging_directory;
-    do
-    {
-        staging_directory = path.parent_path() / (".opennn-download-" + to_string(random_device{}()));
-    }
-    while (!filesystem::create_directory(staging_directory));
-
-    const filesystem::path temporary = staging_directory / "payload";
-    const ScopeExit cleanup([&]
-    {
-        error_code error;
-        filesystem::remove(temporary, error);
-        filesystem::remove(staging_directory, error);
-    });
-
-    logging::info() << "Downloading " << url << " -> " << path.string() << " ..." << endl;
+    const auto temporary = reserve_temporary_path(path, ".opennn-download-");
+    const ScopeExit cleanup([&] { discard_temporary_path(temporary); });
 
 #if defined(_WIN32)
     const string curl = "curl.exe";
@@ -194,102 +230,75 @@ void throw_if_not_enough_disk_space(const filesystem::path& directory,
              purpose, directory.string(), disk_size_text(required_bytes), disk_size_text(space.available));
 }
 
-FileMapping::~FileMapping() { reset(); }
+FileReader::FileReader(FileReader&& other) noexcept { *this = std::move(other); }
 
-FileMapping::FileMapping(FileMapping&& other) noexcept { *this = std::move(other); }
-
-FileMapping& FileMapping::operator=(FileMapping&& other) noexcept
+FileReader& FileReader::operator=(FileReader&& other) noexcept
 {
-    if (this != &other)
-    {
-        reset();
-        data_ = other.data_;
-        size_ = other.size_;
+    if (this == &other) return *this;
+    close();
+    contents_ = std::exchange(other.contents_, {});
+    buffer_ = std::move(other.buffer_);
 #if defined(_WIN32)
-        file_handle_    = other.file_handle_;
-        mapping_handle_ = other.mapping_handle_;
-        other.file_handle_    = nullptr;
-        other.mapping_handle_ = nullptr;
+    handle_ = std::exchange(other.handle_, nullptr);
 #else
-        fd_ = other.fd_;
-        other.fd_ = -1;
+    fd_ = std::exchange(other.fd_, -1);
 #endif
-        other.data_ = nullptr;
-        other.size_ = 0;
-    }
     return *this;
 }
 
+void FileReader::open(const filesystem::path& path) { open_file(path, false); }
+
+string_view FileReader::open_view(const filesystem::path& path)
+{
+    const bool allow_mapping = open_file(path, true);
+    return load_view(allow_mapping);
+}
+
+string_view FileReader::load_view([[maybe_unused]] bool allow_mapping)
+{
+    if (contents_.data()) return contents_;
+    const uint64_t bytes = file_size();
+    if (bytes == 0) return contents_ = "";
+    throw_if(bytes > numeric_limits<size_t>::max(), "FileReader: file is too large to map.");
+    const size_t size = size_t(bytes);
+
+    const char* data = nullptr;
 #if defined(_WIN32)
-
-bool FileMapping::map(const filesystem::path& path)
-{
-    reset();
-
-    file_handle_ = ::CreateFileW(path.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ,
-                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file_handle_ == INVALID_HANDLE_VALUE) { file_handle_ = nullptr; return false; }
-
-    LARGE_INTEGER file_size;
-    if (!::GetFileSizeEx(file_handle_, &file_size) || file_size.QuadPart == 0)
+    HANDLE mapping = allow_mapping ? ::CreateFileMappingW(handle_, nullptr, PAGE_READONLY, 0, 0, nullptr) : nullptr;
+    if (mapping)
     {
-        reset();
-        return false;
+        data = static_cast<const char*>(::MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, size));
+        ::CloseHandle(mapping);  // The mapped view keeps the section alive.
     }
-
-    mapping_handle_ = ::CreateFileMappingW(file_handle_, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    if (!mapping_handle_) { reset(); return false; }
-
-    void* const view = ::MapViewOfFile(mapping_handle_, FILE_MAP_READ, 0, 0, 0);
-    if (!view) { reset(); return false; }
-
-    data_ = static_cast<const char*>(view);
-    size_ = static_cast<size_t>(file_size.QuadPart);
-    return true;
-}
-
-void FileMapping::reset()
-{
-    if (data_) { ::UnmapViewOfFile(const_cast<char*>(data_)); data_ = nullptr; }
-    if (mapping_handle_) { ::CloseHandle(mapping_handle_); mapping_handle_ = nullptr; }
-    if (file_handle_ && file_handle_ != INVALID_HANDLE_VALUE) { ::CloseHandle(file_handle_); }
-    file_handle_ = nullptr;
-    size_ = 0;
-}
-
 #else
-
-bool FileMapping::map(const filesystem::path& path)
-{
-    reset();
-
-    fd_ = ::open(path.c_str(), O_RDONLY);
-    if (fd_ < 0) { fd_ = -1; return false; }
-
-    struct stat st;
-    if (::fstat(fd_, &st) != 0 || st.st_size == 0) { reset(); return false; }
-
-    void* const addr = ::mmap(nullptr, size_t(st.st_size), PROT_READ, MAP_PRIVATE, fd_, 0);
-    if (addr == MAP_FAILED) { reset(); return false; }
-
-    data_ = static_cast<const char*>(addr);
-    size_ = size_t(st.st_size);
-    return true;
-}
-
-void FileMapping::reset()
-{
-    if (data_) { ::munmap(const_cast<char*>(data_), size_); data_ = nullptr; }
-    if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
-    size_ = 0;
-}
-
+    void* address = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd_, 0);
+    if (address != MAP_FAILED) data = static_cast<const char*>(address);
 #endif
+    if (!data)
+    {
+        auto buffer = make_unique_for_overwrite<char[]>(size);
+        read_at(span(buffer.get(), size), 0);
+        data = buffer.get();
+        buffer_ = std::move(buffer);
+    }
+    contents_ = string_view(data, size);
+    return contents_;
+}
 
 FileReader::~FileReader() { close(); }
 
 void FileReader::close()
 {
+    if (!contents_.empty() && !buffer_)
+    {
+#if defined(_WIN32)
+        ::UnmapViewOfFile(contents_.data());
+#else
+        ::munmap(const_cast<char*>(contents_.data()), contents_.size());
+#endif
+    }
+    contents_ = {};
+    buffer_.reset();
 #if defined(_WIN32)
     if (handle_ && handle_ != INVALID_HANDLE_VALUE)
     {
@@ -316,23 +325,25 @@ bool FileReader::is_open() const
 
 #if defined(_WIN32)
 
-void FileReader::open(const filesystem::path& path)
+bool FileReader::open_file(const filesystem::path& path, bool allow_shared_writer)
 {
     close();
-
-    handle_ = ::CreateFileW(path.wstring().c_str(),
-                            GENERIC_READ,
-                            FILE_SHARE_READ | FILE_SHARE_DELETE,
-                            nullptr,
-                            OPEN_EXISTING,
-                            FILE_ATTRIBUTE_NORMAL,
-                            nullptr);
-
-    if (handle_ == INVALID_HANDLE_VALUE)
+    const auto open_handle = [&](DWORD share)
     {
-        handle_ = nullptr;
-        throw runtime_error(format("FileReader: cannot open {}", path.string()));
+        return ::CreateFileW(path.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    };
+    constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_DELETE;
+    handle_ = open_handle(share);
+    if (is_open()) return true;
+    if (allow_shared_writer && ::GetLastError() == ERROR_SHARING_VIOLATION)
+    {
+        // An editor can hold the CSV for writing. Read a private copy from the
+        // shared handle instead of exposing bytes it could subsequently change.
+        handle_ = open_handle(share | FILE_SHARE_WRITE);
+        if (is_open()) return false;
     }
+    handle_ = nullptr;
+    throw runtime_error(format("FileReader: cannot open {}", path.string()));
 }
 
 void FileReader::read_at(const span<std::byte> buffer, const uint64_t offset) const
@@ -362,7 +373,7 @@ void FileReader::read_at(const span<std::byte> buffer, const uint64_t offset) co
 
 #else
 
-void FileReader::open(const filesystem::path& path)
+bool FileReader::open_file(const filesystem::path& path, bool)
 {
     close();
 
@@ -370,6 +381,7 @@ void FileReader::open(const filesystem::path& path)
     throw_if(fd_ < 0,
              "FileReader: cannot open {} (errno={}).",
                     path.string(), errno);
+    return true;
 }
 
 void FileReader::read_at(const span<std::byte> buffer, const uint64_t offset) const
@@ -480,26 +492,50 @@ void read_int32_batch(const FileReader& reader,
     throw_if(!omp_error.empty(), omp_error);
 }
 
-FileWriter::~FileWriter()
+FileWriter::~FileWriter() { discard(); }
+
+void FileWriter::discard()
 {
     if (stream_.is_open()) stream_.close();
-    if (!tmp_path_.empty())
+    discard_temporary_path(tmp_path_, std::exchange(owner_, nullptr));
+    tmp_path_.clear();
+}
+
+void FileWriter::discard_abandoned(const filesystem::path& directory)
+{
+    error_code error;
+    for (filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error))
     {
-        error_code ec;
-        filesystem::remove(tmp_path_, ec);
+        const auto& path = it->path();
+        const auto name = path.filename().native();
+        const auto& prefix = writer_prefix.native();
+        if (!name.starts_with(prefix) || name.size() == prefix.size()
+            || !std::all_of(name.begin() + prefix.size(), name.end(), [](auto c) { return c >= '0' && c <= '9'; }))
+            continue;
+        error_code ignored;
+        if (!filesystem::is_directory(it->symlink_status(ignored))) continue;
+        const auto payload = path / "payload";
+        if (!filesystem::is_regular_file(filesystem::symlink_status(payload, ignored))) continue;
+        if (!filesystem::is_regular_file(filesystem::symlink_status(path / "owner", ignored))) continue;
+        if (std::FILE* owner = lock_owner(path, false))
+            discard_temporary_path(payload, owner);
     }
 }
 
-void FileWriter::open(const filesystem::path& tmp_path)
+void FileWriter::open(const filesystem::path& destination)
 {
-    tmp_path_ = tmp_path;
-
-    if (tmp_path.has_parent_path())
-        filesystem::create_directories(tmp_path.parent_path());
-
-    stream_.open(tmp_path, ios::binary | ios::trunc);
-    throw_if(!stream_.is_open(),
-             "FileWriter: cannot open {}", tmp_path.string());
+    throw_if(!tmp_path_.empty(), "FileWriter already has an unfinished write.");
+    throw_if(destination.filename().empty(), "FileWriter requires a destination filename.");
+    destination_ = filesystem::absolute(destination);
+    discard_abandoned(destination_.parent_path());
+    tmp_path_ = reserve_temporary_path(destination_, writer_prefix);
+    owner_ = lock_owner(tmp_path_.parent_path(), true);
+    if (owner_) stream_.open(tmp_path_, ios::binary | ios::trunc);
+    if (!stream_.is_open())
+    {
+        discard();
+        throw runtime_error(format("FileWriter: cannot open temporary file for {}", destination.string()));
+    }
 }
 
 void FileWriter::write(const span<const std::byte> buffer)
@@ -510,32 +546,32 @@ void FileWriter::write(const span<const std::byte> buffer)
     throw_if(!stream_.good(), "FileWriter::write: stream error.");
 }
 
-void FileWriter::finish_with_rename(const filesystem::path& final_path)
+void FileWriter::commit()
 {
-    throw_if(!stream_.is_open(), "FileWriter::finish: not open.");
+    throw_if(!stream_.is_open(), "FileWriter::commit: not open.");
     stream_.flush();
     stream_.close();
-    throw_if(stream_.fail(), "FileWriter::finish: flush/close failed.");
+    throw_if(stream_.fail(), "FileWriter::commit: flush/close failed.");
 
 #if defined(_WIN32)
-    if (!::MoveFileExW(tmp_path_.c_str(), final_path.c_str(),
+    if (!::MoveFileExW(tmp_path_.c_str(), destination_.c_str(),
                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
     {
         DWORD error = ::GetLastError();
         // ReplaceFile can publish the new cache while readers finish using the old file.
         if (error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION)
-            error = ::ReplaceFileW(final_path.c_str(), tmp_path_.c_str(), nullptr, 0, nullptr, nullptr)
+            error = ::ReplaceFileW(destination_.c_str(), tmp_path_.c_str(), nullptr, 0, nullptr, nullptr)
                   ? ERROR_SUCCESS : ::GetLastError();
         throw_if(error != ERROR_SUCCESS, "FileWriter: cannot replace {} with {} (Windows error {}).",
-                 final_path.string(), tmp_path_.string(), error);
+                 destination_.string(), tmp_path_.string(), error);
     }
 #else
-    throw_if(::rename(tmp_path_.c_str(), final_path.c_str()) != 0,
-             "FileWriter::finish_with_rename: rename failed for {} -> {} (errno={}).",
-             tmp_path_.string(), final_path.string(), errno);
+    throw_if(::rename(tmp_path_.c_str(), destination_.c_str()) != 0,
+             "FileWriter::commit: rename failed for {} -> {} (errno={}).",
+             tmp_path_.string(), destination_.string(), errno);
 #endif
 
-    tmp_path_.clear();
+    discard();
 }
 
 }

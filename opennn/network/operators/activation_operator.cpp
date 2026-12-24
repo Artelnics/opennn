@@ -84,9 +84,9 @@ void ActivationOperator::back_propagate(ForwardPropagation& forward_propagation,
     activation_backward(outputs, delta, activation_function);
 }
 
-void ActivationOperator::to_JSON(JsonWriter& w) const
+void ActivationOperator::to_JSON(Json& w) const
 {
-    add_json_field(w, "Activation", ActivationOperator::to_string(activation_function));
+    w.set("Activation", ActivationOperator::to_string(activation_function));
 }
 
 void ActivationOperator::from_JSON(const Json* parent)

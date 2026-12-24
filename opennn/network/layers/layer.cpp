@@ -13,15 +13,14 @@ namespace opennn
 namespace
 {
 
-const Json* get_layer_json_root(const JsonDocument& document, const Layer& layer)
+const Json* get_layer_json_root(const Json& document, const Layer& layer)
 {
-    if (const Json* root = document.first_child(layer.get_name()))
+    if (const Json* root = document.find(layer.get_name()))
         return root;
 
-    const Json& document_root = document.get_root();
-    if (document_root.is_object() && document_root.as_object().size() == 1)
+    if (document.is_object() && document.as_object().size() == 1)
     {
-        const auto& [serialized_name, value] = document_root.as_object().front();
+        const auto& [serialized_name, value] = document.as_object().front();
         if (string_to_layer_type(serialized_name) == layer.get_type())
             return &value;
     }
@@ -175,7 +174,7 @@ float* Layer::link_gradients(float* pointer, Device device)
                                    device);
 }
 
-void Layer::from_JSON(const JsonDocument& document)
+void Layer::from_JSON(const Json& document)
 {
     const Json* root = get_layer_json_root(document, *this);
 
@@ -193,28 +192,26 @@ void Layer::from_JSON(const JsonDocument& document)
     on_loaded();
 }
 
-void Layer::load_state_from_JSON(const JsonDocument& document)
+void Layer::load_state_from_JSON(const Json& document)
 {
     const Json* root = get_layer_json_root(document, *this);
     for (Operator* op : get_operators())
         op->load_state_from_JSON(root);
 }
 
-void Layer::to_JSON(JsonWriter& writer) const
+void Layer::to_JSON(Json& json) const
 {
-    writer.open_element(get_name());
+    Json& settings = json.append_object(get_name());
 
-    add_json_field(writer, "Label", label);
-    add_json_field(writer, "InputDimensions", shape_to_string(get_input_shape()));
-    add_json_field(writer, "OutputDimensions", shape_to_string(get_output_shape()));
-    add_json_field(writer, "Trainable", is_trainable);
+    settings.set("Label", label);
+    settings.set("InputDimensions", shape_to_string(get_input_shape()));
+    settings.set("OutputDimensions", shape_to_string(get_output_shape()));
+    settings.set("Trainable", is_trainable);
 
-    write_JSON_body(writer);
+    write_JSON_body(settings);
 
     for (Operator* op : get_operators())
-        op->to_JSON(writer);
-
-    writer.close_element();
+        op->to_JSON(settings);
 }
 
 }

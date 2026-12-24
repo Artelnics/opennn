@@ -1254,7 +1254,7 @@ void TabularDataset::set_data_integer(const Index vocabulary_size)
     set_random_integer(data, 0, vocabulary_size - 1);
 }
 
-void TabularDataset::from_JSON(const JsonDocument& data_set_document)
+void TabularDataset::from_JSON(const Json& data_set_document)
 {
     cache_reader.close();
     cache_columns_number = 0;
@@ -1410,9 +1410,7 @@ vector<vector<Index>> TabularDataset::calculate_Tukey_outliers(const float clean
                 ++variables_outliers;
 
                 if (replace_with_nan)
-                {
                     data(sample_index, feature_index) = QUIET_NAN;
-                }
             }
         }
 
@@ -1463,21 +1461,19 @@ void TabularDataset::set_missing_values_method(const string& new_missing_values_
     missing_values_method = missing_values_method_map().from_string(new_missing_values_method);
 }
 
-void TabularDataset::missing_values_to_JSON(JsonWriter &printer) const
+void TabularDataset::missing_values_to_JSON(Json &json) const
 {
-    printer.open_element("MissingValues");
+    Json& settings = json.append_object("MissingValues");
 
     if (missing_values_number > 0)
-        write_json(printer, {
+        settings.set({
             {"MissingValuesNumber", missing_values_number},
             {"MissingValuesMethod", get_missing_values_method_string()},
             {"VariablesMissingValuesNumber", vector_to_string(variables_missing_values_number)},
             {"SamplesMissingValuesNumber", rows_missing_values_number}
         });
     else
-        add_json_field(printer, "MissingValuesNumber", missing_values_number);
-
-    printer.close_element();
+        settings.set("MissingValuesNumber", missing_values_number);
 }
 
 void TabularDataset::missing_values_from_JSON(const Json *missing_values_element)
@@ -1585,9 +1581,7 @@ void TabularDataset::impute_missing_values_statistic(const MissingValuesMethod& 
             const Index current_sample = used_sample_indices[i];
 
             if (isnan(data(current_sample, current_variable)))
-            {
                 data(current_sample, current_variable) = replacements(j);
-            }
         }
     }
 
@@ -1791,7 +1785,7 @@ void TabularDataset::set_default_variable_scalers()
                                   : ScalerMethod::MinimumMaximum;
 }
 
-void TabularDataset::to_JSON(JsonWriter& printer) const
+void TabularDataset::to_JSON(Json& json) const
 {
     const string decimal_separator_name =
         number_format_automatic
@@ -1803,7 +1797,7 @@ void TabularDataset::to_JSON(JsonWriter& printer) const
         ? "Auto"
         : number_format_name(number_format.group_separator);
 
-    write_json_header(printer, {
+    Json& dataset_json = write_dataset_json(json, {
         {"FileType", "csv"},
         {"Path", data_path.string()},
         {"Separator", get_separator_name()},
@@ -1819,10 +1813,10 @@ void TabularDataset::to_JSON(JsonWriter& printer) const
         {"MultiTarget", multi_target}
     });
 
-    missing_values_to_JSON(printer);
-    preview_data_to_JSON(printer);
+    missing_values_to_JSON(dataset_json);
+    preview_data_to_JSON(dataset_json);
 
-    write_json_footer(printer);
+    dataset_json.set("Display", display);
 }
 
 void TabularDataset::set_forecasting_window(Index past, Index future, bool multiple_targets)

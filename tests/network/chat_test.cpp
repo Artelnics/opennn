@@ -101,85 +101,22 @@ public:
     }
 };
 
-class PlainChatTemplate final : public ChatTemplate
+ChatTemplate make_plain_template(Index maximum_tokens = 1, optional<Index> stop_token = nullopt)
 {
-public:
-    bool supports_reasoning() const noexcept override { return false; }
-    ReasoningMode default_reasoning_mode() const noexcept override
+    const auto render = [](const vector<ChatMessage>& messages, ReasoningMode mode, const TokenizerOperator&)
     {
-        return ReasoningMode::Disabled;
-    }
-
-    SamplingConfig default_sampling(ReasoningMode mode) const override
-    {
-        EXPECT_EQ(resolve_reasoning_mode(mode), ReasoningMode::Disabled);
-        SamplingConfig config;
-        config.temperature = 0.0f;
-        config.maximum_tokens = 1;
-        return config;
-    }
-
-    vector<Index> render(const vector<ChatMessage>& messages,
-                         ReasoningMode mode,
-                         const TokenizerOperator&) const override
-    {
-        EXPECT_EQ(resolve_reasoning_mode(mode), ReasoningMode::Disabled);
+        EXPECT_EQ(mode, ReasoningMode::Disabled);
         return vector<Index>(messages.size() + 1, Index(2));
-    }
-
-    GenerationParserSpec parser_spec(
-        ReasoningMode mode,
-        const TokenizerOperator&) const override
+    };
+    const auto parser = [stop_token](ReasoningMode mode, const TokenizerOperator&)
     {
-        EXPECT_EQ(resolve_reasoning_mode(mode), ReasoningMode::Disabled);
-        return {};
-    }
-};
-
-class StopPairChatTemplate final : public ChatTemplate
-{
-public:
-    explicit StopPairChatTemplate(Index new_stop_token)
-        : stop_token(new_stop_token)
-    {
-    }
-
-    bool supports_reasoning() const noexcept override { return false; }
-    ReasoningMode default_reasoning_mode() const noexcept override
-    {
-        return ReasoningMode::Disabled;
-    }
-
-    SamplingConfig default_sampling(ReasoningMode mode) const override
-    {
-        EXPECT_EQ(resolve_reasoning_mode(mode), ReasoningMode::Disabled);
-        SamplingConfig config;
-        config.temperature = 0.0f;
-        config.maximum_tokens = 8;
-        return config;
-    }
-
-    vector<Index> render(const vector<ChatMessage>& messages,
-                         ReasoningMode mode,
-                         const TokenizerOperator&) const override
-    {
-        EXPECT_EQ(resolve_reasoning_mode(mode), ReasoningMode::Disabled);
-        return vector<Index>(messages.size() + 1, Index(2));
-    }
-
-    GenerationParserSpec parser_spec(
-        ReasoningMode mode,
-        const TokenizerOperator&) const override
-    {
-        EXPECT_EQ(resolve_reasoning_mode(mode), ReasoningMode::Disabled);
+        EXPECT_EQ(mode, ReasoningMode::Disabled);
         GenerationParserSpec spec;
-        spec.stop_sequences = {{stop_token, stop_token}};
+        if (stop_token) spec.stop_sequences = {{*stop_token, *stop_token}};
         return spec;
-    }
-
-private:
-    Index stop_token = 0;
-};
+    };
+    return {render, parser, {.temperature = 0.0f, .maximum_tokens = maximum_tokens}};
+}
 
 void make_tiny_decoder(Network& network,
                        Index sequence_length,
@@ -201,10 +138,11 @@ void make_tiny_decoder(Network& network,
     network.set_parameters_random();
 }
 
-void make_constant_tiny_decoder(Network& network,
-                                Index sequence_length,
-                                Index vocabulary_size,
-                                Index preferred_token)
+#ifdef OPENNN_HAS_CUDA
+void prepare_constant_decoder(Network& network,
+                              Index sequence_length,
+                              Index vocabulary_size,
+                              Index preferred_token)
 {
     make_tiny_decoder(network, sequence_length, vocabulary_size);
 
@@ -218,7 +156,9 @@ void make_constant_tiny_decoder(Network& network,
     ASSERT_GT(preferred_token, 0);
     ASSERT_LT(preferred_token, bias.size());
     bias(preferred_token) = 8.0f;
+    network.upload_parameters_bf16_inference();
 }
+#endif
 
 ChatOptions greedy_options(Index maximum_tokens)
 {
@@ -251,7 +191,7 @@ void expect_same_response(const ChatResponse& baseline,
 TEST(ChatTemplateTest, Qwen3GoldenPromptsAndModes)
 {
     const TemplateTokenizer tokenizer;
-    const Qwen3ChatTemplate chat_template;
+    const auto chat_template = ChatTemplate::qwen3();
     const vector<ChatMessage> messages = {
         {ChatRole::System, "Be brief."},
         {ChatRole::User, "Hello"},
@@ -286,7 +226,7 @@ TEST(ChatTemplateTest, Qwen3GoldenPromptsAndModes)
 
 TEST(ChatTemplateTest, Qwen3SamplingProfiles)
 {
-    const Qwen3ChatTemplate chat_template;
+    const auto chat_template = ChatTemplate::qwen3();
 
     const SamplingConfig thinking =
         chat_template.default_sampling(ReasoningMode::Automatic);
@@ -303,7 +243,7 @@ TEST(ChatTemplateTest, Qwen3SamplingProfiles)
 
 TEST(ChatTemplateTest, UnsupportedReasoningFailsBeforeGeneration)
 {
-    const PlainChatTemplate chat_template;
+    const auto chat_template = make_plain_template();
 
     EXPECT_EQ(chat_template.resolve_reasoning_mode(ReasoningMode::Automatic),
               ReasoningMode::Disabled);
@@ -312,6 +252,41 @@ TEST(ChatTemplateTest, UnsupportedReasoningFailsBeforeGeneration)
     EXPECT_THROW(
         chat_template.resolve_reasoning_mode(ReasoningMode::Enabled),
         runtime_error);
+}
+
+TEST(ChatTemplateTest, Qwen3ParserUsesTokenizerMarkersInBothModes)
+{
+    const TemplateTokenizer tokenizer;
+    const auto chat_template = ChatTemplate::qwen3();
+    for (ReasoningMode mode : {ReasoningMode::Automatic, ReasoningMode::Disabled})
+    {
+        const auto spec = chat_template.parser_spec(mode, tokenizer);
+        const auto channel = mode == ReasoningMode::Automatic ? GenerationChannel::Reasoning : GenerationChannel::Content;
+        EXPECT_EQ(spec.initial_channel, channel);
+        EXPECT_EQ(spec.reasoning_start, tokenizer.encode("<think>"));
+        EXPECT_EQ(spec.reasoning_end, tokenizer.encode("</think>"));
+        const vector<vector<Index>> stops{tokenizer.encode("<|im_end|>"), tokenizer.encode("<|endoftext|>")};
+        EXPECT_EQ(spec.stop_sequences, stops);
+    }
+}
+
+TEST(ChatTemplateTest, CustomProfilesMayDefaultToDirectResponses)
+{
+    const TemplateTokenizer tokenizer;
+    const auto render = [](const vector<ChatMessage>&, ReasoningMode mode, const TokenizerOperator&)
+    {
+        return vector<Index>{mode == ReasoningMode::Disabled ? 2 : 3};
+    };
+    const auto parser = [](ReasoningMode, const TokenizerOperator&) { return GenerationParserSpec{}; };
+    const ChatTemplate format(render, parser, {.maximum_tokens = 1}, SamplingConfig{.maximum_tokens = 4});
+    EXPECT_TRUE(format.supports_reasoning());
+    EXPECT_EQ(format.default_sampling(ReasoningMode::Automatic).maximum_tokens, 1);
+    EXPECT_EQ(format.default_sampling(ReasoningMode::Enabled).maximum_tokens, 4);
+    EXPECT_EQ(format.render({}, ReasoningMode::Automatic, tokenizer), vector<Index>{2});
+    EXPECT_THROW(ChatTemplate({}, parser), runtime_error);
+    EXPECT_THROW(ChatTemplate(render, {}), runtime_error);
+    EXPECT_THROW(ChatTemplate(render, parser, {}, nullopt, ReasoningMode::Enabled), runtime_error);
+    EXPECT_THROW(ChatTemplate(render, parser, {}, nullopt, ReasoningMode::Automatic), runtime_error);
 }
 
 TEST(GenerationParserTest, SeparatesMultiTokenBoundariesAndStops)
@@ -444,7 +419,7 @@ TEST(ChatSessionTest, StoresOnlyFinalContentAndTrimsTurns)
     Network network;
     make_tiny_decoder(network, 8, tokenizer.get_vocabulary_size());
     ChatSession session(
-        network, tokenizer, make_unique<PlainChatTemplate>(), 42);
+        network, tokenizer, make_plain_template(), 42);
 
     ChatOptions unsupported;
     unsupported.reasoning_mode = ReasoningMode::Enabled;
@@ -485,7 +460,7 @@ TEST(ChatSessionTest, PreservesSystemMessageWhenTrimming)
     Network network;
     make_tiny_decoder(network, 8, tokenizer.get_vocabulary_size());
     ChatSession session(
-        network, tokenizer, make_unique<PlainChatTemplate>(), 42);
+        network, tokenizer, make_plain_template(), 42);
 
     session.set_messages({
         {ChatRole::System, "system"},
@@ -664,14 +639,9 @@ TEST(ChatSessionTest, ReusesCudaGraphAcrossFiveTurns)
     network.upload_parameters_bf16_inference();
 
     ChatSession session(
-        network, tokenizer, make_unique<PlainChatTemplate>(), 42);
+        network, tokenizer, make_plain_template(), 42);
 
-    ChatOptions options;
-    options.reasoning_mode = ReasoningMode::Disabled;
-    options.sampling =
-        session.default_sampling(ReasoningMode::Disabled);
-    options.sampling->temperature = 0.0f;
-    options.sampling->maximum_tokens = 3;
+    const ChatOptions options = greedy_options(3);
 
     void* graph_identity = nullptr;
     for (Index turn = 0; turn < 5; ++turn)
@@ -717,7 +687,7 @@ TEST(ChatSessionTest, NoCudaBufferGrowthFromFirstSend)
     network.upload_parameters_bf16_inference();
 
     ChatSession session(
-        network, tokenizer, make_unique<PlainChatTemplate>(), 42);
+        network, tokenizer, make_plain_template(), 42);
     ChatOptions options = greedy_options(3);
 
     {
@@ -734,10 +704,9 @@ TEST(ChatSessionTest, SamplerCanSwitchBetweenGpuAndLazyHostStorage)
     Configuration::instance().set(Device::CUDA, Type::BF16);
     const TemplateTokenizer tokenizer;
     Network network;
-    make_constant_tiny_decoder(network, 64, tokenizer.get_vocabulary_size(), tokenizer.id("A"));
-    network.upload_parameters_bf16_inference();
-    ChatSession used(network, tokenizer, make_unique<PlainChatTemplate>(), 42);
-    ChatSession fresh(network, tokenizer, make_unique<PlainChatTemplate>(), 42);
+    prepare_constant_decoder(network, 64, tokenizer.get_vocabulary_size(), tokenizer.id("A"));
+    ChatSession used(network, tokenizer, make_plain_template(), 42);
+    ChatSession fresh(network, tokenizer, make_plain_template(), 42);
     const ChatOptions greedy = greedy_options(3);
     expect_same_response(used.send("prompt", greedy), fresh.send("prompt", greedy));
     used.clear();
@@ -759,8 +728,8 @@ TEST(ChatSessionTest, TrimPreservesConversationAndOtherSession)
     Qwen3 network(2304, tokenizer.get_vocabulary_size() - 1, 32, 1, 4, 2, 8, 64);
     network.set_parameters_random();
     network.upload_parameters_bf16_inference();
-    ChatSession used(network, tokenizer, make_unique<Qwen3ChatTemplate>(), 42);
-    ChatSession reference(network, tokenizer, make_unique<Qwen3ChatTemplate>(), 42);
+    ChatSession used(network, tokenizer, ChatTemplate::qwen3(), 42);
+    ChatSession reference(network, tokenizer, ChatTemplate::qwen3(), 42);
     const ChatOptions options = greedy_options(3);
     const auto cache_bytes = [](const ChatSession& session)
     {
@@ -807,10 +776,9 @@ TEST(ChatSessionTest, TrimRetainsCpuAndGpuSamplerRng)
     Configuration::instance().set(Device::CUDA, Type::BF16);
     const TemplateTokenizer tokenizer;
     Network network;
-    make_constant_tiny_decoder(network, 64, tokenizer.get_vocabulary_size(), tokenizer.id("A"));
-    network.upload_parameters_bf16_inference();
-    ChatSession used(network, tokenizer, make_unique<PlainChatTemplate>(), 42);
-    ChatSession reference(network, tokenizer, make_unique<PlainChatTemplate>(), 42);
+    prepare_constant_decoder(network, 64, tokenizer.get_vocabulary_size(), tokenizer.id("A"));
+    ChatSession used(network, tokenizer, make_plain_template(), 42);
+    ChatSession reference(network, tokenizer, make_plain_template(), 42);
     ChatOptions options = greedy_options(6);
     options.sampling->temperature = 100.0f;
     for (const int top_k : {8, 0, 8, 0})
@@ -832,11 +800,8 @@ TEST(ChatSessionTest, TrimReleasesDraftAndAllowsReattachment)
     const TemplateTokenizer tokenizer;
     Network network, draft;
     for (Network* model : {&network, &draft})
-    {
-        make_constant_tiny_decoder(*model, 32, tokenizer.get_vocabulary_size(), tokenizer.id("A"));
-        model->upload_parameters_bf16_inference();
-    }
-    ChatSession session(network, tokenizer, make_unique<PlainChatTemplate>(), 42);
+        prepare_constant_decoder(*model, 32, tokenizer.get_vocabulary_size(), tokenizer.id("A"));
+    ChatSession session(network, tokenizer, make_plain_template(), 42);
     session.attach_draft_model(draft, 3);
     EXPECT_EQ(session.send("first", greedy_options(6)).content, string(6, 'A'));
     session.trim();
@@ -859,22 +824,16 @@ TEST(ChatSessionTest, SpeculativeGreedyFullAcceptanceMatchesBaseline)
     Network baseline_network;
     Network speculative_network;
     Network matching_draft;
-    make_constant_tiny_decoder(
-        baseline_network, 16, vocabulary, token_a);
-    make_constant_tiny_decoder(
-        speculative_network, 16, vocabulary, token_a);
-    make_constant_tiny_decoder(
-        matching_draft, 16, vocabulary, token_a);
-    baseline_network.upload_parameters_bf16_inference();
-    speculative_network.upload_parameters_bf16_inference();
-    matching_draft.upload_parameters_bf16_inference();
+    prepare_constant_decoder(baseline_network, 16, vocabulary, token_a);
+    prepare_constant_decoder(speculative_network, 16, vocabulary, token_a);
+    prepare_constant_decoder(matching_draft, 16, vocabulary, token_a);
 
     ChatSession baseline(
         baseline_network, tokenizer,
-        make_unique<PlainChatTemplate>(), 42);
+        make_plain_template(), 42);
     ChatSession speculative(
         speculative_network, tokenizer,
-        make_unique<PlainChatTemplate>(), 42);
+        make_plain_template(), 42);
     speculative.attach_draft_model(matching_draft, 3);
 
     string streamed;
@@ -914,22 +873,16 @@ TEST(ChatSessionTest, SpeculativeGreedyRejectsWrongDraftAndHonorsContext)
     Network baseline_network;
     Network speculative_network;
     Network rejecting_draft;
-    make_constant_tiny_decoder(
-        baseline_network, 6, vocabulary, token_a);
-    make_constant_tiny_decoder(
-        speculative_network, 6, vocabulary, token_a);
-    make_constant_tiny_decoder(
-        rejecting_draft, 6, vocabulary, token_b);
-    baseline_network.upload_parameters_bf16_inference();
-    speculative_network.upload_parameters_bf16_inference();
-    rejecting_draft.upload_parameters_bf16_inference();
+    prepare_constant_decoder(baseline_network, 6, vocabulary, token_a);
+    prepare_constant_decoder(speculative_network, 6, vocabulary, token_a);
+    prepare_constant_decoder(rejecting_draft, 6, vocabulary, token_b);
 
     ChatSession baseline(
         baseline_network, tokenizer,
-        make_unique<PlainChatTemplate>(), 42);
+        make_plain_template(), 42);
     ChatSession speculative(
         speculative_network, tokenizer,
-        make_unique<PlainChatTemplate>(), 42);
+        make_plain_template(), 42);
     speculative.attach_draft_model(rejecting_draft, 3);
 
     const ChatOptions options = greedy_options(10);
@@ -962,22 +915,16 @@ TEST(ChatSessionTest, SpeculativeStopInsideAcceptedBatchRestartsCleanly)
     Network baseline_network;
     Network speculative_network;
     Network matching_draft;
-    make_constant_tiny_decoder(
-        baseline_network, 16, vocabulary, token_a);
-    make_constant_tiny_decoder(
-        speculative_network, 16, vocabulary, token_a);
-    make_constant_tiny_decoder(
-        matching_draft, 16, vocabulary, token_a);
-    baseline_network.upload_parameters_bf16_inference();
-    speculative_network.upload_parameters_bf16_inference();
-    matching_draft.upload_parameters_bf16_inference();
+    prepare_constant_decoder(baseline_network, 16, vocabulary, token_a);
+    prepare_constant_decoder(speculative_network, 16, vocabulary, token_a);
+    prepare_constant_decoder(matching_draft, 16, vocabulary, token_a);
 
     ChatSession baseline(
         baseline_network, tokenizer,
-        make_unique<StopPairChatTemplate>(token_a), 42);
+        make_plain_template(8, token_a), 42);
     ChatSession speculative(
         speculative_network, tokenizer,
-        make_unique<StopPairChatTemplate>(token_a), 42);
+        make_plain_template(8, token_a), 42);
     speculative.attach_draft_model(matching_draft, 3);
 
     const ChatOptions options = greedy_options(8);
@@ -1007,22 +954,14 @@ TEST(ChatSessionTest, SpeculativeDraftRejectsInvalidConfiguration)
     Network valid_draft;
     Network short_draft;
     Network wrong_vocabulary_draft;
-    make_constant_tiny_decoder(
-        main_network, 8, vocabulary, token_a);
-    make_constant_tiny_decoder(
-        valid_draft, 8, vocabulary, token_a);
-    make_constant_tiny_decoder(
-        short_draft, 7, vocabulary, token_a);
-    make_constant_tiny_decoder(
-        wrong_vocabulary_draft, 8, vocabulary - 1, Index(2));
-    main_network.upload_parameters_bf16_inference();
-    valid_draft.upload_parameters_bf16_inference();
-    short_draft.upload_parameters_bf16_inference();
-    wrong_vocabulary_draft.upload_parameters_bf16_inference();
+    prepare_constant_decoder(main_network, 8, vocabulary, token_a);
+    prepare_constant_decoder(valid_draft, 8, vocabulary, token_a);
+    prepare_constant_decoder(short_draft, 7, vocabulary, token_a);
+    prepare_constant_decoder(wrong_vocabulary_draft, 8, vocabulary - 1, Index(2));
 
     ChatSession session(
         main_network, tokenizer,
-        make_unique<PlainChatTemplate>(), 42);
+        make_plain_template(), 42);
 
     EXPECT_THROW(session.attach_draft_model(valid_draft, 0),
                  runtime_error);

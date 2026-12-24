@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <type_traits>
 #include <utility>
 
 #include "opennn/core/cuda/kernel_cast.cuh"
@@ -238,100 +239,41 @@ Index find_layer_index(const vector<unique_ptr<Layer>>& layers, const Layer* tar
     return found == layers.end() ? Index(-1) : Index(found - layers.begin());
 }
 
-void store_uint32_le(unsigned char* destination, uint32_t value)
+template <typename UInt>
+array<unsigned char, sizeof(UInt)> encode_le(UInt value)
 {
-    for (int i = 0; i < 4; ++i)
-        destination[i] = static_cast<unsigned char>(value >> (8 * i));
+    array<unsigned char, sizeof(UInt)> bytes{};
+    for (size_t i = 0; i < bytes.size(); ++i)
+        bytes[i] = static_cast<unsigned char>(value >> (8 * i));
+    return bytes;
 }
 
-void store_uint64_le(unsigned char* destination, uint64_t value)
+template <size_t Size>
+uint64_t decode_le(const array<unsigned char, Size>& bytes)
 {
-    for (int i = 0; i < 8; ++i)
-        destination[i] = static_cast<unsigned char>(value >> (8 * i));
+    static_assert(Size <= sizeof(uint64_t));
+    uint64_t value = 0;
+    for (size_t i = 0; i < Size; ++i)
+        value |= uint64_t{bytes[i]} << (8 * i);
+    return value;
 }
 
-uint32_t load_uint32_le(const unsigned char* source)
+struct SnapshotHeader
 {
-    return uint32_t{source[0]}
-         | uint32_t{source[1]} << 8
-         | uint32_t{source[2]} << 16
-         | uint32_t{source[3]} << 24;
-}
-
-uint64_t load_uint64_le(const unsigned char* source)
-{
-    return uint64_t{source[0]}
-         | uint64_t{source[1]} << 8
-         | uint64_t{source[2]} << 16
-         | uint64_t{source[3]} << 24
-         | uint64_t{source[4]} << 32
-         | uint64_t{source[5]} << 40
-         | uint64_t{source[6]} << 48
-         | uint64_t{source[7]} << 56;
-}
-
-class HeaderWriter
-{
-public:
-
-    explicit HeaderWriter(span<unsigned char> destination) : buffer(destination) {}
-
-    void bytes(span<const unsigned char> value)
-    {
-        ranges::copy(value, buffer.begin() + used);
-        used += Index(value.size());
-    }
-
-    void u32(uint32_t value) { store_uint32_le(buffer.data() + used, value); used += 4; }
-    void u64(uint64_t value) { store_uint64_le(buffer.data() + used, value); used += 8; }
-
-    Index size() const noexcept { return used; }
-
-private:
-
-    span<unsigned char> buffer;
-    Index used = 0;
+    SnapshotMagic magic;
+    array<unsigned char, 4> version, header_size, endian_marker, scalar_type;
+    array<unsigned char, 8> elements, payload_bytes, layout, checksum;
 };
 
-class HeaderReader
+static_assert(sizeof(SnapshotHeader) == SNAPSHOT_FILE_HEADER_SIZE);
+static_assert(is_trivially_copyable_v<SnapshotHeader>);
+
+SnapshotHeader make_snapshot_header(const SnapshotMagic& magic, uint64_t elements, uint64_t payload_bytes,
+                                    uint64_t layout, uint64_t checksum)
 {
-public:
-
-    explicit HeaderReader(span<const unsigned char> source) : buffer(source) {}
-
-    void skip(Index count) noexcept { used += count; }
-
-    uint32_t u32() { const uint32_t v = load_uint32_le(buffer.data() + used); used += 4; return v; }
-    uint64_t u64() { const uint64_t v = load_uint64_le(buffer.data() + used); used += 8; return v; }
-
-private:
-
-    span<const unsigned char> buffer;
-    Index used = 0;
-};
-
-array<unsigned char, SNAPSHOT_FILE_HEADER_SIZE> make_snapshot_header(
-    const SnapshotMagic& magic, uint64_t elements, uint64_t payload_bytes,
-    uint64_t layout, uint64_t checksum)
-{
-    array<unsigned char, SNAPSHOT_FILE_HEADER_SIZE> header{};
-
-    HeaderWriter write(header);
-    write.bytes(magic);
-    write.u32(SNAPSHOT_FILE_VERSION);
-    write.u32(SNAPSHOT_FILE_HEADER_SIZE);
-    write.u32(SNAPSHOT_FILE_ENDIAN_MARKER);
-    write.u32(SNAPSHOT_FILE_SCALAR_FP32);
-    write.u64(elements);
-    write.u64(payload_bytes);
-    write.u64(layout);
-    write.u64(checksum);
-
-    throw_if(write.size() != SNAPSHOT_FILE_HEADER_SIZE,
-             "make_snapshot_header: wrote {} header bytes, expected {}.",
-             write.size(), Index(SNAPSHOT_FILE_HEADER_SIZE));
-
-    return header;
+    return {magic, encode_le(SNAPSHOT_FILE_VERSION), encode_le(SNAPSHOT_FILE_HEADER_SIZE),
+            encode_le(SNAPSHOT_FILE_ENDIAN_MARKER), encode_le(SNAPSHOT_FILE_SCALAR_FP32),
+            encode_le(elements), encode_le(payload_bytes), encode_le(layout), encode_le(checksum)};
 }
 
 bool is_versioned_snapshot(ifstream& file, uintmax_t file_bytes,
@@ -368,27 +310,24 @@ uint64_t read_snapshot_header(ifstream& file, uintmax_t file_bytes,
              caller, file_name.string(), file_bytes, expected_payload_bytes,
              SNAPSHOT_FILE_HEADER_SIZE);
 
-    array<unsigned char, SNAPSHOT_FILE_HEADER_SIZE> header{};
-    file.read(reinterpret_cast<char*>(header.data()), header.size());
+    SnapshotHeader header{};
+    file.read(reinterpret_cast<char*>(&header), sizeof(header));
     throw_if(!file, "Network::{}: cannot read header from {}.",
              caller, file_name.string());
 
-    throw_if(!ranges::equal(magic, span(header).first(magic.size())),
+    throw_if(header.magic != magic,
              "Network::{}: {} has an unrecognized header and is not a "
              "legacy raw snapshot of the expected size.",
              caller, file_name.string());
 
-    HeaderReader read(header);
-    read.skip(Index(magic.size()));
-
-    const uint32_t version = read.u32();
-    const uint32_t header_size = read.u32();
-    const uint32_t endian_marker = read.u32();
-    const uint32_t scalar_type = read.u32();
-    const uint64_t stored_elements = read.u64();
-    const uint64_t stored_payload_bytes = read.u64();
-    const uint64_t stored_layout = read.u64();
-    const uint64_t stored_checksum = read.u64();
+    const auto version = decode_le(header.version);
+    const auto header_size = decode_le(header.header_size);
+    const auto endian_marker = decode_le(header.endian_marker);
+    const auto scalar_type = decode_le(header.scalar_type);
+    const auto stored_elements = decode_le(header.elements);
+    const auto stored_payload_bytes = decode_le(header.payload_bytes);
+    const auto stored_layout = decode_le(header.layout);
+    const auto stored_checksum = decode_le(header.checksum);
 
     throw_if(version != SNAPSHOT_FILE_VERSION,
              "Network::{}: unsupported {} file version {} in {} "
@@ -483,78 +422,68 @@ uint64_t Network::state_layout_fingerprint() const
     return hash;
 }
 
-void Network::to_JSON(JsonWriter& printer) const
+void Network::to_JSON(Json& json) const
 {
 
-    const HostStatesGuard guard(*const_cast<Network*>(this));
+    const auto guard = HostAccess::for_states(*const_cast<Network*>(this));
 
     const Index inputs_number = get_inputs_number();
     const Index layers_number = get_layers_number();
     const Index outputs_number = get_outputs_number();
 
-    const auto write_variables_array = [&printer](const vector<Variable>& variables, const char* tag)
+    const auto write_variables_array = [](Json& parent, const vector<Variable>& variables, const char* tag)
     {
-        printer.begin_array(tag);
+        Json& entries = parent.append_member(tag, Json::make_array());
 
         for (size_t i = 0; i < variables.size(); ++i)
         {
             const Variable& variable = variables[i];
 
-            printer.begin_array_object();
-            add_json_field(printer, "Index", i + 1);
-            add_json_field(printer, "Text", variable.name);
-            add_json_field(printer, "Role", variable.get_role());
-            add_json_field(printer, "Type", variable.get_type_string());
-            add_json_field(printer, "Scaler", variable.get_scaler());
+            Json& item = entries.push_back(Json::make_object());
+            item.set("Index", i + 1);
+            item.set("Text", variable.name);
+            item.set("Role", variable.get_role());
+            item.set("Type", variable.get_type_string());
+            item.set("Scaler", variable.get_scaler());
 
             if (variable.features > 1)
-                add_json_field(printer, "Features", variable.features);
+                item.set("Features", variable.features);
 
             if (is_one_of(variable.type, VariableType::Categorical, VariableType::Binary))
-                add_json_field(printer, "Categories", vector_to_string(variable.categories, ";"));
-
-            printer.end_array_object();
+                item.set("Categories", vector_to_string(variable.categories, ";"));
         }
-
-        printer.end_array();
     };
 
-    printer.open_element("Network");
+    Json& network_json = json.append_object("Network");
 
-    add_json_field(printer, "Task", network_task_map().to_string(task));
-    add_json_field(printer, "TrainingActivationRecomputation",
+    network_json.set("Task", network_task_map().to_string(task));
+    network_json.set("TrainingActivationRecomputation",
                    training_activation_recomputation);
 
-    printer.open_element("Inputs");
-    add_json_field(printer, "InputsNumber", inputs_number);
-    write_variables_array(input_variables, "Input");
-    printer.close_element();
+    Json& inputs_json = network_json.append_object("Inputs");
+    inputs_json.set("InputsNumber", inputs_number);
+    write_variables_array(inputs_json, input_variables, "Input");
 
-    printer.open_element("Layers");
-    add_json_field(printer, "LayersNumber", layers_number);
+    Json& layers_json = network_json.append_object("Layers");
+    layers_json.set("LayersNumber", layers_number);
 
-    printer.begin_array("Items");
+    Json& layer_items = layers_json.append_member("Items", Json::make_array());
     for (Index i = 0; i < layers_number; ++i)
     {
-        printer.begin_array_object();
-        layers[i]->to_JSON(printer);
-        printer.end_array_object();
+        Json& item = layer_items.push_back(Json::make_object());
+        layers[i]->to_JSON(item);
     }
-    printer.end_array();
 
-    printer.open_element("SourceLayers");
-    printer.begin_array("SourceLayer");
+    Json& source_layers_json = layers_json.append_object("SourceLayers");
+    Json& source_items = source_layers_json.append_member("SourceLayer", Json::make_array());
     for (size_t i = 0; i < source_layers.size(); ++i)
     {
-        printer.begin_array_object();
-        add_json_field(printer, "LayerIndex", i);
-        add_json_field(printer, "Text", vector_to_string(source_layers[i]));
-        printer.end_array_object();
+        Json& item = source_items.push_back(Json::make_object());
+        item.set("LayerIndex", i);
+        item.set("Text", vector_to_string(source_layers[i]));
     }
-    printer.end_array();
-    printer.close_element();
 
-    printer.begin_array("TiedWeights");
+    Json& tied_weights_json = layers_json.append_member("TiedWeights", Json::make_array());
     for (Index layer_index = 0; layer_index < layers_number; ++layer_index)
     {
         const Layer::TiedWeight tied_weight = layers[layer_index]->get_tied_weight();
@@ -566,25 +495,19 @@ void Network::to_JSON(JsonWriter& printer) const
                  "Network::to_JSON: tied weight source for layer {} must be an earlier layer in the network.",
                  layer_index);
 
-        printer.begin_array_object();
-        add_json_field(printer, "LayerIndex", layer_index);
-        add_json_field(printer, "SourceLayerIndex", source_layer_index);
-        add_json_field(printer, "SpecIndex", tied_weight.spec_index);
-        add_json_field(printer, "SourceSpecIndex", tied_weight.source_spec_index);
-        printer.end_array_object();
+        Json& item = tied_weights_json.push_back(Json::make_object());
+        item.set("LayerIndex", layer_index);
+        item.set("SourceLayerIndex", source_layer_index);
+        item.set("SpecIndex", tied_weight.spec_index);
+        item.set("SourceSpecIndex", tied_weight.source_spec_index);
     }
-    printer.end_array();
 
-    printer.close_element();
-
-    printer.open_element("Outputs");
+    Json& outputs_json = network_json.append_object("Outputs");
     const Index outputs_count = output_variables.empty()
                               ? outputs_number
                               : get_features_number(output_variables);
-    add_json_field(printer, "OutputsNumber", outputs_count);
-    write_variables_array(output_variables, "Output");
-    printer.close_element();
-    printer.close_element();
+    outputs_json.set("OutputsNumber", outputs_count);
+    write_variables_array(outputs_json, output_variables, "Output");
 }
 
 namespace
@@ -625,9 +548,7 @@ const Json* read_network_layers(const Json* container, Index expected,
     {
         if(!item.is_object() || item.as_object().empty()) continue;
         unique_ptr<Layer> layer = create_layer(item.as_object().front().first);
-        JsonDocument layer_document;
-        layer_document.set_root(item);
-        layer->from_JSON(layer_document);
+        layer->from_JSON(item);
         layers.push_back(std::move(layer));
     }
     return items;
@@ -697,15 +618,13 @@ void load_layer_states(const Json* items, vector<unique_ptr<Layer>>& layers)
     {
         if(!item.is_object() || item.as_object().empty()) continue;
         if(layer >= ssize(layers)) break;
-        JsonDocument layer_document;
-        layer_document.set_root(item);
-        layers[size_t(layer++)]->load_state_from_JSON(layer_document);
+        layers[size_t(layer++)]->load_state_from_JSON(item);
     }
 }
 
 }
 
-void Network::from_JSON(const JsonDocument& document)
+void Network::from_JSON(const Json& document)
 {
     const Json* network_element = get_json_root(document, "Network");
 
@@ -755,7 +674,7 @@ void Network::from_JSON(const JsonDocument& document)
                  "Network::from_JSON: non-finite embedded parameter at index {}. "
                  "All embedded parameter values must be finite.", i);
 
-    const HostParametersGuard guard(*this);
+    const HostAccess guard(*this);
     std::copy_n(json_parameters.data(), json_parameters.size(), parameter_store.master.as<float>());
 }
 
@@ -772,12 +691,12 @@ void Network::save(const filesystem::path& file_name) const
     const filesystem::path marker_path =
         append_path_suffix(file_name, ".save-transaction");
 
-    JsonWriter printer;
-    to_JSON(printer);
+    Json document;
+    to_JSON(document);
 
     try
     {
-        save_json_file(temporary_model, printer);
+        document.save(temporary_model);
         save_parameters_binary(temporary_binary);
 
         const bool had_model = filesystem::exists(file_name);
@@ -866,7 +785,7 @@ static void save_binary_snapshot(const filesystem::path& file_name,
         device::synchronize(stream);
     }
 
-    const array<unsigned char, SNAPSHOT_FILE_HEADER_SIZE> header =
+    const SnapshotHeader header =
         make_snapshot_header(
             magic,
             uint64_t(storage.size_in_floats()),
@@ -875,7 +794,7 @@ static void save_binary_snapshot(const filesystem::path& file_name,
             hash_bytes(FNV1A_OFFSET, payload, size_t(payload_bytes)));
 
     ofstream file = open_binary_output(file_name);
-    write_binary_payload(file, file_name, header.data(), Index(header.size()));
+    write_binary_payload(file, file_name, &header, sizeof(header));
     write_binary_payload(file, file_name, payload, payload_bytes);
 
     file.close();
@@ -937,9 +856,7 @@ static void load_binary_snapshot(const filesystem::path& file_name,
         device::synchronize(stream);
     }
     else if (versioned)
-    {
         memcpy(storage.data(), destination, size_t(payload_bytes));
-    }
 }
 
 void Network::save_parameters_binary(const filesystem::path& file_name) const
@@ -967,7 +884,7 @@ void Network::load(const filesystem::path& file_name)
     const bool has_binary = filesystem::exists(binary_path);
 
     {
-        const JsonDocument document = load_json_file(file_name);
+        const Json document = Json::load(file_name);
 
         if (!has_binary)
         {
@@ -977,7 +894,7 @@ void Network::load(const filesystem::path& file_name)
                      || read_json_string(embedded_parameters, "Values").empty(),
                      "Network::load: missing parameter file {} and no embedded "
                      "JSON weights. Restore the matching .bin file, or use "
-                     "from_JSON(load_json_file(path)) explicitly for architecture-only loading.",
+                     "from_JSON(Json::load(path)) explicitly for architecture-only loading.",
                      binary_path.string());
         }
 

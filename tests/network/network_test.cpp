@@ -385,11 +385,10 @@ TEST(NetworkTest, LoadedTransformerExposesNamedTokenizersAndAttentionSettings)
         if (const auto* attention = dynamic_cast<const MultiHeadAttention*>(layer.get()))
         {
             ++attention_count;
-            JsonWriter writer;
-            writer.open_element("Attention");
-            attention->write_JSON_body(writer);
-            writer.close_element();
-            const Json settings = Json::parse(writer.c_str()).at("Attention");
+            Json writer;
+            Json& attention_json = writer.append_object("Attention");
+            attention->write_JSON_body(attention_json);
+            const Json settings = writer.at("Attention");
             EXPECT_FALSE(settings.at("SdpaAuto").as_bool());
             EXPECT_EQ(settings.at("SdpaMinSequenceLength").as_long(), 1);
         }
@@ -611,13 +610,10 @@ TEST(NetworkTest, SerializesNetworkTask)
     Network network;
     network.set_task(NetworkTask::TextClassification);
 
-    JsonWriter writer;
-    network.to_JSON(writer);
-
-    JsonDocument document;
-    document.set_root(Json::parse(writer.c_str()));
-    ASSERT_TRUE(document.get_root().has("Network"));
-    EXPECT_FALSE(document.get_root().has("NeuralNetwork"));
+    Json document;
+    network.to_JSON(document);
+    ASSERT_TRUE(document.has("Network"));
+    EXPECT_FALSE(document.has("NeuralNetwork"));
 
     Network loaded;
     loaded.from_JSON(document);
@@ -625,8 +621,8 @@ TEST(NetworkTest, SerializesNetworkTask)
     EXPECT_EQ(loaded.get_task(), NetworkTask::TextClassification);
 
     // The former root is intentionally unsupported; migrate earlier 9.0 JSON.
-    const JsonDocument previous_document =
-        JsonDocument::wrap("NeuralNetwork", document.get_root().at("Network"));
+    const Json previous_document =
+        Json::wrap("NeuralNetwork", document.at("Network"));
     EXPECT_THROW(loaded.from_JSON(previous_document), runtime_error);
 }
 
@@ -644,14 +640,11 @@ TEST(NetworkTest, SerializesTiedWeightRelationships)
     network.add_layer(std::move(output));
     network.compile();
 
-    JsonWriter writer;
-    network.to_JSON(writer);
-
-    JsonDocument document;
-    document.set_root(Json::parse(writer.c_str()));
+    Json document;
+    network.to_JSON(document);
 
     Network restored;
-    restored.from_JSON(document);
+    restored.from_JSON(Json::parse(document.dump()));
 
     ASSERT_EQ(restored.get_layers_number(), 2);
     const Layer::TiedWeight tied_weight = restored.get_layer(1)->get_tied_weight();
@@ -659,9 +652,9 @@ TEST(NetworkTest, SerializesTiedWeightRelationships)
     EXPECT_EQ(tied_weight.spec_index, 0);
     EXPECT_EQ(tied_weight.source_spec_index, 0);
 
-    JsonWriter restored_writer;
+    Json restored_writer;
     restored.to_JSON(restored_writer);
-    EXPECT_EQ(restored_writer.c_str(), writer.c_str());
+    EXPECT_EQ(restored_writer.dump(), document.dump());
 }
 
 TEST(NetworkTest, SavedCustomTokenizerPreservesTiedLanguageModelPredictions)
@@ -824,7 +817,7 @@ TEST(NetworkTest, CompleteSaveLoadPreservesModelOwnedState)
     ASSERT_GT(filesystem::file_size(states_path),
               uintmax_t(states.size() * Index(sizeof(float))));
 
-    const JsonDocument saved_document = load_json_file(model_path);
+    const Json saved_document = Json::load(model_path);
     const Json* saved_root = get_json_root(saved_document, "Network");
     ASSERT_NE(saved_root, nullptr);
     EXPECT_TRUE(read_json_bool(saved_root, "TrainingActivationRecomputation"));
@@ -866,11 +859,11 @@ TEST(NetworkTest, CompleteSaveLoadPreservesModelOwnedState)
     for (Index i = 0; i < states.size(); ++i)
         EXPECT_FLOAT_EQ(restored.get_states_data()[i], states(i));
 
-    JsonWriter original_writer;
-    JsonWriter restored_writer;
+    Json original_writer;
+    Json restored_writer;
     network.to_JSON(original_writer);
     restored.to_JSON(restored_writer);
-    EXPECT_EQ(restored_writer.c_str(), original_writer.c_str());
+    EXPECT_EQ(restored_writer.dump(), original_writer.dump());
 
     const MatrixR actual_outputs = restored.calculate_outputs(inputs);
     ASSERT_EQ(actual_outputs.rows(), expected_outputs.rows());
@@ -925,14 +918,14 @@ TEST(NetworkTest, ModelLoadRejectsMissingWeightsAndPreservesExistingNetwork)
 
     // Architecture-only loading remains an explicit operation on a new network.
     Network architecture;
-    architecture.from_JSON(load_json_file(path));
+    architecture.from_JSON(Json::load(path));
     EXPECT_EQ(architecture.get_layers_number(), 1);
     EXPECT_EQ(architecture.get_input_shape(), Shape({1}));
     EXPECT_EQ(architecture.get_output_shape(), Shape({1}));
 
     // An empty legacy Parameters element is not a replacement for the binary.
-    JsonDocument document = load_json_file(path);
-    document.get_root()["Network"]["Parameters"]["Values"] = Json("");
+    Json document = Json::load(path);
+    document["Network"]["Parameters"]["Values"] = Json("");
     document.save(path);
     EXPECT_THROW(network.load(path), runtime_error);
     EXPECT_EQ(network.get_parameters_data(), parameter_storage);
@@ -959,8 +952,8 @@ TEST(NetworkTest, ModelLoadRetainsEmbeddedJsonWeights)
     string values;
     for (Index i = 0; i < original.get_parameters_buffer_size(); ++i)
         values += "1 ";
-    JsonDocument document = load_json_file(path);
-    document.get_root()["Network"]["Parameters"]["Values"] = Json(values);
+    Json document = Json::load(path);
+    document["Network"]["Parameters"]["Values"] = Json(values);
     document.save(path);
 
     Network restored(path);
@@ -988,14 +981,14 @@ void validate_embedded_parameter_counts(Device device)
     const Index expected_count = original.get_parameters_buffer_size();
     ASSERT_GT(expected_count, 1);
     save_json_file(path, original);
-    JsonDocument document = load_json_file(path);
+    Json document = Json::load(path);
 
     for (const Index count : {expected_count - 1, expected_count + 1, Index(0)})
     {
         SCOPED_TRACE(count);
         string values = " \t\r\n";
         for (Index i = 0; i < count; ++i) values += "1 ";
-        document.get_root()["Network"]["Parameters"]["Values"] = Json(values);
+        document["Network"]["Parameters"]["Values"] = Json(values);
 
         Network direct;
         try
@@ -1022,7 +1015,7 @@ void validate_embedded_parameter_counts(Device device)
 
     string values;
     for (Index i = 0; i < expected_count; ++i) values += "1 ";
-    document.get_root()["Network"]["Parameters"]["Values"] = Json(values);
+    document["Network"]["Parameters"]["Values"] = Json(values);
     const MatrixR inputs = MatrixR::Ones(1, 1);
     Network direct;
     direct.from_JSON(document);
@@ -1061,7 +1054,7 @@ void validate_finite_embedded_parameters(Device device)
     const Index count = original.get_parameters_buffer_size();
     ASSERT_GT(count, 1);
     save_json_file(path, original);
-    JsonDocument document = load_json_file(path);
+    Json document = Json::load(path);
 
     for (const string token : {"nan", "inf", "-inf"})
     for (const Index invalid_index : {Index(0), count - 1})
@@ -1071,7 +1064,7 @@ void validate_finite_embedded_parameters(Device device)
         string values;
         for (Index i = 0; i < count; ++i)
             values += (i == invalid_index ? token : "1") + " ";
-        document.get_root()["Network"]["Parameters"]["Values"] = Json(values);
+        document["Network"]["Parameters"]["Values"] = Json(values);
         document.save(path);
 
         for (const bool from_file : {false, true})
@@ -1108,7 +1101,7 @@ void validate_finite_embedded_parameters(Device device)
         SCOPED_TRACE(token);
         string values = token + " ";
         for (Index i = 1; i < count; ++i) values += "0 ";
-        document.get_root()["Network"]["Parameters"]["Values"] = Json(values);
+        document["Network"]["Parameters"]["Values"] = Json(values);
         document.save(path);
         for (const bool from_file : {false, true})
         {

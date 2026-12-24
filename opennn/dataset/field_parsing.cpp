@@ -10,9 +10,18 @@
 namespace opennn
 {
 
-void CsvReader::parse(Result& out, const string_view content) const
+CsvFile CsvFile::load(const filesystem::path& path, const function<void(string_view)>& validate)
 {
-    out.lines.reserve(ranges::count(content, '\n') + 1);
+    throw_if(path.empty(), "Data path is empty.\n");
+
+    CsvFile result;
+    string_view content = result.reader.open_view(path);
+
+    constexpr string_view bom = "\xEF\xBB\xBF";
+    if (content.starts_with(bom)) content.remove_prefix(bom.size());
+    result.has_quotes = content.find('"') != string_view::npos;
+
+    result.lines.reserve(ranges::count(content, '\n') + 1);
 
     size_t line_start = 0;
 
@@ -27,45 +36,11 @@ void CsvReader::parse(Result& out, const string_view content) const
         if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
         if (trim_view(line).empty()) continue;
 
-        if (line_validator) line_validator(line);
+        if (validate) validate(line);
 
-        out.lines.push_back(line);
-    }
-}
-
-CsvReader::Result CsvReader::read(const filesystem::path& path) const
-{
-    throw_if(path.empty(),
-             "Data path is empty.\n");
-
-    Result result;
-    string_view content;
-    const bool mapped = result.mapping.map(path);
-
-    if (mapped)
-    {
-        content = string_view(result.mapping.data(), result.mapping.size());
-    }
-    else
-    {
-        result.buffer = read_text_file(path);
-        content = result.buffer;
+        result.lines.push_back(line);
     }
 
-    constexpr string_view bom = "\xEF\xBB\xBF";
-    if (content.starts_with(bom))
-    {
-        if (mapped)
-            content.remove_prefix(bom.size());
-        else
-        {
-            result.buffer.erase(0, bom.size());
-            content = result.buffer;
-        }
-    }
-
-    result.has_quotes = content.find('"') != string_view::npos;
-    parse(result, content);
     return result;
 }
 

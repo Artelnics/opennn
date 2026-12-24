@@ -4,7 +4,6 @@
 #pragma once
 
 #include "opennn/network/layers/layer.h"
-#include "opennn/network/layers/pooling_layer.h"
 #include "opennn/network/operators/pool3d_operator.h"
 
 namespace opennn
@@ -24,7 +23,7 @@ public:
     Index get_sequence_length() const { return sequence_length; }
     Index get_input_features() const { return input_features; }
 
-    PoolingMethod get_pooling_method() const { return pooling_method; }
+    PoolingMethod get_pooling_method() const { return pool3d.method; }
 
     vector<TensorSpec> get_forward_specs(Index) const override;
 
@@ -34,21 +33,19 @@ public:
 
     void apply_input_shape(const Shape& new_input_shape) override
     {
-        set(new_input_shape, pooling_method, get_label());
+        set(new_input_shape, pool3d.method, get_label());
     }
 
     void set_pooling_method(PoolingMethod);
     void set_pooling_method(const string&);
 
     void read_JSON_body(const Json*) override;
-    void write_JSON_body(JsonWriter&) const override;
+    void write_JSON_body(Json&) const override;
 
 private:
 
     Index sequence_length = 0;
     Index input_features = 0;
-
-    PoolingMethod pooling_method = PoolingMethod::MaxPooling;
 
     Pool3dOperator pool3d;
 

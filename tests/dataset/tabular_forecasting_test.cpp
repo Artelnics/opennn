@@ -155,10 +155,8 @@ TEST(TabularForecasting, BinaryWindowsShareStorageScalingAndJsonMetadata)
     for (size_t i = 0; i < actual_targets.size(); ++i)
         EXPECT_NEAR(actual_targets[i], expected_targets[i], 1.0e-6f);
 
-    JsonWriter writer;
-    binary.to_JSON(writer);
-    JsonDocument document;
-    document.set_root(Json::parse(writer.c_str()));
+    Json document;
+    binary.to_JSON(document);
     TabularDataset restored;
     restored.set_binary_cache_path(cache);
     restored.from_JSON(document);
@@ -226,11 +224,9 @@ TEST(TabularForecasting, MissingBinaryCacheThrowsForLargeWindowBatches)
 {
     TabularDataset original(8, {2}, {2});
     original.configure_forecasting(64);
-    JsonWriter writer;
-    original.to_JSON(writer);
-    JsonDocument document;
-    document.set_root(Json::parse(writer.c_str()));
-    document.get_root()["Dataset"]["DataSource"]["StorageMode"] = "BinaryFile";
+    Json document;
+    original.to_JSON(document);
+    document["Dataset"]["DataSource"]["StorageMode"] = "BinaryFile";
     const filesystem::path cache = filesystem::temp_directory_path()
                                   / "opennn_missing_forecasting_cache.bin";
     ASSERT_FALSE(filesystem::exists(cache));
@@ -362,10 +358,8 @@ TEST(TabularForecasting, MultiTargetJsonRoundTripPreservesTargetLayout)
 {
     TabularDataset original(12, {1}, {2});
     original.configure_forecasting(2, 2, true);
-    JsonWriter writer;
-    original.to_JSON(writer);
-    JsonDocument document;
-    document.set_root(Json::parse(writer.c_str()));
+    Json document;
+    original.to_JSON(document);
 
     MatrixR raw(12, 3);
     for (Index row = 0; row < raw.rows(); ++row)
@@ -373,7 +367,7 @@ TEST(TabularForecasting, MultiTargetJsonRoundTripPreservesTargetLayout)
 
     const auto check = [&](TabularDataset& dataset)
     {
-        dataset.from_JSON(document);
+        dataset.from_JSON(Json::parse(document.dump()));
         ASSERT_TRUE(dataset.get_multi_target());
         ASSERT_EQ(dataset.get_target_shape(), Shape({4}));
         EXPECT_EQ(dataset.get_sample_roles(), original.get_sample_roles());
@@ -396,11 +390,9 @@ TEST(TabularForecasting, LegacyJsonDefaultsToSingleTargetOnReusedDataset)
 {
     TabularDataset dataset(12, {1}, {1});
     dataset.configure_forecasting(2, 2, true);
-    JsonWriter writer;
-    dataset.to_JSON(writer);
-    JsonDocument legacy;
-    legacy.set_root(Json::parse(writer.c_str()));
-    auto& source = legacy.get_root()["Dataset"]["DataSource"].as_object();
+    Json legacy;
+    dataset.to_JSON(legacy);
+    auto& source = legacy["Dataset"]["DataSource"].as_object();
     std::erase_if(source, [](const auto& field) { return field.first == "MultiTarget"; });
 
     dataset.from_JSON(legacy);

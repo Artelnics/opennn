@@ -118,9 +118,7 @@ MemoryPoolPlan plan_memory_pool(const vector<MemoryPoolEntry>& entries,
 
             if(entry.first_step > placed_entry.last_step ||
                placed_entry.first_step > entry.last_step)
-            {
                 continue;
-            }
 
             const Index begin = plan.byte_offsets[placed_index];
             occupied_blocks.emplace_back(begin, begin + placed_entry.bytes);

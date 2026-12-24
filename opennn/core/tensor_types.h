@@ -46,11 +46,10 @@ void visit_type(Type t, F&& f)
     bool matched = false;
     ([&]
     {
-        if (!matched && t == Supported)
-        {
-            f.template operator()<typename TypeInfo<Supported>::type>();
-            matched = true;
-        }
+        if (matched || t != Supported) return;
+
+        f.template operator()<typename TypeInfo<Supported>::type>();
+        matched = true;
     }(), ...);
     throw_if(!matched, "visit_type: unsupported Type value");
 }
@@ -698,13 +697,12 @@ struct TensorView
 private:
     void require_host_fp32(string_view accessor) const
     {
-        if (device != Device::CPU || type != Type::FP32)
-        {
-            const char* dev_str = (device == Device::CUDA) ? "CUDA" : "CPU";
-            const char* typ_str = (type == Type::BF16) ? "BF16" : (type == Type::FP32 ? "FP32" : "other");
-            throw_if(true, "{} requires CPU FP32 storage. [device={} type={} rank={}]",
-                     accessor, dev_str, typ_str, int(shape.get_rank()));
-        }
+        if (device == Device::CPU && type == Type::FP32) return;
+
+        const char* dev_str = (device == Device::CUDA) ? "CUDA" : "CPU";
+        const char* typ_str = (type == Type::BF16) ? "BF16" : (type == Type::FP32 ? "FP32" : "other");
+        throw_if(true, "{} requires CPU FP32 storage. [device={} type={} rank={}]",
+                 accessor, dev_str, typ_str, int(shape.get_rank()));
     }
 
     void require_host_fp32_data(string_view accessor) const

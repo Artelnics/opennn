@@ -363,7 +363,7 @@ string ModelExpression::build_expression() const
 string ModelExpression::build_expression(const vector<string>& input_names,
                                          const vector<string>& output_names) const
 {
-    const Network::HostParametersGuard host_parameters(
+    const Network::HostAccess host_parameters(
         *const_cast<Network*>(network));
 
     const vector<string> layer_labels = network->get_layer_labels();
@@ -867,7 +867,7 @@ constexpr const char* nn_clamp_source =
 
 string ModelExpression::get_expression_c_embedded() const
 {
-    const Network::HostParametersGuard host_parameters(
+    const Network::HostAccess host_parameters(
         *const_cast<Network*>(network));
 
     const ExportNames names = collect_names();
@@ -1197,11 +1197,8 @@ string ModelExpression::get_expression_c_embedded() const
                 const Clamping* clamping =
                     static_cast<const Clamping*>(layers[i].get());
 
-                if(clamping->get_clamping_method()
-                   == Clamping::ClampingMethod::NoClamping)
-                {
+                if(clamping->get_clamping_method() == Clamping::ClampingMethod::NoClamping)
                     continue;
-                }
 
                 const Index features_number =
                     layers[i]->get_outputs_number();
@@ -1610,9 +1607,7 @@ string ModelExpression::get_expression_php() const
             php_expression += function_call && identifier == "Tanh" ? "OpenNNTanh" : identifier;
         }
         else
-        {
             php_expression += expression[cursor++];
-        }
     }
 
     const bool has_softmax = expression.find("Softmax") != string::npos;

@@ -229,9 +229,7 @@ TEST_F(CorrelationsTest, ExponentialCorrelation)
 
     x << type(1),type(2),type(3),type(4),type(NAN);
     for(Index i = 0; i < size; i++)
-    {
         y[i] = type(1.4) * std::exp(type(2.5) * x[i]);
-    }
 
     correlation = exponential_correlation(x, y);
 

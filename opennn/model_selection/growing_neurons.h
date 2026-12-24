@@ -59,9 +59,9 @@ public:
 
     string get_name() const { return "GrowingNeurons"; }
 
-    void from_JSON(const JsonDocument&);
+    void from_JSON(const Json&);
 
-    void to_JSON(JsonWriter&) const;
+    void to_JSON(Json&) const;
 
     void save(const filesystem::path&) const;
     void load(const filesystem::path&);

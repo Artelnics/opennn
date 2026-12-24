@@ -413,13 +413,10 @@ TEST(Normalization3dTest, LoadsLegacyRMSLayerName)
     original.add_layer(std::move(norm));
     original.compile();
 
-    JsonWriter writer;
-    original.to_JSON(writer);
+    Json legacy_document;
+    original.to_JSON(legacy_document);
 
-    JsonDocument legacy_document;
-    legacy_document.set_root(Json::parse(writer.c_str()));
-
-    Json& layers = legacy_document.get_root()["Network"]["Layers"];
+    Json& layers = legacy_document["Network"]["Layers"];
     Json& item = layers["Items"].as_array().front();
     ASSERT_EQ(item.as_object().front().first, "Normalization3d");
 

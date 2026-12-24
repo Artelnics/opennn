@@ -6,6 +6,10 @@
 #include <iostream>
 #include <string>
 
+#ifdef __linux__
+#include <unistd.h>
+#endif
+
 // HOST_BASELINE_FIELD of tools/common.py: this process's anonymous resident
 // memory in MiB, the reading run.py polls for a CPU launch and subtracts this
 // baseline from. Every driver, in every engine, reports it at the same point
@@ -25,4 +29,17 @@ inline void report_anonymous_baseline()
             return;
         }
 #endif
+}
+
+inline void report_process_baseline()
+{
+    double resident_mib = 0.0;
+#ifdef __linux__
+    std::ifstream statm("/proc/self/statm");
+    long total = 0, resident = 0;
+    if (statm >> total >> resident)
+        resident_mib = double(resident) * double(sysconf(_SC_PAGESIZE)) / (1024.0 * 1024.0);
+#endif
+    std::cout << "baseline_rss_mib=" << resident_mib << "\n";
+    report_anonymous_baseline();
 }

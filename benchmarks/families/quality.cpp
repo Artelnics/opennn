@@ -93,8 +93,7 @@ int main(int argc, char** argv)
             precision_name == "bf16" ? Type::BF16 : Type::FP32);
         Configuration::instance().set_blas(Blas::Mkl);
         set_seed(seed);
-        JsonDocument document; document.load(manifest_path);
-        const auto& manifest = document.get_root();
+        const Json manifest = Json::load(manifest_path);
         const auto model = manifest.at("model").as_string();
         quality::Dataset train(manifest_path.parent_path(), manifest.at("train"));
         quality::Dataset test(manifest_path.parent_path(), manifest.at("test"));

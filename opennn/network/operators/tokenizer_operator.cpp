@@ -237,11 +237,11 @@ string TokenizerOperator::decode_token(Index id) const
     return id == 0 ? string{} : id_to_token(id);
 }
 
-void TokenizerOperator::to_JSON(JsonWriter& printer) const
+void TokenizerOperator::to_JSON(Json& json) const
 {
     if (vocabulary.empty()) return;
 
-    write_json(printer, {{"Vocabulary", json_array(vocabulary)}});
+    json.set("Vocabulary", json_array(vocabulary));
 }
 
 void TokenizerOperator::from_JSON(const Json* element)
@@ -283,11 +283,11 @@ WordLevelTokenizer::WordLevelTokenizer(vector<string> new_reserved_tokens)
     end_id = resolve_id("[END]");
 }
 
-void WordLevelTokenizer::to_JSON(JsonWriter& printer) const
+void WordLevelTokenizer::to_JSON(Json& json) const
 {
-    TokenizerOperator::to_JSON(printer);
-    write_json(printer, {
-        {"ReservedTokens", json_array(reserved_tokens)},
+    TokenizerOperator::to_JSON(json);
+    json.set("ReservedTokens", json_array(reserved_tokens));
+    json.set({
         {"UnknownTokenId", unk_id},
         {"StartTokenId", start_id},
         {"EndTokenId", end_id}
@@ -308,9 +308,9 @@ void WordLevelTokenizer::from_JSON(const Json* element)
 
     TokenizerOperator::from_JSON(element);
 
-    if (element->has("UnknownTokenId")) unk_id = read_json_index(element, "UnknownTokenId");
-    if (element->has("StartTokenId")) start_id = read_json_index(element, "StartTokenId");
-    if (element->has("EndTokenId")) end_id = read_json_index(element, "EndTokenId");
+    unk_id = read_json_index(element, "UnknownTokenId", unk_id);
+    start_id = read_json_index(element, "StartTokenId", start_id);
+    end_id = read_json_index(element, "EndTokenId", end_id);
     throw_if(unk_id < 0 || start_id < -1 || end_id < -1,
              "WordLevelTokenizer: unknown token ID must be nonnegative; framing IDs must be -1 or nonnegative.");
 }
@@ -664,17 +664,16 @@ vector<Index> WordPieceTokenizer::encode(string_view text) const
     return ids;
 }
 
-void WordPieceTokenizer::to_JSON(JsonWriter& printer) const
+void WordPieceTokenizer::to_JSON(Json& json) const
 {
-    TokenizerOperator::to_JSON(printer);
+    TokenizerOperator::to_JSON(json);
 
-    write_json(printer, {{"LowerCase", do_lower_case}});
+    json.set("LowerCase", do_lower_case);
 }
 
 void WordPieceTokenizer::from_JSON(const Json* element)
 {
-    if (element->has("LowerCase"))
-        do_lower_case = read_json_bool(element, "LowerCase");
+    do_lower_case = read_json_bool(element, "LowerCase", do_lower_case);
 
     TokenizerOperator::from_JSON(element);
 }
@@ -827,14 +826,14 @@ Index BytePairTokenizer::get_special_token_id(string_view token) const
         : -1;
 }
 
-void BytePairTokenizer::to_JSON(JsonWriter& printer) const
+void BytePairTokenizer::to_JSON(Json& json) const
 {
-    TokenizerOperator::to_JSON(printer);
+    TokenizerOperator::to_JSON(json);
 
     if (!merge_ranks.empty())
-        write_json(printer, {{"Merges", json_array(get_merges())}});
+        json.set("Merges", json_array(get_merges()));
     if (!special_strings.empty())
-        write_json(printer, {{"SpecialTokens", json_array(special_strings)}});
+        json.set("SpecialTokens", json_array(special_strings));
 }
 
 void BytePairTokenizer::from_JSON(const Json* element)

@@ -463,9 +463,7 @@ void RecurrentOperator::apply_delta(const TensorView& input,
                                   .array() * derivs_t.array();
             }
             else
-            {
                 d_c.array() = next_carry.array() * derivs_t.array();
-            }
 
             StridedMap(all_delta.data() + t * output_features,
                        batch_size, output_features, Eigen::OuterStride<>(h_stride_b)) = d_c;
@@ -638,9 +636,7 @@ void RecurrentOperator::apply_gpu(const TensorView& input,
         if (return_sequences)
             copy(hidden_states, output);
         else
-        {
             copy(*previous_hidden, output);
-        }
     });
 }
 
@@ -903,10 +899,10 @@ void Recurrent::read_JSON_body(const Json* recurrent_layer_element)
     configure_operators();
 }
 
-void Recurrent::write_JSON_body(JsonWriter& printer) const
+void Recurrent::write_JSON_body(Json& json) const
 {
-    add_json_field(printer, "Activation", get_activation_function());
-    add_json_field(printer, "ReturnSequences", return_sequences);
+    json.set("Activation", get_activation_function());
+    json.set("ReturnSequences", return_sequences);
 }
 
 string Recurrent::write_expression(const vector<string>& feature_names,

@@ -33,7 +33,7 @@ public:
     Index get_sources_number() const noexcept override { return inputs_number; }
 
     void read_JSON_body(const Json*) override;
-    void write_JSON_body(JsonWriter&) const override;
+    void write_JSON_body(Json&) const override;
 
 private:
 

@@ -46,9 +46,12 @@ TEST(ScalingLayerTest, ImplementsFeatureScalingEndpoint)
     configured.scalers = {ScalerMethod::MeanStandardDeviation};
     configured.min_range = 0.0f;
     configured.max_range = 1.0f;
+    configured.keep_descriptives = true;
     input_endpoint.set_feature_scaling(configured);
 
-    const FeatureScaling actual = scaling.get_feature_scaling();
+    const FeatureScaling& actual = input_endpoint.get_feature_scaling();
+    EXPECT_EQ(&actual.scalers, &scaling.get_scalers());
+    EXPECT_FALSE(actual.keep_descriptives);
     EXPECT_EQ(actual.scalers, configured.scalers);
     EXPECT_FLOAT_EQ(actual.descriptives[0].minimum, 1.0f);
     EXPECT_FLOAT_EQ(actual.min_range, 0.0f);

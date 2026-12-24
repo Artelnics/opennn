@@ -196,8 +196,6 @@ inline void float_2_bfloat16_host(const Index count,
 using type = float;
 
 class Json;
-class JsonDocument;
-class JsonWriter;
 
 namespace detail
 {

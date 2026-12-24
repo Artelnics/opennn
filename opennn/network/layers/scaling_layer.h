@@ -52,26 +52,23 @@ public:
 
     Shape get_output_shape() const noexcept override { return input_shape; }
 
-    const vector<Descriptives>& get_descriptives() const noexcept { return descriptives; }
-    const vector<ScalerMethod>& get_scalers()      const noexcept { return scalers; }
+    const vector<Descriptives>& get_descriptives() const noexcept { return config.descriptives; }
+    const vector<ScalerMethod>& get_scalers()      const noexcept { return config.scalers; }
 
-    VectorR get_minimums() const { return descriptives_field(descriptives, &Descriptives::minimum); }
-    VectorR get_maximums() const { return descriptives_field(descriptives, &Descriptives::maximum); }
-    VectorR get_means() const { return descriptives_field(descriptives, &Descriptives::mean); }
+    VectorR get_minimums() const { return descriptives_field(config.descriptives, &Descriptives::minimum); }
+    VectorR get_maximums() const { return descriptives_field(config.descriptives, &Descriptives::maximum); }
+    VectorR get_means() const { return descriptives_field(config.descriptives, &Descriptives::mean); }
     VectorR get_standard_deviations() const;
 
-    float get_min_range() const noexcept { return min_range; }
-    float get_max_range() const noexcept { return max_range; }
+    float get_min_range() const noexcept { return config.min_range; }
+    float get_max_range() const noexcept { return config.max_range; }
     bool is_inverse() const noexcept { return scale_op.invert; }
     VariableRole get_scaling_role() const noexcept override
     {
         return is_inverse() ? VariableRole::Target : VariableRole::Input;
     }
 
-    FeatureScaling get_feature_scaling() const override
-    {
-        return {descriptives, scalers, min_range, max_range};
-    }
+    const FeatureScaling& get_feature_scaling() const override { return config; }
 
     void set(const Shape& = {});
     bool accepts_input_rank(Index rank) const override { return is_one_of(rank, 1, 2, 3); }
@@ -99,7 +96,7 @@ public:
     float* link_states(float*, Device) override;
 
     void read_JSON_body(const Json*) override;
-    void write_JSON_body(JsonWriter&) const override;
+    void write_JSON_body(Json&) const override;
 
     string write_expression(const vector<string>&,
                             const vector<string>&) const override;
@@ -109,12 +106,9 @@ private:
     void set_inverse(Index, const string&);
     void apply_inverse_input_shape(const Shape&);
     void read_inverse_JSON(const Json*);
-    void write_inverse_JSON(JsonWriter&) const;
+    void write_inverse_JSON(Json&) const;
 
-    vector<Descriptives> descriptives;
-    vector<ScalerMethod> scalers;
-    float min_range = -1.0f;
-    float max_range = 1.0f;
+    FeatureScaling config;
 
     Buffer op_storage;
     bool   op_storage_dirty = true;

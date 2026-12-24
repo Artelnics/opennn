@@ -6,11 +6,10 @@
 
 __device__ __forceinline__ void store_bf16_mirror4(__nv_bfloat162* __restrict__ mirror2, const Index i, const float4& P)
 {
-    if (mirror2)
-    {
-        mirror2[i * 2 + 0] = __floats2bfloat162_rn(P.x, P.y);
-        mirror2[i * 2 + 1] = __floats2bfloat162_rn(P.z, P.w);
-    }
+    if (!mirror2) return;
+
+    mirror2[i * 2 + 0] = __floats2bfloat162_rn(P.x, P.y);
+    mirror2[i * 2 + 1] = __floats2bfloat162_rn(P.z, P.w);
 }
 
 __device__ __forceinline__ void store_bf16_mirror(__nv_bfloat16* __restrict__ mirror, const Index i, const float p)

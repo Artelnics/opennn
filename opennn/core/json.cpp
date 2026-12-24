@@ -113,10 +113,22 @@ Json& Json::set(std::string_view key, Json new_value)
     return *this;
 }
 
-void Json::push_back(Json new_value)
+Json& Json::set(std::initializer_list<std::pair<const char*, Json>> fields)
+{
+    for (const auto& [key, child] : fields) set(key, child);
+    return *this;
+}
+
+Json& Json::append_member(std::string_view key, Json child)
+{
+    if (is_null()) value.emplace<Object>();
+    return as_object().emplace_back(std::string(key), std::move(child)).second;
+}
+
+Json& Json::push_back(Json new_value)
 {
     if (!is_array()) this->value.emplace<Array>();
-    as_array().push_back(std::move(new_value));
+    return as_array().emplace_back(std::move(new_value));
 }
 
 std::string Json::as_string() const
@@ -343,18 +355,15 @@ struct Parser
 
     char consume()
     {
-        skip_ws();
-        if (position >= s.size()) fail("unexpected end of input");
-        return s[position++];
+        const char c = peek();
+        ++position;
+        return c;
     }
 
     bool match(std::string_view word)
     {
-        skip_ws();
-        const std::size_t n = word.size();
-        if (position + n > s.size()) return false;
-        if (s.compare(position, n, word) != 0) return false;
-        position += n;
+        if (!s.substr(position).starts_with(word)) return false;
+        position += word.size();
         return true;
     }
 
@@ -389,9 +398,7 @@ struct Parser
             minimum = 0x10000;
         }
         else
-        {
             fail("invalid UTF-8 in string");
-        }
 
         const std::size_t sequence_start = position - 1;
         if (position + continuation_count > s.size()) fail("truncated UTF-8 in string");
@@ -533,8 +540,8 @@ struct Parser
     {
         const char c = peek();
         if (c == '"') return Json(parse_string());
-        if (c == '{') return parse_object(depth);
-        if (c == '[') return parse_array(depth);
+        if (c == '{') return parse_container<Json::Kind::Object>(depth);
+        if (c == '[') return parse_container<Json::Kind::Array>(depth);
         if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) return parse_number();
         if (match("true"))  return Json(true);
         if (match("false")) return Json(false);
@@ -542,41 +549,34 @@ struct Parser
         fail(std::format("unexpected character '{}'", c));
     }
 
-    Json parse_object(std::size_t depth)
+    template<Json::Kind kind>
+    Json parse_container(std::size_t depth)
     {
         if (depth >= max_nesting_depth) fail("maximum nesting depth exceeded");
-        if (consume() != '{') fail("expected '{'");
-        Json j = Json::make_object();
+        ++position; // parse_value has already identified the opening delimiter.
+        constexpr bool object = kind == Json::Kind::Object;
+        constexpr char closing = object ? '}' : ']';
+        Json result = object ? Json::make_object() : Json::make_array();
         skip_ws();
-        if (position < s.size() && s[position] == '}') { ++position; return j; }
-        while (true)
-        {
-            std::string key = parse_string();
-            skip_ws();
-            if (position >= s.size() || s[position] != ':') fail("expected ':'");
-            ++position;
-            j.as_object().emplace_back(std::move(key), parse_value(depth + 1));
-            skip_ws();
-            if (position < s.size() && s[position] == ',') { ++position; continue; }
-            if (position < s.size() && s[position] == '}') { ++position; return j; }
-            fail("expected ',' or '}'");
-        }
-    }
+        if (position < s.size() && s[position] == closing) { ++position; return result; }
 
-    Json parse_array(std::size_t depth)
-    {
-        if (depth >= max_nesting_depth) fail("maximum nesting depth exceeded");
-        if (consume() != '[') fail("expected '['");
-        Json j = Json::make_array();
-        skip_ws();
-        if (position < s.size() && s[position] == ']') { ++position; return j; }
         while (true)
         {
-            j.push_back(parse_value(depth + 1));
+            if constexpr (object)
+            {
+                std::string key = parse_string();
+                skip_ws();
+                if (position >= s.size() || s[position] != ':') fail("expected ':'");
+                ++position;
+                result.as_object().emplace_back(std::move(key), parse_value(depth + 1));
+            }
+            else
+                result.push_back(parse_value(depth + 1));
+
             skip_ws();
             if (position < s.size() && s[position] == ',') { ++position; continue; }
-            if (position < s.size() && s[position] == ']') { ++position; return j; }
-            fail("expected ',' or ']'");
+            if (position < s.size() && s[position] == closing) { ++position; return result; }
+            fail(object ? "expected ',' or '}'" : "expected ',' or ']'");
         }
     }
 };
@@ -596,164 +596,65 @@ Json Json::parse(std::string_view text)
              "JSON parse: trailing data");
     return v;
 }
-void JsonDocument::load(const std::filesystem::path& path)
+
+Json Json::load(const std::filesystem::path& path)
 {
     std::error_code error;
     const std::uintmax_t byte_count = std::filesystem::file_size(path, error);
     throw_if(!error && byte_count > max_json_input_bytes,
              "JSON file exceeds the 256 MiB safety limit: {}", path.string());
-    root = Json::parse(read_text_file(path));
+    return parse(read_text_file(path));
 }
 
-void JsonDocument::save(const std::filesystem::path& path, int indent) const
+void Json::save(const std::filesystem::path& path, int indent) const
 {
     std::ofstream out(path);
     throw_if(!out.is_open(),
              "Cannot open JSON file: {}", path.string());
-    out << root.dump(indent);
+    out << dump(indent);
+    out.close();
+    throw_if(!out, "Cannot write JSON file: {}", path.string());
 }
 
-void save_json_file(const std::filesystem::path& file_name, const JsonWriter& writer)
+Json Json::wrap(std::string_view tag, Json value)
 {
-    std::ofstream file(file_name);
-
-    throw_if(!file.is_open(), "Cannot open file: {}", file_name.string());
-
-    file << writer.c_str();
-    file.close();
-    throw_if(!file, "Cannot write file: {}", file_name.string());
+    Json object = make_object();
+    object.set(tag, std::move(value));
+    return object;
 }
 
-JsonDocument JsonDocument::wrap(std::string_view tag, Json value)
+static const Json* find_field(const Json* root, std::string_view field)
 {
-    JsonDocument doc;
-    doc.set_root(Json::make_object());
-    doc.get_root().set(tag, std::move(value));
-    return doc;
-}
-void JsonWriter::open_element(std::string_view name)
-{
-    Json* parent = stack.empty() ? &root : stack.back();
-    if (parent == &root && root.is_null()) root = Json::make_object();
-
-    Json child = Json::make_object();
-
-    if (parent->is_object())
-    {
-        Json::Object& object = parent->as_object();
-        object.emplace_back(std::string(name), std::move(child));
-        stack.push_back(&object.back().second);
-    }
-    else if (parent->is_array())
-    {
-        Json::Array& array = parent->as_array();
-        array.push_back(std::move(child));
-        stack.push_back(&array.back());
-    }
-    else
-    {
-        throw std::runtime_error("JsonWriter: cannot open_element on non-container");
-    }
-}
-
-void JsonWriter::begin_array(std::string_view name)
-{
-    Json* parent = stack.empty() ? &root : stack.back();
-    if (parent->is_null()) *parent = Json::make_object();
-    throw_if(!parent->is_object(),
-             "JsonWriter::begin_array: parent is not an object");
-    Json::Object& object = parent->as_object();
-    object.emplace_back(std::string(name), Json::make_array());
-    stack.push_back(&object.back().second);
-}
-
-void JsonWriter::begin_array_object()
-{
-    throw_if(stack.empty() || !stack.back()->is_array(),
-             "JsonWriter::begin_array_object: not in array");
-    Json* parent = stack.back();
-    Json::Array& array = parent->as_array();
-    array.push_back(Json::make_object());
-    stack.push_back(&array.back());
-}
-
-void JsonWriter::pop_scope()
-{
-    if (stack.empty()) return;
-    stack.pop_back();
-}
-
-void JsonWriter::add_field(std::string_view name, Json value)
-{
-    Json* parent = stack.empty() ? &root : stack.back();
-    if (parent->is_null()) *parent = Json::make_object();
-    throw_if(!parent->is_object(),
-             "JsonWriter::add_field on non-object");
-    parent->set(name, std::move(value));
-}
-
-void write_json(JsonWriter& writer,
-                std::initializer_list<std::pair<const char*, Json>> props)
-{
-    for (const auto& [key, value] : props)
-        writer.add_field(key, value);
-}
-
-float read_json_float(const Json* root, std::string_view field)
-{
-    if (!root) return 0.0f;
-    const Json* const v = root->find(field);
-    return v ? float(v->as_double()) : 0.0f;
-}
-
-long long read_json_index(const Json* root, std::string_view field)
-{
-    if (!root) return 0;
-    const Json* const v = root->find(field);
-    return v ? v->as_long() : 0;
-}
-
-bool read_json_bool(const Json* root, std::string_view field)
-{
-    if (!root) return false;
-    const Json* const v = root->find(field);
-    return v && v->as_bool();
-}
-
-std::string read_json_string(const Json* root, std::string_view field)
-{
-    if (!root) return "";
-    const Json* const v = root->find(field);
-    return v ? v->as_string() : std::string();
+    return root ? root->find(field) : nullptr;
 }
 
 float read_json_float(const Json* root, std::string_view field, float fallback)
 {
-    const Json* const value = root ? root->find(field) : nullptr;
+    const Json* const value = find_field(root, field);
     return value ? float(value->as_double()) : fallback;
 }
 
 long long read_json_index(const Json* root, std::string_view field, long long fallback)
 {
-    const Json* const value = root ? root->find(field) : nullptr;
+    const Json* const value = find_field(root, field);
     return value ? value->as_long() : fallback;
 }
 
 bool read_json_bool(const Json* root, std::string_view field, bool fallback)
 {
-    const Json* const value = root ? root->find(field) : nullptr;
+    const Json* const value = find_field(root, field);
     return value ? value->as_bool() : fallback;
 }
 
 std::string read_json_string(const Json* root, std::string_view field, std::string_view fallback)
 {
-    const Json* const value = root ? root->find(field) : nullptr;
+    const Json* const value = find_field(root, field);
     return value ? value->as_string() : std::string(fallback);
 }
 
 std::vector<std::string> read_json_strings(const Json* root, std::string_view field)
 {
-    const Json* const value = root ? root->find(field) : nullptr;
+    const Json* const value = find_field(root, field);
     if (!value) return {};
     if (!value->is_array()) return get_tokens(value->as_string(), "\n");
 
@@ -784,16 +685,9 @@ const Json* require_json_field(const Json* root, std::string_view field)
     return v;
 }
 
-JsonDocument load_json_file(const std::filesystem::path& file_name)
+const Json* get_json_root(const Json& document, std::string_view tag)
 {
-    JsonDocument doc;
-    doc.load(file_name);
-    return doc;
-}
-
-const Json* get_json_root(const JsonDocument& document, std::string_view tag)
-{
-    const Json* const v = document.first_child(tag);
+    const Json* const v = document.find(tag);
     throw_if(!v, "JSON: missing root tag '{}'", tag);
     return v;
 }

@@ -24,9 +24,9 @@ public:
 
     InputSelectionResult perform_input_selection() override;
 
-    void from_JSON(const JsonDocument&) override;
+    void from_JSON(const Json&) override;
 
-    void to_JSON(JsonWriter&) const override;
+    void to_JSON(Json&) const override;
 
 private:
 

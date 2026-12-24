@@ -41,15 +41,15 @@ public:
                  get_name());
     }
 
-    void from_JSON(const JsonDocument&) override;
-    void load_state_from_JSON(const JsonDocument&) override;
+    void from_JSON(const Json&) override;
+    void load_state_from_JSON(const Json&) override;
 
     void read_JSON_body(const Json*) override;
-    void write_JSON_body(JsonWriter&) const override;
+    void write_JSON_body(Json&) const override;
 
 private:
 
-    const Json* legacy_body(const JsonDocument&) const;
+    const Json* legacy_body(const Json&) const;
 
     ConcatenationOperator concatenation;
 };

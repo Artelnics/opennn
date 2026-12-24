@@ -88,26 +88,42 @@ class Network
 
 public:
 
-    struct HostParametersGuard
+    struct HostAccess
     {
-        explicit HostParametersGuard(Network& n)
-            : network(n), was_on_device(n.get_parameters_device() == Device::CUDA)
+        explicit HostAccess(Network& n)
+            : HostAccess(n, n.get_parameters_device() == Device::CUDA,
+                         &Network::copy_parameters_host, &Network::copy_parameters_device) {}
+
+        static HostAccess for_states(Network& n)
         {
-            if (was_on_device) network.copy_parameters_host();
+            return HostAccess(n, n.states.get_device() == Device::CUDA,
+                              &Network::copy_states_host, &Network::copy_states_device);
         }
 
-        ~HostParametersGuard()
+        ~HostAccess()
         {
             if (!was_on_device) return;
-            try { network.copy_parameters_device(); } catch (...) {}
+            try { (network.*restore)(); } catch (...) {}
         }
 
-        HostParametersGuard(const HostParametersGuard&) = delete;
-        HostParametersGuard& operator=(const HostParametersGuard&) = delete;
+        HostAccess(const HostAccess&) = delete;
+        HostAccess& operator=(const HostAccess&) = delete;
 
         Network& network;
         const bool was_on_device;
+
+    private:
+        using Transfer = void (Network::*)();
+        HostAccess(Network& n, bool on_device, Transfer acquire, Transfer release)
+            : network(n), was_on_device(on_device), restore(release)
+        {
+            if (was_on_device) (network.*acquire)();
+        }
+
+        Transfer restore;
     };
+
+    using HostParametersGuard = HostAccess;
 
     Network();
 
@@ -331,9 +347,9 @@ public:
 
     void calculate_outputs(const Tensor3&, const Tensor3&, Tensor3& outputs);
 
-    void from_JSON(const JsonDocument&);
+    void from_JSON(const Json&);
 
-    void to_JSON(JsonWriter&) const;
+    void to_JSON(Json&) const;
 
     void save(const filesystem::path&) const;
     void save_parameters_binary(const filesystem::path&) const;
@@ -452,30 +468,6 @@ private:
 
     void calculate_outputs_device(const vector<TensorView>&, ForwardPropagation&,
                                   MatrixR& outputs);
-
-    struct HostStatesGuard
-    {
-        explicit HostStatesGuard(Network& n)
-            : HostStatesGuard(n, n.states.get_device() == Device::CUDA) {}
-
-        HostStatesGuard(Network& n, bool stage)
-            : network(n), was_on_device(stage)
-        {
-            if (was_on_device) network.copy_states_host();
-        }
-
-        ~HostStatesGuard()
-        {
-            if (!was_on_device) return;
-            try { network.copy_states_device(); } catch (...) {}
-        }
-
-        HostStatesGuard(const HostStatesGuard&) = delete;
-        HostStatesGuard& operator=(const HostStatesGuard&) = delete;
-
-        Network& network;
-        const bool was_on_device;
-    };
 
     void initialize_parameters(void (Operator::*)());
 

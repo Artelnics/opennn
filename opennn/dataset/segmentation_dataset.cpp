@@ -323,9 +323,9 @@ FeatureScaling SegmentationDataset::calculate_used_feature_scaling(VariableRole 
                          reference);
 }
 
-void SegmentationDataset::to_JSON(JsonWriter& printer) const
+void SegmentationDataset::to_JSON(Json& json) const
 {
-    write_json_header(printer, {
+    Json& dataset_json = write_dataset_json(json, {
         {"FileType", "segmentation"},
         {"Path", data_path.string()},
         {"MasksPath", masks_directory.string()},
@@ -335,10 +335,10 @@ void SegmentationDataset::to_JSON(JsonWriter& printer) const
         {"Codification", get_codification_string()}
     });
 
-    write_json_footer(printer);
+    dataset_json.set("Display", display);
 }
 
-void SegmentationDataset::from_JSON(const JsonDocument& data_set_document)
+void SegmentationDataset::from_JSON(const Json& data_set_document)
 {
     const Json* const dataset_element = get_json_root(data_set_document, "Dataset");
     const Json* const data_source_element = require_json_field(dataset_element, "DataSource");

@@ -350,9 +350,9 @@ void Convolutional::read_JSON_body(const Json* convolutional_layer_element)
     residual = new_residual;
 }
 
-void Convolutional::write_JSON_body(JsonWriter& printer) const
+void Convolutional::write_JSON_body(Json& json) const
 {
-    write_json(printer, {
+    json.set({
         {"KernelsNumber", get_kernels_number()},
         {"KernelsHeight", get_kernel_height()},
         {"KernelsWidth", get_kernel_width()},

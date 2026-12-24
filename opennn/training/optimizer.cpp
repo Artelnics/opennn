@@ -263,16 +263,14 @@ bool Optimizer::uses_joint_gradient_arena() const noexcept
         && network->is_gpu();
 }
 
-void Optimizer::to_JSON(JsonWriter& printer) const
+void Optimizer::to_JSON(Json& json) const
 {
-    printer.open_element("Optimizer");
+    Json& optimizer_json = json.append_object("Optimizer");
 
-    add_json_field(printer, "Display", display);
-
-    printer.close_element();
+    optimizer_json.set("Display", display);
 }
 
-void Optimizer::from_JSON(const JsonDocument& document)
+void Optimizer::from_JSON(const Json& document)
 {
     const Json* root_element = get_json_root(document, "Optimizer");
 
@@ -286,7 +284,7 @@ void Optimizer::save(const filesystem::path& file_name) const
 
 void Optimizer::load(const filesystem::path& file_name)
 {
-    from_JSON(load_json_file(file_name));
+    from_JSON(Json::load(file_name));
 }
 
 void Optimizer::TrainingSession::prepare_eager_batches(Index batch_size, Dataset& dataset,
@@ -355,7 +353,7 @@ void Optimizer::setup_batch_pools(BatchPools& pools,
                 &network, training_batch_size);
             const bool grouped_batches =
                 training_batches >= graph_group_size
-                && (dataset.uses_device_residency()
+                && (dataset.is_device_resident()
                     || (training_session.fixed_batch()->input.type != Type::BF16
                         && dataset.gpu_input_staging_bytes() == 0));
 
@@ -498,9 +496,7 @@ Index Optimizer::get_maximum_batch_size() const
     Index available_bytes;
 
     if(on_gpu)
-    {
         available_bytes = Index(device::available_memory());
-    }
     else
     {
 #if defined(__APPLE__)
@@ -577,7 +573,7 @@ Index Optimizer::get_maximum_batch_size() const
     const bool fp32_input_staging =
         bf16_input
         && !bf16_host_input_cast_enabled()
-        && !dataset->uses_device_residency();
+        && !dataset->is_device_resident();
 
     Index fixed_bytes =
         (network->get_states_size()
@@ -650,11 +646,8 @@ Index Optimizer::get_maximum_batch_size() const
     {
         Index bytes = run_bytes(batch);
 
-        if(validation_samples_number > 0
-           && batch > validation_samples_number)
-        {
+        if(validation_samples_number > 0 && batch > validation_samples_number)
             bytes += run_bytes(validation_samples_number);
-        }
 
         return bytes;
     };
@@ -1390,9 +1383,9 @@ void Optimizer::restore_best_parameters(Network* network,
     results.restored_epoch = best_model.epoch;
 }
 
-void Optimizer::write_common_json(JsonWriter& printer) const
+void Optimizer::write_common_json(Json& json) const
 {
-    write_json(printer, {
+    json.set({
         {"LossGoal", training_loss_goal},
         {"MaximumValidationFailures", maximum_validation_failures},
         {"MaximumEpochsNumber", maximum_epochs},

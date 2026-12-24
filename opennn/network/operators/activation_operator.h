@@ -28,7 +28,7 @@ struct ActivationOperator : Operator
     void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
     void back_propagate(ForwardPropagation&, BackPropagation&, size_t) const override;
 
-    void to_JSON(JsonWriter&) const override;
+    void to_JSON(Json&) const override;
     void from_JSON(const Json*) override;
 
     ActivationOperator() = default;

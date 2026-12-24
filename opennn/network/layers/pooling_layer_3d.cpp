@@ -24,7 +24,7 @@ Shape Pooling3d::get_output_shape() const
 vector<TensorSpec> Pooling3d::get_forward_specs(Index batch_size) const
 {
     return {
-        {(pooling_method == PoolingMethod::MaxPooling)
+        {(pool3d.method == PoolingMethod::MaxPooling)
             ? Shape{batch_size, input_features}
             : Shape{},
          Type::FP32},
@@ -47,14 +47,7 @@ void Pooling3d::set(const Shape& new_input_shape,
 
 void Pooling3d::set_pooling_method(PoolingMethod new_pooling_method)
 {
-    pooling_method = new_pooling_method;
-    switch (pooling_method)
-    {
-    case PoolingMethod::MaxPooling:    pool3d.method = Pool3dOperator::Max;     break;
-    case PoolingMethod::FirstToken:    pool3d.method = Pool3dOperator::First;   break;
-    case PoolingMethod::AveragePooling:
-    default:                           pool3d.method = Pool3dOperator::Average; break;
-    }
+    pool3d.method = new_pooling_method;
 }
 
 void Pooling3d::set_pooling_method(const string& new_pooling_method)
@@ -67,9 +60,9 @@ void Pooling3d::read_JSON_body(const Json* element)
     set_pooling_method(read_json_string(element, "PoolingMethod"));
 }
 
-void Pooling3d::write_JSON_body(JsonWriter& printer) const
+void Pooling3d::write_JSON_body(Json& json) const
 {
-    add_json_field(printer, "PoolingMethod", pooling_method_to_string(pooling_method));
+    json.set("PoolingMethod", pooling_method_to_string(pool3d.method));
 }
 
 }

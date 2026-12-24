@@ -56,8 +56,8 @@ public:
 
     void read_images();
 
-    void from_JSON(const JsonDocument&) override;
-    void to_JSON(JsonWriter&) const override;
+    void from_JSON(const Json&) override;
+    void to_JSON(Json&) const override;
 
     void fill_inputs(const vector<Index>&,
                      const vector<Index>&,

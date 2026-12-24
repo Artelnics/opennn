@@ -100,10 +100,10 @@ TEST(MeanAbsoluteErrorTest, TrainingSerialization)
 
     ASSERT_NE(loaded.get_loss(), nullptr);
     EXPECT_EQ(loaded.get_loss()->get_error(), Loss::Error::MeanAbsoluteError);
-    JsonWriter original_optimizer, restored_optimizer;
+    Json original_optimizer, restored_optimizer;
     training.get_optimization_algorithm()->to_JSON(original_optimizer);
     loaded.get_optimization_algorithm()->to_JSON(restored_optimizer);
-    EXPECT_EQ(restored_optimizer.c_str(), original_optimizer.c_str());
+    EXPECT_EQ(restored_optimizer.dump(), original_optimizer.dump());
 
     error_code error;
     filesystem::remove(path, error);

@@ -17,6 +17,8 @@ class Dataset;
 
 void validate_selection_training(const Training*, Index folds_number, string_view algorithm);
 
+vector<vector<Index>> selection_folds(Training*, Index folds_number);
+
 struct CandidateEvaluation
 {
     float training_error = MAX;

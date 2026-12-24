@@ -96,7 +96,7 @@ void InputSelection::save(const filesystem::path& file_name) const
 
 void InputSelection::load(const filesystem::path& file_name)
 {
-    from_JSON(load_json_file(file_name));
+    from_JSON(Json::load(file_name));
 }
 
 unique_ptr<InputSelection> create_input_selection(const string& name)

@@ -28,8 +28,7 @@ int main(int argc, char* argv[])
             Qwen3::Variant::B4, data_directory);
         Qwen3Tokenizer tokenizer(data_directory);
 
-        ChatSession session(
-            *model, tokenizer, make_unique<Qwen3ChatTemplate>());
+        ChatSession session(*model, tokenizer, ChatTemplate::qwen3());
 
         session.chat();
         return 0;

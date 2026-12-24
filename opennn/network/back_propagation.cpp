@@ -428,9 +428,7 @@ BackPropagation::DeltaLayout BackPropagation::build_delta_layout(
                && layout.passthrough_layers[size_t(layer)]
                && !source_layers[layer].empty()
                && source_layers[layer][0] >= 0)
-        {
             layer = source_layers[layer][0];
-        }
 
         return layer;
     };
@@ -455,9 +453,7 @@ BackPropagation::DeltaLayout BackPropagation::build_delta_layout(
             || specs[0].shape.empty()
             || specs[1] != specs[0]
             || !layers[size_t(sources[1])]->preserves_output_delta_during_backward())
-        {
             continue;
-        }
 
         layout.aliases_residual_delta[i] = true;
         layout.aliased_residual_delta_bytes += get_aligned_bytes(specs[1]);
@@ -487,11 +483,8 @@ BackPropagation::DeltaLayout BackPropagation::build_delta_layout(
         {
             const auto& spec = specs[slot];
 
-            if (spec.shape.empty()
-                || (slot == 1 && layout.aliases_residual_delta[i]))
-            {
+            if (spec.shape.empty() || (slot == 1 && layout.aliases_residual_delta[i]))
                 continue;
-            }
 
             const Index first_step = last_layer - layer;
             Index last_step = first_step;

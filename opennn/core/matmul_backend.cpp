@@ -37,7 +37,14 @@ namespace
     // The arithmetic is identical in every one of them; the 96 W is traffic.
     // Listed lowest-traffic first, which is the order they are tried in --
     // from probed_tiles_begin on; see below.
-    struct LtTile { int id; int rows; int columns; };
+    struct LtTile
+    {
+        int id;
+        int rows;
+        int columns;
+
+        constexpr float traffic() const { return 1.0f / float(rows) + 1.0f / float(columns); }
+    };
 
     constexpr LtTile lt_known_tiles[] = {
 #if CUBLAS_VER_MAJOR >= 13
@@ -80,8 +87,7 @@ namespace
                 // 1/rows + 1/columns, so charge one extra pass per split
                 // rather than let a split-k kernel look cheap. It can still be
                 // selected on time, only never preferred on traffic.
-                return float(max(splitk_number, 1))
-                     * (1.0f / float(tile.rows) + 1.0f / float(tile.columns));
+                return float(max(splitk_number, 1)) * tile.traffic();
         return numeric_limits<float>::infinity();
     }
 
@@ -211,6 +217,31 @@ namespace
         return resource;
     }
 
+    // One attribute set from a value; a failure names the caller's line.
+    template<typename Value>
+    void set_attribute(const LtDescriptor& descriptor, cublasLtMatmulDescAttributes_t attribute,
+                       const Value& value, source_location location = source_location::current())
+    {
+        check_cuda_status(cublasLtMatmulDescSetAttribute(descriptor.get(), attribute, &value, sizeof(value)),
+                          "CuBLAS", location);
+    }
+
+    template<typename Value>
+    void set_attribute(const LtLayout& layout, cublasLtMatrixLayoutAttribute_t attribute,
+                       const Value& value, source_location location = source_location::current())
+    {
+        check_cuda_status(cublasLtMatrixLayoutSetAttribute(layout.get(), attribute, &value, sizeof(value)),
+                          "CuBLAS", location);
+    }
+
+    template<typename Value>
+    void set_attribute(const LtPreference& preference, cublasLtMatmulPreferenceAttributes_t attribute,
+                       const Value& value, source_location location = source_location::current())
+    {
+        check_cuda_status(cublasLtMatmulPreferenceSetAttribute(preference.get(), attribute, &value, sizeof(value)),
+                          "CuBLAS", location);
+    }
+
     struct MatmulPlan
     {
         MatmulPlanKey        key{};
@@ -251,6 +282,13 @@ namespace
             cudnn_plan.reset();
             cudnn_candidate = -1;
             cudnn_workspace_bytes = 0;
+        }
+
+        // Nothing left to time: the cuBLASLt kernel chosen so far stays.
+        void drop_candidates() noexcept
+        {
+            release_cudnn();
+            candidates.clear();
         }
 
         cublasStatus_t launch_lt(const MatmulInvocation& call,
@@ -319,17 +357,14 @@ namespace
     // OPENNN_LT_PLAN_CACHE=0 turns it off, OPENNN_LT_PLAN_CACHE_DIR moves it.
     // The directory names the card, its architecture and the cuBLASLt build,
     // because a serialised cublasLtMatmulAlgo_t is only promised to mean the
-    // same thing under the library that produced it.
-    bool lt_plan_cache_enabled()
-    {
-        static const bool enabled = env_flag_enabled("OPENNN_LT_PLAN_CACHE", true);
-        return enabled;
-    }
-
+    // same thing under the library that produced it. Empty when the cache is
+    // off or has nowhere to go.
     const filesystem::path& lt_plan_cache_path()
     {
         static const filesystem::path directory = []
         {
+            if (!env_flag_enabled("OPENNN_LT_PLAN_CACHE", true)) return filesystem::path{};
+
             const char* override_path = getenv("OPENNN_LT_PLAN_CACHE_DIR");
 
             filesystem::path root;
@@ -369,7 +404,8 @@ namespace
     // One cached plan: the key it was tuned for, every knob that steered the
     // tuner, and the winner. The knobs are stored and compared, not merely
     // hashed into the file name, so a name collision cannot hand a plan tuned
-    // under one OPENNN_LT_TILE_TOLERANCE to a process running another.
+    // under one OPENNN_CUDNN_MATMUL_MIN_DIM to a process running another, nor
+    // one tuned by a build with other rules to this one.
     struct MatmulPlanCacheRecord
     {
         uint32_t magic = 0x4c50544fu;   // "OTPL"
@@ -423,29 +459,47 @@ namespace
     static_assert(is_trivially_copyable_v<MatmulPlanCacheRecord>,
                   "MatmulPlanCacheRecord is written to disk as raw bytes.");
 
+    // The knobs, read once, in a record that names no key or winner yet. The
+    // tuner reads them from here too, so the record always says what it used.
+    const MatmulPlanCacheRecord& tuning_settings()
+    {
+        static const MatmulPlanCacheRecord settings = []
+        {
+            MatmulPlanCacheRecord record;
+            // The tuner's own rules, fixed by measurement: eight heuristic
+            // candidates timed; a cuBLASLt kernel up to 10% slower than the
+            // fastest taken when its tile traffic is lower and within 0.0120
+            // and it spends less energy; a cuDNN engine taken over cuBLASLt's
+            // pick only when 2% faster than that pick.
+            record.candidates = 8;
+            record.tile_tolerance = 10;
+            record.traffic_budget = 120;
+            record.cross_source_gain = 2;
+            record.anchor_on_fastest = 0;
+            // The same defaults and clamps as matmul_cudnn.cpp applies to them.
+            record.cudnn_enabled = env_flag_enabled("OPENNN_CUDNN_MATMUL", true);
+            record.cudnn_workspace_mb = clamp(env_int_or("OPENNN_CUDNN_MATMUL_WORKSPACE_MB", 32), 0LL, 4096LL);
+            record.cudnn_min_gflop = clamp(env_int_or("OPENNN_CUDNN_MATMUL_MIN_GFLOP", 8), 0LL, 1000000LL);
+            record.cudnn_min_dim = clamp(env_int_or("OPENNN_CUDNN_MATMUL_MIN_DIM", 128), 1LL, 1000000LL);
+            record.cudnn_candidates = clamp(env_int_or("OPENNN_CUDNN_MATMUL_CANDIDATES", 0), 0LL, 4096LL);
+            record.workspace_search_bytes = cublas_lt_workspace_search_bytes;
+            return record;
+        }();
+
+        return settings;
+    }
+
     MatmulPlanCacheRecord matmul_plan_cache_record(const MatmulPlanKey& key)
     {
-        MatmulPlanCacheRecord record;
+        MatmulPlanCacheRecord record = tuning_settings();
         record.key = key;
-        record.candidates = clamp(env_int_or("OPENNN_LT_AUTOTUNE_CANDIDATES", 8), 1LL, 32LL);
-        record.tile_tolerance = clamp(env_int_or("OPENNN_LT_TILE_TOLERANCE", 10), 0LL, 100LL);
-        record.traffic_budget = clamp(env_int_or("OPENNN_LT_TRAFFIC_BUDGET", 120), 1LL, 10000LL);
-        record.cross_source_gain = clamp(env_int_or("OPENNN_MATMUL_CROSS_SOURCE_GAIN", 2), 0LL, 1000LL);
-        record.anchor_on_fastest = env_flag_enabled("OPENNN_MATMUL_CROSS_SOURCE_ANCHOR_FASTEST", false);
-        // The same defaults and clamps as matmul_cudnn.cpp applies to them.
-        record.cudnn_enabled = env_flag_enabled("OPENNN_CUDNN_MATMUL", true);
-        record.cudnn_workspace_mb = clamp(env_int_or("OPENNN_CUDNN_MATMUL_WORKSPACE_MB", 32), 0LL, 4096LL);
-        record.cudnn_min_gflop = clamp(env_int_or("OPENNN_CUDNN_MATMUL_MIN_GFLOP", 8), 0LL, 1000000LL);
-        record.cudnn_min_dim = clamp(env_int_or("OPENNN_CUDNN_MATMUL_MIN_DIM", 128), 1LL, 1000000LL);
-        record.cudnn_candidates = clamp(env_int_or("OPENNN_CUDNN_MATMUL_CANDIDATES", 0), 0LL, 4096LL);
-        record.workspace_search_bytes = cublas_lt_workspace_search_bytes;
         return record;
     }
 
     // Written aside and renamed, so that a reader never sees half a file.
     void write_plan_cache_file(const filesystem::path& file, string_view bytes)
     {
-        if (!lt_plan_cache_enabled() || lt_plan_cache_path().empty()) return;
+        if (lt_plan_cache_path().empty()) return;
 
         error_code failed;
         filesystem::create_directories(lt_plan_cache_path(), failed);
@@ -510,7 +564,7 @@ namespace
     // refuses all fall through to the tuner rather than into the matmul.
     bool load_cached_matmul_plan(MatmulPlan& plan)
     {
-        if (!lt_plan_cache_enabled() || lt_plan_cache_path().empty()) return false;
+        if (lt_plan_cache_path().empty()) return false;
 
         PROFILE_SCOPE_HOST("lt:plan_cache_load");
 
@@ -552,9 +606,7 @@ namespace
                     matmul::cudnn::candidate(plan.cudnn_plan.get(), 0).workspace_bytes;
             }
             else
-            {
                 plan.release_cudnn();
-            }
         }
 
         return true;
@@ -562,7 +614,7 @@ namespace
 
     void store_cached_matmul_plan(const MatmulPlan& plan)
     {
-        if (!lt_plan_cache_enabled() || lt_plan_cache_path().empty()) return;
+        if (lt_plan_cache_path().empty()) return;
 
         MatmulPlanCacheRecord record = matmul_plan_cache_record(plan.key);
         record.algorithm = plan.algorithm;
@@ -694,7 +746,7 @@ namespace
         // attempted, so a tile the driver refuses outright costs nothing and
         // the next one gets the slots. Six is enough because the six probed
         // rows -- 256x160 through 128x240 -- already contain every tile at
-        // or under the default OPENNN_LT_TRAFFIC_BUDGET of 0.0120, and a
+        // or under the tuner's traffic budget of 0.0120, and a
         // tile above the budget can only ever be picked for being fastest,
         // which is what the driver's own heuristic already searches for.
         constexpr size_t most_added_candidates = 96;
@@ -782,9 +834,7 @@ namespace
                     {
                         configure_algorithm(
                             algorithm, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, custom);
-                        const float traffic =
-                            1.0f / float(tile.rows) + 1.0f / float(tile.columns);
-                        if(append_checked_candidate(plan, algorithm, traffic)) ++kept_options;
+                        if(append_checked_candidate(plan, algorithm, tile.traffic())) ++kept_options;
                     }
                 }
             }
@@ -835,14 +885,11 @@ namespace
         plan.matmul_descriptor = create_lt_resource<LtDescriptor>(
             cublasLtMatmulDescCreate, matmul_compute_type(dtype_a, dtype_b), CUDA_R_32F);
 
-        const auto set = [&](cublasLtMatmulDescAttributes_t attribute, const auto& value) {
-            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(
-                plan.matmul_descriptor.get(), attribute, &value, sizeof(value)));
-        };
-        set(CUBLASLT_MATMUL_DESC_TRANSA, trans_a);
-        set(CUBLASLT_MATMUL_DESC_TRANSB, trans_b);
-        set(CUBLASLT_MATMUL_DESC_EPILOGUE, epilogue);
-        set(CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, out_dtype);
+        const LtDescriptor& descriptor = plan.matmul_descriptor;
+        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_TRANSA, trans_a);
+        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_TRANSB, trans_b);
+        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_EPILOGUE, epilogue);
+        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, out_dtype);
 
         if(is_one_of(epilogue, CUBLASLT_EPILOGUE_RELU_AUX_BIAS,
                      CUBLASLT_EPILOGUE_DRELU))
@@ -851,10 +898,7 @@ namespace
                      key.m);
         if(is_one_of(epilogue, CUBLASLT_EPILOGUE_GELU_AUX_BIAS,
                      CUBLASLT_EPILOGUE_RELU_AUX_BIAS, CUBLASLT_EPILOGUE_DRELU))
-        {
-            const int64_t aux_ld = key.m;
-            set(CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD, aux_ld);
-        }
+            set_attribute(descriptor, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD, int64_t(key.m));
 
         const int a_rows = trans_a == CUBLAS_OP_N ? key.m : key.k;
         const int a_cols = trans_a == CUBLAS_OP_N ? key.k : key.m;
@@ -871,12 +915,9 @@ namespace
     vector<cublasLtMatmulHeuristicResult_t> collect_cublas_candidates(MatmulPlan& plan)
     {
         auto preference = create_lt_resource<LtPreference>(cublasLtMatmulPreferenceCreate);
-        CHECK_CUBLAS(cublasLtMatmulPreferenceSetAttribute(
-            preference.get(), CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-            &cublas_lt_workspace_search_bytes, sizeof(cublas_lt_workspace_search_bytes)));
+        set_attribute(preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, cublas_lt_workspace_search_bytes);
 
-        const int requested = int(clamp(
-            env_int_or("OPENNN_LT_AUTOTUNE_CANDIDATES", 8), 1LL, 32LL));
+        const int requested = int(tuning_settings().candidates);
         vector<cublasLtMatmulHeuristicResult_t> results(static_cast<size_t>(requested));
         int returned = 0;
         const cublasStatus_t status = cublasLtMatmulAlgoGetHeuristic(
@@ -923,10 +964,12 @@ namespace
         plan.key = key;
         create_matmul_descriptors(plan);
 
+        const bool tune = !lt_deterministic_selection();
+
         // A winner another process already timed is taken as it stands, so
         // every process on this card runs the same kernel for this shape and
         // the heuristic query below is not even made.
-        if (!lt_deterministic_selection() && load_cached_matmul_plan(plan))
+        if (tune && load_cached_matmul_plan(plan))
             return plans.emplace(key, std::move(plan)).first->second;
 
         const vector<cublasLtMatmulHeuristicResult_t> heuristics =
@@ -934,7 +977,7 @@ namespace
 
         // The wide tiles exist to give the tuner something to time; with the
         // tuner off they would only be enumerated to be discarded.
-        if (!lt_deterministic_selection())
+        if (tune)
             add_wide_tile_candidates(plan, heuristics);
 
         // The untuned default is the heuristic's first cuBLASLt algorithm,
@@ -952,15 +995,11 @@ namespace
 
         // cuDNN engines, like the wide tiles, are only ever chosen on measured
         // time, so with the tuner off there is nothing for them to be.
-        if (!lt_deterministic_selection())
+        if (tune)
             add_cudnn_candidates(plan);
 
-        plan.tuned = plan.candidates.size() <= 1 || lt_deterministic_selection();
-        if (plan.tuned)
-        {
-            plan.release_cudnn();
-            plan.candidates.clear();
-        }
+        plan.tuned = plan.candidates.size() <= 1 || !tune;
+        if (plan.tuned) plan.drop_candidates();
 
         return plans.emplace(key, std::move(plan)).first->second;
     }
@@ -1242,7 +1281,6 @@ namespace
     size_t select_cross_source(const MatmulPlan& plan,
                                span<const float> times,
                                size_t best_lt,
-                               TimingResult fastest_lt,
                                TimingResult fastest_any,
                                float tolerance)
     {
@@ -1252,12 +1290,8 @@ namespace
            || best_lt >= plan.candidates.size())
             return best_lt;
 
-        const float gain = float(clamp(
-            env_int_or("OPENNN_MATMUL_CROSS_SOURCE_GAIN", 2), 0LL, 1000LL)) / 100.0f;
-        const bool anchor_fastest = env_flag_enabled(
-            "OPENNN_MATMUL_CROSS_SOURCE_ANCHOR_FASTEST", false);
-        const float anchor = anchor_fastest ? fastest_lt.milliseconds : times[best_lt];
-        return fastest_any.milliseconds * (1.0f + gain) < anchor
+        const float gain = float(tuning_settings().cross_source_gain) / 100.0f;
+        return fastest_any.milliseconds * (1.0f + gain) < times[best_lt]
              ? fastest_any.index : best_lt;
     }
 
@@ -1266,8 +1300,7 @@ namespace
         PROFILE_SCOPE_HOST("lt:autotune");
         if(plan.candidates.size() <= 1)
         {
-            plan.release_cudnn();
-            plan.candidates.clear();
+            plan.drop_candidates();
             plan.tuned = true;
             return;
         }
@@ -1285,11 +1318,7 @@ namespace
             erase_if(plan.candidates, [](const MatmulCandidate& candidate) {
                 return candidate.source == MatmulSource::Cudnn;
             });
-            if(plan.candidates.size() <= 1)
-            {
-                plan.candidates.clear();
-                return;
-            }
+            if(plan.candidates.size() <= 1) return plan.drop_candidates();
         }
 
         if(device::lanes_available() > 1) device::synchronize();
@@ -1311,9 +1340,7 @@ namespace
         }
         catch(const exception&)
         {
-            plan.release_cudnn();
-            plan.candidates.clear();
-            return;
+            return plan.drop_candidates();
         }
 
         void* destination = destination_is_operand
@@ -1331,10 +1358,8 @@ namespace
 
         // The energy model is valid only within cuBLASLt. Cross-library
         // selection uses measured time because cuDNN does not expose tile traffic.
-        const float tolerance = float(clamp(
-            env_int_or("OPENNN_LT_TILE_TOLERANCE", 10), 0LL, 100LL)) / 100.0f;
-        const float traffic_budget = float(clamp(
-            env_int_or("OPENNN_LT_TRAFFIC_BUDGET", 120), 1LL, 10000LL)) / 10000.0f;
+        const float tolerance = float(tuning_settings().tile_tolerance) / 100.0f;
+        const float traffic_budget = float(tuning_settings().traffic_budget) / 10000.0f;
         const size_t best_lt = select_energy_aware_lt(
             plan, times, fastest_lt, tolerance, traffic_budget);
 
@@ -1345,8 +1370,7 @@ namespace
             plan.has_algorithm = true;
         }
 
-        const size_t chosen = select_cross_source(
-            plan, times, best_lt, fastest_lt, fastest_any, tolerance);
+        const size_t chosen = select_cross_source(plan, times, best_lt, fastest_any, tolerance);
         if(chosen < plan.candidates.size()
            && plan.candidates[chosen].source == MatmulSource::Cudnn)
         {
@@ -1447,29 +1471,15 @@ namespace
     // its pointer is set on every launch, since the descriptor outlives it.
     LtDescriptor batched_descriptor(cublasComputeType_t compute, const BatchedGemmKey& key)
     {
-        const auto transa = cublasOperation_t(key.transa);
-        const auto transb = cublasOperation_t(key.transb);
         LtDescriptor descriptor = create_lt_resource<LtDescriptor>(
             cublasLtMatmulDescCreate, compute, CUDA_R_32F);
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(descriptor.get(), CUBLASLT_MATMUL_DESC_TRANSA,
-                                                    &transa, sizeof(transa)));
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(descriptor.get(), CUBLASLT_MATMUL_DESC_TRANSB,
-                                                    &transb, sizeof(transb)));
+        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_TRANSA, cublasOperation_t(key.transa));
+        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_TRANSB, cublasOperation_t(key.transb));
         if (key.epilogue == CUBLASLT_EPILOGUE_DEFAULT) return descriptor;
 
-        const auto epilogue = cublasLtEpilogue_t(key.epilogue);
-        const int64_t bias_stride = key.stride_bias;
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(descriptor.get(), CUBLASLT_MATMUL_DESC_EPILOGUE,
-                                                    &epilogue, sizeof(epilogue)));
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(descriptor.get(), CUBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE,
-                                                    &bias_stride, sizeof(bias_stride)));
+        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_EPILOGUE, cublasLtEpilogue_t(key.epilogue));
+        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE, int64_t(key.stride_bias));
         return descriptor;
-    }
-
-    void set_batched_bias(const LtDescriptor& descriptor, const void* bias)
-    {
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(descriptor.get(), CUBLASLT_MATMUL_DESC_BIAS_POINTER,
-                                                    &bias, sizeof(bias)));
     }
 
     LtLayout batched_layout(cudaDataType_t type, int rows, int columns, int ld,
@@ -1477,11 +1487,8 @@ namespace
     {
         LtLayout layout = create_lt_resource<LtLayout>(cublasLtMatrixLayoutCreate,
                                                        type, rows, columns, ld);
-        const int64_t offset = stride;
-        CHECK_CUBLAS(cublasLtMatrixLayoutSetAttribute(layout.get(), CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
-                                                      &batch, sizeof(batch)));
-        CHECK_CUBLAS(cublasLtMatrixLayoutSetAttribute(layout.get(), CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
-                                                      &offset, sizeof(offset)));
+        set_attribute(layout, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, batch);
+        set_attribute(layout, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, int64_t(stride));
         return layout;
     }
 
@@ -1522,16 +1529,14 @@ namespace
         vector<Candidate> candidates;
         auto preference = create_lt_resource<LtPreference>(cublasLtMatmulPreferenceCreate);
         const uint64_t workspace_limit = shared_scratch_bytes();
-        CHECK_CUBLAS(cublasLtMatmulPreferenceSetAttribute(
-            preference.get(), CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-            &workspace_limit, sizeof(workspace_limit)));
+        set_attribute(preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, workspace_limit);
 
         constexpr int requested = 16;
         for (size_t index = 0; index < computes.size(); ++index)
         {
             descriptors.push_back(batched_descriptor(computes[index], key));
             if (key.epilogue != CUBLASLT_EPILOGUE_DEFAULT)
-                set_batched_bias(descriptors.back(), operands.bias);
+                set_attribute(descriptors.back(), CUBLASLT_MATMUL_DESC_BIAS_POINTER, operands.bias);
             array<cublasLtMatmulHeuristicResult_t, requested> results{};
             int returned = 0;
             if (cublasLtMatmulAlgoGetHeuristic(device::get_cublas_lt_handle(), descriptors.back().get(),
@@ -1568,16 +1573,13 @@ namespace
         vector<float> times(candidates.size() + 1, numeric_limits<float>::infinity());
         time_launches(times, launch, start, stop, stream, timed_runs);
 
+        // Index candidates.size() is the default, which needs no plan.
         const size_t best = size_t(min_element(times.begin(), times.end()) - times.begin());
-        if (times[best] == numeric_limits<float>::infinity()) return;
+        if (times[best] == numeric_limits<float>::infinity() || best >= candidates.size()) return;
 
-        if (best < candidates.size())
-        {
-            plan.descriptor = std::move(descriptors[candidates[best].compute]);
-            plan.algorithm = candidates[best].algorithm;
-            plan.workspace_bytes = candidates[best].workspace_bytes;
-        }
-
+        plan.descriptor = std::move(descriptors[candidates[best].compute]);
+        plan.algorithm = candidates[best].algorithm;
+        plan.workspace_bytes = candidates[best].workspace_bytes;
     }
 
     // nullptr: run cuBLAS's default this time. That is every call the tuner
@@ -1647,7 +1649,6 @@ string device::lt_plan_cache_directory() noexcept
 {
     try
     {
-        if (!lt_plan_cache_enabled()) return {};
         return lt_plan_cache_path().string();
     }
     catch (const exception&)
@@ -1658,7 +1659,7 @@ string device::lt_plan_cache_directory() noexcept
 
 optional<int> device::remembered_choice(const string& name)
 {
-    if (!lt_plan_cache_enabled() || lt_plan_cache_path().empty()) return nullopt;
+    if (lt_plan_cache_path().empty()) return nullopt;
 
     ifstream stream(remembered_choice_file(name));
     string stored_name;
@@ -1695,7 +1696,6 @@ const void* data_for_gemm_dtype(const TensorView& input, Type target_type)
 
 const void* bias_for_gemm_bf16(const TensorView& bias)
 {
-
     bfloat16* dst = ensure_bf16_gradient_workspace(bias.size());
     cast_fp32_to_bf16(bias.size(), bias.as<float>(), dst);
     return dst;
@@ -1747,12 +1747,10 @@ void run_lt_matmul_cached(
     };
     MatmulPlan& plan = get_matmul_plan(key);
 
-    CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(plan.matmul_descriptor.get(),
-        CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias_pointer, sizeof(bias_pointer)));
+    set_attribute(plan.matmul_descriptor, CUBLASLT_MATMUL_DESC_BIAS_POINTER, bias_pointer);
 
     if (aux_pointer)
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(plan.matmul_descriptor.get(),
-            CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER, &aux_pointer, sizeof(aux_pointer)));
+        set_attribute(plan.matmul_descriptor, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER, aux_pointer);
 
     // C is the addend when there is one and the destination otherwise; at
     // beta 0 the kernel reads neither, which is why aliasing it to D was
@@ -1868,7 +1866,7 @@ bool gemm_strided_batched_bias_cuda(int m, int n, int k,
         key, {A, B, D, alpha, beta, bias}, [] { return CUBLAS_STATUS_NOT_SUPPORTED; });
     if (!plan || !plan->descriptor) return false;
 
-    set_batched_bias(plan->descriptor, bias);
+    set_attribute(plan->descriptor, CUBLASLT_MATMUL_DESC_BIAS_POINTER, bias);
     launch_batched_gemm_plan(*plan, alpha, A, B, D);
     return true;
 }

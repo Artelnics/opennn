@@ -102,9 +102,9 @@ inline void expect_cuda_augmentation(opennn::Dataset& dataset, float tolerance)
 
 inline std::string augmentation_json(const opennn::Dataset& dataset)
 {
-    opennn::JsonWriter writer;
+    opennn::Json writer;
     dataset.to_JSON(writer);
-    return writer.c_str();
+    return writer.dump();
 }
 
 inline void expect_augmentation_replay(opennn::Dataset& dataset, bool augmented_targets)

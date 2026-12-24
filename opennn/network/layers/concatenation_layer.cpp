@@ -162,24 +162,24 @@ void Concatenation::set(const Shape& new_input_shape,
 
 }
 
-const Json* Concatenation::legacy_body(const JsonDocument& document) const
+const Json* Concatenation::legacy_body(const Json& document) const
 {
-    if (document.first_child(get_name())) return nullptr;
-    return document.first_child("Concatenate");
+    if (document.find(get_name())) return nullptr;
+    return document.find("Concatenate");
 }
 
-void Concatenation::from_JSON(const JsonDocument& document)
+void Concatenation::from_JSON(const Json& document)
 {
     if (const Json* legacy = legacy_body(document))
-        return Layer::from_JSON(JsonDocument::wrap(get_name(), *legacy));
+        return Layer::from_JSON(Json::wrap(get_name(), *legacy));
 
     Layer::from_JSON(document);
 }
 
-void Concatenation::load_state_from_JSON(const JsonDocument& document)
+void Concatenation::load_state_from_JSON(const Json& document)
 {
     if (const Json* legacy = legacy_body(document))
-        return Layer::load_state_from_JSON(JsonDocument::wrap(get_name(), *legacy));
+        return Layer::load_state_from_JSON(Json::wrap(get_name(), *legacy));
 
     Layer::load_state_from_JSON(document);
 }
@@ -191,9 +191,9 @@ void Concatenation::read_JSON_body(const Json* root)
         label);
 }
 
-void Concatenation::write_JSON_body(JsonWriter& writer) const
+void Concatenation::write_JSON_body(Json& json) const
 {
-    add_json_field(writer, "InputChannels", vector_to_string(concatenation.input_channels, " "));
+    json.set("InputChannels", vector_to_string(concatenation.input_channels, " "));
 }
 
 }

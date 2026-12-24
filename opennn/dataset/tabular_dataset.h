@@ -166,8 +166,8 @@ public:
     void set_data_integer(const Index);
     void set_data_binary_classification();
 
-    void from_JSON(const JsonDocument&) override;
-    void to_JSON(JsonWriter&) const override;
+    void from_JSON(const Json&) override;
+    void to_JSON(Json&) const override;
 
     void read_csv();
 
@@ -219,7 +219,7 @@ protected:
     VectorI variables_missing_values_number;
     Index rows_missing_values_number = 0;
 
-    void missing_values_to_JSON(JsonWriter&) const;
+    void missing_values_to_JSON(Json&) const;
     void missing_values_from_JSON(const Json*) override;
 
     void resize_data_from_JSON(Index) override;

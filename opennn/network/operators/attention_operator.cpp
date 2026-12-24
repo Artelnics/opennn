@@ -714,9 +714,7 @@ void AttentionOperator::apply_unfused(const TensorView& query,
                 [&](const Index length) { return length < source_input.get_shape()[1]; });
         }
         else
-        {
             have_lengths = get_contiguous_source_lengths(source_input, valid_lengths, has_padding);
-        }
 
         if (have_lengths && has_padding)
         {

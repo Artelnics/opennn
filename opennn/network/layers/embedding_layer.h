@@ -69,7 +69,7 @@ public:
     void on_compute_dtype_changed() override { embedding_lookup.compute_dtype = get_compute_dtype(); }
 
     void read_JSON_body(const Json*) override;
-    void write_JSON_body(JsonWriter&) const override;
+    void write_JSON_body(Json&) const override;
 
 private:
 

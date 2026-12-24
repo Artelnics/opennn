@@ -130,6 +130,14 @@ void write_label(const std::filesystem::path& path,
 }
 
 
+void write_text_file(const std::filesystem::path& path, std::string_view content)
+{
+    std::ofstream out(path, std::ios::binary);
+    out.write(content.data(), std::streamsize(content.size()));
+    out.close();
+    if (!out) throw std::runtime_error("Cannot write test file: " + path.string());
+}
+
 void write_classes(const std::filesystem::path& path,
                    std::initializer_list<const char*> names)
 {

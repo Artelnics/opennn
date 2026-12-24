@@ -105,9 +105,9 @@ public:
 
     const string& get_name() const noexcept { return name; }
 
-    virtual void from_JSON(const JsonDocument&);
+    virtual void from_JSON(const Json&);
 
-    virtual void to_JSON(JsonWriter&) const;
+    virtual void to_JSON(Json&) const;
 
     void save(const filesystem::path&) const;
     void load(const filesystem::path&);
@@ -214,7 +214,7 @@ protected:
                                  TrainingResult&,
                                  const BestModelSnapshot&);
 
-    void write_common_json(JsonWriter&) const;
+    void write_common_json(Json&) const;
     void read_common_json(const Json*);
 
     void setup_device_training();

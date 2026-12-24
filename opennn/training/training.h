@@ -37,8 +37,8 @@ public:
     void set_optimization_algorithm(const string&);
 
     TrainingResult train();
-    void from_JSON(const JsonDocument&);
-    void to_JSON(JsonWriter&) const;
+    void from_JSON(const Json&);
+    void to_JSON(Json&) const;
 
     void save(const filesystem::path&) const;
     void load(const filesystem::path&);

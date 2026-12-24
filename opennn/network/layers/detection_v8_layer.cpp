@@ -144,12 +144,12 @@ void DetectionV8::read_JSON_body(const Json* root)
     configure_operator();
 }
 
-void DetectionV8::write_JSON_body(JsonWriter& writer) const
+void DetectionV8::write_JSON_body(Json& json) const
 {
-    add_json_field(writer, "ClassesNumber", to_string(detection.classes_number));
-    add_json_field(writer, "GridSize",      to_string(detection.grid_size));
-    add_json_field(writer, "GridWidth",     to_string(detection.grid_width));
-    add_json_field(writer, "RegMax",        to_string(detection.reg_max));
+    json.set("ClassesNumber", to_string(detection.classes_number));
+    json.set("GridSize",      to_string(detection.grid_size));
+    json.set("GridWidth",     to_string(detection.grid_width));
+    json.set("RegMax",        to_string(detection.reg_max));
 }
 
 }

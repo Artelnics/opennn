@@ -6,7 +6,6 @@
 #include <utility>
 
 #include "opennn/core/string_utilities.h"
-#include "opennn/model_selection/cross_validation.h"
 #include "opennn/model_selection/selection_utilities.h"
 #include "opennn/network/network.h"
 #include "opennn/training/optimizer.h"
@@ -69,7 +68,7 @@ void GrowingNeurons::save(const filesystem::path& file_name) const
 
 void GrowingNeurons::load(const filesystem::path& file_name)
 {
-    from_JSON(load_json_file(file_name));
+    from_JSON(Json::load(file_name));
 }
 
 NeuronsSelectionResult GrowingNeurons::perform_neurons_selection()
@@ -97,8 +96,7 @@ NeuronsSelectionResult GrowingNeurons::perform_neurons_selection()
 
     const auto start = chrono::steady_clock::now();
 
-    const vector<vector<Index>> fold_partition =
-        folds_number > 1 ? build_fold_partition(training, folds_number) : vector<vector<Index>>{};
+    const auto fold_partition = selection_folds(training, folds_number);
 
     ParameterSnapshot warm_snapshot;
     ParameterSnapshot candidate_snapshot;
@@ -119,7 +117,7 @@ NeuronsSelectionResult GrowingNeurons::perform_neurons_selection()
 
         neuron_selection_results.neurons_number_history(epoch) = neurons_number;
 
-        const CandidateEvaluation candidate_evaluation = evaluate_candidate(
+        const auto [minimum_training_error, minimum_validation_error] = evaluate_candidate(
             training, network, folds_number, fold_partition, trials_number, true,
             [&](Index trial, float training_error, float validation_error, bool improved)
             {
@@ -133,16 +131,10 @@ NeuronsSelectionResult GrowingNeurons::perform_neurons_selection()
                     if (warm_start)
                         candidate_snapshot = capture_parameter_snapshot(network);
 
-                    neuron_selection_results.training_error_history(epoch) = training_error;
-                    neuron_selection_results.validation_error_history(epoch) = validation_error;
-
                     if (validation_error < neuron_selection_results.optimum_validation_error)
                     {
-                        neuron_selection_results.optimal_neurons_number = neurons_number;
                         network->copy_parameters_host();
                         neuron_selection_results.optimal_parameters = network->get_parameters_map();
-                        neuron_selection_results.optimum_training_error = training_error;
-                        neuron_selection_results.optimum_validation_error = validation_error;
                     }
                 }
             },
@@ -160,26 +152,23 @@ NeuronsSelectionResult GrowingNeurons::perform_neurons_selection()
             candidate_snapshot = {};
         }
 
-        const float minimum_training_error = candidate_evaluation.training_error;
-        const float minimum_validation_error = candidate_evaluation.validation_error;
-
-        if (folds_number > 1)
+        if (folds_number > 1 || minimum_validation_error < MAX)
         {
             neuron_selection_results.training_error_history(epoch) = minimum_training_error;
             neuron_selection_results.validation_error_history(epoch) = minimum_validation_error;
-
-            if (minimum_validation_error < neuron_selection_results.optimum_validation_error)
-            {
-                neuron_selection_results.optimal_neurons_number = neurons_number;
-                neuron_selection_results.optimal_parameters = VectorR();
-                neuron_selection_results.optimum_training_error = minimum_training_error;
-                neuron_selection_results.optimum_validation_error = minimum_validation_error;
-            }
-
-            if (display)
-                logging::info() << "Neurons: " << neurons_number << ", " << folds_number
-                     << "-fold CV validation error " << minimum_validation_error << "\n";
         }
+
+        if (minimum_validation_error < neuron_selection_results.optimum_validation_error)
+        {
+            neuron_selection_results.optimal_neurons_number = neurons_number;
+            if (folds_number > 1) neuron_selection_results.optimal_parameters.resize(0);
+            neuron_selection_results.optimum_training_error = minimum_training_error;
+            neuron_selection_results.optimum_validation_error = minimum_validation_error;
+        }
+
+        if (display && folds_number > 1)
+            logging::info() << "Neurons: " << neurons_number << ", " << folds_number
+                 << "-fold CV validation error " << minimum_validation_error << "\n";
 
         elapsed_time = get_elapsed_time(start);
 
@@ -243,11 +232,11 @@ NeuronsSelectionResult GrowingNeurons::perform_neurons_selection()
     return neuron_selection_results;
 }
 
-void GrowingNeurons::to_JSON(JsonWriter& printer) const
+void GrowingNeurons::to_JSON(Json& json) const
 {
-    printer.open_element("GrowingNeurons");
+    Json& settings = json.append_object("GrowingNeurons");
 
-    write_json(printer, {
+    settings.set({
         {"MinimumNeurons", minimum_neurons},
         {"MaximumNeurons", maximum_neurons},
         {"NeuronsIncrement", neurons_increment},
@@ -259,11 +248,9 @@ void GrowingNeurons::to_JSON(JsonWriter& printer) const
         {"MaximumTime", maximum_time},
         {"FoldsNumber", folds_number}
     });
-
-    printer.close_element();
 }
 
-void GrowingNeurons::from_JSON(const JsonDocument& document)
+void GrowingNeurons::from_JSON(const Json& document)
 {
     const Json* root_element = get_json_root(document, "GrowingNeurons");
 

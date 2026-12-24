@@ -60,7 +60,7 @@ public:
     float* link_states(float*, Device) override;
 
     void read_JSON_body(const Json*) override;
-    void write_JSON_body(JsonWriter&) const override;
+    void write_JSON_body(Json&) const override;
 
     string write_expression(const vector<string>&,
                             const vector<string>&) const override;

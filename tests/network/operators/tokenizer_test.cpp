@@ -168,12 +168,10 @@ TEST(WordLevelTokenizer, LayerJsonRoundTripPreservesCustomFramingAndVocabularyBu
 
         Tokenizer original(Shape{4});
         original.set_tokenizer(std::move(tokenizer));
-        JsonWriter writer;
-        original.to_JSON(writer);
-        JsonDocument document;
-        document.set_root(Json::parse(writer.c_str()));
+        Json document;
+        original.to_JSON(document);
         Tokenizer restored;
-        restored.from_JSON(document);
+        restored.from_JSON(Json::parse(document.dump()));
 
         ASSERT_NE(restored.get_tokenizer(), nullptr);
         EXPECT_EQ(restored.get_tokenizer()->encode_sequence("hello", 4), expected);
@@ -215,11 +213,8 @@ TEST(WordLevelTokenizer, FingerprintIncludesFramingAndUnknownFallback)
     different_unknown.set_vocabulary(no_unknown);
     EXPECT_NE(unframed.fingerprint(), different_unknown.fingerprint());
 
-    JsonWriter writer;
-    writer.open_element("WordLevel");
-    different_unknown.to_JSON(writer);
-    writer.close_element();
-    const Json saved = Json::parse(writer.c_str());
+    Json saved;
+    different_unknown.to_JSON(saved.append_object("WordLevel"));
     WordLevelTokenizer restored;
     restored.from_JSON(saved.find("WordLevel"));
     EXPECT_EQ(restored.token_to_id("missing"), different_unknown.token_to_id("missing"));

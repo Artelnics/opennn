@@ -232,9 +232,9 @@ void ImageDataset::clear_training_scaling() noexcept
     if (is_device_resident()) disable_device_residency();
 }
 
-void ImageDataset::to_JSON(JsonWriter& printer) const
+void ImageDataset::to_JSON(Json& json) const
 {
-    write_json_header(printer, {
+    Json& dataset_json = write_dataset_json(json, {
         {"FileType", "image"},
         {"Path", data_path.string()},
         {"HasSamplesId", has_sample_ids},
@@ -255,7 +255,7 @@ void ImageDataset::to_JSON(JsonWriter& printer) const
         {"StorageMode", get_storage_mode_string()}
     });
 
-    write_json_footer(printer);
+    dataset_json.set("Display", display);
 }
 
 void ImageDataset::augment_inputs(const span<float> input_data, Index batch_size) const
@@ -336,7 +336,7 @@ void ImageDataset::apply_augmentation_transforms(span<float> input_data,
     }
 }
 
-void ImageDataset::from_JSON(const JsonDocument& data_set_document)
+void ImageDataset::from_JSON(const Json& data_set_document)
 {
     const Json* const image_dataset_element = get_json_root(data_set_document, "Dataset");
 
@@ -624,17 +624,7 @@ void ImageDataset::write_image_cache(const vector<filesystem::path>& paths, cons
     const Index channels = input_shape[2];
     const Index pixels_number = Index(pixel_number);
 
-    filesystem::create_directories(cache_path.parent_path());
-    filesystem::path staging;
-    do
-    {
-        staging = cache_path.parent_path() / (".images-" + to_string(random_device{}()));
-    }
-    while (!filesystem::create_directory(staging));
-    const ScopeExit cleanup([&] { error_code ec; filesystem::remove(staging, ec); });
-
-    FileWriter writer;
-    writer.open(staging / "images.bin");
+    FileWriter writer(cache_path);
 
     vector<float> tmp(static_cast<size_t>(pixels_number));
     vector<uint8_t> pixels(static_cast<size_t>(pixels_number));
@@ -655,7 +645,7 @@ void ImageDataset::write_image_cache(const vector<filesystem::path>& paths, cons
 
     writer.write(span(trailer));
 
-    writer.finish_with_rename(cache_path);
+    writer.commit();
 }
 
 optional<ImageTransformBatch> ImageDataset::get_gpu_image_transform(Index samples) const
@@ -780,9 +770,7 @@ void ImageDataset::fill_inputs(const vector<Index>& sample_indices,
     const bool scale_in_fill = !apply_augmentation && storage_mode != StorageMode::Matrix;
 
     if (storage_mode == StorageMode::Matrix)
-    {
         fill_tensor_data(data, samples.sources, input_indices, input_span, column_contiguity);
-    }
     else
     {
         string omp_error;

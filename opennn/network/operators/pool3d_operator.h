@@ -4,6 +4,7 @@
 #pragma once
 
 #include "opennn/network/operators/operator.h"
+#include "opennn/network/operators/pooling_method.h"
 
 namespace opennn
 {
@@ -17,7 +18,8 @@ void first_token_3d_backward(const TensorView&, TensorView&);
 
 struct Pool3dOperator : Operator
 {
-    enum Method { Max, Average, First };
+    using Method = PoolingMethod;
+    static constexpr Method Max = Method::MaxPooling, Average = Method::AveragePooling, First = Method::FirstToken;
     Method method = Average;
 
     void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;

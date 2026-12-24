@@ -500,13 +500,10 @@ void TabularDataset::read_csv()
     const string separator_string = get_separator_string();
     const char file_separator = separator_string.empty() ? ',' : separator_string[0];
 
-    CsvReader::Result parsed =
-        CsvReader(
-            [this](const string_view line)
-            {
-                check_separators(line);
-            })
-        .read(data_path);
+    CsvFile parsed = CsvFile::load(data_path, [this](const string_view line)
+    {
+        check_separators(line);
+    });
 
     const bool has_quotes = parsed.has_quotes;
     vector<string_view>& lines = parsed.lines;
@@ -669,7 +666,7 @@ Index TabularDataset::append_csv(const filesystem::path& path, const Index verif
     const string separator_string = get_separator_string();
     const char separator = separator_string.empty() ? ',' : separator_string[0];
 
-    CsvReader::Result parsed = CsvReader([this](const string_view line) { check_separators(line); }).read(path);
+    CsvFile parsed = CsvFile::load(path, [this](const string_view line) { check_separators(line); });
     vector<string_view>& lines = parsed.lines;
 
     throw_if(lines.empty(), "File {} is empty or contains no valid data rows.", path.string());
@@ -815,9 +812,7 @@ DateFormat TabularDataset::configure_csv_columns(vector<string_view>& lines,
             if(is_numeric_column
                && !is_missing_token(token, missing_values_label)
                && !is_numeric_string(token, number_format))
-            {
                 is_numeric_column = false;
-            }
 
             if(is_date_column
                && date_check_count < max_date_checks
@@ -859,20 +854,15 @@ DateFormat TabularDataset::configure_csv_columns(vector<string_view>& lines,
                 header_tokens.end()));
     }
     else
-    {
         set_default_variable_names();
-    }
 
     const DateFormat date_format =
         infer_column_types(lines, file_separator, has_quotes);
 
     for(Variable& variable : variables)
     {
-        if(variable.is_categorical()
-           && variable.get_categories_number() == 2)
-        {
+        if(variable.is_categorical() && variable.get_categories_number() == 2)
             variable.type = VariableType::Binary;
-        }
     }
 
     for(Variable& variable : variables)
@@ -934,8 +924,7 @@ void TabularDataset::load_csv_data(const vector<string_view>& lines,
         cache_reader.close();
         clear_cache_derived_state();
         cache_path = cache_file_path();
-        filesystem::create_directories(cache_path.parent_path());
-        cache_writer.open(cache_path.string() + ".tmp");
+        cache_writer.open(cache_path);
         cache_columns_number = feature_columns;
     }
     else
@@ -970,7 +959,7 @@ void TabularDataset::load_csv_data(const vector<string_view>& lines,
     parser.throw_parse_error(has_header ? 2 : 1);
     if(binary_storage)
     {
-        cache_writer.finish_with_rename(cache_path);
+        cache_writer.commit();
         cache_reader.open(cache_path);
     }
 
@@ -1032,13 +1021,9 @@ DateFormat TabularDataset::infer_column_types(
             const bool numeric = is_numeric_string(token, number_format);
 
             if(numeric)
-            {
                 ++numeric_tokens;
-            }
             else if(first_unparseable.empty())
-            {
                 first_unparseable = token;
-            }
 
             if(variable.is_categorical())
                 continue;
@@ -1092,9 +1077,7 @@ DateFormat TabularDataset::infer_column_types(
            {
                return variable.is_categorical();
            }))
-    {
         return date_format;
-    }
 
     vector<unordered_set<string>>
         unique_categories(static_cast<size_t>(variables_number));

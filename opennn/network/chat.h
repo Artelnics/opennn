@@ -104,43 +104,38 @@ struct GenerationParserSpec
     vector<vector<Index>> stop_sequences;
 };
 
-class ChatTemplate
+class ChatTemplate final
 {
 public:
-    virtual ~ChatTemplate() = default;
+    using RenderPrompt = function<vector<Index>(const vector<ChatMessage>&, ReasoningMode, const TokenizerOperator&)>;
+    using MakeParserSpec = function<GenerationParserSpec(ReasoningMode, const TokenizerOperator&)>;
 
-    virtual bool supports_reasoning() const noexcept = 0;
-    virtual ReasoningMode default_reasoning_mode() const noexcept = 0;
+    // Both callbacks receive a resolved mode. A reasoning profile enables reasoning support.
+    ChatTemplate(RenderPrompt, MakeParserSpec, SamplingConfig direct = {},
+                 optional<SamplingConfig> reasoning = nullopt,
+                 ReasoningMode default_mode = ReasoningMode::Disabled);
+    static ChatTemplate qwen3();
 
+    bool supports_reasoning() const noexcept { return reasoning_sampling.has_value(); }
+    ReasoningMode default_reasoning_mode() const noexcept { return default_mode; }
     ReasoningMode resolve_reasoning_mode(ReasoningMode) const;
-
-    virtual SamplingConfig default_sampling(ReasoningMode) const = 0;
-
-    virtual vector<Index> render(const vector<ChatMessage>&,
-                                 ReasoningMode,
-                                 const TokenizerOperator&) const = 0;
-
-    virtual GenerationParserSpec parser_spec(ReasoningMode,
-                                              const TokenizerOperator&) const = 0;
-};
-
-class Qwen3ChatTemplate final : public ChatTemplate
-{
-public:
-    bool supports_reasoning() const noexcept override { return true; }
-    ReasoningMode default_reasoning_mode() const noexcept override
+    SamplingConfig default_sampling(ReasoningMode) const;
+    vector<Index> render(const vector<ChatMessage>& messages, ReasoningMode mode,
+                         const TokenizerOperator& tokenizer) const
     {
-        return ReasoningMode::Enabled;
+        return render_prompt(messages, resolve_reasoning_mode(mode), tokenizer);
+    }
+    GenerationParserSpec parser_spec(ReasoningMode mode, const TokenizerOperator& tokenizer) const
+    {
+        return make_parser_spec(resolve_reasoning_mode(mode), tokenizer);
     }
 
-    SamplingConfig default_sampling(ReasoningMode) const override;
-
-    vector<Index> render(const vector<ChatMessage>&,
-                         ReasoningMode,
-                         const TokenizerOperator&) const override;
-
-    GenerationParserSpec parser_spec(ReasoningMode,
-                                      const TokenizerOperator&) const override;
+private:
+    RenderPrompt render_prompt;
+    MakeParserSpec make_parser_spec;
+    SamplingConfig direct_sampling;
+    optional<SamplingConfig> reasoning_sampling;
+    ReasoningMode default_mode;
 };
 
 class GenerationParser
@@ -199,7 +194,7 @@ public:
 
     ChatSession(Network&,
                 const TokenizerOperator&,
-                unique_ptr<ChatTemplate>,
+                ChatTemplate,
                 unsigned long long seed = 0);
     ~ChatSession();
 

@@ -440,7 +440,7 @@ void resolve_roles(RecordLayout& layout, bool has_ids)
         }
 }
 
-RecordLayout scan_record_layout(const CsvReader::Result& source, char separator,
+RecordLayout scan_record_layout(const CsvFile& source, char separator,
                                 bool has_header, bool has_ids,
                                 const vector<TextDataset::Column>& declared)
 {
@@ -506,7 +506,7 @@ bool split_record(string_view line, const RecordLayout& layout, string& scratch,
     return fields.size() == layout.fields_number;
 }
 
-RecordLayout masked_record_layout(const CsvReader::Result& source, bool has_header)
+RecordLayout masked_record_layout(const CsvFile& source, bool has_header)
 {
     RecordLayout layout;
     layout.first = has_header && !source.lines.empty() ? 1 : 0;
@@ -520,7 +520,7 @@ RecordLayout masked_record_layout(const CsvReader::Result& source, bool has_head
 
 void TextDataset::load_documents(Documents& documents) const
 {
-    const CsvReader::Result source = CsvReader().read(data_path);
+    const CsvFile source = CsvFile::load(data_path);
     const bool masked = options.input_layout == InputLayout::TokensAndMask;
     const string delimiter = get_separator_string();
     const char separator_char = delimiter.empty() ? '\t' : delimiter[0];
@@ -613,7 +613,7 @@ void TextDataset::for_each_record(const function<bool(Index, const Record&)>& vi
 {
     if (data_path.empty() || !filesystem::exists(data_path)) return;
 
-    const CsvReader::Result source = CsvReader().read(data_path);
+    const CsvFile source = CsvFile::load(data_path);
     const string delimiter = get_separator_string();
     const char separator_char = delimiter.empty() ? '\t' : delimiter[0];
     const RecordLayout layout = scan_record_layout(source, separator_char, has_header,
@@ -856,11 +856,7 @@ void TextDataset::write_records(Index samples, const function<void(Index, span<i
     FileWriter writer;
     if (storage_mode == StorageMode::Matrix)
         data.resize(samples, get_features_number());
-    if (uses_cache())
-    {
-        filesystem::create_directories(cache_path.parent_path());
-        writer.open(cache_path.string() + ".tmp");
-    }
+    if (uses_cache()) writer.open(cache_path);
     vector<int32_t> record(size_t(record_tokens), 0);
     for (Index sample = 0; sample < samples; ++sample)
     {
@@ -871,7 +867,7 @@ void TextDataset::write_records(Index samples, const function<void(Index, span<i
     }
     if (uses_cache())
     {
-        writer.finish_with_rename(cache_path);
+        writer.commit();
         cache_reader.open(cache_path);
     }
 }
@@ -1079,26 +1075,25 @@ VectorI TextDataset::calculate_target_distribution() const
     return distribution;
 }
 
-void TextDataset::write_configuration(JsonWriter& writer) const
+void TextDataset::write_configuration(Json& json) const
 {
-    write_json(writer, {
+    json.set({
         {"Task", task_names.to_string(options.task)},
         {"InputLayout", layout_names.to_string(options.input_layout)},
         {"SequenceLength", options.sequence_length},
         {"MaximumVocabularySize", options.maximum_vocabulary_size},
         {"MinimumTokenFrequency", options.minimum_token_frequency},
         {"InputSequenceLength", get_sequence_length(token_role())},
-        {"TargetSequenceLength", get_sequence_length(VariableRole::Target)},
-        {"Labels", json_array(labels)},
-        {"TextColumns", columns_to_JSON(columns)}
+        {"TargetSequenceLength", get_sequence_length(VariableRole::Target)}
     });
+    json.set("Labels", json_array(labels));
+    json.set("TextColumns", columns_to_JSON(columns));
     const auto write_tokenizer = [&](const char* name, const TokenizerOperator* value, bool fixed, const string& identity)
     {
         if (!value) return;
-        writer.open_element(name);
-        write_json(writer, {{"Kind", value->get_kind()}, {"FixedVocabulary", fixed}, {"Identity", identity}});
-        value->to_JSON(writer);
-        writer.close_element();
+        Json& tokenizer_json = json.append_object(name);
+        tokenizer_json.set({{"Kind", value->get_kind()}, {"FixedVocabulary", fixed}, {"Identity", identity}});
+        value->to_JSON(tokenizer_json);
     };
     write_tokenizer("InputTokenizer", tokenizer.get(), fixed_vocabulary, tokenizer_identity);
     write_tokenizer("TargetTokenizer", target_tokenizer.get(), fixed_target_vocabulary, target_tokenizer_identity);
@@ -1136,7 +1131,7 @@ bool TextDataset::load_cache(const filesystem::path& metadata_path)
 {
     try
     {
-        const JsonDocument document = load_json_file(metadata_path);
+        const Json document = Json::load(metadata_path);
         const Json* root = get_json_root(document, "TextCache");
         if (read_json_index(root, "Version") != 3
             || read_json_string(root, "Key") != cache_path.filename().string()) return false;
@@ -1191,33 +1186,32 @@ bool TextDataset::load_cache(const filesystem::path& metadata_path)
 
 void TextDataset::save_cache(const filesystem::path& metadata_path) const
 {
-    JsonWriter metadata;
-    metadata.open_element("TextCache");
-    write_json(metadata, {{"Version", 3}, {"Key", cache_path.filename().string()},
-                          {"SamplesNumber", get_samples_number()}, {"SampleIds", json_array(sample_ids)}});
-    write_configuration(metadata);
-    metadata.close_element();
-    FileWriter writer;
-    writer.open(metadata_path.string() + ".tmp");
-    const string contents = metadata.c_str();
+    Json metadata;
+    Json& cache_json = metadata.append_object("TextCache");
+    cache_json.set({{"Version", 3}, {"Key", cache_path.filename().string()},
+                    {"SamplesNumber", get_samples_number()}});
+    cache_json.set("SampleIds", json_array(sample_ids));
+    write_configuration(cache_json);
+    FileWriter writer(metadata_path);
+    const string contents = metadata.dump();
     writer.write(span(contents));
-    writer.finish_with_rename(metadata_path);
+    writer.commit();
 }
 
-void TextDataset::to_JSON(JsonWriter& writer) const
+void TextDataset::to_JSON(Json& json) const
 {
-    write_json_header(writer, {
+    Json& dataset_json = write_dataset_json(json, {
         {"FileType", "txt"}, {"Path", data_path.string()},
         {"Separator", get_separator_name()}, {"HasHeader", has_header},
         {"HasSamplesId", has_sample_ids}, {"Codification", get_codification_string()},
         {"StorageMode", get_storage_mode_string()}
     });
-    preview_data_to_JSON(writer);
-    write_configuration(writer);
-    write_json_footer(writer);
+    preview_data_to_JSON(dataset_json);
+    write_configuration(dataset_json);
+    dataset_json.set("Display", display);
 }
 
-void TextDataset::from_JSON(const JsonDocument& document)
+void TextDataset::from_JSON(const Json& document)
 {
     invalidate_data();
     cache_reader.close();

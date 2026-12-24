@@ -51,9 +51,9 @@ public:
 
     string get_name() const { return name; }
 
-    virtual void from_JSON(const JsonDocument&) = 0;
+    virtual void from_JSON(const Json&) = 0;
 
-    virtual void to_JSON(JsonWriter&) const = 0;
+    virtual void to_JSON(Json&) const = 0;
 
     void save(const filesystem::path&) const;
     void load(const filesystem::path&);

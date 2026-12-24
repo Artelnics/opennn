@@ -35,8 +35,8 @@ public:
     Index get_minimum_inputs_number() const override { return 1; }
     Index get_maximum_inputs_number() const override { return 1; }
     InputSelectionResult perform_input_selection() override { return {}; }
-    void from_JSON(const JsonDocument&) override {}
-    void to_JSON(JsonWriter&) const override {}
+    void from_JSON(const Json&) override {}
+    void to_JSON(Json&) const override {}
 };
 
 }
@@ -57,23 +57,21 @@ TEST(ModelSelectionTest, InputSelectionConfigurationRoundTrips)
 {
     Training training;
     ModelSelection selection(&training);
-    JsonWriter writer;
-    selection.to_JSON(writer);
-    JsonDocument document;
-    document.set_root(Json::parse(writer.c_str()));
-    const Json& configuration = document.get_root().at("ModelSelection");
+    Json document;
+    selection.to_JSON(document);
+    const Json& configuration = document.at("ModelSelection");
     EXPECT_FALSE(configuration.has("InputsSelection"));
     const Json& input = configuration.at("InputSelection");
     EXPECT_EQ(input.at("InputSelectionMethod").as_string(), "GrowingInputs");
     EXPECT_TRUE(input.has("GrowingInputs"));
 
     ModelSelection restored(&training);
-    restored.from_JSON(document);
+    restored.from_JSON(Json::parse(document.dump()));
     EXPECT_EQ(restored.get_input_selection_name(), "GrowingInputs");
     EXPECT_EQ(restored.get_training(), &training);
-    JsonWriter restored_writer;
+    Json restored_writer;
     restored.to_JSON(restored_writer);
-    EXPECT_EQ(Json::parse(restored_writer.c_str()).dump(), document.get_root().dump());
+    EXPECT_EQ(restored_writer.dump(), document.dump());
 }
 
 TEST(ModelSelectionTest, RunsTheConfiguredStrategiesAfterLoading)
@@ -89,9 +87,9 @@ TEST(ModelSelectionTest, RunsTheConfiguredStrategiesAfterLoading)
         training.get_optimization_algorithm()->set_maximum_epochs(1);
 
         ModelSelection selection(&training);
-        JsonWriter writer;
+        Json writer;
         selection.to_JSON(writer);
-        Json config = Json::parse(writer.c_str()).at("ModelSelection");
+        Json config = writer.at("ModelSelection");
         Json& neurons = config["NeuronSelection"]["GrowingNeurons"];
         neurons.set("MaximumEpochsNumber", 1);
         neurons.set("TrialsNumber", 1);
@@ -101,12 +99,12 @@ TEST(ModelSelectionTest, RunsTheConfiguredStrategiesAfterLoading)
         strategy->set_maximum_inputs_number(2);
         if (auto* genetic = dynamic_cast<GeneticAlgorithm*>(strategy.get()))
             genetic->set_individuals_number(4);
-        JsonWriter settings;
+        Json settings;
         strategy->to_JSON(settings);
         Json& input = config["InputSelection"];
         input.set("InputSelectionMethod", method);
-        input.set(method, Json::parse(settings.c_str()).at(method));
-        selection.from_JSON(JsonDocument::wrap("ModelSelection", config));
+        input.set(method, settings.at(method));
+        selection.from_JSON(Json::wrap("ModelSelection", config));
 
         EXPECT_EQ(selection.get_input_selection_name(), method);
         EXPECT_EQ(selection.perform_neurons_selection().optimal_neurons_number, 1);

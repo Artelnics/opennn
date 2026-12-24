@@ -65,9 +65,9 @@ void Embedding::read_JSON_body(const Json* embedding_layer_element)
     set_weights_follow_compute_dtype(read_json_bool(embedding_layer_element, "WeightsFollowComputeDtype", embedding_lookup.weights_follow_compute_dtype));
 }
 
-void Embedding::write_JSON_body(JsonWriter& printer) const
+void Embedding::write_JSON_body(Json& json) const
 {
-    write_json(printer, {
+    json.set({
         {"VocabularySize", get_vocabulary_size()},
         {"ScaleEmbedding", embedding_lookup.scale_embedding},
         {"AddPositionalEncoding", embedding_lookup.add_positional_encoding},

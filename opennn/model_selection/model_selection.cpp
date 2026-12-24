@@ -36,30 +36,24 @@ void ModelSelection::set_input_selection(const string& new_input_selection)
     input_selection->set(training);
 }
 
-void ModelSelection::to_JSON(JsonWriter& printer) const
+void ModelSelection::to_JSON(Json& json) const
 {
-    printer.open_element("ModelSelection");
+    Json& selection_json = json.append_object("ModelSelection");
 
-    printer.open_element("NeuronSelection");
+    Json& neuron_selection_json = selection_json.append_object("NeuronSelection");
 
-    add_json_field(printer, "NeuronsSelectionMethod", neurons_selection.get_name());
+    neuron_selection_json.set("NeuronsSelectionMethod", neurons_selection.get_name());
 
-    neurons_selection.to_JSON(printer);
+    neurons_selection.to_JSON(neuron_selection_json);
 
-    printer.close_element();
+    Json& input_selection_json = selection_json.append_object("InputSelection");
 
-    printer.open_element("InputSelection");
+    input_selection_json.set("InputSelectionMethod", input_selection->get_name());
 
-    add_json_field(printer, "InputSelectionMethod", input_selection->get_name());
-
-    input_selection->to_JSON(printer);
-
-    printer.close_element();
-
-    printer.close_element();
+    input_selection->to_JSON(input_selection_json);
 }
 
-void ModelSelection::from_JSON(const JsonDocument& document)
+void ModelSelection::from_JSON(const Json& document)
 {
     const Json* root_element = get_json_root(document, "ModelSelection");
 
@@ -67,25 +61,19 @@ void ModelSelection::from_JSON(const JsonDocument& document)
 
     const string selection_method = read_json_string(neurons_selection_element, "NeuronsSelectionMethod");
 
-    const Json* neurons_selection_method_element = neurons_selection_element->find(selection_method.c_str());
-
-    throw_if(!neurons_selection_method_element,
-             "{} element is nullptr.\n", selection_method);
+    throw_if(selection_method != neurons_selection.get_name(),
+             "Unknown neuron selection method: {}", selection_method);
 
     neurons_selection.set(training);
-    neurons_selection.from_JSON(JsonDocument::wrap(selection_method, *neurons_selection_method_element));
+    neurons_selection.from_JSON(*neurons_selection_element);
 
     const Json* input_selection_element = require_json_field(root_element, "InputSelection");
 
     const string inputs_method = read_json_string(input_selection_element, "InputSelectionMethod");
 
-    const Json* input_selection_method_element = input_selection_element->find(inputs_method.c_str());
-
-    throw_if(!input_selection_method_element,
-             "{} element is nullptr.\n", inputs_method);
-
+    require_json_field(input_selection_element, inputs_method);
     set_input_selection(inputs_method);
-    input_selection->from_JSON(JsonDocument::wrap(inputs_method, *input_selection_method_element));
+    input_selection->from_JSON(*input_selection_element);
 }
 
 void ModelSelection::save(const filesystem::path& file_name) const
@@ -95,7 +83,7 @@ void ModelSelection::save(const filesystem::path& file_name) const
 
 void ModelSelection::load(const filesystem::path& file_name)
 {
-    from_JSON(load_json_file(file_name));
+    from_JSON(Json::load(file_name));
 }
 
 }

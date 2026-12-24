@@ -542,13 +542,8 @@ void Pooling::set(const Shape& new_input_shape,
     pool.padding_height  = new_padding_dimensions[0];
     pool.padding_width   = new_padding_dimensions[1];
 
-    pool.method = new_pooling_method == PoolingMethod::MaxPooling
-                ? PoolOperator::Max
-                : PoolOperator::Average;
-
     set_label(new_label);
-
-    update_pool_operator();
+    set_pooling_method(new_pooling_method);
 }
 
 void Pooling::apply_input_shape(const Shape& new_input_shape)
@@ -569,9 +564,9 @@ void Pooling::apply_input_shape(const Shape& new_input_shape)
 
 void Pooling::set_pooling_method(PoolingMethod new_pooling_method)
 {
+    // Spatial pooling treats FirstToken as average in existing models.
     pool.method = new_pooling_method == PoolingMethod::MaxPooling
-                ? PoolOperator::Max
-                : PoolOperator::Average;
+        ? PoolingMethod::MaxPooling : PoolingMethod::AveragePooling;
 
     update_pool_operator();
 }
@@ -611,11 +606,7 @@ void Pooling::read_JSON_body(const Json* pooling_layer_element)
     pool.column_stride   = stride_shape[1];
     pool.padding_height  = padding_shape[0];
     pool.padding_width   = padding_shape[1];
-    pool.method = new_pooling_method == PoolingMethod::MaxPooling
-                ? PoolOperator::Max
-                : PoolOperator::Average;
-
-    update_pool_operator();
+    set_pooling_method(new_pooling_method);
 }
 
 string Pooling::write_expression(const vector<string>& inputs, const vector<string>& outputs) const
@@ -649,9 +640,9 @@ string Pooling::write_expression(const vector<string>& inputs, const vector<stri
     return code.str();
 }
 
-void Pooling::write_JSON_body(JsonWriter& printer) const
+void Pooling::write_JSON_body(Json& json) const
 {
-    write_json(printer, {
+    json.set({
         {"PoolHeight", get_pool_height()},
         {"PoolWidth", get_pool_width()},
         {"PoolingMethod", pooling_method_to_string(get_pooling_method())},

@@ -86,7 +86,7 @@ vector<Index> encode_required(const TokenizerOperator& tokenizer,
 {
     const vector<Index> ids = tokenizer.encode(text);
     throw_if(ids.empty(),
-             format("Qwen3ChatTemplate: '{}' produced no tokens.", label));
+             format("Qwen3 chat: '{}' produced no tokens.", label));
     return ids;
 }
 
@@ -99,7 +99,7 @@ string_view role_name(ChatRole role)
     case ChatRole::Assistant: return "assistant";
     }
 
-    throw runtime_error("Qwen3ChatTemplate: unknown chat role.");
+    throw runtime_error("Qwen3 chat: unknown chat role.");
 }
 
 SamplingConfig clamp_sampling(const SamplingConfig& sampling_config)
@@ -232,39 +232,34 @@ Index sample_token(VectorR& probabilities,
     return sample_token_with_workspace(probabilities, sampling_config, history, workspace);
 }
 
-ReasoningMode ChatTemplate::resolve_reasoning_mode(
-    const ReasoningMode requested) const
+ChatTemplate::ChatTemplate(RenderPrompt prompt, MakeParserSpec parser, SamplingConfig direct,
+                           optional<SamplingConfig> reasoning, ReasoningMode default_reasoning)
+    : render_prompt(std::move(prompt)), make_parser_spec(std::move(parser)),
+      direct_sampling(direct), reasoning_sampling(reasoning), default_mode(default_reasoning)
 {
-    if (requested == ReasoningMode::Automatic)
-        return supports_reasoning()
-            ? default_reasoning_mode()
-            : ReasoningMode::Disabled;
+    throw_if(!render_prompt || !make_parser_spec, "ChatTemplate requires prompt and parser functions.");
+    throw_if(default_mode == ReasoningMode::Automatic
+             || (default_mode == ReasoningMode::Enabled && !supports_reasoning()),
+             "ChatTemplate: invalid default reasoning mode for the supplied profiles.");
+}
 
+ReasoningMode ChatTemplate::resolve_reasoning_mode(ReasoningMode requested) const
+{
     throw_if(requested == ReasoningMode::Enabled && !supports_reasoning(),
              "ChatTemplate: this model does not support reasoning.");
-    return requested;
+    return requested == ReasoningMode::Automatic ? default_mode : requested;
 }
 
-SamplingConfig Qwen3ChatTemplate::default_sampling(
-    const ReasoningMode requested) const
+SamplingConfig ChatTemplate::default_sampling(ReasoningMode mode) const
 {
-    const ReasoningMode mode = resolve_reasoning_mode(requested);
-
-    SamplingConfig config;
-    config.temperature = mode == ReasoningMode::Enabled ? 0.6f : 0.7f;
-    config.top_k = 20;
-    config.top_p = mode == ReasoningMode::Enabled ? 0.95f : 0.8f;
-    config.repetition_penalty = 1.0f;
-    return config;
+    return resolve_reasoning_mode(mode) == ReasoningMode::Enabled ? *reasoning_sampling : direct_sampling;
 }
 
-vector<Index> Qwen3ChatTemplate::render(
-    const vector<ChatMessage>& messages,
-    const ReasoningMode requested,
-    const TokenizerOperator& tokenizer) const
+namespace
 {
-    const ReasoningMode mode = resolve_reasoning_mode(requested);
 
+vector<Index> render_qwen3(const vector<ChatMessage>& messages, ReasoningMode mode, const TokenizerOperator& tokenizer)
+{
     string prompt;
     for (const ChatMessage& message : messages)
     {
@@ -283,12 +278,8 @@ vector<Index> Qwen3ChatTemplate::render(
     return encode_required(tokenizer, prompt, "chat prompt");
 }
 
-GenerationParserSpec Qwen3ChatTemplate::parser_spec(
-    const ReasoningMode requested,
-    const TokenizerOperator& tokenizer) const
+GenerationParserSpec qwen3_parser_spec(ReasoningMode mode, const TokenizerOperator& tokenizer)
 {
-    const ReasoningMode mode = resolve_reasoning_mode(requested);
-
     GenerationParserSpec parser;
     parser.initial_channel = mode == ReasoningMode::Enabled
         ? GenerationChannel::Reasoning
@@ -300,6 +291,14 @@ GenerationParserSpec Qwen3ChatTemplate::parser_spec(
         encode_required(tokenizer, "<|endoftext|>", "<|endoftext|>")
     };
     return parser;
+}
+
+}
+
+ChatTemplate ChatTemplate::qwen3()
+{
+    return {render_qwen3, qwen3_parser_spec, {.temperature = 0.7f, .top_k = 20, .top_p = 0.8f},
+            SamplingConfig{.temperature = 0.6f, .top_k = 20, .top_p = 0.95f}, ReasoningMode::Enabled};
 }
 
 GenerationParser::GenerationParser(
@@ -1020,7 +1019,7 @@ struct ChatSession::Impl
 
     Impl(Network& new_network,
          const TokenizerOperator& new_tokenizer,
-         unique_ptr<ChatTemplate> new_template,
+         ChatTemplate new_template,
          unsigned long long new_seed)
         : network(&new_network),
           tokenizer(&new_tokenizer),
@@ -1033,8 +1032,6 @@ struct ChatSession::Impl
                          ? Index(0)
                          : new_network.get_output_shape().back())
     {
-        throw_if(!chat_template,
-                 "ChatSession: chat template is not set.");
         throw_if(context_length <= 0,
                  "ChatSession: network has no token sequence input.");
         throw_if(vocabulary <= 1,
@@ -1093,17 +1090,15 @@ struct ChatSession::Impl
     void warm_up()
     {
 #ifdef OPENNN_HAS_CUDA
-        if (gpu)
-        {
+        if (!gpu) return;
 
-            const Index warmup_tokens = prefill.get_sequence_capacity();
-            fill_n(token_window.begin(), size_t(warmup_tokens), 0.0f);
-            run_prefill(prefill, prefill_inputs, *network, warmup_tokens, 0);
-            stage_token(token_device, 0);
-            run_decode(0, 0);
-            run_decode(0, 0);
-            device::synchronize(device::get_compute_stream());
-        }
+        const Index warmup_tokens = prefill.get_sequence_capacity();
+        fill_n(token_window.begin(), size_t(warmup_tokens), 0.0f);
+        run_prefill(prefill, prefill_inputs, *network, warmup_tokens, 0);
+        stage_token(token_device, 0);
+        run_decode(0, 0);
+        run_decode(0, 0);
+        device::synchronize(device::get_compute_stream());
 #endif
     }
 
@@ -1231,7 +1226,7 @@ struct ChatSession::Impl
 
     Network* network = nullptr;
     const TokenizerOperator* tokenizer = nullptr;
-    unique_ptr<ChatTemplate> chat_template;
+    optional<ChatTemplate> chat_template;
 #ifndef OPENNN_NO_VISION
     unique_ptr<ClassicGenerationState> classic;
 #endif
@@ -1270,7 +1265,7 @@ ChatSession::ChatSession(TextGenerationNetwork& network)
 ChatSession::ChatSession(
     Network& network,
     const TokenizerOperator& tokenizer,
-    unique_ptr<ChatTemplate> chat_template,
+    ChatTemplate chat_template,
     const unsigned long long seed)
     : impl(make_unique<Impl>(network, tokenizer,
                              std::move(chat_template), seed))
@@ -1583,7 +1578,7 @@ ChatResponse ChatSession::send(
     const ReasoningMode mode =
         resolve_reasoning_mode(options.reasoning_mode);
     const SamplingConfig sampling =
-        options.sampling.value_or(default_sampling(mode));
+        options.sampling ? *options.sampling : default_sampling(mode);
 
 #ifndef OPENNN_NO_VISION
     if (impl->classic)
@@ -1958,9 +1953,8 @@ ReasoningMode ChatSession::resolve_reasoning_mode(
 SamplingConfig ChatSession::default_sampling(
     const ReasoningMode mode) const
 {
-    const ReasoningMode resolved = resolve_reasoning_mode(mode);
-    if (impl->chat_template)
-        return impl->chat_template->default_sampling(resolved);
+    if (impl->chat_template) return impl->chat_template->default_sampling(mode);
+    resolve_reasoning_mode(mode);
     return {.temperature = 0.0f};
 }
 

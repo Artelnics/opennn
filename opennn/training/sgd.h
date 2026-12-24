@@ -28,9 +28,9 @@ public:
     void update_parameters(BackPropagation&, OptimizerData&,
                            UpdateMode = UpdateMode::Standard) override;
 
-    void from_JSON(const JsonDocument&) override;
+    void from_JSON(const Json&) override;
 
-    void to_JSON(JsonWriter&) const override;
+    void to_JSON(Json&) const override;
 
 private:
 

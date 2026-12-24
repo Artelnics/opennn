@@ -340,20 +340,18 @@ void LevenbergMarquardt::update_full_batch_parameters(const Batch& batch,
     parameters += parameter_updates;
 }
 
-void LevenbergMarquardt::to_JSON(JsonWriter& printer) const
+void LevenbergMarquardt::to_JSON(Json& json) const
 {
-    printer.open_element("LevenbergMarquardt");
+    Json& settings = json.append_object("LevenbergMarquardt");
 
-    write_json(printer, {
+    settings.set({
         {"DampingParameterFactor", damping_parameter_factor},
         {"MinimumLossDecrease", minimum_loss_decrease}
     });
-    write_common_json(printer);
-
-    printer.close_element();
+    write_common_json(settings);
 }
 
-void LevenbergMarquardt::from_JSON(const JsonDocument& document)
+void LevenbergMarquardt::from_JSON(const Json& document)
 {
     const Json* root_element = get_json_root(document, "LevenbergMarquardt");
 

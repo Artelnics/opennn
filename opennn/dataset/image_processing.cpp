@@ -268,17 +268,11 @@ PngHeader parse_png_chunks(const vector<uint8_t>& buffer,
             saw_ihdr = true;
         }
         else if (type == "PLTE")
-        {
             h.palette.assign(data, data + length);
-        }
         else if (type == "IDAT")
-        {
             compressed.insert(compressed.end(), data, data + length);
-        }
         else if (type == "IEND")
-        {
             break;
-        }
 
         pos += size_t(length) + 4;
     }

@@ -476,9 +476,9 @@ void Dense::read_JSON_body(const Json* dense_layer_element)
     set_transposed_inference(read_json_bool(dense_layer_element, "TransposedInference", get_transposed_inference()));
 }
 
-void Dense::write_JSON_body(JsonWriter& printer) const
+void Dense::write_JSON_body(Json& json) const
 {
-    write_json(printer, {
+    json.set({
         {"BatchNormalization", batch_norm.active()},
         {"UseBias", combination.use_bias},
         {"Activation", ActivationOperator::to_string(get_activation_function())},

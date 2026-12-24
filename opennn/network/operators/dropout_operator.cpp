@@ -142,10 +142,10 @@ void DropoutOperator::back_propagate(ForwardPropagation& forward_propagation,
                      forward_propagation.slots[layer][*mask_slot], rate);
 }
 
-void DropoutOperator::to_JSON(JsonWriter& w) const
+void DropoutOperator::to_JSON(Json& w) const
 {
     if (rate > 0.0f)
-        add_json_field(w, "DropoutRate", rate);
+        w.set("DropoutRate", rate);
 }
 
 void DropoutOperator::from_JSON(const Json* parent)

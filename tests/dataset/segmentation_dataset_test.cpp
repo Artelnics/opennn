@@ -202,9 +202,7 @@ TEST(SegmentationDataset, FillTargetsIsBinaryMask)
     dataset.fill_targets({ 0, 1 }, target_indices, masks.data(), FillMode::Training);
 
     for (const float value : masks)
-    {
         EXPECT_TRUE(value == 0.0f || value == 1.0f);
-    }
 
     // The fixture masks are foreground on the left half of every row.
     for (int y = 0; y < 4; ++y)
@@ -313,14 +311,11 @@ TEST(SegmentationDataset, JsonRoundTripRestoresShapes)
 
     SegmentationDataset dataset(fixture.images(), fixture.masks());
 
-    JsonWriter writer;
-    dataset.to_JSON(writer);
-
-    JsonDocument document;
-    document.set_root(Json::parse(writer.c_str()));
+    Json document;
+    dataset.to_JSON(document);
 
     SegmentationDataset loaded(fixture.images(), fixture.masks());
-    loaded.from_JSON(document);
+    loaded.from_JSON(Json::parse(document.dump()));
 
     EXPECT_EQ(loaded.get_samples_number(), dataset.get_samples_number());
     EXPECT_EQ(loaded.get_input_shape(), dataset.get_input_shape());

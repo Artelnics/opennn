@@ -62,7 +62,7 @@ public:
     void  set_confidence_threshold(float t) { nms.confidence_threshold = t; }
 
     void read_JSON_body(const Json*) override;
-    void write_JSON_body(JsonWriter&) const override;
+    void write_JSON_body(Json&) const override;
 
 private:
 

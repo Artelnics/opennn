@@ -15,7 +15,6 @@
 #include "opennn/core/cuda/kernel_small_k_linear.cuh"
 
 #include <atomic>
-#include <mutex>
 #include <omp.h>
 
 #ifdef EIGEN_USE_MKL_ALL
@@ -44,25 +43,15 @@ static void add_bias_span(float* const __restrict y, const float* const __restri
     }
 }
 
-
-// Eigen unless the application asked for MKL. A plain build has no MKL paths
-// to reach, and a build that does have them still waits to be told.
-static bool mkl_dispatch_enabled()
+// Rows [first, last) of y plus the bias b, through a ReLU when relu is set.
+static void add_bias_rows(float* y, const float* b, Index first, Index last, Index columns, bool relu)
 {
-    return Configuration::instance().get_blas() == Blas::Mkl;
+    if (relu) add_bias_span<true>(y, b, first, last, columns);
+    else      add_bias_span<false>(y, b, first, last, columns);
 }
 
 static Index gemm_block_rows(Index rows, Index threads)
 {
-    static const Index requested_rows = []
-    {
-        const char* const requested = getenv("OPENNN_GEMM_BLOCK");
-
-        return requested ? Index(atoll(requested)) : 0;
-    }();
-
-    if (requested_rows > 0) return requested_rows;
-
     // What matters is the block *count*, not the block height. Sweeping both
     // across batch 1024 to 8192, the optimum sits at two blocks per thread
     // every time -- 32 rows at batch 1024, 64 at 2048, 128 at 4096. Fixing the
@@ -83,6 +72,12 @@ static Index gemm_block_rows(Index rows, Index threads)
 
 #ifdef EIGEN_USE_MKL_ALL
 
+// Eigen unless the application asked for MKL. A plain build has no MKL paths
+// to reach, and a build that does have them still waits to be told.
+static bool mkl_dispatch_enabled()
+{
+    return Configuration::instance().get_blas() == Blas::Mkl;
+}
 
 static bool try_activation_forward(TensorView& output, ActivationFunction function)
 {
@@ -98,210 +93,30 @@ static bool try_activation_forward(TensorView& output, ActivationFunction functi
     return true;
 }
 
-static atomic<long long> mkl_linear_calls{0};
-static atomic<long long> mkl_linear_refusals{0};
+// Products of fewer flops, or with fewer outputs, run on the calling thread.
+constexpr double gemm_min_flops = 64.0 * 1024.0 * 1024.0;
+constexpr Index gemm_min_output = Index(256) * 1024;
 
-struct MklLinearReport
-{
-    ~MklLinearReport()
-    {
-        if (getenv("OPENNN_MKL_REPORT"))
-            logging::info() << "mkl_linear_forward_calls=" << mkl_linear_calls.load()
-                            << " refusals=" << mkl_linear_refusals.load() << '\n';
-    }
-};
-
-static MklLinearReport mkl_linear_report;
-
-enum class GemmParallelism { Mkl, Pool, Omp, Contract };
-
-// Which threads run the row blocks of a GEMM. The process has two pools --
-// Eigen's, for tensor expressions, and libgomp's, for `#pragma omp`, MKL's
-// threaded calls and oneDNN -- and the blocks go to libgomp's on purpose.
+// The row blocks of a GEMM go to libgomp's threads, not to Eigen's pool. The
+// process has both -- Eigen's, for tensor expressions, and libgomp's, for
+// `#pragma omp`, MKL's threaded calls and oneDNN -- and they share the cores,
+// and libgomp's workers spin at a barrier after every region (300,000
+// iterations by default, several milliseconds). With the GEMM on Eigen's pool
+// the last dense layer's MKL `sgemv`, the one OpenMP region in a dense
+// inference batch, woke fifteen workers that then spun through the next
+// batch's GEMM on the same logical CPUs: 62% of the process's samples were
+// `do_spin`, and the cell read 117k samples/s against 222k with the spin
+// disabled. On libgomp's pool the spinners and the workers are the same
+// threads, so the GEMM reads 221k spinning and 217k not spinning, and training
+// 70.0k against 69.2k -- while the Eigen pool would have read 55.9k spinning.
 //
-// The two pools share the cores, and libgomp's workers spin at a barrier
-// after every region (300,000 iterations by default, several milliseconds).
-// With the GEMM on Eigen's pool the last dense layer's MKL `sgemv`, the one
-// OpenMP region in a dense inference batch, wakes fifteen workers that then
-// spin through the next batch's GEMM on the same logical CPUs: 62% of the
-// process's samples were `do_spin`, and the cell read 117k samples/s
-// against 222k with the spin disabled. On libgomp's pool the spinners and
-// the workers are the same threads, so the GEMM reads 221k spinning and
-// 217k not spinning, and training 70.0k against 69.2k -- while the Eigen
-// pool would have read 55.9k spinning. `OPENNN_GEMM_MODE=contract` (Eigen
-// contraction, fused bias) and `pool` (Eigen pool, MKL blocks) remain for
-// measuring against.
-static GemmParallelism gemm_parallelism()
-{
-    static const GemmParallelism mode = []
-    {
-        const char* const requested = getenv("OPENNN_GEMM_MODE");
-        if (!requested) return GemmParallelism::Omp;
-        if (string(requested) == "pool") return GemmParallelism::Pool;
-        if (string(requested) == "mkl") return GemmParallelism::Mkl;
-        if (string(requested) == "contract") return GemmParallelism::Contract;
-        return GemmParallelism::Omp;
-    }();
-
-    return mode;
-}
-
-struct BiasRelu
-{
-    const float* bias = nullptr;
-    bool relu = true;
-
-    template<typename Index, typename Scalar>
-    void operator()(const Eigen::internal::blas_data_mapper<Scalar, Index, Eigen::ColMajor>& output,
-                    const Eigen::TensorContractionParams& params,
-                    Index i, Index j, Index rows, Index columns) const
-    {
-        EIGEN_UNUSED_VARIABLE(params);
-        EIGEN_UNUSED_VARIABLE(j);
-
-        for (Index column = 0; column < columns; ++column)
-            for (Index row = 0; row < rows; ++row)
-            {
-                const float value = output(row, column) + bias[i + row];
-                output(row, column) = relu && value < 0.0f ? 0.0f : value;
-            }
-    }
-};
-
-class ContractionScratch final : public Eigen::Allocator
-{
-public:
-
-    ~ContractionScratch() override
-    {
-        for (const auto& block : blocks)
-            Eigen::internal::aligned_free(block.first);
-    }
-
-    void* allocate(size_t bytes) const override
-    {
-        const lock_guard<mutex> lock(guard);
-
-        for (size_t i = 0; i < free_list.size(); ++i)
-            if (blocks.at(free_list[i]) >= bytes)
-            {
-                void* const reused = free_list[i];
-                free_list[i] = free_list.back();
-                free_list.pop_back();
-
-                return reused;
-            }
-
-        void* const fresh = Eigen::internal::aligned_malloc(bytes);
-        if (fresh) blocks.emplace(fresh, bytes);
-
-        return fresh;
-    }
-
-    void deallocate(void* buffer) const override
-    {
-        if (!buffer) return;
-
-        const lock_guard<mutex> lock(guard);
-
-        if (blocks.count(buffer)) free_list.push_back(buffer);
-        else                      Eigen::internal::aligned_free(buffer);
-    }
-
-private:
-
-    mutable mutex guard;
-    mutable unordered_map<void*, size_t> blocks;
-    mutable vector<void*> free_list;
-};
-
-static Eigen::ThreadPoolDevice contraction_device()
-{
-    static ContractionScratch scratch;
-    return Eigen::ThreadPoolDevice(get_device().getPool(),
-                                   get_device().numThreads(),
-                                   &scratch);
-}
-
-static void contract_linear_forward(int m, int n, int k, const float* a, const float* b, float* c,
-                                    const float* bias, bool fuse_relu)
-{
-    using RowTensor = Eigen::Tensor<float, 2, Eigen::RowMajor>;
-
-    const Eigen::TensorMap<const RowTensor> left(a, m, k);
-    const Eigen::TensorMap<const RowTensor> right(b, k, n);
-    Eigen::TensorMap<RowTensor> out(c, m, n);
-
-    const Eigen::array<Eigen::IndexPair<int>, 1> dimensions = {Eigen::IndexPair<int>(1, 0)};
-
-    out.device(contraction_device()) = left.contract(right, dimensions, BiasRelu{bias, fuse_relu});
-}
-
-
-static double gemm_contract_flops()
-{
-    static const double flops = []
-    {
-        const char* const requested = getenv("OPENNN_GEMM_CONTRACT_FLOPS");
-        const double requested_flops = requested ? atof(requested) : -1.0;
-
-        return requested_flops >= 0.0 ? requested_flops : 8.0e9;
-    }();
-
-    return flops;
-}
-
-static double gemm_min_flops()
-{
-    static const double flops = []
-    {
-        const char* const requested = getenv("OPENNN_GEMM_MIN_FLOPS");
-        const double requested_flops = requested ? atof(requested) : -1.0;
-
-        return requested_flops >= 0.0 ? requested_flops : 64.0 * 1024.0 * 1024.0;
-    }();
-
-    return flops;
-}
-
-static Index gemm_min_output()
-{
-    static const Index elements = []
-    {
-        const char* const requested = getenv("OPENNN_GEMM_MIN_OUTPUT");
-        const Index requested_elements = requested ? Index(atoll(requested)) : -1;
-
-        return requested_elements >= 0 ? requested_elements : Index(256) * 1024;
-    }();
-
-    return elements;
-}
-
-static int gemm_guided_setting()
-{
-    static const int setting = []
-    {
-        const char* const requested = getenv("OPENNN_GEMM_GUIDED");
-
-        return requested ? atoi(requested) : -1;
-    }();
-
-    return setting;
-}
-
-static Index gemm_mkl_threads()
-{
-    static const Index threads = []
-    {
-        const char* const requested = getenv("OPENNN_GEMM_MKL_THREADS");
-        const Index requested_threads = requested ? Index(atoll(requested)) : 0;
-
-        return requested_threads > 0 ? requested_threads : 1;
-    }();
-
-    return threads;
-}
-
+// Measured against it and dropped: MKL threading the whole product itself,
+// 25-30% slower at batch 1024 (one thread per core WSL2 shows it, waiting on
+// the slowest slice); Eigen's contraction with the bias in its output kernel,
+// 116.6k samples/s against 220.7k; and packing the weights once per call for
+// `cblas_sgemm_compute`, 4.9% slower at 64 rows than letting each block call
+// `sgemm_rows` on them unpacked.
+//
 // Runs `body` on `workers` threads of a full-size team. Asking for a smaller
 // team (`num_threads(workers)`) would make libgomp shrink its pool to that size
 // and grow it back with `pthread_create` at the next full region -- see
@@ -316,48 +131,29 @@ static void parallel_workers(Index workers, Body&& body)
     }
 }
 
+// `count` items shared out among `workers` threads, each taking the next until
+// none is left, on single-threaded MKL: more than one MKL thread per worker
+// measured slower.
+template<typename Work>
+static void share_items(Index workers, Index count, const Work& work)
+{
+    atomic<Index> next{0};
+
+    parallel_workers(workers, [&]
+    {
+        mkl_set_num_threads_local(1);
+
+        for (Index item = next++; item < count; item = next++)
+            work(item);
+    });
+
+    mkl_set_num_threads_local(0);
+}
+
 static void sgemm_rows(int m, int n, int k, const float* a, const float* b, float* c)
 {
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
                 m, n, k, 1.0f, a, k, b, n, 0.0f, c, n);
-}
-
-struct PackedWeights
-{
-    float* data = nullptr;
-    size_t bytes = 0;
-
-    ~PackedWeights() { if (data) mkl_free(data); }
-
-    float* reserve(size_t wanted)
-    {
-        if (wanted <= bytes) return data;
-
-        if (data) mkl_free(data);
-        data = static_cast<float*>(mkl_malloc(wanted, 64));
-        bytes = data ? wanted : 0;
-
-        return data;
-    }
-};
-
-static bool gemm_pack_weights(Index)
-{
-    static const int requested = []
-    {
-        const char* const setting = getenv("OPENNN_GEMM_PACK");
-
-        return setting ? atoi(setting) : -1;
-    }();
-
-    if (requested >= 0) return requested != 0;
-
-    // Off. Packing B once per call and running `cblas_sgemm_compute` per block
-    // measures slower than letting each block call `sgemm_rows` on the
-    // unpacked weights, at every block height tried -- 4.9% slower at 64 rows.
-    // The weights here are small enough that MKL's own copy costs less than
-    // the pack it would replace. `OPENNN_GEMM_PACK=1` brings it back.
-    return false;
 }
 
 template<typename Work>
@@ -367,29 +163,16 @@ static bool blocked_rows(Index rows, double work_flops, Work&& work)
     const Index block_rows = gemm_block_rows(rows, threads);
     const Index blocks = (rows + block_rows - 1) / block_rows;
 
-    const Index workers = max<Index>(1, min<Index>(threads / gemm_mkl_threads(), blocks / 2));
+    const Index workers = max<Index>(1, min<Index>(threads, blocks / 2));
 
-    if (gemm_parallelism() == GemmParallelism::Mkl
-        || workers < 2
-        || omp_in_parallel()
-        || work_flops < gemm_min_flops())
-        return false;
+    if (workers < 2 || omp_in_parallel() || work_flops < gemm_min_flops) return false;
 
-    atomic<Index> next_block{0};
-
-    parallel_workers(workers, [&]
+    share_items(workers, blocks, [&](Index block)
     {
-        mkl_set_num_threads_local(to_int(gemm_mkl_threads()));
+        const Index first = block * block_rows;
 
-        for (Index block = next_block++; block < blocks; block = next_block++)
-        {
-            const Index first = block * block_rows;
-
-            work(first, min<Index>(block_rows, rows - first));
-        }
+        work(first, min<Index>(block_rows, rows - first));
     });
-
-    mkl_set_num_threads_local(0);
 
     return true;
 }
@@ -433,8 +216,7 @@ static bool backward_weight_gradient(int rows, int in_features, int out_features
     };
 
     const double flops = double(rows) * double(in_features) * double(out_features);
-    const Index threads = get_device().numThreads();
-    const Index workers = max<Index>(1, threads / gemm_mkl_threads());
+    const Index workers = max<Index>(1, get_device().numThreads());
 
     // The batch is this product's reduction axis, so unlike the forward GEMM
     // it cannot be the axis we split. Splitting only `in_features` -- what this
@@ -461,10 +243,7 @@ static bool backward_weight_gradient(int rows, int in_features, int out_features
 
     const Index tiles = m_blocks * n_blocks;
 
-    if (gemm_parallelism() == GemmParallelism::Mkl
-        || omp_in_parallel()
-        || tiles < 2
-        || flops < gemm_min_flops())
+    if (omp_in_parallel() || tiles < 2 || flops < gemm_min_flops)
     {
         tile(0, Index(in_features), 0, Index(out_features));
 
@@ -474,107 +253,46 @@ static bool backward_weight_gradient(int rows, int in_features, int out_features
     const Index m_block = (Index(in_features) + m_blocks - 1) / m_blocks;
     const Index n_block = (Index(out_features) + n_blocks - 1) / n_blocks;
 
-    atomic<Index> next_tile{0};
-
-    parallel_workers(min<Index>(workers, tiles), [&]
+    share_items(min<Index>(workers, tiles), tiles, [&](Index index)
     {
-        mkl_set_num_threads_local(to_int(gemm_mkl_threads()));
+        const Index m_first = (index / n_blocks) * m_block;
+        const Index n_first = (index % n_blocks) * n_block;
 
-        for (Index index = next_tile++; index < tiles; index = next_tile++)
-        {
-            const Index m_first = (index / n_blocks) * m_block;
-            const Index n_first = (index % n_blocks) * n_block;
+        if (m_first >= Index(in_features) || n_first >= Index(out_features)) return;
 
-            if (m_first >= Index(in_features) || n_first >= Index(out_features)) continue;
-
-            tile(m_first, min<Index>(m_block, Index(in_features) - m_first),
-                 n_first, min<Index>(n_block, Index(out_features) - n_first));
-        }
+        tile(m_first, min<Index>(m_block, Index(in_features) - m_first),
+             n_first, min<Index>(n_block, Index(out_features) - n_first));
     });
-
-    mkl_set_num_threads_local(0);
 
     return true;
 }
 
+// a * b plus the bias, through a ReLU with fuse_relu. try_linear_forward hands
+// over only products with a bias. Each worker takes a share of the rows still
+// left as it frees up -- a guided schedule -- rather than blocks of fixed size.
 static void blocked_linear_forward(int m, int n, int k, const float* a, const float* b, float* c,
                                    const float* bias, bool fuse_relu)
 {
-    const bool has_bias = bias != nullptr;
-
-    if (gemm_parallelism() == GemmParallelism::Contract
-        && has_bias
-        && Index(k) >= 64
-        && double(m) * double(n) * double(k) >= gemm_contract_flops()
-        && Index(m) * Index(n) >= gemm_min_output())
-        return contract_linear_forward(m, n, k, a, b, c, bias, fuse_relu);
-
     const Index threads = get_device().numThreads();
     const Index block_rows = gemm_block_rows(Index(m), threads);
     const Index blocks = (Index(m) + block_rows - 1) / block_rows;
 
-    const Index workers = max<Index>(1, min<Index>(threads / gemm_mkl_threads(), blocks / 2));
+    const Index workers = max<Index>(1, min<Index>(threads, blocks / 2));
 
-    const auto epilogue = [&](Index first, Index last)
+    const auto run_rows = [&](Index first, Index rows)
     {
-        if (!bias) return;
-
-        if (fuse_relu) add_bias_span<true>(c, bias, first, last, n);
-        else           add_bias_span<false>(c, bias, first, last, n);
+        sgemm_rows(to_int(rows), n, k, a + first * Index(k), b, c + first * Index(n));
+        add_bias_rows(c, bias, first, first + rows, n, fuse_relu);
     };
 
-    if (gemm_parallelism() == GemmParallelism::Mkl
-        || workers < 2
-        || omp_in_parallel()
-        || Index(m) * Index(n) < gemm_min_output())
-    {
-        sgemm_rows(m, n, k, a, b, c);
-        return epilogue(0, m);
-    }
-
-    atomic<Index> next_block{0};
-
-    thread_local PackedWeights panel;
-    const float* packed = nullptr;
-
-    if (gemm_pack_weights(block_rows) && blocks > 1)
-    {
-        const int packed_rows = to_int(block_rows);
-        float* const buffer = panel.reserve(cblas_sgemm_pack_get_size(CblasBMatrix, packed_rows, n, k));
-
-        if (buffer)
-        {
-            cblas_sgemm_pack(CblasRowMajor, CblasBMatrix, CblasNoTrans,
-                             packed_rows, n, k, 1.0f, b, n, buffer);
-            packed = buffer;
-        }
-    }
-
-    const auto take_blocks = [&]
-    {
-        mkl_set_num_threads_local(to_int(gemm_mkl_threads()));
-
-        for (Index block = next_block++; block < blocks; block = next_block++)
-        {
-            const Index first = block * block_rows;
-            const int rows = to_int(min<Index>(block_rows, Index(m) - first));
-
-            if (packed && Index(rows) == block_rows)
-                cblas_sgemm_compute(CblasRowMajor, CblasNoTrans, CblasPacked,
-                                    rows, n, k, a + first * Index(k), k, packed, n,
-                                    0.0f, c + first * Index(n), n);
-            else
-                sgemm_rows(rows, n, k, a + first * Index(k), b, c + first * Index(n));
-
-            epilogue(first, first + rows);
-        }
-    };
+    if (workers < 2 || omp_in_parallel() || Index(m) * Index(n) < gemm_min_output)
+        return run_rows(0, Index(m));
 
     atomic<Index> next_row{0};
 
-    const auto take_share = [&]
+    parallel_workers(workers, [&]
     {
-        mkl_set_num_threads_local(to_int(gemm_mkl_threads()));
+        mkl_set_num_threads_local(1);
 
         for (;;)
         {
@@ -589,25 +307,9 @@ static void blocked_linear_forward(int m, int n, int k, const float* a, const fl
             }
             while (!next_row.compare_exchange_weak(first, first + rows));
 
-            sgemm_rows(to_int(rows), n, k, a + first * Index(k), b, c + first * Index(n));
-            epilogue(first, first + rows);
+            run_rows(first, rows);
         }
-    };
-
-    const bool guided = gemm_guided_setting() >= 0 ? gemm_guided_setting() == 1
-                                                   : packed == nullptr;
-
-    if (gemm_parallelism() == GemmParallelism::Omp)
-    {
-        if (guided) parallel_workers(workers, take_share);
-        else        parallel_workers(workers, take_blocks);
-    }
-    else
-    {
-        const Eigen::TensorOpCost cost(0.0, 0.0, double(block_rows) * double(n) * double(k));
-
-        get_device().parallelFor(workers, cost, [&](Index, Index) { take_blocks(); });
-    }
+    });
 
     mkl_set_num_threads_local(0);
 }
@@ -615,13 +317,7 @@ static void blocked_linear_forward(int m, int n, int k, const float* a, const fl
 static bool try_linear_forward(const TensorView& input, const TensorView& weights,
                                const TensorView& bias, TensorView& output, bool fuse_relu)
 {
-    if (!mkl_dispatch_enabled()) return false;
-
-    if (input.empty() || bias.empty())
-    {
-        ++mkl_linear_refusals;
-        return false;
-    }
+    if (!mkl_dispatch_enabled() || input.empty() || bias.empty()) return false;
 
     const int m = to_int(input.flat_rows());
     const int n = to_int(output.flat_columns());
@@ -633,7 +329,6 @@ static bool try_linear_forward(const TensorView& input, const TensorView& weight
     blocked_linear_forward(m, n, k, input.as<float>(), weights.as<float>(),
                            output.as<float>(), bias.as<float>(), fuse_relu);
 
-    ++mkl_linear_calls;
     return true;
 }
 
@@ -641,15 +336,7 @@ static bool try_linear_backward(const TensorView& output_delta, const TensorView
                                 const TensorView& weights, const TensorView& weight_gradient,
                                 TensorView& input_delta, bool accumulate, const TensorView* addend)
 {
-    if (!mkl_dispatch_enabled()) return false;
-
-    static const bool eigen_backward = []
-    {
-        const char* mode = getenv("OPENNN_BACKWARD");
-        return mode && string_view(mode) == "eigen";
-    }();
-
-    if (eigen_backward || addend || input.empty()) return false;
+    if (!mkl_dispatch_enabled() || addend || input.empty()) return false;
 
     const int rows = to_int(input.flat_rows());
     const int in_features = to_int(input.flat_columns());
@@ -773,6 +460,14 @@ static void require_same_shape(const TensorView& reference, const TensorView& te
              "{}: tensor shapes are incompatible.", operation);
 }
 
+// The same shape, device and dtype as the reference.
+static void require_like(const TensorView& reference, const TensorView& tensor, string_view operation)
+{
+    require_same_shape(reference, tensor, operation);
+    require_same_device(reference, tensor, operation);
+    require_same_type(reference, tensor, operation);
+}
+
 static void require_optional_tensor(const TensorView& reference, const TensorView& tensor,
                                     string_view operation, string_view role)
 {
@@ -787,9 +482,13 @@ static void require_fp32_or_bf16(const TensorView& tensor, string_view operation
              "{}: {} must use FP32 or BF16 storage.", operation, role);
 }
 
-static void require_int8_linear(const TensorView& input, const TensorView& output,
-                                const TensorView& weight_scale, string_view operation)
+// The optional per-output-feature scale, which INT8 weights must have.
+static void validate_weight_scale(const TensorView& input, const TensorView& weights, const TensorView& output,
+                                  const TensorView& weight_scale, string_view operation)
 {
+    require_optional_tensor(input, weight_scale, operation, "weight scale");
+    if (!weights.is_int8()) return;
+
     throw_if(!input.is_cuda() || !input.is_bf16() || !output.is_bf16(),
              "{}: INT8 weights require CUDA BF16 activations.", operation);
     throw_if(weight_scale.empty() || !weight_scale.is_fp32()
@@ -874,11 +573,9 @@ void copy(const TensorView& source, TensorView& destination)
 {
     require_tensor(source, "copy", "source");
     require_tensor(destination, "copy", "destination");
-    require_same_shape(source, destination, "copy");
-    require_same_device(source, destination, "copy");
-    require_same_type(source, destination, "copy");
+    require_like(source, destination, "copy");
 
-    if (source.is_cuda()) { copy_gpu(source, destination); return; }
+    if (source.is_cuda()) return copy_gpu(source, destination);
     memcpy(destination.get_data(), source.get_data(), source.byte_size());
 }
 
@@ -889,13 +586,9 @@ void add(const TensorView& input_1,
     require_tensor(input_1, "add", "first input");
     require_tensor(input_2, "add", "second input");
     require_tensor(output, "add", "output");
-    require_same_shape(input_1, input_2, "add");
-    require_same_shape(input_1, output, "add");
-    require_same_device(input_1, input_2, "add");
-    require_same_device(input_1, output, "add");
-    require_same_type(input_1, input_2, "add");
-    require_same_type(input_1, output, "add");
-    if (input_1.is_cuda()) { add_gpu(input_1, input_2, output); return; }
+    require_like(input_1, input_2, "add");
+    require_like(input_1, output, "add");
+    if (input_1.is_cuda()) return add_gpu(input_1, input_2, output);
 
     require_cpu_fp32(input_1, "add", "input");
     output.as_vector().noalias() = input_1.as_vector() + input_2.as_vector();
@@ -969,7 +662,7 @@ void multiply(const TensorView& input_a, Transpose transpose_a,
 
     throw_if(k_a != k_b, "multiply: inner matrix dimensions do not match.");
 
-    const size_t rank = input_a.get_rank();
+    const Index rank = input_a.get_rank();
 
     if (input_a.is_cuda() && rank > 2 && input_b.get_rank() == 2)
     {
@@ -982,7 +675,7 @@ void multiply(const TensorView& input_a, Transpose transpose_a,
         throw_if(rank != input_b.get_rank() || rank != output.get_rank(),
                  "multiply: batched operands and output must have matching ranks.");
 
-        for (size_t i = 0; i < rank - 2; ++i)
+        for (Index i = 0; i < rank - 2; ++i)
             throw_if(input_a.get_shape()[i] != input_b.get_shape()[i]
                      || input_a.get_shape()[i] != output.get_shape()[i],
                      "multiply: batch dimensions do not match.");
@@ -1025,7 +718,7 @@ void softmax(TensorView& output)
     require_tensor(output, "softmax", "output");
     throw_if(output.get_shape().back() <= 0, "softmax: the channel dimension must be positive.");
     require_fp32_or_bf16(output, "softmax", "output");
-    if (output.is_cuda()) { softmax_gpu(output); return; }
+    if (output.is_cuda()) return softmax_gpu(output);
 
     require_cpu_fp32(output, "softmax", "output");
     softmax_cpu(output);
@@ -1059,7 +752,7 @@ void softmax_backward(const TensorView& outputs, TensorView& delta, float alpha)
              || outputs.get_shape().back() != delta.get_shape().back(),
              "softmax_backward: outputs and delta must have the same shape.");
     require_fp32_or_bf16(delta, "softmax_backward", "delta");
-    if (delta.is_cuda()) { softmax_backward_gpu(outputs, delta, alpha); return; }
+    if (delta.is_cuda()) return softmax_backward_gpu(outputs, delta, alpha);
 
     require_cpu_fp32(outputs, "softmax_backward", "outputs");
     require_cpu_fp32(delta, "softmax_backward", "delta");
@@ -1183,11 +876,11 @@ static void activation_backward_cpu(const TensorView& outputs, TensorView& delta
 void activation_forward(TensorView& output, ActivationFunction function)
 {
     if (function == ActivationFunction::Identity || output.empty()) return;
-    if (function == ActivationFunction::Softmax) { softmax(output); return; }
+    if (function == ActivationFunction::Softmax) return softmax(output);
 
     require_tensor(output, "activation_forward", "output");
     require_fp32_or_bf16(output, "activation_forward", "output");
-    if (output.is_cuda()) { activation_forward_gpu(output, function); return; }
+    if (output.is_cuda()) return activation_forward_gpu(output, function);
 
     require_cpu_fp32(output, "activation_forward", "output");
     activation_forward_cpu(output, function);
@@ -1200,14 +893,17 @@ void activation_backward(const TensorView& outputs, TensorView& delta, Activatio
 
     require_tensor(outputs, "activation_backward", "outputs");
     require_tensor(delta, "activation_backward", "delta");
-    require_same_shape(outputs, delta, "activation_backward");
-    require_same_device(outputs, delta, "activation_backward");
-    require_same_type(outputs, delta, "activation_backward");
+    require_like(outputs, delta, "activation_backward");
     require_fp32_or_bf16(outputs, "activation_backward", "outputs");
-    if (outputs.is_cuda()) { activation_backward_gpu(outputs, delta, function); return; }
+    if (outputs.is_cuda()) return activation_backward_gpu(outputs, delta, function);
 
     require_cpu_fp32(outputs, "activation_backward", "outputs");
     activation_backward_cpu(outputs, delta, function);
+}
+
+static bool epilogue_applies_relu(LinearEpilogue epilogue)
+{
+    return epilogue == LinearEpilogue::Relu || epilogue == LinearEpilogue::ReluBias;
 }
 
 static void linear_forward_cpu(const TensorView& input, const TensorView& weights, const TensorView& bias,
@@ -1215,8 +911,7 @@ static void linear_forward_cpu(const TensorView& input, const TensorView& weight
 {
     PROFILE_SCOPE_HOST("cpu:linear_fwd");
 
-    const bool fuse_relu = epilogue == LinearEpilogue::ReluBias
-                        || epilogue == LinearEpilogue::Relu;
+    const bool fuse_relu = epilogue_applies_relu(epilogue);
 
     if (try_linear_forward(input, weights, bias, output, fuse_relu)) return;
 
@@ -1239,11 +934,8 @@ static void linear_forward_cpu(const TensorView& input, const TensorView& weight
         return;
     }
 
-    const Index rows = Index(output_matrix.rows());
-    const Index columns = Index(output_matrix.cols());
-
-    if (fuse_relu) add_bias_span<true>(output.as<float>(), bias.as<float>(), 0, rows, columns);
-    else           add_bias_span<false>(output.as<float>(), bias.as<float>(), 0, rows, columns);
+    add_bias_rows(output.as<float>(), bias.as<float>(), 0, output_matrix.rows(), output_matrix.cols(),
+                  fuse_relu);
 }
 
 
@@ -1330,10 +1022,7 @@ void linear_forward(const TensorView& input,
         require_tensor(*pre_activation, operation, "pre-activation output");
         require_same_device(input, *pre_activation, operation);
         if (epilogue == LinearEpilogue::GeluAuxBias)
-        {
-            require_same_shape(output, *pre_activation, operation);
-            require_same_type(output, *pre_activation, operation);
-        }
+            require_like(output, *pre_activation, operation);
         else if (epilogue == LinearEpilogue::ReluAuxBias)
         {
             const Index rows = output.size() / output.get_shape().back();
@@ -1343,23 +1032,14 @@ void linear_forward(const TensorView& input,
                      "linear_forward: ReLU mask shape or dtype is incompatible with the output.");
         }
         else
-        {
             throw runtime_error("linear_forward: auxiliary output requires an auxiliary epilogue.");
-        }
     }
 
-    require_optional_tensor(input, weight_scale, operation, "weight scale");
-    if (weights.is_int8())
-        require_int8_linear(input, output, weight_scale, operation);
+    validate_weight_scale(input, weights, output, weight_scale, operation);
 
     if (input.is_cuda())
-    {
-        linear_forward_gpu(input, weights, bias, output, epilogue, pre_activation, weight_scale,
-                           fused_activation);
-        return;
-    }
-
-    throw_if(weights.is_int8(), "linear_forward: INT8 weights are CUDA-only.");
+        return linear_forward_gpu(input, weights, bias, output, epilogue, pre_activation, weight_scale,
+                                  fused_activation);
 
     throw_if(epilogue == LinearEpilogue::GeluAuxBias,
              "linear_forward: the GELU_AUX_BIAS epilogue is CUDA-only.");
@@ -1606,10 +1286,7 @@ void linear_backward(const TensorView& output_delta, const TensorView& input, co
 
     require_optional_tensor(input, input_delta, operation, "input delta");
     if (!input_delta.empty())
-    {
-        require_same_shape(input, input_delta, operation);
-        require_same_type(input, input_delta, operation);
-    }
+        require_like(input, input_delta, operation);
 
     if (!output_delta.is_cuda())
     {
@@ -1635,9 +1312,7 @@ void linear_backward(const TensorView& output_delta, const TensorView& input, co
     if (addend)
     {
         require_tensor(*addend, operation, "input delta addend");
-        require_same_shape(input_delta, *addend, operation);
-        require_same_type(input_delta, *addend, operation);
-        require_same_device(input_delta, *addend, operation);
+        require_like(input_delta, *addend, operation);
         throw_if(accumulate_input_delta || input_delta.empty(),
                  "linear_backward: the input delta addend needs a non-accumulating input delta.");
     }
@@ -1680,17 +1355,11 @@ void linear_forward_transposed(const TensorView& input, const TensorView& embed_
     constexpr string_view operation = "linear_forward_transposed";
     validate_linear_io(input, embed_weight, output, true, operation);
     validate_linear_types(input, embed_weight, output, operation);
-    require_optional_tensor(input, weight_scale, operation, "weight scale");
-
-    if (embed_weight.is_int8())
-        require_int8_linear(input, output, weight_scale, operation);
+    validate_weight_scale(input, embed_weight, output, weight_scale, operation);
 
 #ifdef OPENNN_HAS_CUDA
     if (input.is_cuda() && embed_weight.is_int8())
     {
-        throw_if(weight_scale.empty() || !input.is_bf16() || !output.is_bf16(),
-                 "linear_forward_transposed: INT8 weights require BF16 activations and a per-channel scale vector.");
-
         const Index in_features  = embed_weight.get_shape().back();
         const Index out_features = embed_weight.size() / in_features;
         const Index rows = input.size() / in_features;
@@ -1721,7 +1390,7 @@ void linear_forward_transposed(const TensorView& input, const TensorView& embed_
     }
 #endif
 
-    if (input.is_cuda()) { multiply(input, Transpose::No, embed_weight, Transpose::Yes, output, 1.0f, 0.0f); return; }
+    if (input.is_cuda()) return multiply(input, Transpose::No, embed_weight, Transpose::Yes, output);
     output.as_flat_matrix().noalias() =
         input.as_flat_matrix() * embed_weight.as_matrix().transpose();
 }
@@ -1864,20 +1533,9 @@ static void activation_backward_gpu(const TensorView& outputs, TensorView& delta
     device::check_last_error();
 }
 
-static Index gemm_row_chunk()
-{
-    static const Index rows = []
-    {
-        const char* const requested = getenv("OPENNN_GEMM_ROW_CHUNK");
-        const long long requested_rows = requested ? atoll(requested) : -1;
+constexpr Index gemm_row_chunk = 16384;
 
-        return requested_rows >= 0 ? Index(requested_rows) : Index(16384);
-    }();
-
-    return rows;
-}
-
-// Splitting a tall product into gemm_row_chunk() rows came out of a sweep on the
+// Splitting a tall product into gemm_row_chunk rows came out of a sweep on the
 // desktop's card, and whether it pays depends on the card as much as on the
 // shape: on an RTX 3060 Laptop the HIGGS benchmark's 65,536 x 1,024 x 1,024
 // fp32 layer ran 9.8% faster whole. Each shape is therefore timed once both
@@ -1885,6 +1543,11 @@ static Index gemm_row_chunk()
 // and so is a shape the library refuses whole. Chunking, more launches and
 // more tails, must win by a margin.
 using ProductKey = tuple<int, int, int, int, int>;
+
+static bool epilogue_adds_bias(LinearEpilogue epilogue)
+{
+    return epilogue == LinearEpilogue::Bias || epilogue == LinearEpilogue::ReluBias;
+}
 
 // An fp32 product may also run on CUTLASS's TF32 tiles (cutlass_linear.cu),
 // timed once per shape against the cuBLASLt plan. A short timing lead need not
@@ -1894,8 +1557,8 @@ static bool cutlass_linear_forward_timed(int rows, int inputs, int outputs, cons
                                          const TensorView& weights, const TensorView& bias,
                                          LinearEpilogue epilogue, const function<void()>& run_lt)
 {
-    const bool bias_epilogue = epilogue == LinearEpilogue::Bias || epilogue == LinearEpilogue::ReluBias;
-    const bool relu_epilogue = epilogue == LinearEpilogue::Relu || epilogue == LinearEpilogue::ReluBias;
+    const bool bias_epilogue = epilogue_adds_bias(epilogue);
+    const bool relu_epilogue = epilogue_applies_relu(epilogue);
 
     if ((epilogue != LinearEpilogue::Default && !bias_epilogue && !relu_epilogue)
         || (bias_epilogue && !bias.is_fp32()) || !device::allow_tf32())
@@ -1952,10 +1615,8 @@ static void linear_forward_lt_gpu(const TensorView& input, const TensorView& wei
     // A bf16 contraction of at most 32 is an output write, not a GEMM; the
     // small-K kernel keeps it at the write floor where cuBLASLt's align2
     // kernel for a 28-wide input does not (kernel_small_k_linear.cu).
-    const bool bias_epilogue = epilogue == LinearEpilogue::Bias
-                            || epilogue == LinearEpilogue::ReluBias;
-    const bool relu_epilogue = epilogue == LinearEpilogue::Relu
-                            || epilogue == LinearEpilogue::ReluBias;
+    const bool bias_epilogue = epilogue_adds_bias(epilogue);
+    const bool relu_epilogue = epilogue_applies_relu(epilogue);
     const bool plain_epilogue = epilogue == LinearEpilogue::Default
                              || bias_epilogue || relu_epilogue;
 
@@ -1983,10 +1644,9 @@ static void linear_forward_lt_gpu(const TensorView& input, const TensorView& wei
     // either way, and cuDNN is declined for every shape it was not measured
     // on. See matmul_backend.cpp's autotune_matmul_plan for the selection rule and
     // core/cuda/matmul_cudnn.cpp for the graph.
-    const Index chunk = pre_activation ? Index(0) : gemm_row_chunk();
+    const Index chunk = pre_activation ? Index(0) : gemm_row_chunk;
 
-    const bool narrow_k_applies = !pre_activation
-        && (epilogue == LinearEpilogue::ReluBias || epilogue == LinearEpilogue::Bias)
+    const bool narrow_k_applies = !pre_activation && bias_epilogue
         && input.is_bf16() && weights.is_bf16() && output.is_bf16()
         && bias.get_data() && bias.is_bf16();
 
@@ -2127,9 +1787,6 @@ static void linear_forward_gpu(const TensorView& input, const TensorView& weight
         return;
     }
 
-    throw_if(weight_scale.empty() || !input.is_bf16() || !output.is_bf16(),
-             "linear_forward: INT8 weights require BF16 activations and a per-channel scale vector.");
-
     const int input_columns  = to_int(input.flat_columns());
     const int output_columns = to_int(weights.flat_columns());
     const int total_rows     = to_int(input.flat_rows());
@@ -2178,31 +1835,19 @@ static bool single_output_backward_applies(const TensorView& output_delta, const
 }
 
 // A declined BF16-in/FP32-out weight gradient is specific to its shape,
-// epilogue and operand types. Keep declines thread-local, like the plan cache,
+// epilogue and operand type. Keep declines thread-local, like the plan cache,
 // so one unsupported product does not disable direct FP32 stores for others.
-struct WgradStoreKey
+static bool& wgrad_direct_store_declined(const ProductKey& key)
 {
-    int m;
-    int n;
-    int k;
-    int epilogue;
-    int dtype_a;
-    int dtype_b;
-
-    bool operator==(const WgradStoreKey&) const noexcept = default;
-};
-
-struct WgradStoreKeyHash
-{
-    size_t operator()(const WgradStoreKey& key) const noexcept
+    struct Hash
     {
-        return hash_combine(key.m, key.n, key.k, key.epilogue, key.dtype_a, key.dtype_b);
-    }
-};
+        size_t operator()(const ProductKey& key) const noexcept
+        {
+            return apply([](const auto&... values) { return hash_combine(values...); }, key);
+        }
+    };
 
-static bool& wgrad_direct_store_declined(const WgradStoreKey& key)
-{
-    thread_local unordered_map<WgradStoreKey, bool, WgradStoreKeyHash> declined;
+    thread_local unordered_map<ProductKey, bool, Hash> declined;
     return declined[key];
 }
 
@@ -2284,8 +1929,7 @@ static void linear_backward_gpu(const TensorView& output_delta, const TensorView
 
         const auto epilogue = db ? LinearEpilogue::BiasGradient : LinearEpilogue::Default;
 
-        bool& declined = wgrad_direct_store_declined(
-            {outputs, inputs, rows, int(epilogue), int(dtype), int(dtype)});
+        bool& declined = wgrad_direct_store_declined({outputs, inputs, rows, int(epilogue), int(dtype)});
 
         const bool staged = output_delta.is_bf16()
             && (declined || force_staged || stage_bf16_weight_gradient(outputs, inputs, rows));
@@ -2365,9 +2009,7 @@ bool relu_backward_bias_gradient(const TensorView& outputs, TensorView& delta,
     if (!delta.is_cuda() || outputs.empty() || bias_gradient.empty()) return false;
 
     constexpr string_view operation = "relu_backward_bias_gradient";
-    require_same_shape(outputs, delta, operation);
-    require_same_type(outputs, delta, operation);
-    require_same_device(outputs, delta, operation);
+    require_like(outputs, delta, operation);
     require_fp32_or_bf16(delta, operation, "delta");
     const Index features = delta.get_shape().back();
     throw_if(!bias_gradient.is_fp32() || bias_gradient.size() != features,

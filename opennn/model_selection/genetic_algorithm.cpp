@@ -6,7 +6,6 @@
 #include "opennn/core/random_utilities.h"
 #include "opennn/core/statistics.h"
 #include "opennn/dataset/dataset.h"
-#include "opennn/model_selection/cross_validation.h"
 #include "opennn/model_selection/selection_utilities.h"
 #include "opennn/model_selection/weighted_selection.h"
 #include "opennn/training/training.h"
@@ -191,8 +190,7 @@ void GeneticAlgorithm::evaluate_population()
     const ScopeExit restore_optimizer_display([optimizer, optimizer_display]
                                               { optimizer->set_display(optimizer_display); });
 
-    const vector<vector<Index>> fold_partition =
-        folds_number > 1 ? build_fold_partition(training, folds_number) : vector<vector<Index>>{};
+    const auto fold_partition = selection_folds(training, folds_number);
 
     for (Index i = 0; i < individuals_number; ++i)
     {
@@ -570,11 +568,11 @@ InputSelectionResult GeneticAlgorithm::perform_input_selection()
     return input_selection_results;
 }
 
-void GeneticAlgorithm::to_JSON(JsonWriter& printer) const
+void GeneticAlgorithm::to_JSON(Json& json) const
 {
-    printer.open_element("GeneticAlgorithm");
+    Json& settings = json.append_object("GeneticAlgorithm");
 
-    write_json(printer, {
+    settings.set({
         {"PopulationSize", get_individuals_number()},
         {"InitializationMethod", initialization_method},
         {"ElitismSize", elitism_size},
@@ -585,11 +583,9 @@ void GeneticAlgorithm::to_JSON(JsonWriter& printer) const
         {"MaximumGenerationsNumber", maximum_epochs},
         {"MaximumTime", maximum_time},
         {"FoldsNumber", folds_number}});
-
-    printer.close_element();
 }
 
-void GeneticAlgorithm::from_JSON(const JsonDocument& document)
+void GeneticAlgorithm::from_JSON(const Json& document)
 {
     const Json* root = get_json_root(document, "GeneticAlgorithm");
     // Older development snapshots used correlation initialization implicitly.

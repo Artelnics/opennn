@@ -2067,11 +2067,11 @@ void LSTM::read_JSON_body(const Json* lstm_layer_element)
     configure_operators();
 }
 
-void LSTM::write_JSON_body(JsonWriter& printer) const
+void LSTM::write_JSON_body(Json& json) const
 {
-    add_json_field(printer, "Activation", ActivationOperator::to_string(lstm_op.activation_function));
-    add_json_field(printer, "RecurrentActivation", ActivationOperator::to_string(lstm_op.recurrent_activation_function));
-    add_json_field(printer, "ReturnSequences", return_sequences);
+    json.set("Activation", ActivationOperator::to_string(lstm_op.activation_function));
+    json.set("RecurrentActivation", ActivationOperator::to_string(lstm_op.recurrent_activation_function));
+    json.set("ReturnSequences", return_sequences);
 }
 
 string LSTM::write_expression(const vector<string>& feature_names,

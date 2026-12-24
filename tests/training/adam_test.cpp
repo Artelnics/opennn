@@ -768,7 +768,7 @@ TEST_F(AdamTest, CudaGraphGroupedResidentBf16Replay)
     bool resident_during_training = false;
     adam.post_epoch_callback = [&](Index, float, float, Network*)
     {
-        resident_during_training = dataset.uses_device_residency();
+        resident_during_training = dataset.is_device_resident();
         EXPECT_TRUE(resident_during_training);
         EXPECT_EQ(dataset.get_device_data_columns(), raw.cols());
     };

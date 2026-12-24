@@ -140,53 +140,6 @@ void write_bmp24_top_down(const filesystem::path& path, const Image24& img)
     out.write(reinterpret_cast<const char*>(file.data()), file.size());
 }
 
-Image24 read_bmp24(const filesystem::path& path)
-{
-    ifstream in(path, ios::binary);
-    vector<char> buf((istreambuf_iterator<char>(in)),
-                          istreambuf_iterator<char>());
-    if (buf.size() < 54 || buf[0] != 'B' || buf[1] != 'M')
-        throw runtime_error("not a 24-bit BMP: " + path.string());
-
-    auto u16 = [&](int off) { return uint16_t(uint8_t(buf[off]) | (uint8_t(buf[off+1]) << 8)); };
-    auto u32 = [&](int off) {
-        return uint32_t(uint8_t(buf[off])
-                        | (uint8_t(buf[off+1]) << 8)
-                        | (uint8_t(buf[off+2]) << 16)
-                        | (uint8_t(buf[off+3]) << 24));
-    };
-    auto s32 = [&](int off) { return int32_t(u32(off)); };
-
-    const uint32_t data_offset = u32(10);
-    const int32_t width = s32(18);
-    const int32_t height_signed = s32(22);
-    if (u16(28) != 24)
-        throw runtime_error("only 24-bit BMP supported: " + path.string());
-
-    const bool top_down = height_signed < 0;
-    const int height = abs(height_signed);
-    const int row_stride = ((width * 3 + 3) / 4) * 4;
-
-    Image24 img;
-    img.width = width;
-    img.height = height;
-    img.rgb.assign(size_t(width) * size_t(height) * 3, 0);
-
-    for (int y_out = 0; y_out < height; ++y_out)
-    {
-        const int y_src = top_down ? y_out : (height - 1 - y_out);
-        const size_t src = data_offset + size_t(y_src) * size_t(row_stride);
-        const size_t dst = size_t(y_out) * size_t(width) * 3;
-        for (int x = 0; x < width; ++x)
-        {
-            img.rgb[dst + size_t(x) * 3 + 0] = uint8_t(buf[src + size_t(x) * 3 + 2]);
-            img.rgb[dst + size_t(x) * 3 + 1] = uint8_t(buf[src + size_t(x) * 3 + 1]);
-            img.rgb[dst + size_t(x) * 3 + 2] = uint8_t(buf[src + size_t(x) * 3 + 0]);
-        }
-    }
-    return img;
-}
-
 void draw_rect_outline(Image24& img,
                        int x0, int y0, int x1, int y1,
                        std::array<uint8_t, 3> color, int thickness = 2)
@@ -1355,61 +1308,24 @@ input_shape[1],
             const int canvas_H = int(input_shape[0]);
             const int W = canvas_W, H = canvas_H;
 
-            Image24 img;
-            float lb_scale = 1.0f, lb_pad_x = 0.0f, lb_pad_y = 0.0f;
-            int orig_W = canvas_W, orig_H = canvas_H;
-
-            if (image_path.extension() == ".bmp" || image_path.extension() == ".BMP")
-            {
-
-                img    = read_bmp24(image_path);
-                orig_W = img.width;
-                orig_H = img.height;
-            }
-            else
-            {
-                const auto raw = opennn::load_image(image_path);
-                orig_H  = int(raw.dimension(0));
-                orig_W  = int(raw.dimension(1));
-                lb_scale = min(float(canvas_W) / float(orig_W),
-                                    float(canvas_H) / float(orig_H));
-                lb_pad_x = (float(canvas_W) - float(orig_W) * lb_scale) * 0.5f;
-                lb_pad_y = (float(canvas_H) - float(orig_H) * lb_scale) * 0.5f;
-                const int scaled_W = int(round(float(orig_W) * lb_scale));
-                const int scaled_H = int(round(float(orig_H) * lb_scale));
-                const int off_x    = int(round(lb_pad_x));
-                const int off_y    = int(round(lb_pad_y));
-
-                img.width = canvas_W; img.height = canvas_H;
-                img.rgb.assign(size_t(canvas_W * canvas_H * 3), 128);
-
-                const int ch = int(raw.dimension(2));
-                for (int py = 0; py < scaled_H; ++py)
-                {
-                    const int src_y = min(int(float(py) / lb_scale + 0.5f), orig_H - 1);
-                    for (int px = 0; px < scaled_W; ++px)
+            const Tensor3 source = load_image(image_path);
+            const YoloLetterbox letterbox(source.dimension(0), source.dimension(1), canvas_H, canvas_W);
+            const Tensor3 prepared = letterbox.prepare_image(source, 128.0f);
+            Image24 img{canvas_W, canvas_H, vector<uint8_t>(size_t(canvas_W) * canvas_H * 3)};
+            for (int y = 0; y < canvas_H; ++y)
+                for (int x = 0; x < canvas_W; ++x)
+                    for (int channel = 0; channel < 3; ++channel)
                     {
-                        const int src_x = min(int(float(px) / lb_scale + 0.5f), orig_W - 1);
-                        const int dst_y = py + off_y, dst_x = px + off_x;
-                        if (dst_y < 0 || dst_y >= canvas_H || dst_x < 0 || dst_x >= canvas_W) continue;
-                        const float r = raw(src_y, src_x, 0);
-                        const float g = ch > 1 ? raw(src_y, src_x, 1) : r;
-                        const float b = ch > 2 ? raw(src_y, src_x, 2) : r;
-                        const size_t idx = size_t((dst_y * canvas_W + dst_x) * 3);
-                        img.rgb[idx]     = uint8_t(clamp(int(r), 0, 255));
-                        img.rgb[idx + 1] = uint8_t(clamp(int(g), 0, 255));
-                        img.rgb[idx + 2] = uint8_t(clamp(int(b), 0, 255));
+                        const float value = prepared(y, x, source.dimension(2) == 1 ? 0 : channel);
+                        img.rgb[(size_t(y) * canvas_W + x) * 3 + channel] = uint8_t(clamp(value, 0.0f, 255.0f));
                     }
-                }
-            }
 
             auto lb_px = [&](float cx, float cy, float w, float h,
                               int& x0, int& y0, int& x1, int& y1)
             {
-                const float cx_px = cx * float(orig_W) * lb_scale + lb_pad_x;
-                const float cy_px = cy * float(orig_H) * lb_scale + lb_pad_y;
-                const float hw    = w * float(orig_W) * lb_scale * 0.5f;
-                const float hh    = h * float(orig_H) * lb_scale * 0.5f;
+                letterbox.project_box(cx, cy, w, h);
+                const float cx_px = cx * float(canvas_W), cy_px = cy * float(canvas_H);
+                const float hw = w * float(canvas_W) * 0.5f, hh = h * float(canvas_H) * 0.5f;
                 x0 = int(round(cx_px - hw));
                 y0 = int(round(cy_px - hh));
                 x1 = int(round(cx_px + hw)) - 1;
@@ -1468,9 +1384,7 @@ input_shape[1],
 
             const Index shown = min(Index(detections.size()), Index(5));
             if (shown == 0)
-            {
                 cout << "  Pred : (no boxes survived NMS)\n";
-            }
 
             Index best_iou_rank = -1;
             float best_iou_value = 0.0f;
@@ -1589,9 +1503,7 @@ input_shape[1],
             cout << "Using in-memory EMA weights for final mAP evaluation.\n";
         }
         else
-        {
             cout << "Using checkpoint weights for final mAP evaluation.\n";
-        }
 
         {
             // For single-head, lower NMS conf to 0.001 during mAP so the full precision-recall
@@ -1662,26 +1574,21 @@ input_shape[1],
                 filesystem::path lbl = labels_dir / img_path.filename();
                 lbl.replace_extension(".txt");
 
-                const auto [orig_H, orig_W] = read_image_dims(img_path);
-                float lb_scale = 1.0f, lb_off_x = 0.0f, lb_off_y = 0.0f;
-                if (orig_H > 0 && orig_W > 0) {
-                    lb_scale = min(float(input_shape[0]) / float(orig_H),
-                                        float(input_shape[1]) / float(orig_W));
-                    lb_off_x = (float(input_shape[1]) - float(orig_W) * lb_scale) * 0.5f;
-                    lb_off_y = (float(input_shape[0]) - float(orig_H) * lb_scale) * 0.5f;
+                auto [orig_H, orig_W] = read_image_dims(img_path);
+                if (orig_H <= 0 || orig_W <= 0)
+                {
+                    const Tensor3 source = load_image(img_path);
+                    orig_H = int(source.dimension(0));
+                    orig_W = int(source.dimension(1));
                 }
-                const float inv_iW = 1.0f / float(input_shape[1]);
-                const float inv_iH = 1.0f / float(input_shape[0]);
+                const YoloLetterbox letterbox(orig_H, orig_W, input_shape[0], input_shape[1]);
 
                 ifstream f(lbl);
                 int c; float cx, cy, w, h;
                 while (f >> c >> cx >> cy >> w >> h) {
 
-                    const float lb_cx = (cx * float(orig_W) * lb_scale + lb_off_x) * inv_iW;
-                    const float lb_cy = (cy * float(orig_H) * lb_scale + lb_off_y) * inv_iH;
-                    const float lb_w  = w * float(orig_W) * lb_scale * inv_iW;
-                    const float lb_h  = h * float(orig_H) * lb_scale * inv_iH;
-                    val_gt[k].push_back({c, lb_cx, lb_cy, lb_w, lb_h});
+                    letterbox.project_box(cx, cy, w, h);
+                    val_gt[k].push_back({c, cx, cy, w, h});
                 }
             }
 

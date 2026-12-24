@@ -46,6 +46,22 @@ inline float yolo_box_iou(const std::array<float, 6>& a, const std::array<float,
     return area > 0.0f ? inter / area : 0.0f;
 }
 
+inline void suppress_yolo_overlaps(vector<std::array<float, 6>>& candidates, float iou_threshold)
+{
+    ranges::sort(candidates, greater<>{}, [](const auto& box) { return box[4]; });
+    auto kept_end = candidates.begin();
+    for (const auto& candidate : candidates)
+    {
+        const auto overlaps = [&](const auto& kept)
+        {
+            return Index(kept[5]) == Index(candidate[5]) && yolo_box_iou(candidate, kept) > iou_threshold;
+        };
+        if (std::none_of(candidates.begin(), kept_end, overlaps))
+            *kept_end++ = candidate;
+    }
+    candidates.erase(kept_end, candidates.end());
+}
+
 inline float dfl_decode(const float* logits, Index reg_max)
 {
     float max_l = *max_element(logits, logits + reg_max);

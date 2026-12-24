@@ -69,9 +69,9 @@ void Addition::read_JSON_body(const Json* addition_layer_element)
         set(input_shape, label, new_inputs_number);
 }
 
-void Addition::write_JSON_body(JsonWriter& printer) const
+void Addition::write_JSON_body(Json& json) const
 {
-    add_json_field(printer, "InputsNumber", inputs_number);
+    json.set("InputsNumber", inputs_number);
 }
 
 }

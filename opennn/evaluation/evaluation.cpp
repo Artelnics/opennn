@@ -23,7 +23,7 @@ namespace opennn
 namespace
 {
 
-FeatureScaling get_output_scaling(const Network& network)
+const FeatureScaling& get_output_scaling(const Network& network)
 {
     for (const unique_ptr<Layer>& layer : network.get_layers())
         if (const auto* endpoint = dynamic_cast<const FeatureScalingEndpoint*>(layer.get());
@@ -195,9 +195,7 @@ pair<MatrixR, MatrixR> Evaluation::get_targets_and_outputs(const string& sample_
             batch_outputs = propagation->get_outputs().as_matrix();
         }
         else
-        {
             batch_outputs = network->calculate_outputs(batch->get_inputs());
-        }
 
         if (output_data.size() == 0)
             output_data.resize(samples_number, batch_outputs.cols());

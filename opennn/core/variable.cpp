@@ -22,9 +22,9 @@ void Variable::set(const string& new_name, const string& new_variable_role, cons
     categories = new_categories;
 }
 
-void Variable::to_JSON(JsonWriter& printer) const
+void Variable::to_JSON(Json& json) const
 {
-    write_json(printer, {
+    json.set({
         {"Name", name},
         {"Scaler", get_scaler()},
         {"Role", get_role()},
@@ -32,13 +32,13 @@ void Variable::to_JSON(JsonWriter& printer) const
     });
 
     if (features > 1)
-        add_json_field(printer, "Features", features);
+        json.set("Features", features);
 
     // As a list, not a joined string: a category can hold the separator itself
     // (a text class is a line of the corpus), and splitting it back then invents
     // categories that were never there.
     if (is_one_of(type, VariableType::Categorical, VariableType::Binary))
-        add_json_field(printer, "Categories", json_array(categories));
+        json.set("Categories", json_array(categories));
 }
 
 vector<string> Variable::get_names() const
@@ -85,9 +85,7 @@ vector<pair<string, Index>> get_variable_columns(const vector<Variable>& variabl
         const Index span = variable.get_feature_count();
 
         if (span == 1)
-        {
             columns.emplace_back(variable.name, feature_index);
-        }
         else
         {
             const vector<string> labels = variable.get_names();
