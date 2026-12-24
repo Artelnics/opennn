@@ -618,6 +618,37 @@ void Pooling::read_JSON_body(const Json* pooling_layer_element)
     update_pool_operator();
 }
 
+string Pooling::write_expression(const vector<string>& inputs, const vector<string>& outputs) const
+{
+    const Shape input = get_input_shape();
+    const Shape output = get_output_shape();
+    throw_if(ssize(inputs) != input.size() || ssize(outputs) != output.size(),
+             "Pooling::write_expression: names must match the tensor dimensions.");
+    const bool maximum = get_pooling_method() == PoolingMethod::MaxPooling;
+    ostringstream code;
+    for (Index y = 0; y < output[0]; ++y)
+        for (Index x = 0; x < output[1]; ++x)
+            for (Index c = 0; c < output[2]; ++c)
+            {
+                const Index top = y * get_row_stride() - get_padding_height();
+                const Index left = x * get_column_stride() - get_padding_width();
+                const string& target = outputs[(y * output[1] + x) * output[2] + c];
+                bool first = true;
+                for (Index iy = max(Index(0), top); iy < min(input[0], top + get_pool_height()); ++iy)
+                    for (Index ix = max(Index(0), left); ix < min(input[1], left + get_pool_width()); ++ix)
+                    {
+                        const string& value = inputs[(iy * input[1] + ix) * input[2] + c];
+                        if (first) code << target << " = " << value << ";\n";
+                        else if (maximum) code << target << " = max(" << target << ", " << value << ");\n";
+                        else code << target << " = " << target << " + " << value << ";\n";
+                        first = false;
+                    }
+                throw_if(first, "Pooling::write_expression: a pooling window contains no input pixels.");
+                if (!maximum) code << target << " = " << target << " / " << get_pool_height() * get_pool_width() << ".0;\n";
+            }
+    return code.str();
+}
+
 void Pooling::write_JSON_body(JsonWriter& printer) const
 {
     write_json(printer, {

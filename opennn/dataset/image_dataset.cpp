@@ -120,15 +120,18 @@ static ImageAffineTransform sample_image_transform(uint64_t seed, Index sample, 
                          [&policy](RandomStream& stream) { return draw_image_transform(stream, policy); });
 }
 
-static string image_cache_signature(Index samples, Index height, Index width, Index channels,
-                                    const vector<filesystem::path>& class_folders,
-                                    const filesystem::file_time_type& newest_write_time)
+static string image_cache_signature(const filesystem::path& root, const Shape& shape,
+                                    const vector<filesystem::path>& paths)
 {
-    string signature = to_string(samples) + "|"
-        + to_string(height) + "x" + to_string(width) + "x" + to_string(channels) + "|"
-        + to_string(static_cast<long long>(newest_write_time.time_since_epoch().count())) + "|";
-    for (const filesystem::path& folder : class_folders)
-        signature += folder.filename().string() + ",";
+    const string source = filesystem::canonical(root).generic_string();
+    string signature = format("OpenNN image cache v2\n{}x{}x{}\n{}:{}\n",
+                              shape[0], shape[1], shape[2], source.size(), source);
+    for (const auto& path : paths)
+    {
+        const string name = path.lexically_relative(root).generic_string();
+        format_to(back_inserter(signature), "{}:{} {} {}\n", name.size(), name,
+                  filesystem::file_size(path), filesystem::last_write_time(path).time_since_epoch().count());
+    }
     return signature;
 }
 
@@ -445,17 +448,20 @@ void ImageDataset::read_images()
     vector<filesystem::path> directory_path;
     vector<filesystem::path> paths;
     vector<int32_t> labels;
-    filesystem::file_time_type newest_write_time = filesystem::file_time_type::min();
+    map<string, size_t> skipped_formats;
 
     for (const filesystem::path& folder : candidate_folders)
     {
         vector<filesystem::path> folder_files;
-        for (const filesystem::directory_entry& current_directory : filesystem::directory_iterator(folder))
-            if (current_directory.is_regular_file() && is_supported_image_file(current_directory.path()))
-            {
-                folder_files.emplace_back(current_directory.path());
-                newest_write_time = max(newest_write_time, current_directory.last_write_time());
-            }
+        for (const auto& entry : filesystem::directory_iterator(folder))
+        {
+            if (!entry.is_regular_file()) continue;
+            const auto& path = entry.path();
+            if (is_supported_image_file(path))
+                folder_files.push_back(path);
+            else if (!path.filename().string().starts_with('.'))
+                ++skipped_formats[ascii_lowercase(path.extension().string())];
+        }
 
         if (folder_files.empty())
             continue;
@@ -471,6 +477,11 @@ void ImageDataset::read_images()
     }
 
     const Index folders_number = directory_path.size();
+
+    for (const auto& [extension, count] : skipped_formats)
+        logging::warning() << "ImageDataset: skipped " << count << " file(s) with "
+                           << (extension.empty() ? "no extension" : "extension " + extension)
+                           << " in " << data_path.string() << ". Supported formats: BMP, PNG and JPEG.\n";
 
     throw_if(folders_number < 2,
         "ImageDataset: image classification requires at least two non-empty class folders.");
@@ -559,13 +570,10 @@ void ImageDataset::read_images()
 
         cache_path = cache_folder / "images.bin";
 
-        const string signature = image_cache_signature(samples_number, height, width, channels,
-                                                       directory_path, newest_write_time);
+        const string signature = image_cache_signature(data_path, input_shape, paths);
         const uint64_t pixel_bytes = uint64_t(samples_number) * pixel_number;
 
-        bool cache_valid = false;
-
-        if (filesystem::exists(cache_path))
+        const auto open_matching_cache = [&]
         {
             cache_reader.open(cache_path);
             const uint64_t total_bytes = cache_reader.file_size();
@@ -574,17 +582,17 @@ void ImageDataset::read_images()
             {
                 string trailer(signature.size(), '\0');
                 cache_reader.read_at(span(trailer), pixel_bytes);
-                cache_valid = (trailer == signature);
+                if (trailer == signature) return true;
             }
+            cache_reader.close();
+            return false;
+        };
 
-            if (!cache_valid)
-                cache_reader.close();
-        }
-
+        const bool cache_valid = filesystem::exists(cache_path) && open_matching_cache();
         if (!cache_valid)
         {
             write_image_cache(paths, signature);
-            cache_reader.open(cache_path);
+            throw_if(!open_matching_cache(), "ImageDataset: cache changed while opening {}.", cache_path.string());
         }
 
         load_kind = cache_valid ? "loaded from cache" : "cache built";
@@ -617,10 +625,16 @@ void ImageDataset::write_image_cache(const vector<filesystem::path>& paths, cons
     const Index pixels_number = Index(pixel_number);
 
     filesystem::create_directories(cache_path.parent_path());
-    const filesystem::path tmp_path = cache_path.string() + ".tmp";
+    filesystem::path staging;
+    do
+    {
+        staging = cache_path.parent_path() / (".images-" + to_string(random_device{}()));
+    }
+    while (!filesystem::create_directory(staging));
+    const ScopeExit cleanup([&] { error_code ec; filesystem::remove(staging, ec); });
 
     FileWriter writer;
-    writer.open(tmp_path);
+    writer.open(staging / "images.bin");
 
     vector<float> tmp(static_cast<size_t>(pixels_number));
     vector<uint8_t> pixels(static_cast<size_t>(pixels_number));

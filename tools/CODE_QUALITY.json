@@ -1,14 +1,14 @@
 {
   "limits": {
     "files": 218,
-    "nloc": 63435,
-    "functions": 3831,
+    "nloc": 63462,
+    "functions": 3822,
     "functions_nloc_100": 35,
     "functions_ccn_25": 30,
     "maximum_function_nloc": 297,
     "maximum_function_ccn": 47,
     "duplicate_percent": 0.58,
-    "physical_lines": 82404,
+    "physical_lines": 82415,
     "cuda_files": 50,
     "cuda_nloc": 7184,
     "cuda_functions": 401,

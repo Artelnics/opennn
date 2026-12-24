@@ -12,9 +12,10 @@ class Network;
 
 // A network written as an ONNX model (IR 7, opset 13), encoded directly so that
 // no onnx dependency is needed. The graph has one float input "input"
-// [batch, inputs] and one float output "output" [batch, outputs], and it
-// reproduces Network::calculate_outputs: scaling, dense layers, unscaling and
-// clamping are all part of it. The input and output feature names are stored as
+// [batch, inputs] or [batch, height, width, channels] for an image classifier,
+// and one float output "output" [batch, outputs]. Image classifiers include
+// preprocessing, convolution, max pooling, flattening and dense layers.
+// The input and output feature names are stored as
 // the "input_names" and "output_names" metadata entries.
 
 struct OnnxModel
@@ -24,8 +25,8 @@ struct OnnxModel
     Index nodes_number = 0;
 };
 
-// Supports sequential networks of Scaling, Dense, Unscaling and Clamping layers
-// with FP32 parameters, and throws naming the first layer it cannot represent.
+// Supports sequential networks with FP32 parameters and YOLOv8 detection graphs.
+// Unsupported layers are identified by name in the export error.
 OnnxModel build_onnx_model(const Network&, const vector<string>& class_names = {});
 
 void save_onnx_model(const Network&, const filesystem::path&, const vector<string>& class_names = {});

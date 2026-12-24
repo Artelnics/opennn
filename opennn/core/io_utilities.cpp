@@ -322,7 +322,7 @@ void FileReader::open(const filesystem::path& path)
 
     handle_ = ::CreateFileW(path.wstring().c_str(),
                             GENERIC_READ,
-                            FILE_SHARE_READ,
+                            FILE_SHARE_READ | FILE_SHARE_DELETE,
                             nullptr,
                             OPEN_EXISTING,
                             FILE_ATTRIBUTE_NORMAL,
@@ -518,11 +518,17 @@ void FileWriter::finish_with_rename(const filesystem::path& final_path)
     throw_if(stream_.fail(), "FileWriter::finish: flush/close failed.");
 
 #if defined(_WIN32)
-    if (!::MoveFileExW(tmp_path_.wstring().c_str(),
-                       final_path.wstring().c_str(),
+    if (!::MoveFileExW(tmp_path_.c_str(), final_path.c_str(),
                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        throw runtime_error(format("FileWriter::finish_with_rename: MoveFileExW failed for {} -> {} (GetLastError={}).",
-                                   tmp_path_.string(), final_path.string(), ::GetLastError()));
+    {
+        DWORD error = ::GetLastError();
+        // ReplaceFile can publish the new cache while readers finish using the old file.
+        if (error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION)
+            error = ::ReplaceFileW(final_path.c_str(), tmp_path_.c_str(), nullptr, 0, nullptr, nullptr)
+                  ? ERROR_SUCCESS : ::GetLastError();
+        throw_if(error != ERROR_SUCCESS, "FileWriter: cannot replace {} with {} (Windows error {}).",
+                 final_path.string(), tmp_path_.string(), error);
+    }
 #else
     throw_if(::rename(tmp_path_.c_str(), final_path.c_str()) != 0,
              "FileWriter::finish_with_rename: rename failed for {} -> {} (errno={}).",

@@ -249,7 +249,7 @@ string add_scaling(GraphBuilder& graph, const Scaling& layer, const string& inpu
     const bool inverse = layer.is_inverse();
     const vector<Descriptives>& descriptives = layer.get_descriptives();
     const vector<ScalerMethod>& scalers = layer.get_scalers();
-    const Index features = layer.get_outputs_number();
+    const Index features = layer.get_input_shape().back();
 
     throw_if(ssize(scalers) != features || ssize(descriptives) != features,
              "ONNX export: layer '{}' has {} scalers for {} features.", layer.get_label(), scalers.size(), features);
@@ -528,7 +528,8 @@ string add_detection_v8(GraphBuilder& graph, const DetectionV8& layer, const str
 runtime_error unsupported_layer(const Layer& layer)
 {
     return runtime_error(format("ONNX export: layer '{}' ({}) cannot be exported to ONNX yet. "
-                                "Supported layers: Scaling, Dense, Unscaling and Clamping.",
+                                "The sequential exporter supports Scaling, Dense, Unscaling and Clamping, "
+                                "and image networks can also use Convolutional, max Pooling and Flatten.",
                                 layer.get_label(), layer_type_to_string(layer.get_type())));
 }
 
@@ -687,6 +688,7 @@ OnnxModel build_onnx_model(const Network& network, const vector<string>& class_n
     const vector<vector<Index>>& source_layers = network.get_source_layers();
 
     throw_if(layers.empty(), "ONNX export: the neural network has no layers.");
+    const Network::HostParametersGuard host_parameters(*const_cast<Network*>(&network));
 
 #ifndef OPENNN_NO_VISION
     if (network.get_first(LayerType::DetectionV8))
@@ -694,14 +696,6 @@ OnnxModel build_onnx_model(const Network& network, const vector<string>& class_n
 #else
     (void)class_names;
 #endif
-
-    for (const unique_ptr<Layer>& layer : layers)
-        if (!is_one_of(layer->get_type(), LayerType::Scaling, LayerType::Unscaling,
-                       LayerType::Dense, LayerType::Clamping))
-            throw unsupported_layer(*layer);
-
-    throw_if(network.get_input_shape().get_rank() != 1,
-             "ONNX export: only networks whose inputs are a flat list of variables are supported.");
 
     GraphBuilder graph;
     OnnxModel model;
@@ -731,6 +725,22 @@ OnnxModel build_onnx_model(const Network& network, const vector<string>& class_n
         case LayerType::Clamping:
             current = add_clamping(graph, static_cast<const Clamping&>(layer), current);
             break;
+#ifndef OPENNN_NO_VISION
+        case LayerType::Convolutional:
+        case LayerType::Pooling:
+        {
+            // OpenNN uses NHWC. ONNX spatial operators take NCHW tensors.
+            const string nchw = graph.add_node("Transpose", {current}, {ints_attribute("perm", {0, 3, 1, 2})});
+            const string result = layer.get_type() == LayerType::Convolutional
+                ? add_convolution(graph, static_cast<const Convolutional&>(layer), nchw)
+                : add_pooling(graph, static_cast<const Pooling&>(layer), nchw);
+            current = graph.add_node("Transpose", {result}, {ints_attribute("perm", {0, 2, 3, 1})});
+            break;
+        }
+        case LayerType::Flatten:
+            current = graph.add_node("Flatten", {current}, {int_attribute("axis", 1)});
+            break;
+#endif
         default:
             throw unsupported_layer(layer);
         }
@@ -740,8 +750,14 @@ OnnxModel build_onnx_model(const Network& network, const vector<string>& class_n
 
     const string output = graph.add_node("Identity", {current}, {}, "output");
 
+    const Shape shape = network.get_input_shape();
+    throw_if(!is_one_of(shape.get_rank(), 1, 3) || network.get_output_shape().get_rank() != 1,
+             "ONNX export: expected flat or image inputs and a vector output.");
+    vector<Dimension> dimensions{{"batch_size"}};
+    for (Index dimension : shape) dimensions.push_back({"", dimension});
+
     const Message encoded = encode_model(graph,
-        GraphBuilder::value_info(input, {{"batch_size"}, {"", network.get_inputs_number()}}),
+        GraphBuilder::value_info(input, dimensions),
         GraphBuilder::value_info(output, {{"batch_size"}, {"", network.get_outputs_number()}}),
         {string_entry("input_names", network.get_input_feature_names()),
          string_entry("output_names", network.get_output_feature_names())});

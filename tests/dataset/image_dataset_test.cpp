@@ -8,6 +8,7 @@
 #include "opennn/dataset/dataset.h"
 #include "opennn/core/device_backend.h"
 #include "opennn/core/json.h"
+#include "opennn/core/log.h"
 #include "opennn/core/variable.h"
 #include "opennn/core/statistics.h"
 
@@ -99,6 +100,53 @@ TEST(ImageDataset, DefaultConstructorIsEmpty)
     EXPECT_EQ(image_dataset.get_samples_number(), 0);
     EXPECT_EQ(image_dataset.get_variables_number(), 0);
     EXPECT_TRUE(image_dataset.is_empty());
+}
+
+TEST(ImageDataset, MovingAnImageBetweenClassesMatchesAFreshCache)
+{
+    ImageFixture fixture(1, 1, 2);
+    const auto read = [](const ImageDataset& dataset)
+    {
+        const vector<Index> samples{0, 1, 2, 3};
+        vector<float> pixels(12), labels(4);
+        dataset.fill_inputs(samples, dataset.get_feature_indices("Input"), pixels.data(), FillMode::Inference);
+        dataset.fill_targets(samples, dataset.get_feature_indices("Target"), labels.data(), FillMode::Inference);
+        return pair{pixels, labels};
+    };
+
+    const auto load = [&] { return read(ImageDataset(fixture.root)); };
+    const auto original = load();
+    const auto cache = fixture.root / ".cache" / "images.bin";
+    const auto marker = filesystem::last_write_time(cache) - chrono::hours(24);
+    filesystem::last_write_time(cache, marker);
+    EXPECT_EQ(load(), original);
+    EXPECT_EQ(filesystem::last_write_time(cache), marker);
+
+    const ImageDataset previous(fixture.root);
+    filesystem::rename(fixture.root / "cats" / "a_0.bmp", fixture.root / "dogs" / "z.bmp");
+    const auto moved = load();
+    EXPECT_EQ(read(previous), original);
+    filesystem::remove(cache);
+    const auto fresh = load();
+    EXPECT_NE(original.first, fresh.first);
+    EXPECT_NE(original.second, fresh.second);
+    EXPECT_EQ(moved, fresh);
+}
+
+TEST(ImageDataset, ReportsSkippedFormatsAndIgnoresHiddenFiles)
+{
+    ImageFixture fixture(1, 1, 1);
+    ofstream(fixture.root / "cats" / "photo.WeBP") << "ignored";
+    ofstream(fixture.root / "dogs" / "another.webp") << "ignored";
+    ofstream(fixture.root / "cats" / "._hidden.webp") << "ignored";
+    const auto level = logging::level();
+    logging::set_level(logging::Level::Warning);
+    ScopeExit restore([level] { logging::set_level(level); });
+    testing::internal::CaptureStderr();
+    ImageDataset dataset(fixture.root);
+    const string warning = testing::internal::GetCapturedStderr();
+    EXPECT_EQ(dataset.get_samples_number(), 2);
+    EXPECT_NE(warning.find("skipped 2 file(s) with extension .webp"), string::npos) << warning;
 }
 
 TEST(ImageDataset, PackedCudaBatchesMatchHostScaling)

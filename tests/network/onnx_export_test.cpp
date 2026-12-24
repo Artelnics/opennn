@@ -76,7 +76,15 @@ bool onnxruntime_is_available()
 // the network's own.
 void expect_onnxruntime_matches(const Network& network, const MatrixR& inputs, const string& name)
 {
-    const MatrixR expected = const_cast<Network&>(network).calculate_outputs(inputs);
+    const Shape shape = network.get_input_shape();
+    MatrixR expected;
+    if (shape.get_rank() == 3)
+    {
+        Tensor4 images(inputs.rows(), shape[0], shape[1], shape[2]);
+        std::copy_n(inputs.data(), inputs.size(), images.data());
+        expected = const_cast<Network&>(network).calculate_outputs(images);
+    }
+    else expected = const_cast<Network&>(network).calculate_outputs(inputs);
 
     const filesystem::path directory = temporary_directory("opennn_onnx_" + name);
     const filesystem::path model_path = directory / "model.onnx";
@@ -99,7 +107,9 @@ void expect_onnxruntime_matches(const Network& network, const MatrixR& inputs, c
 
     script << "], dtype=np.float32)\n"
            << "ort.set_default_logger_severity(3)\n"
-           << "y = ort.InferenceSession(r'" << model_path.string() << "').run(None, {'input': x})[0]\n"
+           << "session = ort.InferenceSession(r'" << model_path.string() << "')\n"
+           << "x = x.reshape(-1, *session.get_inputs()[0].shape[1:])\n"
+           << "y = session.run(None, {'input': x})[0]\n"
            << "np.savetxt(r'" << values_path.string() << "', y, fmt='%.9g')\n";
 
     const filesystem::path script_path = directory / "run.py";
@@ -253,6 +263,17 @@ TEST(OnnxExport, RejectsLayersItCannotRepresent)
         EXPECT_NE(string(e.what()).find("Recurrent"), string::npos) << e.what();
     }
 }
+
+#ifndef OPENNN_NO_VISION
+TEST(OnnxExport, ImageClassifierMatchesOnnxruntime)
+{
+    if (!onnxruntime_is_available()) GTEST_SKIP() << "ONNX Runtime is unavailable.";
+    ImageClassificationNetwork network({6, 8, 3}, {4}, {10});
+    MatrixR inputs(2, 6 * 8 * 3);
+    for (Index i = 0; i < inputs.size(); ++i) inputs.data()[i] = float(i * 19 % 251);
+    expect_onnxruntime_matches(network, inputs, "image_classifier");
+}
+#endif
 
 TEST(OnnxExport, EveryDenseActivationMatchesOnnxruntime)
 {

@@ -742,6 +742,25 @@ TEST(ExpressionExecution, EveryDenseActivationMatchesEveryExecutableTarget)
     if (!ran_target) GTEST_SKIP() << "Neither Python nor a C compiler is available.";
 }
 
+#ifndef OPENNN_NO_VISION
+TEST(ExpressionExecution, ImageClassifierMatchesExecutableExports)
+{
+    ImageClassificationNetwork network({4, 6, 3}, {2}, {10});
+    Tensor4 images(2, 4, 6, 3);
+    for (Index i = 0; i < images.size(); ++i) images.data()[i] = float(i * 19 % 251);
+    const MatrixR inputs = Eigen::Map<const MatrixR>(images.data(), 2, 4 * 6 * 3);
+    const MatrixR expected = network.calculate_outputs(images);
+    bool ran = false;
+    for (Target target : {Target::C, Target::Python, Target::JavaScript, Target::PHP, Target::CSharp})
+        if (target_available(target))
+        {
+            expect_export_matches(target, "image_classifier", network, inputs, expected);
+            ran = true;
+        }
+    if (!ran) GTEST_SKIP() << "No export runtime available.";
+}
+#endif
+
 TEST(ExpressionExecution, PythonModelMatchesTheNetworkItCameFrom)
 {
     if (!target_available(Target::Python)) GTEST_SKIP() << target_missing(Target::Python);

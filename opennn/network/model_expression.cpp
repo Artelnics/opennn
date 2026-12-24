@@ -410,20 +410,19 @@ string ModelExpression::build_expression(const vector<string>& input_names,
     for (size_t stage = 0; stage < layers.size(); ++stage)
     {
         const LayerType layer_type = layers[stage]->get_type();
-        throw_if(layer_type != LayerType::Scaling
-                 && layer_type != LayerType::Dense
-                 && layer_type != LayerType::Recurrent
-                 && layer_type != LayerType::LSTM
-                 && layer_type != LayerType::Unscaling
-                 && layer_type != LayerType::Clamping,
+        const auto& sources = network->get_source_layers()[stage];
+        throw_if(sources.size() != 1 || sources.front() != Index(stage) - 1,
+                 "ModelExpression: layer '{}' does not follow the previous layer.", layer_labels[stage]);
+        throw_if(!is_one_of(layer_type, LayerType::Scaling, LayerType::Dense, LayerType::Convolutional,
+                            LayerType::Pooling, LayerType::Flatten, LayerType::Recurrent, LayerType::LSTM,
+                            LayerType::Unscaling, LayerType::Clamping),
                  "ModelExpression: layer '{}' ({}) is not supported for export.",
                         layer_labels[stage], layer_type_map().to_string(layer_type));
 
         const string layer_expression = layers[stage]->write_expression(bindings[stage], bindings[stage + 1]);
         throw_if(stage + 1 < layers.size() && layer_expression.find("Softmax") != string::npos,
                  "ModelExpression: Softmax in a hidden layer is not supported for export.");
-        // Disabled clamping emits no arithmetic, but its output bindings must
-        // still receive the preceding layer's values.
+        // Flatten and disabled clamping pass the values through in their existing order.
         if (layer_expression.empty())
             for (size_t i = 0; i < bindings[stage + 1].size(); ++i)
                 buffer << bindings[stage + 1][i] << " = " << bindings[stage][i] << ";\n";

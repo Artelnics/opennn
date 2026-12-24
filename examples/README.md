@@ -77,6 +77,27 @@ Pretrained models are downloaded on the first run.
 
 The saved model and the exported code are written next to the executable.
 
+### Export an image classifier
+
+After training the sequential `ImageClassificationNetwork` in the
+[MNIST example](mnist/main.cpp), export the trained network with:
+
+```cpp
+#include "opennn/network/model_expression.h"
+#include "opennn/network/onnx_export.h"
+
+// Inside main(), after training.train():
+opennn::save_onnx_model(network, "classifier.onnx");
+opennn::ModelExpression(&network).save("classifier.py",
+    opennn::ModelExpression::ProgrammingLanguage::Python);
+```
+
+The ONNX input `input` takes float32 images in batch, height, width, channel
+order. The example's scaling layer accepts pixel values from 0 to 255. In the
+generated Python module, pass one image flattened in the same order to
+`Network().calculate_outputs(pixels)`. The source expands the spatial operations
+into scalar expressions, so its size grows with the image dimensions.
+
 ## Data and model licences
 
 Each example's `data/SOURCE.md` gives the source, attribution and licence of

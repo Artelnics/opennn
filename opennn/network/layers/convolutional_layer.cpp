@@ -509,6 +509,43 @@ void Convolutional::get_folded_parameters(vector<float>& kernel_oihw, vector<flo
                            { kernel_oihw[size_t(oihw)] = src[ohwi] * scale[size_t(o)]; });
 }
 
+string Convolutional::write_expression(const vector<string>& inputs, const vector<string>& outputs) const
+{
+    const Shape shape = get_input_shape();
+    const Shape output = get_output_shape();
+    throw_if(get_residual() || ssize(inputs) != shape.size() || ssize(outputs) != output.size(),
+             "Convolutional::write_expression: expected a single input and matching tensor dimensions.");
+    throw_if(get_activation_function() == ActivationFunction::Softmax,
+             "Convolutional::write_expression: spatial softmax is not supported.");
+    vector<float> kernel, bias;
+    get_folded_parameters(kernel, bias);
+    const string activation = activation_function_to_string(get_activation_function());
+    ostringstream code;
+    code.precision(numeric_limits<float>::max_digits10);
+    for (Index y = 0; y < output[0]; ++y)
+        for (Index x = 0; x < output[1]; ++x)
+            for (Index filter = 0; filter < output[2]; ++filter)
+            {
+                code << outputs[(y * output[1] + x) * output[2] + filter] << " = "
+                     << activation << "(" << bias[filter];
+                for (Index ky = 0; ky < get_kernel_height(); ++ky)
+                    for (Index kx = 0; kx < get_kernel_width(); ++kx)
+                    {
+                        const Index iy = y * get_row_stride() + ky - get_padding_height();
+                        const Index ix = x * get_column_stride() + kx - get_padding_width();
+                        if (iy < 0 || iy >= shape[0] || ix < 0 || ix >= shape[1]) continue;
+                        for (Index channel = 0; channel < shape[2]; ++channel)
+                        {
+                            const Index weight = ((filter * shape[2] + channel) * get_kernel_height() + ky)
+                                               * get_kernel_width() + kx;
+                            code << " + (" << kernel[weight] << "*" << inputs[(iy * shape[1] + ix) * shape[2] + channel] << ")";
+                        }
+                    }
+                code << ");\n";
+            }
+    return code.str();
+}
+
 void Convolutional::load_onnx_conv_bias(const float* bias, const float* kernel_nchw)
 {
     std::copy(bias, bias + convolution.kernels_number, convolution.bias.as<float>());

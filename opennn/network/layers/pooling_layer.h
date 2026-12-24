@@ -136,6 +136,7 @@ public:
     void set_pooling_method(const string&);
 
     void read_JSON_body(const Json*) override;
+    string write_expression(const vector<string>&, const vector<string>&) const override;
     void write_JSON_body(JsonWriter&) const override;
 
 private:
