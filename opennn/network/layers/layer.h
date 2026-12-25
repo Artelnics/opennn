@@ -215,6 +215,14 @@ protected:
                                         Index features, Index columns,
                                         const function<void(float*)>& fill);
 
+    // The on_compute_dtype_changed of a layer whose kernels are FP32 only.
+    void require_fp32_compute() const
+    {
+        throw_if(compute_dtype != Type::FP32,
+                 "{} layer supports FP32 activations only; compile the network with Type::FP32.",
+                 get_name());
+    }
+
     Layer(LayerType type, Trainability trainability = Trainability::Trainable)
         : layer_type(type), is_trainable(trainability == Trainability::Trainable) {}
 

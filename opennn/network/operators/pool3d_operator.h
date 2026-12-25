@@ -16,8 +16,9 @@ void average_pooling_3d_backward(const TensorView&, const TensorView&, TensorVie
 void first_token_3d_forward(const TensorView&, TensorView&);
 void first_token_3d_backward(const TensorView&, TensorView&);
 
-struct Pool3dOperator : Operator
+class Pool3dOperator : public Operator
 {
+public:
     using Method = PoolingMethod;
     static constexpr Method Max = Method::MaxPooling, Average = Method::AveragePooling, First = Method::FirstToken;
     Method method = Average;

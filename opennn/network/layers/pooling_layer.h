@@ -28,8 +28,9 @@ void pooling_2d_backward(const TensorView&, const TensorView&,
                          Index, Index,
                          bool max_pooling);
 
-struct PoolOperator : Operator
+class PoolOperator : public Operator
 {
+public:
     using Method = PoolingMethod;
     static constexpr Method Max = Method::MaxPooling, Average = Method::AveragePooling;
 

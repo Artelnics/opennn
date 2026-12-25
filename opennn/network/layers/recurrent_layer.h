@@ -11,8 +11,9 @@
 namespace opennn
 {
 
-struct RecurrentOperator : Operator
+class RecurrentOperator : public Operator
 {
+public:
     enum ForwardScratchSlot
     {
         PreviousStateHistoryForwardSlot = 2,
@@ -58,7 +59,6 @@ struct RecurrentOperator : Operator
              ActivationFunction = ActivationFunction::Tanh,
              Type = Type::FP32);
 
-    vector<TensorSpec> parameter_specs() const override;
     vector<ParameterSlot> parameter_slots() override;
 
     void set_parameters_random() override;

@@ -20,8 +20,9 @@ void concatenate_heads(const TensorView&, TensorView&);
 // RTX 3060 Laptop, while at 8 samples the launch per head was slower.
 bool heads_interleaved(bool always, const TensorView& input, ForwardPropagationMode);
 
-struct MultiHeadProjectionOperator : CombinationOperator
+class MultiHeadProjectionOperator : public CombinationOperator
 {
+public:
     size_t input_view_index = 0;
 
     size_t scratch_slot = 0;

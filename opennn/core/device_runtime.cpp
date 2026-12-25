@@ -77,36 +77,6 @@ private:
 namespace opennn::device
 {
 
-#ifdef OPENNN_HAS_CUDA
-CublasPointerModeGuard::CublasPointerModeGuard(
-    const cublasHandle_t new_handle,
-    const cublasPointerMode_t mode)
-    : handle(new_handle)
-{
-    CHECK_CUBLAS(cublasGetPointerMode(handle, &previous_mode));
-    CHECK_CUBLAS(cublasSetPointerMode(handle, mode));
-}
-
-CublasPointerModeGuard::~CublasPointerModeGuard() noexcept
-{
-    if (handle) cublasSetPointerMode(handle, previous_mode);
-}
-
-CublasMathModeGuard::CublasMathModeGuard(
-    const cublasHandle_t new_handle,
-    const cublasMath_t mode)
-    : handle(new_handle)
-{
-    CHECK_CUBLAS(cublasGetMathMode(handle, &previous_mode));
-    CHECK_CUBLAS(cublasSetMathMode(handle, mode));
-}
-
-CublasMathModeGuard::~CublasMathModeGuard() noexcept
-{
-    if (handle) cublasSetMathMode(handle, previous_mode);
-}
-#endif
-
 namespace
 {
 

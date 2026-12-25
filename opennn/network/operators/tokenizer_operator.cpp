@@ -255,7 +255,7 @@ unique_ptr<TokenizerOperator> make_tokenizer_operator(string_view kind)
     if (kind == "WordLevel") return make_unique<WordLevelTokenizer>();
     if (kind == "WordPiece") return make_unique<WordPieceTokenizer>();
     if (kind == "BytePair")  return make_unique<BytePairTokenizer>();
-    if (kind == "Qwen3")     return make_unique<Qwen3Tokenizer>();
+    if (kind == "Qwen3")     return make_unique<BytePairTokenizer>(BytePairTokenizer::Profile::Qwen3);
 
     throw runtime_error(format("make_tokenizer_operator: unknown tokenizer kind: {}", kind));
 }
@@ -695,8 +695,12 @@ struct BytePairTokenizer::Cache
     StringMap<vector<string>> entries;
 };
 
-BytePairTokenizer::BytePairTokenizer()
-    : bpe_cache(make_shared<Cache>())
+BytePairTokenizer::BytePairTokenizer() : BytePairTokenizer(Profile::Standard)
+{
+}
+
+BytePairTokenizer::BytePairTokenizer(Profile new_profile)
+    : bpe_cache(make_shared<Cache>()), profile(new_profile)
 {
     reserved_tokens = {string(PAD_TOKEN)};
 
@@ -765,6 +769,56 @@ void BytePairTokenizer::load(const filesystem::path& vocabulary_json,
     }
 
     set_merges(merge_lines);
+}
+
+BytePairTokenizer BytePairTokenizer::qwen3(const filesystem::path& directory)
+{
+    return qwen3(directory / "vocab.json", directory / "merges.txt", directory / "qwen3_special.tsv");
+}
+
+BytePairTokenizer BytePairTokenizer::qwen3(const filesystem::path& vocabulary_json,
+                                          const filesystem::path& merges_txt,
+                                          const filesystem::path& special_tokens_tsv)
+{
+    BytePairTokenizer tokenizer(Profile::Qwen3);
+    tokenizer.load(vocabulary_json, merges_txt);
+
+    ifstream special_file(special_tokens_tsv, ios::binary);
+    throw_if(!special_file.is_open(), "Cannot open special tokens: " + special_tokens_tsv.string());
+
+    vector<string> loaded_specials;
+    string line;
+
+    while (getline(special_file, line))
+    {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+
+        const size_t tab = line.find('\t');
+        if (tab == string::npos) continue;
+
+        const string_view line_view = line;
+        const Index id = parse_number<Index>(
+            line_view.substr(0, tab), "Qwen3 special-token id", "integer");
+        const string token(line_view.substr(tab + 1));
+        if (token.empty()) continue;
+
+        throw_if(id < 0, "Special-token file contains a negative token id.");
+
+        const size_t shifted_id = size_t(id) + 1;
+        if (shifted_id >= tokenizer.vocabulary.size())
+            tokenizer.vocabulary.resize(shifted_id + 1);
+
+        string& destination = tokenizer.vocabulary[shifted_id];
+        throw_if(!destination.empty() && destination != token,
+                 "Special-token id collides with the base vocabulary.");
+
+        destination = token;
+        loaded_specials.push_back(token);
+    }
+
+    tokenizer.rebuild_map();
+    tokenizer.set_special_tokens(loaded_specials);
+    return tokenizer;
 }
 
 vector<string> BytePairTokenizer::get_merges() const
@@ -929,55 +983,75 @@ struct PreTokenizeRun
         return false;
     }
 
-    void emit_single(size_t& i) { emit(i, i + 1); ++i; }
+    size_t run_end(size_t start, auto matches) const
+    {
+        while (start < cps.size() && matches(cps[start])) ++start;
+        return start;
+    }
+
+    static bool is_line_break(uint32_t c) { return c == '\r' || c == '\n'; }
+
+    size_t whitespace_end(size_t start, bool qwen3) const
+    {
+        const size_t end = run_end(start + 1, is_whitespace);
+        if (qwen3)
+            for (size_t j = end; j > start; --j)
+                if (is_line_break(cps[j - 1])) return j;
+
+        return end < cps.size() && end > start + 1 ? end - 1 : end;
+    }
 
     vector<uint32_t> cps;
     vector<string> pieces;
 };
 
+template<BytePairTokenizer::Profile profile>
+vector<string> split_byte_pair_text(string_view text)
+{
+    constexpr bool qwen3 = profile == BytePairTokenizer::Profile::Qwen3;
+    const auto is_symbol = [](uint32_t c) { return !is_whitespace(c) && !is_letter(c) && !is_ascii_digit(c); };
+    PreTokenizeRun run(text);
+    const auto& cps = run.cps;
+
+    for (size_t i = 0; i < cps.size();)
+    {
+        if (run.try_contraction(i)) continue;
+
+        const uint32_t c = cps[i];
+        const size_t after_space = c == ' ' ? i + 1 : i;
+        size_t letters = after_space;
+        // Qwen3 allows a single prefix before letters, except digits and line breaks.
+        if constexpr (qwen3)
+            letters = !is_letter(c) && !is_ascii_digit(c) && !run.is_line_break(c) ? i + 1 : i;
+
+        const size_t digits = qwen3 ? i : after_space;
+        size_t end = i + 1;
+        if (letters < cps.size() && is_letter(cps[letters]))
+            end = run.run_end(letters + 1, is_letter);
+        else if (digits < cps.size() && is_ascii_digit(cps[digits]))
+        {
+            if constexpr (!qwen3) end = run.run_end(digits + 1, is_ascii_digit);
+        }
+        else if (after_space < cps.size() && is_symbol(cps[after_space]))
+        {
+            end = run.run_end(after_space + 1, is_symbol);
+            if constexpr (qwen3) end = run.run_end(end, run.is_line_break);
+        }
+        else if (is_whitespace(c))
+            end = run.whitespace_end(i, qwen3);
+
+        run.emit(i, end);
+        i = end;
+    }
+    return std::move(run.pieces);
+}
+
 }
 
 vector<string> BytePairTokenizer::pre_tokenize(string_view text) const
 {
-    PreTokenizeRun run(text);
-    const vector<uint32_t>& cps = run.cps;
-    const size_t n = cps.size();
-    size_t i = 0;
-
-    while (i < n)
-    {
-        const uint32_t c = cps[i];
-
-        if (run.try_contraction(i)) continue;
-
-        const size_t k = (c == ' ') ? i + 1 : i;
-        if (k < n && is_letter(cps[k]))
-        {
-            size_t j = k; while (j < n && is_letter(cps[j])) ++j;
-            run.emit(i, j); i = j; continue;
-        }
-        if (k < n && is_ascii_digit(cps[k]))
-        {
-            size_t j = k; while (j < n && is_ascii_digit(cps[j])) ++j;
-            run.emit(i, j); i = j; continue;
-        }
-        if (k < n && !is_whitespace(cps[k]) && !is_letter(cps[k]) && !is_ascii_digit(cps[k]))
-        {
-            size_t j = k; while (j < n && !is_whitespace(cps[j]) && !is_letter(cps[j]) && !is_ascii_digit(cps[j])) ++j;
-            run.emit(i, j); i = j; continue;
-        }
-
-        if (is_whitespace(c))
-        {
-            size_t j = i; while (j < n && is_whitespace(cps[j])) ++j;
-            const size_t end = (j < n && j - i > 1) ? j - 1 : j;
-            run.emit(i, end); i = end; continue;
-        }
-
-        run.emit_single(i);
-    }
-
-    return std::move(run.pieces);
+    return profile == Profile::Qwen3 ? split_byte_pair_text<Profile::Qwen3>(text)
+                                     : split_byte_pair_text<Profile::Standard>(text);
 }
 
 void BytePairTokenizer::tokenize_into(string_view text,
@@ -1088,128 +1162,6 @@ string BytePairTokenizer::decode_token(Index id) const
     }
 
     return bytes;
-}
-
-Qwen3Tokenizer::Qwen3Tokenizer(const filesystem::path& directory)
-{
-    load(directory / "vocab.json",
-         directory / "merges.txt",
-         directory / "qwen3_special.tsv");
-}
-
-void Qwen3Tokenizer::load(const filesystem::path& vocabulary_json,
-                          const filesystem::path& merges_txt,
-                          const filesystem::path& special_tokens_tsv)
-{
-    BytePairTokenizer::load(vocabulary_json, merges_txt);
-
-    ifstream special_file(special_tokens_tsv, ios::binary);
-    throw_if(!special_file.is_open(), "Cannot open special tokens: " + special_tokens_tsv.string());
-
-    vector<string> loaded_specials;
-    string line;
-
-    while (getline(special_file, line))
-    {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-
-        const size_t tab = line.find('\t');
-        if (tab == string::npos) continue;
-
-        const string_view line_view = line;
-        const Index id = parse_number<Index>(
-            line_view.substr(0, tab), "Qwen3 special-token id", "integer");
-        const string token(line_view.substr(tab + 1));
-        if (token.empty()) continue;
-
-        throw_if(id < 0, "Special-token file contains a negative token id.");
-
-        const size_t shifted_id = size_t(id) + 1;
-        if (shifted_id >= vocabulary.size())
-            vocabulary.resize(shifted_id + 1);
-
-        string& destination = vocabulary[shifted_id];
-        throw_if(!destination.empty() && destination != token,
-                 "Special-token id collides with the base vocabulary.");
-
-        destination = token;
-        loaded_specials.push_back(token);
-    }
-
-    rebuild_map();
-    set_special_tokens(loaded_specials);
-}
-
-vector<string> Qwen3Tokenizer::pre_tokenize(string_view text) const
-{
-    PreTokenizeRun run(text);
-    const vector<uint32_t>& cps = run.cps;
-    const size_t n = cps.size();
-    size_t i = 0;
-
-    auto is_crlf  = [](uint32_t c) { return c == '\r' || c == '\n'; };
-    auto is_other = [](uint32_t c) { return !is_whitespace(c) && !is_letter(c) && !is_ascii_digit(c); };
-
-    while (i < n)
-    {
-        const uint32_t c = cps[i];
-
-        if (run.try_contraction(i)) continue;
-
-        size_t run_start = string::npos;
-        if (is_letter(c))
-            run_start = i;
-        else if (!is_crlf(c) && !is_ascii_digit(c)
-                 && i + 1 < n && is_letter(cps[i + 1]))
-            run_start = i + 1;
-
-        if (run_start != string::npos)
-        {
-            size_t j = run_start;
-            while (j < n && is_letter(cps[j])) ++j;
-            run.emit(i, j);
-            i = j;
-            continue;
-        }
-
-        if (is_ascii_digit(c))
-        {
-            run.emit_single(i);
-            continue;
-        }
-
-        const size_t other_start = c == ' ' ? i + 1 : i;
-        if (other_start < n && is_other(cps[other_start]))
-        {
-            size_t j = other_start;
-            while (j < n && is_other(cps[j])) ++j;
-            while (j < n && is_crlf(cps[j])) ++j;
-            run.emit(i, j);
-            i = j;
-            continue;
-        }
-
-        if (is_whitespace(c))
-        {
-            size_t j = i; while (j < n && is_whitespace(cps[j])) ++j;
-            size_t newline_end = j;
-            while (newline_end > i && !is_crlf(cps[newline_end - 1]))
-                --newline_end;
-
-            if (newline_end > i)
-            {
-                run.emit(i, newline_end);
-                i = newline_end;
-                continue;
-            }
-            const size_t end = (j < n && j - i > 1) ? j - 1 : j;
-            run.emit(i, end); i = end; continue;
-        }
-
-        run.emit_single(i);
-    }
-
-    return std::move(run.pieces);
 }
 
 }

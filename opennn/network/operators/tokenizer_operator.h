@@ -146,9 +146,17 @@ class BytePairTokenizer : public TokenizerOperator
 {
 public:
 
+    enum class Profile { Standard, Qwen3 };
+
     BytePairTokenizer();
+    explicit BytePairTokenizer(Profile);
     BytePairTokenizer(const filesystem::path& vocabulary_json,
                       const filesystem::path& merges_txt);
+
+    static BytePairTokenizer qwen3(const filesystem::path& directory);
+    static BytePairTokenizer qwen3(const filesystem::path& vocabulary_json,
+                                  const filesystem::path& merges_txt,
+                                  const filesystem::path& special_tokens_tsv);
 
     void load(const filesystem::path& vocabulary_json,
               const filesystem::path& merges_txt);
@@ -169,7 +177,7 @@ public:
     Index get_special_token_id(string_view) const;
 
     unique_ptr<TokenizerOperator> clone() const override { return make_unique<BytePairTokenizer>(*this); }
-    string_view get_kind() const override { return "BytePair"; }
+    string_view get_kind() const override { return profile == Profile::Qwen3 ? "Qwen3" : "BytePair"; }
     uint64_t fingerprint() const override;
 
     void to_JSON(Json&) const override;
@@ -192,29 +200,9 @@ protected:
     shared_ptr<Cache> bpe_cache;
     vector<string> special_strings;
     unordered_set<Index> special_ids;
-};
 
-class Qwen3Tokenizer : public BytePairTokenizer
-{
-public:
-
-    Qwen3Tokenizer() = default;
-    explicit Qwen3Tokenizer(const filesystem::path& directory);
-
-    void load(const filesystem::path& vocabulary_json,
-              const filesystem::path& merges_txt,
-              const filesystem::path& special_tokens_tsv);
-
-    Index get_im_start_id()  const { return get_special_token_id("<|im_start|>"); }
-    Index get_im_end_id()    const { return get_special_token_id("<|im_end|>"); }
-    Index get_endoftext_id() const { return get_special_token_id("<|endoftext|>"); }
-
-    unique_ptr<TokenizerOperator> clone() const override { return make_unique<Qwen3Tokenizer>(*this); }
-    string_view get_kind() const override { return "Qwen3"; }
-
-protected:
-
-    vector<string> pre_tokenize(string_view text) const override;
+private:
+    Profile profile;
 };
 
 }

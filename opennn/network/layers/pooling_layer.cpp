@@ -204,8 +204,7 @@ void PoolOperator::refresh_descriptor()
 {
 #ifdef OPENNN_HAS_CUDA
     CudnnDescriptor<cudnnPoolingDescriptor_t> descriptor;
-    CHECK_CUDNN(cudnnCreatePoolingDescriptor(&descriptor.handle));
-    descriptor.deleter = &cudnnDestroyPoolingDescriptor;
+    CHECK_CUDNN(descriptor.create());
     CHECK_CUDNN(cudnnSetPooling2dDescriptor(
         descriptor,
         method == Max ? CUDNN_POOLING_MAX : CUDNN_POOLING_AVERAGE_COUNT_INCLUDE_PADDING,

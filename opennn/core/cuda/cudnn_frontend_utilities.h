@@ -789,8 +789,20 @@ inline void select_plan_by_energy(graph::Graph& graph, TensorMap& tensors, void*
     const cudnnHandle_t handle = device::get_cudnn_handle();
     cudaStream_t stream = nullptr;
     cudnnGetStream(handle, &stream);
-    cudaEvent_t start = nullptr, stop = nullptr;
-    if (cudaEventCreate(&start) != cudaSuccess || cudaEventCreate(&stop) != cudaSuccess) return;
+    const auto start = device::CudaEvent::try_create_timing();
+    if (!start) return;
+    const auto stop = device::CudaEvent::try_create_timing();
+    if (!stop) return;
+
+    const auto measure = [&](int64_t index, int64_t runs, float& milliseconds)
+    {
+        if (cudaEventRecord(start.get(), stream) != cudaSuccess) return false;
+        for (int64_t run = 0; run < runs; ++run)
+            if (graph.execute_plan_at_index(handle, tensors, workspace, index).is_bad()) return false;
+        return cudaEventRecord(stop.get(), stream) == cudaSuccess
+            && cudaEventSynchronize(stop.get()) == cudaSuccess
+            && cudaEventElapsedTime(&milliseconds, start.get(), stop.get()) == cudaSuccess;
+    };
 
     struct Reading { int64_t index; float microseconds; double millijoules; };
     vector<Reading> timed;
@@ -804,20 +816,16 @@ inline void select_plan_by_energy(graph::Graph& graph, TensorMap& tensors, void*
         bool ok = true;
         for (float& sample : samples)
         {
-            cudaEventRecord(start, stream);
-            ok = graph.execute_plan_at_index(handle, tensors, workspace, index).is_good();
-            cudaEventRecord(stop, stream);
-            cudaEventSynchronize(stop);
-            if (!ok) break;
             float milliseconds = 0.0f;
-            cudaEventElapsedTime(&milliseconds, start, stop);
+            ok = measure(index, 1, milliseconds);
+            if (!ok) break;
             sample = milliseconds * 1000.0f;
         }
         if (!ok) continue;
         std::sort(samples, samples + 5);
         timed.push_back({index, samples[2], 0.0});
     }
-    if (timed.size() < 2) { cudaEventDestroy(start); cudaEventDestroy(stop); device::reset_last_error(); return; }
+    if (timed.size() < 2) { device::reset_last_error(); return; }
 
     const auto fastest = std::min_element(timed.begin(), timed.end(),
         [](const Reading& a, const Reading& b) { return a.microseconds < b.microseconds; });
@@ -833,22 +841,17 @@ inline void select_plan_by_energy(graph::Graph& graph, TensorMap& tensors, void*
     vector<Reading*> admissible;
     for (Reading& reading : timed)
         if (reading.microseconds <= budget) admissible.push_back(&reading);
-    if (admissible.size() < 2) { cudaEventDestroy(start); cudaEventDestroy(stop); device::reset_last_error(); return; }
+    if (admissible.size() < 2) { device::reset_last_error(); return; }
 
     for (Reading* reading : admissible)
     {
         const int64_t runs = std::max<int64_t>(10, int64_t(double(conv_energy_window_ms()) * 1000.0
                                                            / double(std::max(reading->microseconds, 1.0f))));
-        (void)graph.execute_plan_at_index(handle, tensors, workspace, reading->index);
-        cudaStreamSynchronize(stream);
+        if (graph.execute_plan_at_index(handle, tensors, workspace, reading->index).is_bad()
+            || cudaStreamSynchronize(stream) != cudaSuccess) continue;
         const unsigned long long window_begin = device::energy_meter_begin();
-        cudaEventRecord(start, stream);
-        for (int64_t run = 0; run < runs; ++run)
-            (void)graph.execute_plan_at_index(handle, tensors, workspace, reading->index);
-        cudaEventRecord(stop, stream);
-        cudaEventSynchronize(stop);
         float milliseconds = 0.0f;
-        cudaEventElapsedTime(&milliseconds, start, stop);
+        if (!measure(reading->index, runs, milliseconds)) continue;
         int samples = 0;
         const double watts = device::energy_meter_window_watts(window_begin, samples);
         reading->millijoules = samples >= 5 && watts > 0.0
@@ -858,8 +861,6 @@ inline void select_plan_by_energy(graph::Graph& graph, TensorMap& tensors, void*
         // five -- so it replaces the short one for the decision below.
         reading->microseconds = milliseconds * 1000.0f / float(runs);
     }
-    cudaEventDestroy(start);
-    cudaEventDestroy(stop);
     device::reset_last_error();
 
     Reading* baseline = nullptr;

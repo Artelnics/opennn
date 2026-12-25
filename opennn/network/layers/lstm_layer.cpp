@@ -132,41 +132,32 @@ void LSTMOperator::set(Index new_input_features,
     compute_dtype = new_compute_dtype;
 }
 
-vector<TensorSpec> LSTMOperator::parameter_specs() const
+vector<Operator::ParameterSlot> LSTMOperator::parameter_slots()
 {
     if (output_features == 0)
         return {};
 
     // Four gates each, in the order the gate accessors report: biases, then
     // input weights, then recurrent weights.
-    vector<TensorSpec> specs;
-    specs.reserve(3 * GateCount);
+    const TensorSpec bias{{output_features}, compute_dtype};
+    const TensorSpec weights{{input_features, output_features}, compute_dtype};
+    const TensorSpec recurrent_weights{{output_features, output_features}, compute_dtype};
 
-    for (const Shape& shape : {Shape{output_features},
-                               Shape{input_features, output_features},
-                               Shape{output_features, output_features}})
-        specs.insert(specs.end(), GateCount, {shape, compute_dtype});
-
-    return specs;
-}
-
-vector<Operator::ParameterSlot> LSTMOperator::parameter_slots()
-{
     return {
-        {&forget_bias,    &forget_bias_gradient},
-        {&input_bias,     &input_bias_gradient},
-        {&candidate_bias, &candidate_bias_gradient},
-        {&output_bias,    &output_bias_gradient},
+        {&forget_bias,    &forget_bias_gradient,    bias},
+        {&input_bias,     &input_bias_gradient,     bias},
+        {&candidate_bias, &candidate_bias_gradient, bias},
+        {&output_bias,    &output_bias_gradient,    bias},
 
-        {&forget_weights,    &forget_weight_gradient},
-        {&input_weights,     &input_weight_gradient},
-        {&candidate_weights, &candidate_weight_gradient},
-        {&output_weights,    &output_weight_gradient},
+        {&forget_weights,    &forget_weight_gradient,    weights},
+        {&input_weights,     &input_weight_gradient,     weights},
+        {&candidate_weights, &candidate_weight_gradient, weights},
+        {&output_weights,    &output_weight_gradient,    weights},
 
-        {&forget_recurrent_weights,    &forget_recurrent_weight_gradient},
-        {&input_recurrent_weights,     &input_recurrent_weight_gradient},
-        {&candidate_recurrent_weights, &candidate_recurrent_weight_gradient},
-        {&output_recurrent_weights,    &output_recurrent_weight_gradient},
+        {&forget_recurrent_weights,    &forget_recurrent_weight_gradient,    recurrent_weights},
+        {&input_recurrent_weights,     &input_recurrent_weight_gradient,     recurrent_weights},
+        {&candidate_recurrent_weights, &candidate_recurrent_weight_gradient, recurrent_weights},
+        {&output_recurrent_weights,    &output_recurrent_weight_gradient,    recurrent_weights},
     };
 }
 
@@ -541,20 +532,6 @@ void pack_onednn_gate_matrix(vector<float>& packed,
     }
 }
 
-void pack_onednn_bias(vector<float>& packed,
-                      initializer_list<const TensorView*> gates,
-                      Index hidden)
-{
-    packed.resize(size_t(4 * hidden));
-    Index gate = 0;
-    for (const TensorView* view : gates)
-    {
-        memcpy(packed.data() + size_t(gate * hidden), view->as<float>(),
-               size_t(hidden) * sizeof(float));
-        ++gate;
-    }
-}
-
 void unpack_onednn_gate_matrix(const float* packed,
                                initializer_list<const TensorView*> gates,
                                Index rows, Index hidden)
@@ -567,19 +544,6 @@ void unpack_onednn_gate_matrix(const float* packed,
             memcpy(destination + row * hidden,
                    packed + size_t((row * 4 + gate) * hidden),
                    size_t(hidden) * sizeof(float));
-        ++gate;
-    }
-}
-
-void unpack_onednn_bias(const float* packed,
-                        initializer_list<const TensorView*> gates,
-                        Index hidden)
-{
-    Index gate = 0;
-    for (const TensorView* view : gates)
-    {
-        memcpy(view->as<float>(), packed + size_t(gate * hidden),
-               size_t(hidden) * sizeof(float));
         ++gate;
     }
 }
@@ -732,9 +696,9 @@ bool LSTMOperator::apply_onednn(
         }
 
         vector<float> bias;
-        pack_onednn_bias(bias,
-                         {&input_bias, &forget_bias, &candidate_bias, &output_bias},
-                         output_features);
+        pack_onednn_gate_matrix(bias,
+                                {&input_bias, &forget_bias, &candidate_bias, &output_bias},
+                                1, output_features);
         const memory bias_memory(plan->bias_desc, cpu, bias.data());
 
         // Zeroed every call: it cannot go stale behind the packed-weight cache.
@@ -858,9 +822,9 @@ bool LSTMOperator::apply_delta_onednn(
                             {&input_recurrent_weights, &forget_recurrent_weights,
                              &candidate_recurrent_weights, &output_recurrent_weights},
                             output_features, output_features);
-    pack_onednn_bias(bias,
-                     {&input_bias, &forget_bias, &candidate_bias, &output_bias},
-                     output_features);
+    pack_onednn_gate_matrix(bias,
+                            {&input_bias, &forget_bias, &candidate_bias, &output_bias},
+                            1, output_features);
 
     memory user_layer(plan->user_weights_layer_desc, cpu, layer_weights.data());
     memory user_iter(plan->user_weights_iter_desc, cpu, iter_weights.data());
@@ -976,10 +940,10 @@ bool LSTMOperator::apply_delta_onednn(
                               {&input_recurrent_weight_gradient, &forget_recurrent_weight_gradient,
                                &candidate_recurrent_weight_gradient, &output_recurrent_weight_gradient},
                               output_features, output_features);
-    unpack_onednn_bias(reinterpret_cast<const float*>(deltas + plan->bias_delta_offset),
-                       {&input_bias_gradient, &forget_bias_gradient,
-                        &candidate_bias_gradient, &output_bias_gradient},
-                       output_features);
+    unpack_onednn_gate_matrix(reinterpret_cast<const float*>(deltas + plan->bias_delta_offset),
+                              {&input_bias_gradient, &forget_bias_gradient,
+                               &candidate_bias_gradient, &output_bias_gradient},
+                              1, output_features);
 
     return true;
 #else
@@ -1420,22 +1384,14 @@ void LSTMOperator::back_propagate(ForwardPropagation& forward_propagation, BackP
                 hidden_state, cell_activation);
 }
 
-void LSTMOperator::apply_delta(const TensorView& input,
-                                        const TensorView& output_delta,
-                                        TensorView& input_delta,
-                                        TensorView& hidden_delta_scratch,
-                                        TensorView& cell_delta_scratch,
-                                        TensorView& forget_delta_scratch,
-                                        TensorView& input_delta_scratch,
-                                        TensorView& candidate_delta_scratch,
-                                        TensorView& output_delta_scratch,
-                                        const TensorView& forget_gate,
-                                        const TensorView& input_gate,
-                                        const TensorView& candidate_gate,
-                                        const TensorView& output_gate,
-                                        const TensorView& cell_state,
-                                        const TensorView& hidden_state,
-                                        const TensorView& cell_activation) const
+void LSTMOperator::apply_delta(const TensorView& input, const TensorView& output_delta,
+                               TensorView& input_delta, TensorView& hidden_delta_scratch,
+                               TensorView& cell_delta_scratch, TensorView& forget_delta_scratch,
+                               TensorView& input_delta_scratch, TensorView& candidate_delta_scratch,
+                               TensorView& output_delta_scratch, const TensorView& forget_gate,
+                               const TensorView& input_gate, const TensorView& candidate_gate,
+                               const TensorView& output_gate, const TensorView& cell_state,
+                               const TensorView& hidden_state, const TensorView& cell_activation) const
 {
     if (!input.get_data() || !output_delta.get_data() || output_features == 0 || time_steps == 0) return;
 
@@ -1443,15 +1399,15 @@ void LSTMOperator::apply_delta(const TensorView& input,
     zero_linked(gate_weight_gradients());
     zero_linked(gate_recurrent_weight_gradients());
 
-    const Index batch_size = input.get_shape()[0];
+    const Index B = input.get_shape()[0];
     const Index F = input_features;
     const Index H = output_features;
     const Index T = time_steps;
+    const Index width = GateCount * H;
 
     const float* x = input.as<float>();
-    const float* out_delta = output_delta.as<float>();
-    const bool write_input_delta = !input_delta.empty();
-    float* in_delta = write_input_delta ? input_delta.as<float>() : nullptr;
+    const float* dy = output_delta.as<float>();
+    float* const dx = input_delta.empty() ? nullptr : input_delta.as<float>();
 
     const float* f_gate = forget_gate.as<float>();
     const float* i_gate = input_gate.as<float>();
@@ -1459,336 +1415,269 @@ void LSTMOperator::apply_delta(const TensorView& input,
     const float* o_gate = output_gate.as<float>();
     const float* cells = cell_state.as<float>();
     const float* hidden = hidden_state.as<float>();
-    const float* cell_act = cell_activation.as<float>();
+    const float* activated = cell_activation.as<float>();
 
-    // Named pointers into the gate weights (read) and the gate gradients
-    // (accumulated into by the scalar path's threads). Declared one by one
-    // rather than as a structured binding, because the OpenMP regions below
-    // capture them and Apple Clang rejects capturing a structured binding.
-    // Nothing is touched here: the gradients were zeroed above.
-    const array<const float*, GateCount> weight_data = gate_data<const float>(gate_weights());
-    const array<const float*, GateCount> recurrent_data = gate_data<const float>(gate_recurrent_weights());
+    const bool use_gemm = H >= 96;
+    const bool standard = !use_gemm
+                       && activation_function == ActivationFunction::Tanh
+                       && recurrent_activation_function == ActivationFunction::Sigmoid;
 
-    const array<float*, GateCount> bias_gradient_data = gate_data<float>(gate_bias_gradients());
-    const array<float*, GateCount> weight_gradient_data = gate_data<float>(gate_weight_gradients());
-    const array<float*, GateCount> recurrent_gradient_data = gate_data<float>(gate_recurrent_weight_gradients());
+    using GateRows = array<float*, GateCount>;
 
-    const float* const Wf = weight_data[Forget];
-    const float* const Wi = weight_data[Input];
-    const float* const Wg = weight_data[Candidate];
-    const float* const Wo = weight_data[Output];
-
-    const float* const Uf = recurrent_data[Forget];
-    const float* const Ui = recurrent_data[Input];
-    const float* const Ug = recurrent_data[Candidate];
-    const float* const Uo = recurrent_data[Output];
-
-    float* const gbf = bias_gradient_data[Forget];
-    float* const gbi = bias_gradient_data[Input];
-    float* const gbg = bias_gradient_data[Candidate];
-    float* const gbo = bias_gradient_data[Output];
-
-    float* const gWf = weight_gradient_data[Forget];
-    float* const gWi = weight_gradient_data[Input];
-    float* const gWg = weight_gradient_data[Candidate];
-    float* const gWo = weight_gradient_data[Output];
-
-    float* const gUf = recurrent_gradient_data[Forget];
-    float* const gUi = recurrent_gradient_data[Input];
-    float* const gUg = recurrent_gradient_data[Candidate];
-    float* const gUo = recurrent_gradient_data[Output];
-
-    if (H >= 96)
+    const auto upstream = [&](Index b, Index t) -> const float*
     {
-        const MatrixR Wcat = concat_gate_columns(gate_weights());
-        const MatrixR Ucat = concat_gate_columns(gate_recurrent_weights());
+        if (return_sequences) return dy + (b * T + t) * H;
+        return t == T - 1 ? dy + b * H : nullptr;
+    };
 
-        MatrixR gWcat = MatrixR::Zero(F, 4 * H);
-        MatrixR gUcat = MatrixR::Zero(H, 4 * H);
+    // The cell state before the first step. Read through a row pointer that is never null, it
+    // leaves standard the only condition in the scalar path's cell loop, so GCC versions the loop
+    // on it and vectorizes the standard gates; a null check spent the versioning budget instead.
+    const vector<float> zero_row(H, 0.0f);
 
-        const Index BT = batch_size * T;
-        MatrixR Dcat_all(BT, 4 * H);
-        MatrixR D_c(batch_size, 4 * H);
-        MatrixR h_prev_c(batch_size, H);
-        MatrixR dh_next = MatrixR::Zero(batch_size, H);
-        MatrixR dc_next = MatrixR::Zero(batch_size, H);
+    // Differentiate one cell, previous being its state one step back, and propagate its state
+    // gradient to the preceding time step.
+    const auto differentiate = [=, this](Index j, float previous, float dh, float& dc_next)
+    {
+        const float f = f_gate[j], i = i_gate[j], g = g_gate[j], o = o_gate[j];
+        const float a = activated[j];
 
-        using StridedD  = Eigen::Map<MatrixR, 0, Eigen::OuterStride<>>;
-        using StridedCH = Eigen::Map<const MatrixR, 0, Eigen::OuterStride<>>;
+        const auto derivative = [&](float y) {
+            return standard ? 1.0f - y * y : activation_derivative_from_output_value(activation_function, y);
+        };
 
-        const int eigen_threads = Eigen::nbThreads();
+        const auto recurrent_derivative = [&](float y) {
+            return standard ? y * (1.0f - y)
+                            : activation_derivative_from_output_value(recurrent_activation_function, y);
+        };
+
+        const float dc = dh * o * derivative(a) + dc_next;
+        dc_next = dc * f;
+
+        array<float, GateCount> d;
+
+        d[Forget]    = dc * previous * recurrent_derivative(f);
+        d[Input]     = dc * g * recurrent_derivative(i);
+        d[Candidate] = dc * i * derivative(g);
+        d[Output]    = dh * a * recurrent_derivative(o);
+
+        return d;
+    };
+
+    if (use_gemm)
+    {
+        using Stride = Eigen::OuterStride<>;
+        using Step = Eigen::Map<MatrixR, 0, Stride>;
+        using ConstStep = Eigen::Map<const MatrixR, 0, Stride>;
+
+        const MatrixR U = concat_gate_columns(gate_recurrent_weights());
+
+        MatrixR dU = MatrixR::Zero(H, width);
+        MatrixR dh = MatrixR::Zero(B, H);
+        MatrixR dc = MatrixR::Zero(B, H);
+        MatrixR all_d(B * T, width), d(B, width), previous(B, H);
+
+        const int threads = Eigen::nbThreads();
         Eigen::setNbThreads(1);
 
+        // Each time step consumes the recurrent deltas produced by the previous iteration.
         #pragma omp parallel
-        for (Index t = T; t-- > 0;)
         {
-            #pragma omp for
-            for (Index b = 0; b < batch_size; ++b)
+            for (Index t = T; t-- > 0;)
             {
-                const Index step = (b * T + t) * H;
-                float* Drow = D_c.data() + b * 4 * H;
-                const float* c_prev = t > 0 ? cells + (b * T + t - 1) * H : nullptr;
-                const float* dh_in  = return_sequences ? out_delta + step
-                                    : (t == T - 1 ? out_delta + b * H : nullptr);
-
-                for (Index h = 0; h < H; ++h)
+                #pragma omp for
+                for (Index b = 0; b < B; ++b)
                 {
-                    const float f = f_gate[step + h];
-                    const float i = i_gate[step + h];
-                    const float g = g_gate[step + h];
-                    const float o = o_gate[step + h];
-                    const float a = cell_act[step + h];
+                    const Index step = (b * T + t) * H;
+                    const float* extra = upstream(b, t);
+                    const float* previous_cell = t > 0 ? cells + step - H : zero_row.data();
 
-                    const float dh = dh_next(b, h) + (dh_in ? dh_in[h] : 0.0f);
-                    const float dc = dh * o
-                                   * activation_derivative_from_output_value(activation_function, a)
-                                   + dc_next(b, h);
+                    for (Index h = 0; h < H; ++h)
+                    {
+                        const float delta = dh(b, h) + (extra ? extra[h] : 0.0f);
+                        const auto gates = differentiate(step + h, previous_cell[h], delta, dc(b, h));
 
-                    Drow[3 * H + h] = dh * a
-                        * activation_derivative_from_output_value(
-                            recurrent_activation_function, o);
-                    Drow[h] = dc * (c_prev ? c_prev[h] : 0.0f)
-                        * activation_derivative_from_output_value(
-                            recurrent_activation_function, f);
-                    Drow[H + h] = dc * g
-                        * activation_derivative_from_output_value(
-                            recurrent_activation_function, i);
-                    Drow[2 * H + h] = dc * i
-                        * activation_derivative_from_output_value(
-                            activation_function, g);
-                    dc_next(b, h)   = dc * f;
+                        for (Index gate = 0; gate < GateCount; ++gate)
+                            d(b, gate * H + h) = gates[gate];
+                    }
                 }
-            }
 
-            #pragma omp single
-            {
-                StridedD(Dcat_all.data() + t * 4 * H, batch_size, 4 * H,
-                         Eigen::OuterStride<>(T * 4 * H)) = D_c;
-
-                if (t > 0)
+                #pragma omp single
                 {
-                    h_prev_c = StridedCH(hidden + (t - 1) * H, batch_size, H,
-                                         Eigen::OuterStride<>(T * H));
-                    gUcat.noalias() += h_prev_c.transpose() * D_c;
-                    dh_next.noalias() = D_c * Ucat.transpose();
+                    Step(all_d.data() + t * width, B, width, Stride(T * width)) = d;
+
+                    if (t > 0)
+                    {
+                        previous = ConstStep(hidden + (t - 1) * H, B, H, Stride(T * H));
+
+                        dU.noalias() += previous.transpose() * d;
+                        dh.noalias() = d * U.transpose();
+                    }
                 }
             }
         }
 
-        Eigen::setNbThreads(eigen_threads);
+        Eigen::setNbThreads(threads);
 
-        const Eigen::Map<const MatrixR> all_x(x, BT, F);
-        gWcat.noalias() = all_x.transpose() * Dcat_all;
-        const VectorR gbcat = Dcat_all.colwise().sum().transpose();
+        const Eigen::Map<const MatrixR> all_x(x, B * T, F);
 
-        if (write_input_delta)
-            Eigen::Map<MatrixR>(in_delta, BT, F).noalias() = Dcat_all * Wcat.transpose();
+        const MatrixR dW = all_x.transpose() * all_d;
+        const VectorR db = all_d.colwise().sum().transpose();
 
-        accumulate_gate_columns(gate_weight_gradients(), gWcat);
-        accumulate_gate_columns(gate_recurrent_weight_gradients(), gUcat);
+        if (dx)
+        {
+            const MatrixR W = concat_gate_columns(gate_weights());
+
+            Eigen::Map<MatrixR>(dx, B * T, F).noalias() = all_d * W.transpose();
+        }
+
+        accumulate_gate_columns(gate_weight_gradients(), dW);
+        accumulate_gate_columns(gate_recurrent_weight_gradients(), dU);
+
         for (Index gate = 0; gate < GateCount; ++gate)
-            gate_bias_gradients()[gate]->as_vector() += gbcat.segment(gate * H, H);
+            gate_bias_gradients()[gate]->as_vector() += db.segment(gate * H, H);
 
         return;
     }
 
-    const bool standard_gates =
-        recurrent_activation_function == ActivationFunction::Sigmoid
-        && activation_function == ActivationFunction::Tanh;
+    const auto W = gate_data<const float>(gate_weights());
+    const auto U = gate_data<const float>(gate_recurrent_weights());
 
-    float* dh_next_all = hidden_delta_scratch.as<float>();
-    float* dc_next_all = cell_delta_scratch.as<float>();
-    float* df_all = forget_delta_scratch.as<float>();
-    float* di_all = input_delta_scratch.as<float>();
-    float* dg_all = candidate_delta_scratch.as<float>();
-    float* do_all = output_delta_scratch.as<float>();
+    const int threads = omp_get_max_threads();
 
-    const int nthreads = omp_get_max_threads();
+    // Each thread owns consecutive blocks for db, dW and dU, in gate order.
+    const Index w_offset = width;
+    const Index u_offset = w_offset + F * width;
+    const Index per_thread = u_offset + H * width;
 
-    const Index bias_sz = 4 * H;
-    const Index w_sz    = 4 * F * H;
-    const Index u_sz    = 4 * H * H;
-    const Index per_thread_sz = bias_sz + w_sz + u_sz;
+    vector<float> partials(size_t(threads) * size_t(per_thread), 0.0f);
 
-    vector<float> gradient_thread_scratch(
-        size_t(nthreads) * size_t(per_thread_sz), 0.0f);
+    float* dh_all = hidden_delta_scratch.as<float>();
+    float* dc_all = cell_delta_scratch.as<float>();
+
+    const GateRows scratch = {forget_delta_scratch.as<float>(), input_delta_scratch.as<float>(),
+                              candidate_delta_scratch.as<float>(), output_delta_scratch.as<float>()};
 
     #pragma omp parallel for
-    for (Index b = 0; b < batch_size; ++b)
+    for (Index b = 0; b < B; ++b)
     {
-        const int tid = omp_get_thread_num();
-        float* tls_base = gradient_thread_scratch.data()
-                        + size_t(tid) * size_t(per_thread_sz);
+        float* partial = partials.data() + size_t(omp_get_thread_num()) * size_t(per_thread);
+        float* dh = dh_all + b * H;
+        float* dc = dc_all + b * H;
 
-        float* tls_gbf = tls_base;
-        float* tls_gbi = tls_gbf + H;
-        float* tls_gbg = tls_gbi + H;
-        float* tls_gbo = tls_gbg + H;
+        fill_n(dh, H, 0.0f);
+        fill_n(dc, H, 0.0f);
 
-        float* tls_gWf = tls_base + bias_sz;
-        float* tls_gWi = tls_gWf + F * H;
-        float* tls_gWg = tls_gWi + F * H;
-        float* tls_gWo = tls_gWg + F * H;
+        GateRows d, dW, dU;
 
-        float* tls_gUf = tls_base + bias_sz + w_sz;
-        float* tls_gUi = tls_gUf + H * H;
-        float* tls_gUg = tls_gUi + H * H;
-        float* tls_gUo = tls_gUg + H * H;
+        for (Index gate = 0; gate < GateCount; ++gate)
+        {
+            d[gate] = scratch[gate] + b * H;
+            dW[gate] = partial + w_offset + gate * F * H;
+            dU[gate] = partial + u_offset + gate * H * H;
+        }
 
-        float* dh_next = dh_next_all + b * H;
-        float* dc_next = dc_next_all + b * H;
-        float* df = df_all + b * H;
-        float* di = di_all + b * H;
-        float* dg = dg_all + b * H;
-        float* do_gate = do_all + b * H;
+        // Local pointers keep the inner loops vectorisable without OpenMP structured bindings.
+        float *df = d[Forget], *di = d[Input], *dg = d[Candidate], *dout = d[Output];
+        float *gwf = dW[Forget], *gwi = dW[Input], *gwg = dW[Candidate], *gwo = dW[Output];
+        float *guf = dU[Forget], *gui = dU[Input], *gug = dU[Candidate], *guo = dU[Output];
 
-        fill_n(dh_next, H, 0.0f);
-        fill_n(dc_next, H, 0.0f);
+        const float *wf = W[Forget], *wi = W[Input], *wg = W[Candidate], *wo = W[Output];
+        const float *uf = U[Forget], *ui = U[Input], *ug = U[Candidate], *uo = U[Output];
 
         for (Index t = T; t-- > 0;)
         {
-            const Index step = (b * T + t) * H;
-            const float* xt = x + (b * T + t) * F;
-            const float* h_prev = t > 0 ? hidden + (b * T + t - 1) * H : nullptr;
-            const float* c_prev = t > 0 ? cells + (b * T + t - 1) * H : nullptr;
+            const Index step = b * T + t;
+            const float* previous = t > 0 ? hidden + (step - 1) * H : nullptr;
+            const float* previous_cell = t > 0 ? cells + (step - 1) * H : zero_row.data();
 
-            if (return_sequences)
-                for (Index h = 0; h < H; ++h) dh_next[h] += out_delta[step + h];
-            else if (t == T - 1)
-                for (Index h = 0; h < H; ++h) dh_next[h] += out_delta[b * H + h];
+            if (const float* extra = upstream(b, t))
+                for (Index h = 0; h < H; ++h) dh[h] += extra[h];
 
             #pragma omp simd
             for (Index h = 0; h < H; ++h)
             {
-                const float f = f_gate[step + h];
-                const float i = i_gate[step + h];
-                const float g = g_gate[step + h];
-                const float o = o_gate[step + h];
-                const float a = cell_act[step + h];
+                const auto gates = differentiate(step * H + h, previous_cell[h], dh[h], dc[h]);
 
-                const float dc = dh_next[h] * o
-                               * (standard_gates ? 1.0f - a * a
-                                   : activation_derivative_from_output_value(
-                                       activation_function, a))
-                               + dc_next[h];
+                df[h]   = gates[Forget];
+                di[h]   = gates[Input];
+                dg[h]   = gates[Candidate];
+                dout[h] = gates[Output];
 
-                do_gate[h] = dh_next[h] * a
-                            * (standard_gates ? o * (1.0f - o)
-                                : activation_derivative_from_output_value(
-                                    recurrent_activation_function, o));
-                df[h] = dc * (c_prev ? c_prev[h] : 0.0f)
-                      * (standard_gates ? f * (1.0f - f)
-                          : activation_derivative_from_output_value(
-                              recurrent_activation_function, f));
-                di[h] = dc * g
-                      * (standard_gates ? i * (1.0f - i)
-                          : activation_derivative_from_output_value(
-                              recurrent_activation_function, i));
-                dg[h] = dc * i
-                      * (standard_gates ? 1.0f - g * g
-                          : activation_derivative_from_output_value(
-                              activation_function, g));
-                dc_next[h] = dc * f;
-
-                tls_gbf[h] += df[h];
-                tls_gbi[h] += di[h];
-                tls_gbg[h] += dg[h];
-                tls_gbo[h] += do_gate[h];
+                partial[Forget * H + h]    += df[h];
+                partial[Input * H + h]     += di[h];
+                partial[Candidate * H + h] += dg[h];
+                partial[Output * H + h]    += dout[h];
             }
 
             for (Index k = 0; k < F; ++k)
             {
-                float dx = 0.0f;
-                const float xk = xt[k];
+                const float value = x[step * F + k];
+                float sum = 0.0f;
 
-                #pragma omp simd reduction(+:dx)
+                #pragma omp simd reduction(+:sum)
                 for (Index h = 0; h < H; ++h)
                 {
-                    const Index wh = k * H + h;
-                    tls_gWf[wh] += xk * df[h];
-                    tls_gWi[wh] += xk * di[h];
-                    tls_gWg[wh] += xk * dg[h];
-                    tls_gWo[wh] += xk * do_gate[h];
+                    const Index j = k * H + h;
 
-                    if (write_input_delta)
-                        dx += df[h] * Wf[wh]
-                            + di[h] * Wi[wh]
-                            + dg[h] * Wg[wh]
-                            + do_gate[h] * Wo[wh];
+                    gwf[j] += value * df[h];
+                    gwi[j] += value * di[h];
+                    gwg[j] += value * dg[h];
+                    gwo[j] += value * dout[h];
+
+                    if (dx)
+                        sum += df[h] * wf[j] + di[h] * wi[j]
+                             + dg[h] * wg[j] + dout[h] * wo[j];
                 }
 
-                if (write_input_delta)
-                    in_delta[(b * T + t) * F + k] = dx;
+                if (dx) dx[step * F + k] = sum;
             }
 
-            for (Index j = 0; j < H; ++j)
+            for (Index k = 0; k < H; ++k)
             {
-                float dh_prev = 0.0f;
-                const float hp = h_prev ? h_prev[j] : 0.0f;
+                const float value = previous ? previous[k] : 0.0f;
+                float sum = 0.0f;
 
-                #pragma omp simd reduction(+:dh_prev)
+                #pragma omp simd reduction(+:sum)
                 for (Index h = 0; h < H; ++h)
                 {
-                    const Index uh = j * H + h;
+                    const Index j = k * H + h;
 
-                    if (h_prev)
+                    if (previous)
                     {
-                        tls_gUf[uh] += hp * df[h];
-                        tls_gUi[uh] += hp * di[h];
-                        tls_gUg[uh] += hp * dg[h];
-                        tls_gUo[uh] += hp * do_gate[h];
+                        guf[j] += value * df[h];
+                        gui[j] += value * di[h];
+                        gug[j] += value * dg[h];
+                        guo[j] += value * dout[h];
                     }
 
-                    dh_prev += df[h] * Uf[uh]
-                             + di[h] * Ui[uh]
-                             + dg[h] * Ug[uh]
-                             + do_gate[h] * Uo[uh];
+                    sum += df[h] * uf[j] + di[h] * ui[j]
+                         + dg[h] * ug[j] + dout[h] * uo[j];
                 }
 
-                dh_next[j] = dh_prev;
+                dh[k] = sum;
             }
         }
     }
 
-    for (int tid = 0; tid < nthreads; ++tid)
+    // Preserve the per-thread summation order for every gradient element.
+    const auto reduce = [&](const GateRows& gradients, Index offset, Index count)
     {
-        const float* base = gradient_thread_scratch.data()
-                          + size_t(tid) * size_t(per_thread_sz);
-
-        const float* t_gbf = base;
-        const float* t_gbi = t_gbf + H;
-        const float* t_gbg = t_gbi + H;
-        const float* t_gbo = t_gbg + H;
-
-        const float* t_gWf = base + bias_sz;
-        const float* t_gWi = t_gWf + F * H;
-        const float* t_gWg = t_gWi + F * H;
-        const float* t_gWo = t_gWg + F * H;
-
-        const float* t_gUf = base + bias_sz + w_sz;
-        const float* t_gUi = t_gUf + H * H;
-        const float* t_gUg = t_gUi + H * H;
-        const float* t_gUo = t_gUg + H * H;
-
-        #pragma omp simd
-        for (Index h = 0; h < H; ++h)
+        for (int tid = 0; tid < threads; ++tid)
         {
-            gbf[h] += t_gbf[h]; gbi[h] += t_gbi[h];
-            gbg[h] += t_gbg[h]; gbo[h] += t_gbo[h];
+            const float* src = partials.data() + size_t(tid) * size_t(per_thread) + offset;
+
+            for (Index gate = 0; gate < GateCount; ++gate)
+            {
+                Eigen::Map<VectorR> dst(gradients[gate], count);
+                dst += Eigen::Map<const VectorR>(src + gate * count, count);
+            }
         }
-        #pragma omp simd
-        for (Index k = 0; k < F * H; ++k)
-        {
-            gWf[k] += t_gWf[k]; gWi[k] += t_gWi[k];
-            gWg[k] += t_gWg[k]; gWo[k] += t_gWo[k];
-        }
-        #pragma omp simd
-        for (Index k = 0; k < H * H; ++k)
-        {
-            gUf[k] += t_gUf[k]; gUi[k] += t_gUi[k];
-            gUg[k] += t_gUg[k]; gUo[k] += t_gUo[k];
-        }
-    }
+    };
+
+    reduce(gate_data<float>(gate_bias_gradients()), 0, H);
+    reduce(gate_data<float>(gate_weight_gradients()), w_offset, F * H);
+    reduce(gate_data<float>(gate_recurrent_weight_gradients()), u_offset, H * H);
 }
 
 #ifdef OPENNN_HAS_CUDA
@@ -1970,23 +1859,6 @@ void LSTM::configure_operators()
                 compute_dtype);
 
     lstm_op.return_sequences = return_sequences;
-
-    using enum LSTMOperator::ForwardSlot;
-    using enum LSTMOperator::BackwardSlot;
-
-    lstm_op.input_slots = {InputSlot};
-    lstm_op.output_slots = {
-        ForgetGateSlot,
-        InputGateSlot,
-        CandidateGateSlot,
-        OutputGateSlot,
-        CellStateSlot,
-        HiddenStateSlot,
-        CellActivationSlot,
-        OutputSlot
-    };
-    lstm_op.output_delta_slots = {OutputDeltaSlot};
-    lstm_op.input_delta_slots = {InputDeltaSlot};
 }
 
 void LSTM::set_return_sequences(bool value)

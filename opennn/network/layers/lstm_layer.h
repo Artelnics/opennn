@@ -11,8 +11,9 @@
 namespace opennn
 {
 
-struct LSTMOperator : Operator
+class LSTMOperator : public Operator
 {
+public:
     enum ForwardSlot
     {
         InputSlot = 0,
@@ -112,7 +113,6 @@ struct LSTMOperator : Operator
                                                                 &candidate_recurrent_weight_gradient,
                                                                 &output_recurrent_weight_gradient}; }
 
-    vector<TensorSpec> parameter_specs() const override;
     vector<ParameterSlot> parameter_slots() override;
 
     void set_parameters_random() override;

@@ -153,6 +153,19 @@ CudaEvent::CudaEvent(const unsigned flags)
 {
 }
 
+CudaEvent CudaEvent::try_create_timing() noexcept
+{
+    CudaEvent event;
+#ifdef OPENNN_HAS_CUDA
+    DeviceEvent handle = nullptr;
+    if (cudaEventCreateWithFlags(&handle, cudaEventDefault) == cudaSuccess)
+        event.handle = handle;
+    else
+        cudaGetLastError();
+#endif
+    return event;
+}
+
 CudaEvent::CudaEvent(CudaEvent&& other) noexcept
     : handle(std::exchange(other.handle, nullptr))
 {

@@ -381,42 +381,20 @@ ConvolutionOperator::ConvolutionOperator()
 
 ConvolutionOperator::~ConvolutionOperator() = default;
 
-vector<TensorSpec> ConvolutionOperator::parameter_specs() const
-{
-
-    if (!use_bias)
-        return {{{kernels_number, kernel_height, kernel_width, kernel_channels}, weights_dtype}};
-
-    return {
-        {{kernels_number}, compute_dtype},
-        {{kernels_number, kernel_height, kernel_width, kernel_channels}, weights_dtype},
-    };
-}
-
-vector<Operator::SlotQuantization> ConvolutionOperator::parameter_quantization() const
-{
-    if (!use_bias)
-        return {{kernels_number, 0}};
-
-    return {{}, {kernels_number, 0}};
-}
-
 vector<Operator::ParameterSlot> ConvolutionOperator::parameter_slots()
 {
     return {
-        {&bias,    &bias_gradient,   use_bias},
-        {&weights, &weight_gradient},
+        {.parameter = &bias, .gradient = &bias_gradient,
+         .spec = {{kernels_number}, compute_dtype}, .present = use_bias},
+        {.parameter = &weights, .gradient = &weight_gradient,
+         .spec = {{kernels_number, kernel_height, kernel_width, kernel_channels}, weights_dtype},
+         .quantization = {kernels_number, 0}, .scale = &weight_scale},
     };
 }
 
 void ConvolutionOperator::link_parameters(span<const TensorView> views)
 {
     if (link_slots(views, &ParameterSlot::parameter)) weights_relinked = true;
-}
-
-void ConvolutionOperator::link_parameter_scales(span<const TensorView> views)
-{
-    weight_scale = views.empty() ? TensorView{} : views.back();
 }
 
 void ConvolutionOperator::set_parameters_random()

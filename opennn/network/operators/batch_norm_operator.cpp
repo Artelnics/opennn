@@ -20,53 +20,6 @@
 namespace opennn
 {
 
-#ifdef OPENNN_HAS_CUDA
-
-namespace
-{
-
-struct Fp32Staging
-{
-    Fp32Staging(Index count, Index slices)
-        : elements(count),
-          workspace(ensure_bf16_to_fp32_workspace(slices * count), size_t(slices * count))
-    {
-    }
-
-    span<float> read(const void* bfloat16_source)
-    {
-        const span<float> slice = next();
-        cast_bf16_to_fp32(elements, static_cast<const bfloat16*>(bfloat16_source), slice.data());
-        return slice;
-    }
-
-    Index elements = 0;
-
-private:
-
-    span<float> next()
-    {
-        const size_t offset = size_t(used++) * size_t(elements);
-        return workspace.subspan(offset, size_t(elements));
-    }
-
-    span<float> workspace;
-    Index used = 0;
-};
-
-void store_as_bfloat16(const Fp32Staging& staging,
-                       const span<const float> slice,
-                       void* bfloat16_target)
-{
-    cast_fp32_to_bf16(staging.elements, slice.data(), static_cast<bfloat16*>(bfloat16_target),
-                      device::get_compute_stream());
-}
-
-}
-
-#endif
-
-
 void BatchNormalizationOperator::set(Index new_features, float new_momentum)
 {
     throw_if(new_momentum < 0.0f || new_momentum >= 1.0f,
@@ -75,17 +28,15 @@ void BatchNormalizationOperator::set(Index new_features, float new_momentum)
     momentum = new_momentum;
 }
 
-vector<TensorSpec> BatchNormalizationOperator::parameter_specs() const
-{
-    if (!active()) return {};
-    return vector<TensorSpec>(2, {Shape{features}, Type::FP32});
-}
-
 vector<Operator::ParameterSlot> BatchNormalizationOperator::parameter_slots()
 {
+    if (!active()) return {};
+
+    const TensorSpec spec{Shape{features}, Type::FP32};
+
     return {
-        {&gamma, &gamma_gradient},
-        {&beta,  &beta_gradient},
+        {&gamma, &gamma_gradient, spec},
+        {&beta,  &beta_gradient,  spec},
     };
 }
 
@@ -772,15 +723,17 @@ void BatchNormalizationOperator::apply_delta_gpu(
         void* x_ptr = input.get_data();
         void* dy_ptr = delta.get_data();
 
-        span<float> dx_fp32;
-        optional<Fp32Staging> staging;
+        // An fp32 graph over bf16 tensors: x and dy are staged in fp32, and dx, written over
+        // the staged dy, goes back to bf16 afterwards.
+        const Index elements = delta.size();
+        float* const staged = stage_fp32 ? ensure_bf16_to_fp32_workspace(2 * elements) : nullptr;
 
         if (stage_fp32)
         {
-            staging.emplace(delta.size(), 2);
-            x_ptr = staging->read(input.get_data()).data();
-            dx_fp32 = staging->read(delta.get_data());
-            dy_ptr = dx_fp32.data();
+            cast_bf16_to_fp32(elements, static_cast<const bfloat16*>(input.get_data()), staged);
+            cast_bf16_to_fp32(elements, static_cast<const bfloat16*>(delta.get_data()), staged + elements);
+            x_ptr = staged;
+            dy_ptr = staged + elements;
         }
 
         cudnn_frontend::VariantPack tensors{
@@ -809,7 +762,8 @@ void BatchNormalizationOperator::apply_delta_gpu(
             true);
 
         if (stage_fp32)
-            store_as_bfloat16(*staging, dx_fp32, delta.get_data());
+            cast_fp32_to_bf16(elements, staged + elements, static_cast<bfloat16*>(delta.get_data()),
+                              device::get_compute_stream());
     }))
         return;
 

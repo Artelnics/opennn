@@ -26,7 +26,7 @@ int main(int argc, char* argv[])
 
         auto model = Qwen3::from_pretrained(
             Qwen3::Variant::B4, data_directory);
-        Qwen3Tokenizer tokenizer(data_directory);
+        auto tokenizer = BytePairTokenizer::qwen3(data_directory);
 
         ChatSession session(*model, tokenizer, ChatTemplate::qwen3());
 

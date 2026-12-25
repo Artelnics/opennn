@@ -8,8 +8,9 @@
 namespace opennn
 {
 
-struct ActivationOperator : Operator
+class ActivationOperator : public Operator
 {
+public:
     static ActivationFunction from_string(const string& name) { return activation_function_from_string(name); }
     static const string& to_string(ActivationFunction function) { return activation_function_to_string(function); }
 

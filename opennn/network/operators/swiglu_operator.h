@@ -12,8 +12,9 @@ void swiglu_forward(const TensorView&, const TensorView&, TensorView&);
 void swiglu_backward(const TensorView&, const TensorView&, const TensorView&,
                      TensorView&, TensorView&);
 
-struct SwiGLUOperator : Operator
+class SwiGLUOperator : public Operator
 {
+public:
     void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
     void back_propagate(ForwardPropagation&, BackPropagation&, size_t) const override;
 };

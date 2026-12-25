@@ -9,8 +9,9 @@
 namespace opennn
 {
 
-struct UpsamplingOperator : Operator
+class UpsamplingOperator : public Operator
 {
+public:
     Index input_height = 0;
     Index input_width = 0;
     Index channels = 0;
@@ -35,12 +36,7 @@ public:
     void set(const Shape&, Index, const string&);
     bool accepts_input_rank(Index rank) const override { return is_one_of(rank, 3); }
 
-    void on_compute_dtype_changed() override
-    {
-        throw_if(get_compute_dtype() != Type::FP32,
-                 "{} layer supports FP32 activations only; compile the network with Type::FP32.",
-                 get_name());
-    }
+    void on_compute_dtype_changed() override { require_fp32_compute(); }
 
     void apply_input_shape(const Shape& new_input_shape) override { set(new_input_shape, upsampling.scale_factor, label); }
     void set_scale_factor(Index);

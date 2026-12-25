@@ -33,7 +33,6 @@ static void split_heads_gpu(const TensorView& source, TensorView& destination)
 #else
 
 OPENNN_CUDA_TEMPLATE_STUB(split_heads_gpu)
-OPENNN_CUDA_TEMPLATE_STUB(concatenate_heads_gpu)
 
 #endif
 
@@ -67,9 +66,6 @@ void split_heads(const TensorView& source, TensorView& destination)
 
 void concatenate_heads(const TensorView& source, TensorView& destination)
 {
-#ifndef OPENNN_HAS_CUDA
-    if (source.is_cuda()) return concatenate_heads_gpu(source, destination);
-#endif
     // Both directions swap the source tensor's two middle axes.
     split_heads(source, destination);
 }

@@ -19,8 +19,9 @@ void embedding_lookup_backward(const TensorView&, const TensorView&,
                                bool scale_embedding);
 void compute_token_valid_lengths(const TensorView&, Index, vector<Index>&);
 
-struct EmbeddingLookupOperator : Operator
+class EmbeddingLookupOperator : public Operator
 {
+public:
     Index vocabulary_size     = 0;
     Index sequence_length     = 0;
     Index embedding_dimension = 0;
@@ -41,13 +42,10 @@ struct EmbeddingLookupOperator : Operator
 
     void set(Index, Index, Index);
 
-    vector<TensorSpec> parameter_specs() const override;
-    vector<SlotQuantization> parameter_quantization() const override;
-    vector<TensorSpec> state_specs()     const override;
+    vector<TensorSpec> state_specs() const override;
     vector<ParameterSlot> parameter_slots() override;
-    void link_states    (span<const TensorView>) override;
+    void link_states(span<const TensorView>) override;
     void initialize_states() override;
-    void link_parameter_scales(span<const TensorView>) override;
 
     void set_parameters_random() override;
     void set_parameters_glorot() override;

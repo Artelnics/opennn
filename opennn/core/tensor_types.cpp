@@ -28,8 +28,7 @@ CudnnDescriptor<cudnnTensorDescriptor_t> TensorView::get_descriptor() const
              "TensorView descriptor: {}x{}x{}x{} exceeds the cuDNN 4d descriptor limit of INT32_MAX elements.",
              batch_count, channels, height, width);
 
-    CHECK_CUDNN(cudnnCreateTensorDescriptor(&descriptor.handle));
-    descriptor.deleter = &cudnnDestroyTensorDescriptor;
+    CHECK_CUDNN(descriptor.create());
     CHECK_CUDNN(cudnnSetTensor4dDescriptor(descriptor, CUDNN_TENSOR_NHWC,
                                            to_cudnn(type),
                                            batch_count, channels, height, width));

@@ -29,21 +29,19 @@ void C2PSAOperator::set(Index new_h, Index new_w, Index new_channels)
     channels = new_channels;
 }
 
-vector<TensorSpec> C2PSAOperator::parameter_specs() const
-{
-    if (channels == 0) return {};
-    const Index half_c = channels / 2;
-    return {
-        {{half_c, half_c}, compute_dtype},
-        {{half_c, half_c}, compute_dtype},
-        {{half_c, half_c}, compute_dtype},
-        {{channels, channels}, compute_dtype},
-    };
-}
-
 vector<Operator::ParameterSlot> C2PSAOperator::parameter_slots()
 {
-    return {{&Wq, &dWq}, {&Wk, &dWk}, {&Wv, &dWv}, {&Wout, &dWout}};
+    if (channels == 0) return {};
+
+    const Index half_c = channels / 2;
+    const TensorSpec projection{{half_c, half_c}, compute_dtype};
+
+    return {
+        {&Wq,   &dWq,   projection},
+        {&Wk,   &dWk,   projection},
+        {&Wv,   &dWv,   projection},
+        {&Wout, &dWout, {{channels, channels}, compute_dtype}},
+    };
 }
 
 void C2PSAOperator::set_parameters_glorot()

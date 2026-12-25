@@ -359,37 +359,35 @@ TEST(BytePairTokenizer, SharedInstanceEncodesConcurrently)
         EXPECT_TRUE(worker.get());
 }
 
-TEST(Qwen3Tokenizer, LoadsSpecialTokensAndPreservesThemWhenCloned)
+TEST(BytePairTokenizer, Qwen3PreservesSpecialTokensAndProfileWhenCloned)
 {
     const filesystem::path directory = make_qwen_tokenizer_directory();
-    Qwen3Tokenizer tokenizer(directory);
+    const auto tokenizer = BytePairTokenizer::qwen3(directory);
 
-    EXPECT_EQ(tokenizer.get_im_start_id(), 7);
-    EXPECT_EQ(tokenizer.get_im_end_id(), 8);
-    EXPECT_EQ(tokenizer.get_endoftext_id(), 9);
+    EXPECT_EQ(tokenizer.get_special_token_id("<|im_start|>"), 7);
+    EXPECT_EQ(tokenizer.get_special_token_id("<|im_end|>"), 8);
+    EXPECT_EQ(tokenizer.get_special_token_id("<|endoftext|>"), 9);
     EXPECT_EQ(tokenizer.tokenize("hi<|im_end|>"),
               (vector<string>{"hi", "<|im_end|>"}));
     EXPECT_EQ(tokenizer.encode("hi<|im_end|>"), (vector<Index>{3, 8}));
     EXPECT_EQ(tokenizer.decode({3, 8}), "hi");
 
     const unique_ptr<TokenizerOperator> cloned = tokenizer.clone();
-    const auto* qwen_clone = dynamic_cast<const Qwen3Tokenizer*>(cloned.get());
-
-    ASSERT_NE(qwen_clone, nullptr);
-    EXPECT_EQ(qwen_clone->get_im_end_id(), 8);
-    EXPECT_EQ(qwen_clone->encode("hi<|im_end|>"), (vector<Index>{3, 8}));
+    EXPECT_EQ(cloned->get_kind(), "Qwen3");
+    EXPECT_EQ(cloned->fingerprint(), tokenizer.fingerprint());
+    EXPECT_EQ(cloned->encode("12<|im_end|>"), (vector<Index>{4, 5, 8}));
 
     error_code error;
     filesystem::remove_all(directory, error);
 }
 
-TEST(Qwen3Tokenizer, KeepsDigitsAsSeparatePretokens)
+TEST(BytePairTokenizer, Qwen3KeepsDigitsAsSeparatePretokens)
 {
     const filesystem::path directory = make_qwen_tokenizer_directory();
 
     BytePairTokenizer gpt_tokenizer(directory / "vocab.json",
                                     directory / "merges.txt");
-    Qwen3Tokenizer qwen_tokenizer(directory);
+    const auto qwen_tokenizer = BytePairTokenizer::qwen3(directory);
 
     EXPECT_EQ(gpt_tokenizer.encode("12"), (vector<Index>{6}));
     EXPECT_EQ(qwen_tokenizer.encode("12"), (vector<Index>{4, 5}));
@@ -398,6 +396,26 @@ TEST(Qwen3Tokenizer, KeepsDigitsAsSeparatePretokens)
     filesystem::remove_all(directory, error);
 }
 
+
+TEST(BytePairTokenizer, ReadsLegacyQwen3LayerAndPreservesCacheFingerprint)
+{
+    const Json legacy = Json::parse(R"({"Tokenizer":{
+        "Label":"tokenizer","InputDimensions":"4 ","OutputDimensions":"4 ","Trainable":false,"Role":"Input",
+        "TokenizerKind":"Qwen3","Vocabulary":["[PAD]","h","i","hi","1","2","12","<|im_start|>","<|im_end|>","<|endoftext|>"],
+        "Merges":["h i","1 2"],"SpecialTokens":["<|endoftext|>","<|im_start|>","<|im_end|>"]}})");
+    Tokenizer layer;
+    layer.from_JSON(legacy);
+
+    const TokenizerOperator* tokenizer = layer.get_tokenizer();
+    ASSERT_NE(tokenizer, nullptr);
+    EXPECT_EQ(tokenizer->get_kind(), "Qwen3");
+    EXPECT_EQ(tokenizer->encode("hi12<|im_end|>"), (vector<Index>{3, 4, 5, 8}));
+    EXPECT_EQ(tokenizer->fingerprint(), 16192685661870339716ull);
+
+    Json saved;
+    layer.to_JSON(saved);
+    EXPECT_EQ(saved.dump(), legacy.dump());
+}
 
 // unk_id comes from the reserved tokens at construction. That matches the
 // vocabulary whenever make_vocabulary built it, since reserved tokens go first

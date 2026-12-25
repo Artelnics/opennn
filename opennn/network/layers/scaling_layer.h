@@ -24,8 +24,9 @@ void unscale(const TensorView&,
              float, float,
              TensorView&);
 
-struct ScaleOperator : Operator
+class ScaleOperator : public Operator
 {
+public:
     bool invert = false;
 
     float min_range = -1.0f;

@@ -216,20 +216,6 @@ void EmbeddingLookupOperator::set(Index new_vocabulary_size, Index new_sequence_
     embedding_dimension = new_embedding_dimension;
 }
 
-vector<TensorSpec> EmbeddingLookupOperator::parameter_specs() const
-{
-    vector<TensorSpec> specs = {{{vocabulary_size, embedding_dimension},
-                                 weights_follow_compute_dtype ? weights_dtype : Type::FP32}};
-    if (positional_trainable)
-        specs.push_back({{sequence_length, embedding_dimension}, Type::FP32});
-    return specs;
-}
-
-vector<Operator::SlotQuantization> EmbeddingLookupOperator::parameter_quantization() const
-{
-    return {{vocabulary_size, 0}};
-}
-
 vector<TensorSpec> EmbeddingLookupOperator::state_specs() const
 {
     if (!add_positional_encoding || positional_trainable)
@@ -243,14 +229,14 @@ vector<Operator::ParameterSlot> EmbeddingLookupOperator::parameter_slots()
     // When the table is not trained it is a state, and link_states has already
     // pointed positional_encoding at it -- so this slot must not reset it.
     return {
-        {&weights,             &weight_gradient},
-        {&positional_encoding, &positional_gradient, positional_trainable, true},
+        {.parameter = &weights, .gradient = &weight_gradient,
+         .spec = {{vocabulary_size, embedding_dimension},
+                  weights_follow_compute_dtype ? weights_dtype : Type::FP32},
+         .quantization = {vocabulary_size, 0}, .scale = &weight_scale},
+        {.parameter = &positional_encoding, .gradient = &positional_gradient,
+         .spec = {{sequence_length, embedding_dimension}, Type::FP32},
+         .present = positional_trainable, .retain_when_absent = true},
     };
-}
-
-void EmbeddingLookupOperator::link_parameter_scales(span<const TensorView> views)
-{
-    weight_scale = views.empty() ? TensorView{} : views.back();
 }
 
 void EmbeddingLookupOperator::link_states(span<const TensorView> views)

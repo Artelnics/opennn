@@ -11,8 +11,9 @@ namespace opennn
 
 void apply_clamping(const TensorView&, const TensorView&, const TensorView&, TensorView&);
 
-struct ClampingOperator : Operator
+class ClampingOperator : public Operator
 {
+public:
     enum class Method { NoClamping, Clamping };
 
     Method method = Method::Clamping;

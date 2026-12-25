@@ -11,8 +11,9 @@ namespace opennn
 
 enum class CausalMask { No, Yes };
 
-struct AttentionOperator : Operator
+class AttentionOperator : public Operator
 {
+public:
     Index heads_number = 0;
     Index head_dimension = 0;
     Index query_sequence_length = 0;
@@ -130,18 +131,18 @@ private:
                             const int* explicit_lengths = nullptr);
 #endif
 
-    void apply_delta_cpu(const TensorView&,
-                         const TensorView&,
-                         const TensorView&,
-                         const TensorView&,
-                         const TensorView&,
-                         const TensorView&,
-                         const TensorView&,
-                         TensorView&,
-                         TensorView&,
-                         TensorView&,
-                         TensorView&,
-                         const vector<Index>* = nullptr) const;
+    void apply_delta_without_sdpa(const TensorView&,
+                                  const TensorView&,
+                                  const TensorView&,
+                                  const TensorView&,
+                                  const TensorView&,
+                                  const TensorView&,
+                                  const TensorView&,
+                                  TensorView&,
+                                  TensorView&,
+                                  TensorView&,
+                                  TensorView&,
+                                  const vector<Index>* = nullptr) const;
 
 #ifdef OPENNN_HAS_CUDA
     void apply_sdpa_backward(const TensorView&,

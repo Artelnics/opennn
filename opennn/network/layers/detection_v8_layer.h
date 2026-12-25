@@ -10,8 +10,9 @@
 namespace opennn
 {
 
-struct DetectionV8Operator : Operator
+class DetectionV8Operator : public Operator
 {
+public:
     Index grid_size      = 0;
     Index grid_width     = 0;
     Index classes_number = 0;
@@ -45,12 +46,7 @@ public:
     void set(const Shape&, Index reg_max, const string&);
     bool accepts_input_rank(Index rank) const override { return is_one_of(rank, 3); }
 
-    void on_compute_dtype_changed() override
-    {
-        throw_if(get_compute_dtype() != Type::FP32,
-                 "{} layer supports FP32 activations only; compile the network with Type::FP32.",
-                 get_name());
-    }
+    void on_compute_dtype_changed() override { require_fp32_compute(); }
 
     void apply_input_shape(const Shape& new_input_shape) override { set(new_input_shape, detection.reg_max, label); }
 

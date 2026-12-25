@@ -11,8 +11,9 @@ namespace opennn
 void dropout_forward(TensorView&, TensorView&, float);
 void dropout_backward(TensorView&, const TensorView&, float);
 
-struct DropoutOperator : Operator
+class DropoutOperator : public Operator
 {
+public:
     float rate = 0.0f;
     optional<size_t> mask_slot;
 

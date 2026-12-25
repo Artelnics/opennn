@@ -31,21 +31,12 @@ void RecurrentOperator::set(Index new_input_features,
     compute_dtype   = new_compute_dtype;
 }
 
-vector<TensorSpec> RecurrentOperator::parameter_specs() const
-{
-    return {
-        {{output_features},                   compute_dtype},
-        {{input_features, output_features},   compute_dtype},
-        {{output_features, output_features},  compute_dtype},
-    };
-}
-
 vector<Operator::ParameterSlot> RecurrentOperator::parameter_slots()
 {
     return {
-        {&bias,              &bias_gradient},
-        {&input_weights,     &input_weight_gradient},
-        {&recurrent_weights, &recurrent_weight_gradient},
+        {&bias,              &bias_gradient,             {{output_features},                  compute_dtype}},
+        {&input_weights,     &input_weight_gradient,     {{input_features, output_features},  compute_dtype}},
+        {&recurrent_weights, &recurrent_weight_gradient, {{output_features, output_features}, compute_dtype}},
     };
 }
 

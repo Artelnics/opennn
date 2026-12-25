@@ -33,6 +33,8 @@ struct Problem
     int ldd = 0;
 
     bool beta_is_zero = true;
+
+    bool operator==(const Problem&) const noexcept = default;
 };
 
 // Opaque: matmul_backend.cpp holds a pointer and never a definition, so

@@ -19,36 +19,15 @@ void CombinationOperator::set(Index new_input_features, Index new_output_feature
     compute_dtype   = new_compute_dtype;
 }
 
-vector<TensorSpec> CombinationOperator::parameter_specs() const
-{
-    if (!use_bias)
-        return {{{input_features, output_features}, weights_dtype}};
-
-    return {
-        {{output_features},                  compute_dtype},
-        {{input_features, output_features},  weights_dtype},
-    };
-}
-
-vector<Operator::SlotQuantization> CombinationOperator::parameter_quantization() const
-{
-    if (!use_bias)
-        return {{output_features, 1}};
-
-    return {{}, {output_features, 1}};
-}
-
 vector<Operator::ParameterSlot> CombinationOperator::parameter_slots()
 {
     return {
-        {&bias,    &bias_gradient,   use_bias},
-        {&weights, &weight_gradient},
+        {.parameter = &bias, .gradient = &bias_gradient,
+         .spec = {{output_features}, compute_dtype}, .present = use_bias},
+        {.parameter = &weights, .gradient = &weight_gradient,
+         .spec = {{input_features, output_features}, weights_dtype},
+         .quantization = {output_features, 1}, .scale = &weight_scale},
     };
-}
-
-void CombinationOperator::link_parameter_scales(span<const TensorView> views)
-{
-    weight_scale = views.empty() ? TensorView{} : views.back();
 }
 
 void CombinationOperator::set_parameters_random()

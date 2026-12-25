@@ -13,13 +13,33 @@ namespace opennn
 {
 
 template<typename Handle>
-struct CudnnDescriptor
+class CudnnDescriptor
 {
+public:
+    // Retained for source compatibility. New owners initialize both fields with create().
     Handle handle = nullptr;
 #ifdef OPENNN_HAS_CUDA
     DnnStatus (*deleter)(Handle) = nullptr;
 #else
     void (*deleter)(Handle) = nullptr;
+#endif
+
+#ifdef OPENNN_HAS_CUDA
+    DnnStatus create() noexcept
+    {
+        if constexpr (std::is_same_v<Handle, DnnTensorDescriptor>)
+            return replace(cudnnCreateTensorDescriptor, cudnnDestroyTensorDescriptor);
+        else if constexpr (std::is_same_v<Handle, DnnPoolingDescriptor>)
+            return replace(cudnnCreatePoolingDescriptor, cudnnDestroyPoolingDescriptor);
+        else if constexpr (std::is_same_v<Handle, DnnDropoutDescriptor>)
+            return replace(cudnnCreateDropoutDescriptor, cudnnDestroyDropoutDescriptor);
+        else if constexpr (std::is_same_v<Handle, DnnRNNDescriptor>)
+            return replace(cudnnCreateRNNDescriptor, cudnnDestroyRNNDescriptor);
+        else if constexpr (std::is_same_v<Handle, DnnRNNDataDescriptor>)
+            return replace(cudnnCreateRNNDataDescriptor, cudnnDestroyRNNDataDescriptor);
+        else
+            static_assert(!std::is_same_v<Handle, Handle>, "Unsupported cuDNN descriptor type");
+    }
 #endif
 
     CudnnDescriptor() = default;
@@ -54,6 +74,23 @@ struct CudnnDescriptor
     Handle get() const noexcept { return handle; }
     operator Handle() const noexcept { return handle; }
     explicit operator bool() const noexcept { return handle != nullptr; }
+
+#ifdef OPENNN_HAS_CUDA
+private:
+    template<typename Create, typename Destroy>
+    DnnStatus replace(Create create_native, Destroy destroy_native) noexcept
+    {
+        Handle next = nullptr;
+        const DnnStatus status = create_native(&next);
+        if (status == CUDNN_STATUS_SUCCESS)
+        {
+            reset();
+            handle = next;
+            deleter = destroy_native;
+        }
+        return status;
+    }
+#endif
 };
 
 }
@@ -256,39 +293,31 @@ void check_last_error();
 void reset_last_error() noexcept;
 
 #ifdef OPENNN_HAS_CUDA
-class CublasPointerModeGuard
+template<typename Mode, auto get_mode, auto set_mode>
+class CublasModeGuard
 {
 public:
+    CublasModeGuard(BlasHandle new_handle, Mode mode) : handle(new_handle)
+    {
+        CHECK_CUBLAS(get_mode(handle, &previous_mode));
+        CHECK_CUBLAS(set_mode(handle, mode));
+    }
 
-    CublasPointerModeGuard(BlasHandle, BlasPointerMode);
+    CublasModeGuard(const CublasModeGuard&) = delete;
+    CublasModeGuard& operator=(const CublasModeGuard&) = delete;
 
-    CublasPointerModeGuard(const CublasPointerModeGuard&) = delete;
-    CublasPointerModeGuard& operator=(const CublasPointerModeGuard&) = delete;
-
-    ~CublasPointerModeGuard() noexcept;
-
-private:
-
-    BlasHandle handle = nullptr;
-    BlasPointerMode previous_mode = CUBLAS_POINTER_MODE_HOST;
-};
-
-class CublasMathModeGuard
-{
-public:
-
-    CublasMathModeGuard(BlasHandle, BlasMathMode);
-
-    CublasMathModeGuard(const CublasMathModeGuard&) = delete;
-    CublasMathModeGuard& operator=(const CublasMathModeGuard&) = delete;
-
-    ~CublasMathModeGuard() noexcept;
+    ~CublasModeGuard() noexcept
+    {
+        if (handle) set_mode(handle, previous_mode);
+    }
 
 private:
-
-    BlasHandle handle = nullptr;
-    BlasMathMode previous_mode = CUBLAS_DEFAULT_MATH;
+    BlasHandle handle;
+    Mode previous_mode{};
 };
+
+using CublasPointerModeGuard = CublasModeGuard<BlasPointerMode, cublasGetPointerMode, cublasSetPointerMode>;
+using CublasMathModeGuard = CublasModeGuard<BlasMathMode, cublasGetMathMode, cublasSetMathMode>;
 #endif
 
 class PinnedBuffer
@@ -341,6 +370,7 @@ public:
 
     CudaEvent() = default;
     explicit CudaEvent(unsigned flags);
+    static CudaEvent try_create_timing() noexcept;
 
     CudaEvent(const CudaEvent&) = delete;
     CudaEvent& operator=(const CudaEvent&) = delete;

@@ -335,8 +335,9 @@ inline Index get_aligned_bytes(const vector<vector<TensorSpec>>& specs, Type dty
         "get_aligned_bytes(TensorSpec groups, dtype)");
 }
 
-struct Buffer
+class Buffer
 {
+public:
     explicit Buffer(Device initial_device = Device::CPU) : allocation_device(initial_device)
     {
         validate_device(initial_device, "Buffer");
@@ -349,17 +350,7 @@ struct Buffer
     {
         if (this == &other) return *this;
 
-        free_buffer();
-        pointer = other.pointer;
-        allocated_bytes = other.allocated_bytes;
-        allocation_device = other.allocation_device;
-        owns_allocation = other.owns_allocation;
-
-        other.pointer = nullptr;
-        other.allocated_bytes = 0;
-        other.allocation_device = Device::CPU;
-        other.owns_allocation = true;
-
+        Buffer(std::move(other)).swap(*this);
         return *this;
     }
 

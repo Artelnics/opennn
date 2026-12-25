@@ -1188,7 +1188,10 @@ string relu_head_choice_name(Index rows, Index inputs, Index hidden, Type type)
 Index relu_head_remembered_scratch_bytes(Index rows, Index inputs, Index hidden, Type type)
 {
 #ifdef OPENNN_HAS_CUDA
-    if (rows <= 0 || hidden <= 0 || !relu_head_fuses(type)) return 0;
+    // Without a fused kernel to run there are no partials to make room for.
+    if (rows <= 0 || hidden <= 0 || !relu_head_fuses(type)
+        || cutlass_relu_head_variant_count(type == Type::BF16) == 0)
+        return 0;
 
     const optional<int> verdict = device::remembered_choice(relu_head_choice_name(rows, inputs, hidden, type));
     return verdict && *verdict >= 0 ? relu_head_partial_bytes(rows, hidden) : 0;

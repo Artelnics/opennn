@@ -8,8 +8,9 @@
 namespace opennn
 {
 
-struct C2PSAOperator : Operator
+class C2PSAOperator : public Operator
 {
+public:
     // The forward slot layout. The layer plans these and the operator reads
     // them, so it lives where both can see it; the operator used to reach into
     // slots[layer][1] .. [6] by ordinal and agree with the layer by accident.
@@ -33,7 +34,6 @@ struct C2PSAOperator : Operator
 
     void set(Index new_h, Index new_w, Index new_channels);
 
-    vector<TensorSpec> parameter_specs() const override;
     vector<ParameterSlot> parameter_slots() override;
     void set_parameters_random() override { set_parameters_glorot(); }
     void set_parameters_glorot() override;

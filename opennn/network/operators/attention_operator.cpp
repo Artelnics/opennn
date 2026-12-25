@@ -607,25 +607,16 @@ void AttentionOperator::back_propagate(ForwardPropagation& forward_propagation, 
                                    span<const TensorView>(slots.data() + sdpa_gradient_slot,
                                                           sdpa_scratch_slots_count));
     }
-
-    if (output_delta.is_cuda())
-    {
-        apply_delta_unfused(query, key, value,
-                            attention_weights, attention_weights_dropped,
-                            dropout_mask, output_delta, attention_weight_delta,
-                            query_delta, key_delta, value_delta);
-        return;
-    }
 #endif
     const SequenceLengths backward_lengths =
         forward_propagation.input_sequence_lengths(layer, forward_propagation.inputs[layer].size() - 1);
 
-    apply_delta_cpu(query, key, value,
-                    attention_weights, attention_weights_dropped,
-                    dropout_mask, output_delta,
-                    attention_weight_delta,
-                    query_delta, key_delta, value_delta,
-                    backward_lengths.host);
+    apply_delta_without_sdpa(query, key, value,
+                             attention_weights, attention_weights_dropped,
+                             dropout_mask, output_delta,
+                             attention_weight_delta,
+                             query_delta, key_delta, value_delta,
+                             backward_lengths.host);
 }
 
 #ifdef OPENNN_HAS_CUDA
@@ -1049,18 +1040,20 @@ void AttentionOperator::apply_delta_unfused(const TensorView& query,
     multiply(attention_weight_delta, Transpose::Yes, query, Transpose::No, key_delta,   scale, 0.0f);
 }
 
-void AttentionOperator::apply_delta_cpu(const TensorView& query,
-                                const TensorView& key,
-                                const TensorView& value,
-                                const TensorView& attention_weights,
-                                const TensorView& attention_weights_dropped,
-                                const TensorView& dropout_mask,
-                                const TensorView& output_delta,
-                                TensorView& attention_weight_delta,
-                                TensorView& query_delta,
-                                TensorView& key_delta,
-                                TensorView& value_delta,
-                                const vector<Index>* forward_valid_lengths) const
+// The backward pass without the cuDNN SDPA graph: the CPU fast path for padded fp32 batches
+// without causal mask or dropout, else the unfused kernels, which CUDA tensors always get.
+void AttentionOperator::apply_delta_without_sdpa(const TensorView& query,
+                                                 const TensorView& key,
+                                                 const TensorView& value,
+                                                 const TensorView& attention_weights,
+                                                 const TensorView& attention_weights_dropped,
+                                                 const TensorView& dropout_mask,
+                                                 const TensorView& output_delta,
+                                                 TensorView& attention_weight_delta,
+                                                 TensorView& query_delta,
+                                                 TensorView& key_delta,
+                                                 TensorView& value_delta,
+                                                 const vector<Index>* forward_valid_lengths) const
 {
     const bool use_cpu_fast_path =
         !query.is_cuda()

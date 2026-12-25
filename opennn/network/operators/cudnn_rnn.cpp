@@ -19,13 +19,11 @@ bool cudnn_rnn_supports_bf16()
         CudnnDescriptor<cudnnRNNDescriptor_t> rnn_desc;
         CudnnDescriptor<cudnnDropoutDescriptor_t> dropout_desc;
 
-        if (cudnnCreateRNNDescriptor(&rnn_desc.handle) != CUDNN_STATUS_SUCCESS)
+        if (rnn_desc.create() != CUDNN_STATUS_SUCCESS)
             return false;
-        rnn_desc.deleter = &cudnnDestroyRNNDescriptor;
 
-        if (cudnnCreateDropoutDescriptor(&dropout_desc.handle) != CUDNN_STATUS_SUCCESS)
+        if (dropout_desc.create() != CUDNN_STATUS_SUCCESS)
             return false;
-        dropout_desc.deleter = &cudnnDestroyDropoutDescriptor;
 
         cudnnSetDropoutDescriptor(dropout_desc, device::get_cudnn_handle(),
                                   0.0f, nullptr, 0, 0ULL);
@@ -241,13 +239,11 @@ CudnnRnnShapeSlot& CudnnRnnState::cudnn_setup_attempt_(const CudnnRnnConfig& con
         const bool use_default_math = env_flag_enabled(
             "OPENNN_RNN_DEFAULT_MATH", state.persist_algo_active || small_lstm);
         state.rnn_desc.reset();
-        CHECK_CUDNN(cudnnCreateRNNDescriptor(&state.rnn_desc.handle));
-        state.rnn_desc.deleter = &cudnnDestroyRNNDescriptor;
+        CHECK_CUDNN(state.rnn_desc.create());
 
         if (!state.dropout_desc)
         {
-            CHECK_CUDNN(cudnnCreateDropoutDescriptor(&state.dropout_desc.handle));
-            state.dropout_desc.deleter = &cudnnDestroyDropoutDescriptor;
+            CHECK_CUDNN(state.dropout_desc.create());
         }
         state.dropout_states.resize_bytes(0, Device::CUDA);
         CHECK_CUDNN(cudnnSetDropoutDescriptor(
@@ -336,10 +332,8 @@ CudnnRnnShapeSlot& CudnnRnnState::cudnn_setup_attempt_(const CudnnRnnConfig& con
 
         slot.x_desc.reset();
         slot.y_desc.reset();
-        CHECK_CUDNN(cudnnCreateRNNDataDescriptor(&slot.x_desc.handle));
-        slot.x_desc.deleter = &cudnnDestroyRNNDataDescriptor;
-        CHECK_CUDNN(cudnnCreateRNNDataDescriptor(&slot.y_desc.handle));
-        slot.y_desc.deleter = &cudnnDestroyRNNDataDescriptor;
+        CHECK_CUDNN(slot.x_desc.create());
+        CHECK_CUDNN(slot.y_desc.create());
 
         slot.seq_host.grow_to(batch_size * Index(sizeof(int32_t)));
         int32_t* seq_h = slot.seq_host.as<int32_t>();
@@ -369,12 +363,10 @@ CudnnRnnShapeSlot& CudnnRnnState::cudnn_setup_attempt_(const CudnnRnnConfig& con
 
         slot.h_desc.reset();
         if (is_lstm) slot.c_desc.reset();
-        CHECK_CUDNN(cudnnCreateTensorDescriptor(&slot.h_desc.handle));
-        slot.h_desc.deleter = &cudnnDestroyTensorDescriptor;
+        CHECK_CUDNN(slot.h_desc.create());
         if (is_lstm)
         {
-            CHECK_CUDNN(cudnnCreateTensorDescriptor(&slot.c_desc.handle));
-            slot.c_desc.deleter = &cudnnDestroyTensorDescriptor;
+            CHECK_CUDNN(slot.c_desc.create());
         }
         const int dimA[5]    = {1, int(batch_size), int(H), 1, 1};
         const int strideA[5] = {int(batch_size * H), int(H), 1, 1, 1};
@@ -426,10 +418,8 @@ void CudnnRnnState::cudnn_copy_weight_regions_(int num_linear_layers,
 
     CudnnDescriptor<cudnnTensorDescriptor_t> matrix_desc;
     CudnnDescriptor<cudnnTensorDescriptor_t> bias_desc;
-    CHECK_CUDNN(cudnnCreateTensorDescriptor(&matrix_desc.handle));
-    matrix_desc.deleter = &cudnnDestroyTensorDescriptor;
-    CHECK_CUDNN(cudnnCreateTensorDescriptor(&bias_desc.handle));
-    bias_desc.deleter = &cudnnDestroyTensorDescriptor;
+    CHECK_CUDNN(matrix_desc.create());
+    CHECK_CUDNN(bias_desc.create());
 
     RnnCopySpec specs[RNN_COPY_MAX_REGIONS];
     int count = 0;
@@ -635,7 +625,7 @@ void CudnnRnnState::cudnn_rnn_backward_(const CudnnRnnShapeSlot& shape,
     PROFILE_SCOPE("rnn:cudnn_backward");
     BackendState& state = backend_state;
     const cudnnTensorDescriptor_t second_state_desc =
-        has_cell_state ? shape.c_desc.handle : shape.h_desc.handle;
+        has_cell_state ? shape.c_desc.get() : shape.h_desc.get();
     void* workspace = shape.workspace_bytes > 0
         ? ensure_shared_scratch(size_t(shape.workspace_bytes))
         : nullptr;

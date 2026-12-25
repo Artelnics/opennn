@@ -28,16 +28,16 @@ const Json* get_layer_json_root(const Json& document, const Layer& layer)
     return get_json_root(document, layer.get_name());
 }
 
-vector<TensorSpec> collect_operator_specs(const vector<Operator*>& operators,
-                                         vector<TensorSpec> (Operator::*specs_fn)() const)
+template <typename T>
+vector<T> collect_from_operators(const vector<Operator*>& operators, vector<T> (Operator::*collect)() const)
 {
-    vector<TensorSpec> result;
+    vector<T> result;
     for (Operator* op : operators)
     {
-        auto specs = (op->*specs_fn)();
+        auto items = (op->*collect)();
         result.insert(result.end(),
-                      make_move_iterator(specs.begin()),
-                      make_move_iterator(specs.end()));
+                      make_move_iterator(items.begin()),
+                      make_move_iterator(items.end()));
     }
 
     return result;
@@ -47,26 +47,17 @@ vector<TensorSpec> collect_operator_specs(const vector<Operator*>& operators,
 
 vector<TensorSpec> Layer::get_parameter_specs() const
 {
-    return collect_operator_specs(get_operators(), &Operator::parameter_specs);
+    return collect_from_operators(get_operators(), &Operator::parameter_specs);
 }
 
 vector<TensorSpec> Layer::get_state_specs() const
 {
-    return collect_operator_specs(get_operators(), &Operator::state_specs);
+    return collect_from_operators(get_operators(), &Operator::state_specs);
 }
 
 vector<Operator::SlotQuantization> Layer::get_parameter_quantization() const
 {
-    vector<Operator::SlotQuantization> result;
-    for (Operator* op : get_operators())
-    {
-        const size_t n = op->parameter_specs().size();
-        auto quantization = op->parameter_quantization();
-        quantization.resize(n);
-        result.insert(result.end(), quantization.begin(), quantization.end());
-    }
-
-    return result;
+    return collect_from_operators(get_operators(), &Operator::parameter_quantization);
 }
 
 void Layer::redistribute_parameters_to_operators()

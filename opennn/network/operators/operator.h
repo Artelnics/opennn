@@ -23,25 +23,25 @@ inline bool link_views(span<const TensorView> views, initializer_list<TensorView
     return true;
 }
 
-struct Operator
+class Operator
 {
+public:
     virtual ~Operator() = default;
 
-    virtual vector<TensorSpec> parameter_specs() const { return {}; }
-    virtual vector<TensorSpec> state_specs()     const { return {}; }
-
     struct SlotQuantization { Index channels = 0; int axis = 0; };
-    virtual vector<SlotQuantization> parameter_quantization() const { return {}; }
 
-    // One trainable tensor and the gradient that shadows it, in the order the
-    // layout hands the views over. An operator that declares its slots here
-    // gets both link_parameters and link_gradients from the base. The two used
-    // to be written as a matched pair per operator, each restating the same
-    // use_bias / RMS / positional condition, so the pair could drift.
+    // One trainable tensor as the layout reserves it, the gradient that shadows
+    // it and, for a weight an INT8 deployment quantizes, its per-channel scale,
+    // in the order the layout hands the views over. An operator that declares
+    // its slots here gets its parameter specs, its quantization and every link
+    // step from the base. They used to be written separately per operator, each
+    // restating the same use_bias / RMS / positional condition, so they could
+    // drift: the embedding once took the positional table's scale for its own.
     struct ParameterSlot
     {
         TensorView* parameter = nullptr;
         TensorView* gradient  = nullptr;
+        TensorSpec spec;
 
         // Whether the layout supplies this slot at all. An absent slot is
         // reset so a projection that drops its bias, or an RMS norm that has
@@ -50,17 +50,41 @@ struct Operator
         // is not a trained parameter, and link_states has already filled it.
         bool present = true;
         bool retain_when_absent = false;
+
+        // No channels: never quantized, so the slot has no scale to link.
+        SlotQuantization quantization = {};
+        TensorView* scale = nullptr;
     };
 
     virtual vector<ParameterSlot> parameter_slots() { return {}; }
 
+    vector<TensorSpec> parameter_specs() const
+    {
+        vector<TensorSpec> specs;
+        for (const ParameterSlot& slot : declared_slots())
+            if (slot.present) specs.push_back(slot.spec);
+        return specs;
+    }
+
+    virtual vector<TensorSpec> state_specs() const { return {}; }
+
+    vector<SlotQuantization> parameter_quantization() const
+    {
+        vector<SlotQuantization> quantization;
+        for (const ParameterSlot& slot : declared_slots())
+            if (slot.present) quantization.push_back(slot.quantization);
+        return quantization;
+    }
+
     virtual void link_parameters(span<const TensorView> views) { link_slots(views, &ParameterSlot::parameter); }
     virtual void link_gradients (span<const TensorView> views) { link_slots(views, &ParameterSlot::gradient); }
     virtual void link_states    (span<const TensorView>) {}
-    virtual void link_parameter_scales(span<const TensorView>) {}
+    virtual void link_parameter_scales(span<const TensorView> views) { link_slots(views, &ParameterSlot::scale); }
 
     // Returns whether the layout supplied a view for every present slot, which
-    // is what the old link_views reported and what two operators still act on.
+    // the operators that do more than link act on. A slot with nothing to
+    // receive the view, a gradient for an inference-only weight or the scale
+    // of one never quantized, still consumes it.
     bool link_slots(span<const TensorView> views, TensorView* ParameterSlot::* member)
     {
         const vector<ParameterSlot> slots = parameter_slots();
@@ -73,8 +97,13 @@ struct Operator
         for (const ParameterSlot& slot : slots)
         {
             TensorView* const target = slot.*member;
-            if (slot.present)                 *target = views[index++];
-            else if (!slot.retain_when_absent) *target = {};
+            if (slot.present)
+            {
+                const TensorView& view = views[index++];
+                if (target) *target = view;
+            }
+            else if (target && !slot.retain_when_absent)
+                *target = {};
         }
 
         return true;
@@ -131,6 +160,12 @@ struct Operator
     {
         return back_propagation.slots[layer][input_delta_slots[slot_index]];
     }
+
+private:
+
+    // The slots read for their specs and quantization only: building them
+    // takes the members' addresses and writes nothing.
+    vector<ParameterSlot> declared_slots() const { return const_cast<Operator*>(this)->parameter_slots(); }
 };
 
 }

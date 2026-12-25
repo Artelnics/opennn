@@ -695,23 +695,25 @@ void GroupedQueryAttentionOperator::set(Index new_sequence_length, Index new_hid
     rope_tables.reset();
 }
 
-vector<TensorSpec> GroupedQueryAttentionOperator::parameter_specs() const
+vector<Operator::ParameterSlot> GroupedQueryAttentionOperator::parameter_slots()
 {
-
-    vector<TensorSpec> specs = {
-        {Shape{q_dim(),  hidden},   weights_dtype},
-        {Shape{kv_dim(), hidden},   weights_dtype},
-        {Shape{kv_dim(), hidden},   weights_dtype},
-        {Shape{hidden,   q_dim()},  weights_dtype},
+    // Inference only, so no slot has a gradient. A projection is quantized per output row.
+    const auto projection = [this](TensorView& weights, TensorView& scale, Index rows, Index columns)
+    {
+        return ParameterSlot{.parameter = &weights, .spec = {{rows, columns}, weights_dtype},
+                             .quantization = {rows, 0}, .scale = &scale};
     };
 
-    if (use_qk_norm)
-    {
-        specs.push_back({Shape{head_dim}, Type::FP32});
-        specs.push_back({Shape{head_dim}, Type::FP32});
-    }
+    const TensorSpec norm{Shape{head_dim}, Type::FP32};
 
-    return specs;
+    return {
+        projection(q_proj, q_scale, q_dim(),  hidden),
+        projection(k_proj, k_scale, kv_dim(), hidden),
+        projection(v_proj, v_scale, kv_dim(), hidden),
+        projection(o_proj, o_scale, hidden,   q_dim()),
+        {.parameter = &q_norm, .spec = norm, .present = use_qk_norm},
+        {.parameter = &k_norm, .spec = norm, .present = use_qk_norm},
+    };
 }
 
 vector<TensorSpec> GroupedQueryAttentionOperator::forward_scratch_specs() const
@@ -782,39 +784,19 @@ void GroupedQueryAttentionOperator::prepare_rope_tables(const Device target_devi
     rope_tables = shared_rope_tables(sequence_length, head_dim, rope_theta, target_device);
 }
 
-vector<Operator::SlotQuantization> GroupedQueryAttentionOperator::parameter_quantization() const
-{
-    return {{q_dim(), 0}, {kv_dim(), 0}, {kv_dim(), 0}, {hidden, 0}};
-}
-
 void GroupedQueryAttentionOperator::link_parameters(span<const TensorView> views)
 {
-    if (!link_views(views, {&q_proj, &k_proj, &v_proj, &o_proj})) return;
+    if (!link_slots(views, &ParameterSlot::parameter)) return;
 
     const Index elem = Index(type_bytes(q_proj.get_type()));
     qkv_fused = q_proj.get_type() == k_proj.get_type() && k_proj.get_type() == v_proj.get_type()
         && static_cast<const char*>(k_proj.get_data()) == static_cast<const char*>(q_proj.get_data()) + q_proj.size() * elem
         && static_cast<const char*>(v_proj.get_data()) == static_cast<const char*>(k_proj.get_data()) + k_proj.size() * elem;
-
-    if (use_qk_norm && views.size() >= 6)
-    {
-        q_norm = views[4];
-        k_norm = views[5];
-    }
-    else
-    {
-        q_norm = {};
-        k_norm = {};
-    }
 }
 
 void GroupedQueryAttentionOperator::link_parameter_scales(span<const TensorView> views)
 {
-    if (views.size() < 4) return;
-    q_scale = views[0];
-    k_scale = views[1];
-    v_scale = views[2];
-    o_scale = views[3];
+    if (!link_slots(views, &ParameterSlot::scale)) return;
 
     const bool scales_fused = q_scale.get_data() && k_scale.get_data() && v_scale.get_data()
         && k_scale.as<const float>() == q_scale.as<const float>() + q_scale.size()

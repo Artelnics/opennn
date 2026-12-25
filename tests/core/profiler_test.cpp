@@ -54,6 +54,20 @@ TEST(ProfilerTest, ConcurrentAddsPreserveEverySample)
     EXPECT_EQ(calls, threads_number * samples_per_thread);
 }
 
+TEST(ProfilerTest, UnwindingPreservesTheOriginalExceptionAndDiscardsIncompleteMeasurements)
+{
+    const bool was_enabled = profiler::is_enabled();
+    ScopeExit restore([&] { profiler::set_enabled(was_enabled); });
+    profiler::set_enabled(true);
+
+    EXPECT_THROW({
+        profiler::ScopedTimer timer("incomplete sample", false);
+        throw std::range_error("work failed");
+    }, std::range_error);
+    EXPECT_EQ(profiler::stats().call_count("incomplete sample"), 0);
+    EXPECT_NO_THROW(profiler::detail::try_report([] { throw std::runtime_error("diagnostic failed"); }));
+}
+
 TEST(ProfilerTest, TimerRetainsConstructionTimeState)
 {
     profiler::stats().clear();

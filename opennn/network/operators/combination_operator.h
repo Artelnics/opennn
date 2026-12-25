@@ -8,8 +8,9 @@
 namespace opennn
 {
 
-struct CombinationOperator : Operator
+class CombinationOperator : public Operator
 {
+public:
     Index input_features  = 0;
     Index output_features = 0;
 
@@ -53,10 +54,7 @@ struct CombinationOperator : Operator
 
     void set(Index, Index, Type new_compute_dtype = Type::FP32);
 
-    vector<TensorSpec> parameter_specs() const override;
-    vector<SlotQuantization> parameter_quantization() const override;
     vector<ParameterSlot> parameter_slots() override;
-    void link_parameter_scales(span<const TensorView>) override;
 
     bool owns_initializable_weights() const noexcept
     {

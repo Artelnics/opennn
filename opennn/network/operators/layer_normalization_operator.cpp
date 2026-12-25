@@ -294,18 +294,13 @@ void LayerNormalizationOperator::set(Index new_sequence_length, Index new_embedd
     embedding_dimension = new_embedding_dimension;
 }
 
-vector<TensorSpec> LayerNormalizationOperator::parameter_specs() const
-{
-
-    const size_t count = (method == NormalizationMethod::RMS) ? 1 : 2;
-    return vector<TensorSpec>(count, {Shape{embedding_dimension}, Type::FP32});
-}
-
 vector<Operator::ParameterSlot> LayerNormalizationOperator::parameter_slots()
 {
+    const TensorSpec spec{Shape{embedding_dimension}, Type::FP32};
+
     return {
-        {&gamma, &gamma_gradient},
-        {&beta,  &beta_gradient, method != NormalizationMethod::RMS},
+        {&gamma, &gamma_gradient, spec},
+        {&beta,  &beta_gradient,  spec, method != NormalizationMethod::RMS},
     };
 }
 

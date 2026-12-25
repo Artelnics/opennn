@@ -6,6 +6,7 @@
 
 #ifdef OPENNN_HAS_CUTLASS
 
+#include "opennn/core/device_backend.h"
 #include "opennn/core/string_utilities.h"
 
 #include "cutlass/cutlass.h"
@@ -218,25 +219,6 @@ bool timing_allowed(cudaStream_t stream)
     return true;
 }
 
-struct TimingEvent
-{
-    TimingEvent()
-    {
-        if (cudaEventCreate(&event) != cudaSuccess)
-        {
-            cudaGetLastError();
-            event = nullptr;
-        }
-    }
-
-    ~TimingEvent() { if (event) cudaEventDestroy(event); }
-
-    TimingEvent(const TimingEvent&) = delete;
-    TimingEvent& operator=(const TimingEvent&) = delete;
-
-    cudaEvent_t event = nullptr;
-};
-
 struct Measurement
 {
     int variant = default_variant;
@@ -265,7 +247,8 @@ Measurement measure(int rows, int contraction, int out_features,
     constexpr int timed_runs = 3;
 
     Measurement measurement;
-    const TimingEvent start, stop;
+    const auto start = opennn::device::CudaEvent::try_create_timing();
+    const auto stop = opennn::device::CudaEvent::try_create_timing();
 
     float best_ms = std::numeric_limits<float>::infinity();
     for (int variant = 0; variant < variant_count; ++variant)
@@ -283,15 +266,15 @@ Measurement measure(int rows, int contraction, int out_features,
             measurement.served = true;
         }
 
-        if (!start.event || !stop.event) continue;
+        if (!start || !stop) continue;
 
-        bool ok = cudaEventRecord(start.event, stream) == cudaSuccess;
+        bool ok = cudaEventRecord(start.get(), stream) == cudaSuccess;
         for (int run_index = 0; run_index < timed_runs && ok; ++run_index) ok = run();
-        ok = ok && cudaEventRecord(stop.event, stream) == cudaSuccess
-                && cudaEventSynchronize(stop.event) == cudaSuccess;
+        ok = ok && cudaEventRecord(stop.get(), stream) == cudaSuccess
+                && cudaEventSynchronize(stop.get()) == cudaSuccess;
 
         float milliseconds = 0.0f;
-        ok = ok && cudaEventElapsedTime(&milliseconds, start.event, stop.event) == cudaSuccess;
+        ok = ok && cudaEventElapsedTime(&milliseconds, start.get(), stop.get()) == cudaSuccess;
         if (!ok) { cudaGetLastError(); continue; }
 
         if (milliseconds < best_ms)

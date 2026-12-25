@@ -139,47 +139,30 @@ namespace
     // out training in steady state, not merely cost a plan.
     struct MatmulPlanKey
     {
-        int m;
-        int n;
-        int k;
-        int transA;
-        int transB;
-        int epilogue;
-        int dtype_a;
-        int dtype_b;
-        int out_dtype;
-        int lda;
-        int ldb;
-        int ldd;
-        int beta_is_zero;
-        int tf32;   // the compute type of an fp32 plan follows allow_tf32() at build time
+        matmul::cudnn::Problem problem;
+        bool tf32;
 
         bool operator==(const MatmulPlanKey&) const noexcept = default;
+
+        // Version 3 persists and hashes fourteen ints, independent of the
+        // in-memory representation of enums and flags in the provider.
+        array<int, 14> cache_fields() const noexcept
+        {
+            return {problem.m, problem.n, problem.k, problem.transA, problem.transB,
+                    problem.epilogue, problem.dtype_a, problem.dtype_b, problem.out_dtype,
+                    problem.lda, problem.ldb, problem.ldd, problem.beta_is_zero, tf32};
+        }
     };
 
     struct MatmulPlanKeyHash
     {
-        size_t operator()(const MatmulPlanKey& key) const noexcept
+        size_t operator()(const array<int, 14>& fields) const noexcept
         {
-            return hash_combine(key.m, key.n, key.k,
-                                key.transA, key.transB, key.epilogue,
-                                key.dtype_a, key.dtype_b, key.out_dtype,
-                                key.lda, key.ldb, key.ldd,
-                                key.beta_is_zero, key.tf32);
+            return std::apply([](const auto&... values) { return hash_combine(values...); }, fields);
         }
-    };
 
-    matmul::cudnn::Problem make_cudnn_problem(const MatmulPlanKey& key)
-    {
-        return {
-            key.m, key.n, key.k,
-            cublasOperation_t(key.transA), cublasOperation_t(key.transB),
-            cublasLtEpilogue_t(key.epilogue),
-            cudaDataType_t(key.dtype_a), cudaDataType_t(key.dtype_b),
-            cudaDataType_t(key.out_dtype),
-            key.lda, key.ldb, key.ldd, key.beta_is_zero != 0
-        };
-    }
+        size_t operator()(const MatmulPlanKey& key) const noexcept { return (*this)(key.cache_fields()); }
+    };
 
     struct MatmulInvocation
     {
@@ -410,7 +393,7 @@ namespace
     {
         uint32_t magic = 0x4c50544fu;   // "OTPL"
         uint32_t version = 3;
-        MatmulPlanKey key{};
+        array<int, 14> key{};
 
         // Every knob the tuner reads, in the order it reads them: the cuBLASLt
         // candidate set and tie-break, then the cross-source rule, then what
@@ -492,7 +475,7 @@ namespace
     MatmulPlanCacheRecord matmul_plan_cache_record(const MatmulPlanKey& key)
     {
         MatmulPlanCacheRecord record = tuning_settings();
-        record.key = key;
+        record.key = key.cache_fields();
         return record;
     }
 
@@ -597,7 +580,7 @@ namespace
             {
                 PROFILE_SCOPE_HOST("lt:plan_cache_cudnn_rebuild");
                 plan.cudnn_plan.reset(matmul::cudnn::create(
-                    make_cudnn_problem(plan.key), record.cudnn_plan_index));
+                    plan.key.problem, record.cudnn_plan_index));
             }
             if (plan.cudnn_plan && matmul::cudnn::candidate_count(plan.cudnn_plan.get()) == 1)
             {
@@ -733,11 +716,11 @@ namespace
         MatmulPlan& plan,
         const vector<cublasLtMatmulHeuristicResult_t>& heuristics)
     {
-        const int m = plan.key.m;
-        const int n = plan.key.n;
-        const auto dtype_a = cudaDataType_t(plan.key.dtype_a);
-        const auto dtype_b = cudaDataType_t(plan.key.dtype_b);
-        const auto out_dtype = cudaDataType_t(plan.key.out_dtype);
+        const int m = plan.key.problem.m;
+        const int n = plan.key.problem.n;
+        const auto dtype_a = plan.key.problem.dtype_a;
+        const auto dtype_b = plan.key.problem.dtype_b;
+        const auto out_dtype = plan.key.problem.out_dtype;
         // Every candidate kept here costs four timed matmuls in
         // autotune_matmul_plan, so the overall cap stays where it was and the
         // wider option sweep is paid for out of it: 96 / 16 is six tiles,
@@ -857,7 +840,7 @@ namespace
     // so tile_traffic cannot price it at all.
     void add_cudnn_candidates(MatmulPlan& plan)
     {
-        plan.cudnn_plan.reset(matmul::cudnn::create(make_cudnn_problem(plan.key)));
+        plan.cudnn_plan.reset(matmul::cudnn::create(plan.key.problem));
         if (!plan.cudnn_plan) return;
 
         const int count = matmul::cudnn::candidate_count(plan.cudnn_plan.get());
@@ -875,41 +858,35 @@ namespace
 
     void create_matmul_descriptors(MatmulPlan& plan)
     {
-        const MatmulPlanKey& key = plan.key;
-        const auto trans_a = cublasOperation_t(key.transA);
-        const auto trans_b = cublasOperation_t(key.transB);
-        const auto epilogue = cublasLtEpilogue_t(key.epilogue);
-        const auto dtype_a = cudaDataType_t(key.dtype_a);
-        const auto dtype_b = cudaDataType_t(key.dtype_b);
-        const auto out_dtype = cudaDataType_t(key.out_dtype);
+        const auto& problem = plan.key.problem;
         plan.matmul_descriptor = create_lt_resource<LtDescriptor>(
-            cublasLtMatmulDescCreate, matmul_compute_type(dtype_a, dtype_b), CUDA_R_32F);
+            cublasLtMatmulDescCreate, matmul_compute_type(problem.dtype_a, problem.dtype_b), CUDA_R_32F);
 
         const LtDescriptor& descriptor = plan.matmul_descriptor;
-        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_TRANSA, trans_a);
-        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_TRANSB, trans_b);
-        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_EPILOGUE, epilogue);
-        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, out_dtype);
+        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_TRANSA, problem.transA);
+        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_TRANSB, problem.transB);
+        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_EPILOGUE, problem.epilogue);
+        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, problem.out_dtype);
 
-        if(is_one_of(epilogue, CUBLASLT_EPILOGUE_RELU_AUX_BIAS,
+        if(is_one_of(problem.epilogue, CUBLASLT_EPILOGUE_RELU_AUX_BIAS,
                      CUBLASLT_EPILOGUE_DRELU))
-            throw_if(key.m % 128 != 0,
-                     "cuBLASLt ReLU bitmask epilogue requires m % 128 == 0, got {}.",
-                     key.m);
-        if(is_one_of(epilogue, CUBLASLT_EPILOGUE_GELU_AUX_BIAS,
+            throw_if(problem.m % 128 != 0,
+                     "cuBLASLt ReLU bitmask problem.epilogue requires m % 128 == 0, got {}.",
+                     problem.m);
+        if(is_one_of(problem.epilogue, CUBLASLT_EPILOGUE_GELU_AUX_BIAS,
                      CUBLASLT_EPILOGUE_RELU_AUX_BIAS, CUBLASLT_EPILOGUE_DRELU))
-            set_attribute(descriptor, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD, int64_t(key.m));
+            set_attribute(descriptor, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD, int64_t(problem.m));
 
-        const int a_rows = trans_a == CUBLAS_OP_N ? key.m : key.k;
-        const int a_cols = trans_a == CUBLAS_OP_N ? key.k : key.m;
-        const int b_rows = trans_b == CUBLAS_OP_N ? key.k : key.n;
-        const int b_cols = trans_b == CUBLAS_OP_N ? key.n : key.k;
+        const int a_rows = problem.transA == CUBLAS_OP_N ? problem.m : problem.k;
+        const int a_cols = problem.transA == CUBLAS_OP_N ? problem.k : problem.m;
+        const int b_rows = problem.transB == CUBLAS_OP_N ? problem.k : problem.n;
+        const int b_cols = problem.transB == CUBLAS_OP_N ? problem.n : problem.k;
         plan.a_matrix_layout = create_lt_resource<LtLayout>(
-            cublasLtMatrixLayoutCreate, dtype_a, a_rows, a_cols, key.lda ? key.lda : a_rows);
+            cublasLtMatrixLayoutCreate, problem.dtype_a, a_rows, a_cols, problem.lda ? problem.lda : a_rows);
         plan.b_matrix_layout = create_lt_resource<LtLayout>(
-            cublasLtMatrixLayoutCreate, dtype_b, b_rows, b_cols, key.ldb ? key.ldb : b_rows);
+            cublasLtMatrixLayoutCreate, problem.dtype_b, b_rows, b_cols, problem.ldb ? problem.ldb : b_rows);
         plan.output_matrix_layout = create_lt_resource<LtLayout>(
-            cublasLtMatrixLayoutCreate, out_dtype, key.m, key.n, key.ldd ? key.ldd : key.m);
+            cublasLtMatrixLayoutCreate, problem.out_dtype, problem.m, problem.n, problem.ldd ? problem.ldd : problem.m);
     }
 
     vector<cublasLtMatmulHeuristicResult_t> collect_cublas_candidates(MatmulPlan& plan)
@@ -1741,9 +1718,9 @@ void run_lt_matmul_cached(
              "run_lt_matmul_cached: an addend with beta 0 is a discarded operand.");
 
     const MatmulPlanKey key{
-        m, n, k, int(transA), int(transB), int(native_epilogue(epilogue)),
-        int(dtype_a), int(dtype_b), int(out_dtype), lda, ldb, ldd,
-        int(beta == 0.0f), int(device::allow_tf32())
+        {m, n, k, transA, transB, native_epilogue(epilogue), dtype_a, dtype_b, out_dtype,
+         lda, ldb, ldd, beta == 0.0f},
+        device::allow_tf32()
     };
     MatmulPlan& plan = get_matmul_plan(key);
 

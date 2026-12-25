@@ -16,8 +16,9 @@ namespace opennn
 // disagree with every other path.
 inline constexpr float BN_EPSILON = 1e-5f;
 
-struct BatchNormalizationOperator : Operator
+class BatchNormalizationOperator : public Operator
 {
+public:
     Index features = 0;
     float momentum = 0.1f;
     bool fuse_relu = false;
@@ -48,7 +49,6 @@ struct BatchNormalizationOperator : Operator
 
     void set(Index, float new_momentum = 0.1f);
 
-    vector<TensorSpec> parameter_specs() const override;
     vector<TensorSpec> state_specs() const override { return parameter_specs(); }
     vector<ParameterSlot> parameter_slots() override;
     void link_parameters(span<const TensorView>) override;

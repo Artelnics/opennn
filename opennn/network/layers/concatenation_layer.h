@@ -9,8 +9,9 @@
 namespace opennn
 {
 
-struct ConcatenationOperator : Operator
+class ConcatenationOperator : public Operator
 {
+public:
     vector<Index> input_channels;
 
     void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
@@ -34,12 +35,7 @@ public:
     void set(const Shape&, const vector<Index>&, const string&);
     bool accepts_input_rank(Index rank) const override { return is_one_of(rank, 3); }
 
-    void on_compute_dtype_changed() override
-    {
-        throw_if(get_compute_dtype() != Type::FP32,
-                 "{} layer supports FP32 activations only; compile the network with Type::FP32.",
-                 get_name());
-    }
+    void on_compute_dtype_changed() override { require_fp32_compute(); }
 
     void from_JSON(const Json&) override;
     void load_state_from_JSON(const Json&) override;

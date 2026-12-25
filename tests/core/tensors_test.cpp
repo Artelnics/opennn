@@ -475,6 +475,27 @@ TEST(Buffer, MoveTransfersOwnership)
     EXPECT_NEAR(dest.as<float>()[0], type(42), 1e-6);
 }
 
+TEST(Buffer, MoveAssignmentTransfersBorrowedStorageOverOwnedStorage)
+{
+    float external = 7.0f;
+    Buffer source;
+    source.set_view(&external, sizeof(external), Device::CPU);
+    Buffer destination;
+    destination.resize_bytes(64, Device::CPU);
+    destination = std::move(source);
+
+    EXPECT_TRUE(source.empty());
+    EXPECT_TRUE(source.owns_memory());
+    EXPECT_EQ(source.get_device(), Device::CPU);
+    EXPECT_EQ(destination.data(), &external);
+    EXPECT_FALSE(destination.owns_memory());
+
+    Buffer empty;
+    destination = std::move(empty);
+    EXPECT_TRUE(destination.empty());
+    EXPECT_EQ(external, 7.0f);
+}
+
 TEST(TensorView, DefaultIsEmpty)
 {
     TensorView view;

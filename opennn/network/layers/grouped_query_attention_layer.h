@@ -26,8 +26,9 @@ void qk_rope_cache_append(const TensorView& qkv_row, const TensorView& q_norm_we
 void qk_norm_forward(const TensorView& input, const TensorView& weight, TensorView& output,
                      Index head_dim, float epsilon);
 
-struct GroupedQueryAttentionOperator : Operator
+class GroupedQueryAttentionOperator : public Operator
 {
+public:
     static constexpr size_t forward_scratch_slots_count = 9;
     struct GraphCache;
 
@@ -38,9 +39,8 @@ struct GroupedQueryAttentionOperator : Operator
              Index new_q_heads, Index new_kv_heads, Index new_head_dim,
              float new_rope_theta, float new_rms_epsilon, bool new_use_qk_norm);
 
-    vector<TensorSpec> parameter_specs() const override;
+    vector<ParameterSlot> parameter_slots() override;
     vector<TensorSpec> forward_scratch_specs() const;
-    vector<SlotQuantization> parameter_quantization() const override;
     void link_parameters(span<const TensorView>) override;
     void link_parameter_scales(span<const TensorView>) override;
     void set_parameters_random() override;

@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <chrono>
+#include <exception>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -202,10 +203,19 @@ inline std::atomic_bool& enabled_flag()
     return enabled;
 }
 
+// Failures in optional diagnostics must not escape a destructor.
+template<typename F>
+void try_report(F&& report) noexcept
+{
+    try { report(); }
+    catch (const std::exception& error) { logging::write(logging::Level::Warning, error.what()); }
+    catch (...) { logging::write(logging::Level::Warning, "OpenNN profiler could not record a measurement.\n"); }
+}
+
 struct ExitDump
 {
     ExitDump() { stats(); }
-    ~ExitDump();
+    ~ExitDump() noexcept;
 };
 
 inline ExitDump& exit_dump()
@@ -245,13 +255,15 @@ public:
     // that picks between a fused and a materialized path after it has started.
     void set_bytes(double moved_bytes) noexcept { bytes = moved_bytes; }
 
-    ~ScopedTimer()
+    ~ScopedTimer() noexcept
     {
-        if (!active) return;
-        if (sync_gpu) device::synchronize();
-        const auto end_time = chrono::steady_clock::now();
-        const double elapsed_ms = chrono::duration<double, milli>(end_time - start).count();
-        stats().add(key, elapsed_ms, bytes);
+        if (!active || std::uncaught_exceptions() != 0) return;
+        detail::try_report([&]
+        {
+            if (sync_gpu) device::synchronize();
+            const auto elapsed = chrono::steady_clock::now() - start;
+            stats().add(key, chrono::duration<double, milli>(elapsed).count(), bytes);
+        });
     }
 
     ScopedTimer(const ScopedTimer&) = delete;
@@ -268,10 +280,14 @@ private:
 namespace detail
 {
 
-inline ExitDump::~ExitDump()
+inline ExitDump::~ExitDump() noexcept
 {
-    if (is_enabled() && stats().total_ms() > 0.0)
-        stats().log("profile (OPENNN_PROFILE)");
+    if (!is_enabled()) return;
+    try_report([]
+    {
+        if (stats().total_ms() > 0.0)
+            stats().log("profile (OPENNN_PROFILE)");
+    });
 }
 
 }

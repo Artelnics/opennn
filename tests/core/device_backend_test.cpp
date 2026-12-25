@@ -338,6 +338,29 @@ TEST(DeviceBackendTest, SynchronizeAndCheckLastErrorAreNoOps)
     EXPECT_NO_THROW(device::check_last_error());
 }
 
+#ifdef OPENNN_HAS_CUDA
+TEST(DeviceBackendTest, CudnnDescriptorOwnsAndReplacesTheCreatedHandle)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+    CudnnDescriptor<DnnTensorDescriptor> source;
+    ASSERT_EQ(source.create(), CUDNN_STATUS_SUCCESS);
+    const auto first = source.get();
+    ASSERT_NE(first, nullptr);
+    ASSERT_EQ(source.create(), CUDNN_STATUS_SUCCESS);
+    EXPECT_NE(source.get(), first);
+
+    CudnnDescriptor<DnnTensorDescriptor> destination;
+    ASSERT_EQ(destination.create(), CUDNN_STATUS_SUCCESS);
+    const auto replacement = source.get();
+    destination = std::move(source);
+    EXPECT_FALSE(source);
+    EXPECT_EQ(destination.get(), replacement);
+    destination.reset();
+    destination.reset();
+    EXPECT_FALSE(destination);
+}
+#endif
+
 TEST(DeviceBackendTest, CudaEventOwnsAndTransfersHandle)
 {
     device::CudaEvent event;
@@ -477,54 +500,45 @@ TEST(DeviceBackendTest, Tf32SettingRefreshesExistingHandles)
 }
 
 #ifdef OPENNN_HAS_CUDA
-TEST(DeviceBackendTest, CublasPointerModeGuardRestoresMode)
+TEST(DeviceBackendTest, CublasModeGuardsRestoreIndependently)
 {
     if (!device::has_cuda_device()) GTEST_SKIP() << "CUDA device unavailable.";
 
-    const cublasHandle_t handle = device::get_cublas_handle();
-    cublasPointerMode_t original_mode = CUBLAS_POINTER_MODE_HOST;
-    ASSERT_EQ(cublasGetPointerMode(handle, &original_mode), CUBLAS_STATUS_SUCCESS);
+    const BlasHandle handle = device::get_cublas_handle();
+    const auto pointer_mode = [handle] {
+        BlasPointerMode mode{};
+        CHECK_CUBLAS(cublasGetPointerMode(handle, &mode));
+        return mode;
+    };
+    const auto math_mode = [handle] {
+        BlasMathMode mode{};
+        CHECK_CUBLAS(cublasGetMathMode(handle, &mode));
+        return mode;
+    };
 
-    const cublasPointerMode_t temporary_mode =
-        original_mode == CUBLAS_POINTER_MODE_HOST
-            ? CUBLAS_POINTER_MODE_DEVICE
-            : CUBLAS_POINTER_MODE_HOST;
-
+    const auto original_pointer = pointer_mode();
+    const auto original_math = math_mode();
+    const auto new_pointer = original_pointer == CUBLAS_POINTER_MODE_HOST
+                           ? CUBLAS_POINTER_MODE_DEVICE : CUBLAS_POINTER_MODE_HOST;
+    const auto new_math = original_math == CUBLAS_DEFAULT_MATH
+                        ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH;
     {
-        const device::CublasPointerModeGuard guard(handle, temporary_mode);
-        cublasPointerMode_t current_mode = original_mode;
-        ASSERT_EQ(cublasGetPointerMode(handle, &current_mode), CUBLAS_STATUS_SUCCESS);
-        EXPECT_EQ(current_mode, temporary_mode);
+        const device::CublasPointerModeGuard pointer_guard(handle, new_pointer);
+        EXPECT_EQ(pointer_mode(), new_pointer);
+        EXPECT_EQ(math_mode(), original_math);
+
+        EXPECT_THROW({
+            const device::CublasMathModeGuard math_guard(handle, new_math);
+            EXPECT_EQ(math_mode(), new_math);
+            EXPECT_EQ(pointer_mode(), new_pointer);
+            throw std::logic_error("unwind the inner guard");
+        }, std::logic_error);
+
+        EXPECT_EQ(math_mode(), original_math);
+        EXPECT_EQ(pointer_mode(), new_pointer);
     }
-
-    cublasPointerMode_t restored_mode = temporary_mode;
-    ASSERT_EQ(cublasGetPointerMode(handle, &restored_mode), CUBLAS_STATUS_SUCCESS);
-    EXPECT_EQ(restored_mode, original_mode);
-}
-
-TEST(DeviceBackendTest, CublasMathModeGuardRestoresMode)
-{
-    if (!device::has_cuda_device()) GTEST_SKIP() << "CUDA device unavailable.";
-
-    const cublasHandle_t handle = device::get_cublas_handle();
-    cublasMath_t original_mode = CUBLAS_DEFAULT_MATH;
-    ASSERT_EQ(cublasGetMathMode(handle, &original_mode), CUBLAS_STATUS_SUCCESS);
-
-    const cublasMath_t temporary_mode =
-        original_mode == CUBLAS_DEFAULT_MATH
-            ? CUBLAS_TF32_TENSOR_OP_MATH
-            : CUBLAS_DEFAULT_MATH;
-
-    {
-        const device::CublasMathModeGuard guard(handle, temporary_mode);
-        cublasMath_t current_mode = original_mode;
-        ASSERT_EQ(cublasGetMathMode(handle, &current_mode), CUBLAS_STATUS_SUCCESS);
-        EXPECT_EQ(current_mode, temporary_mode);
-    }
-
-    cublasMath_t restored_mode = temporary_mode;
-    ASSERT_EQ(cublasGetMathMode(handle, &restored_mode), CUBLAS_STATUS_SUCCESS);
-    EXPECT_EQ(restored_mode, original_mode);
+    EXPECT_EQ(pointer_mode(), original_pointer);
+    EXPECT_EQ(math_mode(), original_math);
 }
 #endif
 
