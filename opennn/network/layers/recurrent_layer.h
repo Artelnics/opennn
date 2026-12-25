@@ -14,15 +14,18 @@ namespace opennn
 class RecurrentOperator : public Operator
 {
 public:
-    enum ForwardScratchSlot
+    enum ForwardSlot
     {
-        PreviousStateHistoryForwardSlot = 2,
+        InputForwardSlot = 0,
+        HiddenStatesForwardSlot,
+        ActivationDerivativesForwardSlot,
         StepInputForwardSlot,
         StepHiddenForwardSlot,
         PreviousHiddenForwardSlot,
         StepDerivativesForwardSlot,
         CudnnInputSequenceForwardSlot,
-        CudnnOutputSequenceForwardSlot
+        CudnnOutputSequenceForwardSlot,
+        OutputForwardSlot
     };
 
     enum BackwardSlot
@@ -151,7 +154,7 @@ public:
     vector<TensorSpec> get_backward_specs(Index) const override;
     ForwardSlotKind get_forward_slot_kind(size_t slot) const override
     {
-        if (slot == RecurrentOperator::PreviousStateHistoryForwardSlot)
+        if (slot == RecurrentOperator::ActivationDerivativesForwardSlot)
             return ForwardSlotKind::TrainingOnly;
 
         return slot >= RecurrentOperator::StepInputForwardSlot
@@ -182,25 +185,12 @@ public:
 
 private:
 
-    enum Forward
-    {
-        Input,
-        HiddenStates,
-        ActivationDerivatives,
-        StepInputScratch,
-        StepHiddenScratch,
-        PreviousHiddenScratch,
-        StepDerivativesScratch,
-        CudnnInputSequence,
-        CudnnOutputSequence,
-        Output
-    };
-
     Index output_features = 0;
     bool  return_sequences = false;
 
     RecurrentOperator recurrent_op;
 
+    Shape gpu_only(const Shape&) const;
     void configure_operators();
 };
 

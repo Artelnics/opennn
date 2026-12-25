@@ -52,35 +52,22 @@ public:
     ActivationFunction activation_function = ActivationFunction::Tanh;
     ActivationFunction recurrent_activation_function = ActivationFunction::Sigmoid;
 
-    TensorView forget_bias;
-    TensorView input_bias;
-    TensorView candidate_bias;
-    TensorView output_bias;
+    // The four gates are always taken in this order, and every site that
+    // touches them -- specs, linking, initialization, the oneDNN and cuDNN
+    // packs -- loops over these arrays instead of spelling the quartet out.
+    enum Gate { Forget, Input, Candidate, Output, GateCount };
+    using Gates = array<TensorView, GateCount>;
 
-    TensorView forget_weights;
-    TensorView input_weights;
-    TensorView candidate_weights;
-    TensorView output_weights;
+    // oneDNN and cuDNN put the input gate before the forget gate.
+    static constexpr array<Gate, GateCount> native_gate_order{Input, Forget, Candidate, Output};
 
-    TensorView forget_recurrent_weights;
-    TensorView input_recurrent_weights;
-    TensorView candidate_recurrent_weights;
-    TensorView output_recurrent_weights;
+    Gates biases;
+    Gates weights;
+    Gates recurrent_weights;
 
-    TensorView forget_bias_gradient;
-    TensorView input_bias_gradient;
-    TensorView candidate_bias_gradient;
-    TensorView output_bias_gradient;
-
-    TensorView forget_weight_gradient;
-    TensorView input_weight_gradient;
-    TensorView candidate_weight_gradient;
-    TensorView output_weight_gradient;
-
-    TensorView forget_recurrent_weight_gradient;
-    TensorView input_recurrent_weight_gradient;
-    TensorView candidate_recurrent_weight_gradient;
-    TensorView output_recurrent_weight_gradient;
+    Gates bias_gradients;
+    Gates weight_gradients;
+    Gates recurrent_weight_gradients;
 
     void set(Index,
              Index,
@@ -88,30 +75,6 @@ public:
              ActivationFunction new_activation_function = ActivationFunction::Tanh,
              ActivationFunction new_recurrent_activation_function = ActivationFunction::Sigmoid,
              Type new_compute_dtype = Type::FP32);
-
-    // The four gates are always taken in this order, and every site that
-    // touches them -- specs, linking, initialization, the cuDNN pack -- used to
-    // spell the quartet out by hand. That was 34 copies of the same four names.
-    enum Gate { Forget, Input, Candidate, Output, GateCount };
-
-    // A TensorView is itself a view, so reading the quartet never needs a
-    // mutable pointer; only parameter_slots does, and it pairs the members up
-    // by hand so a parameter can never drift away from its gradient.
-    using GateViews = array<const TensorView*, GateCount>;
-
-    GateViews gate_biases() const            { return {&forget_bias, &input_bias, &candidate_bias, &output_bias}; }
-    GateViews gate_weights() const           { return {&forget_weights, &input_weights, &candidate_weights, &output_weights}; }
-    GateViews gate_recurrent_weights() const { return {&forget_recurrent_weights, &input_recurrent_weights,
-                                                       &candidate_recurrent_weights, &output_recurrent_weights}; }
-
-    GateViews gate_bias_gradients() const    { return {&forget_bias_gradient, &input_bias_gradient,
-                                                       &candidate_bias_gradient, &output_bias_gradient}; }
-    GateViews gate_weight_gradients() const  { return {&forget_weight_gradient, &input_weight_gradient,
-                                                       &candidate_weight_gradient, &output_weight_gradient}; }
-    GateViews gate_recurrent_weight_gradients() const { return {&forget_recurrent_weight_gradient,
-                                                                &input_recurrent_weight_gradient,
-                                                                &candidate_recurrent_weight_gradient,
-                                                                &output_recurrent_weight_gradient}; }
 
     vector<ParameterSlot> parameter_slots() override;
 
@@ -222,7 +185,7 @@ public:
     bool get_return_sequences() const noexcept { return return_sequences; }
     void set_return_sequences(bool value);
 
-    const TensorView& get_forget_bias()    const noexcept { return lstm_op.forget_bias; }
+    const TensorView& get_forget_bias()    const noexcept { return lstm_op.biases[LSTMOperator::Forget]; }
 
     const ActivationFunction& get_activation_function() const noexcept { return lstm_op.activation_function; }
     const ActivationFunction& get_recurrent_activation_function() const noexcept { return lstm_op.recurrent_activation_function; }

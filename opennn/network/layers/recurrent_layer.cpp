@@ -780,13 +780,20 @@ Recurrent::Recurrent(const Shape& new_input_shape,
     set(new_input_shape, new_output_shape, new_activation_function, new_label);
 }
 
+// The step scratches and cuDNN's sequence copies are the GPU's: the CPU works
+// on the hidden states, the derivatives and the sequence delta alone.
+Shape Recurrent::gpu_only(const Shape& shape) const
+{
+    return get_compute_device() == Device::CUDA ? shape : Shape{};
+}
+
 vector<TensorSpec> Recurrent::get_forward_specs(Index batch_size) const
 {
     const Shape state_history {batch_size, input_shape[0], output_features};
-    const Shape step_input {batch_size, input_shape[1]};
-    const Shape step_hidden {batch_size, output_features};
-    const Shape input_sequence {
-        batch_size, input_shape[0], ((input_shape[1] + 7) / 8) * 8};
+    const Shape step_input = gpu_only({batch_size, input_shape[1]});
+    const Shape step_hidden = gpu_only({batch_size, output_features});
+    const Shape input_sequence = gpu_only({
+        batch_size, input_shape[0], ((input_shape[1] + 7) / 8) * 8});
 
     return {
         {state_history, compute_dtype},
@@ -796,7 +803,7 @@ vector<TensorSpec> Recurrent::get_forward_specs(Index batch_size) const
         {step_hidden, compute_dtype},
         {step_hidden, compute_dtype},
         {input_sequence, compute_dtype},
-        {state_history, compute_dtype},
+        {gpu_only(state_history), compute_dtype},
         {return_sequences ? state_history : Shape{batch_size, output_features}, compute_dtype},
     };
 }
@@ -805,8 +812,8 @@ vector<TensorSpec> Recurrent::get_backward_specs(Index batch_size) const
 {
     if (!is_trainable) return {};
 
-    const Shape step_in_shape  {batch_size, input_shape[1]};
-    const Shape step_out_shape {batch_size, output_features};
+    const Shape step_in_shape  = gpu_only({batch_size, input_shape[1]});
+    const Shape step_out_shape = gpu_only({batch_size, output_features});
 
     return {
         {Shape{batch_size}.append(get_input_shape()), compute_dtype},
@@ -816,7 +823,7 @@ vector<TensorSpec> Recurrent::get_backward_specs(Index batch_size) const
         {step_out_shape,    compute_dtype},
         {step_in_shape,     compute_dtype},
         {{batch_size, input_shape[0], output_features}, compute_dtype},
-        {{batch_size, input_shape[0], ((input_shape[1] + 7) / 8) * 8}, compute_dtype},
+        {gpu_only({batch_size, input_shape[0], ((input_shape[1] + 7) / 8) * 8}), compute_dtype},
     };
 }
 
@@ -826,8 +833,9 @@ void Recurrent::configure_operators()
                      recurrent_op.activation, compute_dtype);
 
     recurrent_op.return_sequences = return_sequences;
-    recurrent_op.input_slots  = {Input};
-    recurrent_op.output_slots = {Output, HiddenStates, ActivationDerivatives};
+    using enum RecurrentOperator::ForwardSlot;
+    recurrent_op.input_slots  = {InputForwardSlot};
+    recurrent_op.output_slots = {OutputForwardSlot, HiddenStatesForwardSlot, ActivationDerivativesForwardSlot};
 }
 
 void Recurrent::set_return_sequences(bool value)

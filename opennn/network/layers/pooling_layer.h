@@ -52,12 +52,6 @@ public:
 
     void refresh_descriptor();
 
-    void set(Index, Index, Index,
-             Index, Index,
-             Index, Index,
-             Index, Index,
-             Method);
-
     PoolOperator() = default;
     PoolOperator(const PoolOperator&) = delete;
     PoolOperator& operator=(const PoolOperator&) = delete;

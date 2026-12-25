@@ -180,26 +180,6 @@ void pooling_2d_backward(const TensorView& output_delta, const TensorView& maxim
         });
 }
 
-void PoolOperator::set(Index input_h, Index input_w, Index input_c,
-               Index pool_h, Index pool_w,
-               Index new_row_stride, Index new_column_stride,
-               Index padding_h, Index padding_w,
-               Method new_method)
-{
-    input_height    = input_h;
-    input_width     = input_w;
-    input_channels  = input_c;
-    pool_height     = pool_h;
-    pool_width      = pool_w;
-    row_stride      = new_row_stride;
-    column_stride   = new_column_stride;
-    padding_height  = padding_h;
-    padding_width   = padding_w;
-    method          = new_method;
-
-    refresh_descriptor();
-}
-
 void PoolOperator::refresh_descriptor()
 {
 #ifdef OPENNN_HAS_CUDA
@@ -231,7 +211,7 @@ Index PoolOperator::get_output_width() const noexcept
 cudnnPoolingDescriptor_t PoolOperator::get_pooling_descriptor() const
 {
     throw_if(!pooling_descriptor,
-             "PoolOperator: pooling descriptor requested before set().");
+             "PoolOperator: pooling descriptor requested before the pool was configured.");
     return pooling_descriptor;
 }
 
@@ -590,22 +570,8 @@ void Pooling::read_JSON_body(const Json* pooling_layer_element)
         read_json_index(pooling_layer_element, "PaddingWidth")
     };
 
-    validate_pooling_configuration(get_input_shape(),
-                                   pool_shape,
-                                   stride_shape,
-                                   padding_shape,
-                                   label);
-
-    const PoolingMethod new_pooling_method =
-        string_to_pooling_method(read_json_string(pooling_layer_element, "PoolingMethod"));
-
-    pool.pool_height     = pool_shape[0];
-    pool.pool_width      = pool_shape[1];
-    pool.row_stride      = stride_shape[0];
-    pool.column_stride   = stride_shape[1];
-    pool.padding_height  = padding_shape[0];
-    pool.padding_width   = padding_shape[1];
-    set_pooling_method(new_pooling_method);
+    set(get_input_shape(), pool_shape, stride_shape, padding_shape,
+        string_to_pooling_method(read_json_string(pooling_layer_element, "PoolingMethod")), label);
 }
 
 string Pooling::write_expression(const vector<string>& inputs, const vector<string>& outputs) const

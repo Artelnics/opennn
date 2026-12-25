@@ -116,11 +116,6 @@ DetectionV8::DetectionV8(const Shape& new_input_shape, Index reg_max, const stri
     set(new_input_shape, reg_max, new_label);
 }
 
-void DetectionV8::set(const Shape& new_input_shape, const string& new_label)
-{
-    set(new_input_shape, 1, new_label);
-}
-
 void DetectionV8::set(const Shape& new_input_shape, Index reg_max, const string& new_label)
 {
     if (!new_input_shape.empty())

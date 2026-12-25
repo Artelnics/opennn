@@ -59,43 +59,43 @@ namespace
 {
 
 template<typename T>
-array<T*, LSTMOperator::GateCount> gate_data(const LSTMOperator::GateViews& gates)
+array<T*, LSTMOperator::GateCount> gate_data(const LSTMOperator::Gates& gates)
 {
     array<T*, LSTMOperator::GateCount> data;
     for (size_t gate = 0; gate < gates.size(); ++gate)
-        data[gate] = gates[gate]->as<T>();
+        data[gate] = gates[gate].as<T>();
     return data;
 }
 
-MatrixR concat_gate_columns(span<const TensorView* const> gates)
+MatrixR concat_gate_columns(span<const TensorView> gates)
 {
-    const MatrixMap first = gates[0]->as_matrix();
+    const MatrixMap first = gates[0].as_matrix();
     const Index rows = first.rows();
     const Index columns = first.cols();
 
     MatrixR concatenated(rows, Index(gates.size()) * columns);
 
     for (size_t gate = 0; gate < gates.size(); ++gate)
-        concatenated.middleCols(Index(gate) * columns, columns) = gates[gate]->as_matrix();
+        concatenated.middleCols(Index(gate) * columns, columns) = gates[gate].as_matrix();
 
     return concatenated;
 }
 
-void accumulate_gate_columns(span<const TensorView* const> gates, const MatrixR& gradient)
+void accumulate_gate_columns(span<const TensorView> gates, const MatrixR& gradient)
 {
     const Index columns = gradient.cols() / Index(gates.size());
     for (size_t gate = 0; gate < gates.size(); ++gate)
-        gates[gate]->as_matrix() += gradient.middleCols(Index(gate) * columns, columns);
+        gates[gate].as_matrix() += gradient.middleCols(Index(gate) * columns, columns);
 }
 
-VectorR concat_gate_biases(span<const TensorView* const> gates)
+VectorR concat_gate_biases(span<const TensorView> gates)
 {
-    const Index size = gates[0]->as_vector().size();
+    const Index size = gates[0].as_vector().size();
 
     VectorR concatenated(Index(gates.size()) * size);
 
     for (size_t gate = 0; gate < gates.size(); ++gate)
-        concatenated.segment(Index(gate) * size, size) = gates[gate]->as_vector();
+        concatenated.segment(Index(gate) * size, size) = gates[gate].as_vector();
 
     return concatenated;
 }
@@ -105,14 +105,14 @@ void zero_if_linked(const TensorView& view)
     if (view.get_data()) view.setZero();
 }
 
-void zero_linked(span<const TensorView* const> views)
+void zero_linked(span<const TensorView> views)
 {
-    for (const TensorView* view : views) zero_if_linked(*view);
+    for (const TensorView& view : views) zero_if_linked(view);
 }
 
-void set_random_uniform_linked(span<const TensorView* const> views, float min, float max)
+void set_random_uniform_linked(span<const TensorView> views, float min, float max)
 {
-    for (const TensorView* view : views) set_random_uniform(view->as_vector(), min, max);
+    for (const TensorView& view : views) set_random_uniform(view.as_vector(), min, max);
 }
 
 }
@@ -137,73 +137,61 @@ vector<Operator::ParameterSlot> LSTMOperator::parameter_slots()
     if (output_features == 0)
         return {};
 
-    // Four gates each, in the order the gate accessors report: biases, then
-    // input weights, then recurrent weights.
-    const TensorSpec bias{{output_features}, compute_dtype};
-    const TensorSpec weights{{input_features, output_features}, compute_dtype};
-    const TensorSpec recurrent_weights{{output_features, output_features}, compute_dtype};
-
-    return {
-        {&forget_bias,    &forget_bias_gradient,    bias},
-        {&input_bias,     &input_bias_gradient,     bias},
-        {&candidate_bias, &candidate_bias_gradient, bias},
-        {&output_bias,    &output_bias_gradient,    bias},
-
-        {&forget_weights,    &forget_weight_gradient,    weights},
-        {&input_weights,     &input_weight_gradient,     weights},
-        {&candidate_weights, &candidate_weight_gradient, weights},
-        {&output_weights,    &output_weight_gradient,    weights},
-
-        {&forget_recurrent_weights,    &forget_recurrent_weight_gradient,    recurrent_weights},
-        {&input_recurrent_weights,     &input_recurrent_weight_gradient,     recurrent_weights},
-        {&candidate_recurrent_weights, &candidate_recurrent_weight_gradient, recurrent_weights},
-        {&output_recurrent_weights,    &output_recurrent_weight_gradient,    recurrent_weights},
+    // Four gates each, in Gate order: biases, then input weights, then
+    // recurrent weights.
+    vector<ParameterSlot> slots;
+    const auto add = [&](Gates& parameters, Gates& gradients, const TensorSpec& spec)
+    {
+        for (size_t gate = 0; gate < GateCount; ++gate)
+            slots.push_back({&parameters[gate], &gradients[gate], spec});
     };
+    add(biases, bias_gradients, {{output_features}, compute_dtype});
+    add(weights, weight_gradients, {{input_features, output_features}, compute_dtype});
+    add(recurrent_weights, recurrent_weight_gradients, {{output_features, output_features}, compute_dtype});
+    return slots;
 }
 
 void LSTMOperator::set_parameters_random()
 {
     // The forget gate starts biased open; the other three start at zero.
-    if (forget_bias.get_data()) forget_bias.fill(1.0f);
-    const GateViews biases = gate_biases();
+    if (biases[Forget].get_data()) biases[Forget].fill(1.0f);
     zero_linked(span(biases).subspan(1));
 
-    if (forget_weights.get_data())
-        set_random_uniform_linked(gate_weights(), -0.1f, 0.1f);
+    if (weights[Forget].get_data())
+        set_random_uniform_linked(weights, -0.1f, 0.1f);
 
-    if (forget_recurrent_weights.get_data())
-        set_random_uniform_linked(gate_recurrent_weights(), -0.1f, 0.1f);
+    if (recurrent_weights[Forget].get_data())
+        set_random_uniform_linked(recurrent_weights, -0.1f, 0.1f);
 }
 
 void LSTMOperator::set_parameters_glorot()
 {
-    if (forget_bias.get_data()) forget_bias.fill(1.0f);
-    const GateViews biases = gate_biases();
+    if (biases[Forget].get_data()) biases[Forget].fill(1.0f);
     zero_linked(span(biases).subspan(1));
 
-    if (forget_weights.get_data())
+    if (weights[Forget].get_data())
     {
         const float limit = glorot_limit(input_features, output_features);
-        set_random_uniform_linked(gate_weights(), -limit, limit);
+        set_random_uniform_linked(weights, -limit, limit);
     }
 
-    if (forget_recurrent_weights.get_data())
-        for (const TensorView* recurrent : gate_recurrent_weights())
-            set_random_orthogonal(recurrent->as_matrix());
+    if (recurrent_weights[Forget].get_data())
+        for (const TensorView& recurrent : recurrent_weights)
+            set_random_orthogonal(recurrent.as_matrix());
 }
 
 void LSTMOperator::set_parameters_pytorch()
 {
     const float limit = 1.0f / sqrt(float(output_features > 0 ? output_features : 1));
 
-    if (forget_bias.get_data())
-        set_random_uniform_linked(gate_biases(), -limit, limit);
+    if (biases[Forget].get_data())
+        set_random_uniform_linked(biases, -limit, limit);
 
-    if (forget_weights.get_data())
-        set_random_uniform_linked(gate_weights(), -limit, limit);
+    if (weights[Forget].get_data())
+        set_random_uniform_linked(weights, -limit, limit);
 
-    if (forget_recurrent_weights.get_data())
-        set_random_uniform_linked(gate_recurrent_weights(), -limit, limit);
+    if (recurrent_weights[Forget].get_data())
+        set_random_uniform_linked(recurrent_weights, -limit, limit);
 }
 
 #ifdef OPENNN_HAS_ONEDNN
@@ -513,38 +501,30 @@ Index onednn_slice_rows(Index batch)
     return min(batch, clamp((per_slice + 63) / 64 * 64, Index(64), Index(256)));
 }
 
-void pack_onednn_gate_matrix(vector<float>& packed,
-                             initializer_list<const TensorView*> gates,
+void pack_onednn_gate_matrix(vector<float>& packed, const LSTMOperator::Gates& gates,
                              Index rows, Index hidden)
 {
     packed.resize(size_t(rows * 4 * hidden));
-    Index gate = 0;
 
-    // oneDNN's native LSTM order is input, forget, cell, output. OpenNN keeps
-    // forget first, so callers pass the views in oneDNN order here.
-    for (const TensorView* view : gates)
+    for (Index gate = 0; gate < LSTMOperator::GateCount; ++gate)
     {
-        const float* source = view->as<float>();
+        const float* source = gates[LSTMOperator::native_gate_order[size_t(gate)]].as<float>();
         for (Index row = 0; row < rows; ++row)
             memcpy(packed.data() + size_t((row * 4 + gate) * hidden),
                    source + row * hidden, size_t(hidden) * sizeof(float));
-        ++gate;
     }
 }
 
-void unpack_onednn_gate_matrix(const float* packed,
-                               initializer_list<const TensorView*> gates,
+void unpack_onednn_gate_matrix(const float* packed, const LSTMOperator::Gates& gates,
                                Index rows, Index hidden)
 {
-    Index gate = 0;
-    for (const TensorView* view : gates)
+    for (Index gate = 0; gate < LSTMOperator::GateCount; ++gate)
     {
-        float* destination = view->as<float>();
+        float* destination = gates[LSTMOperator::native_gate_order[size_t(gate)]].as<float>();
         for (Index row = 0; row < rows; ++row)
             memcpy(destination + row * hidden,
                    packed + size_t((row * 4 + gate) * hidden),
                    size_t(hidden) * sizeof(float));
-        ++gate;
     }
 }
 
@@ -679,14 +659,8 @@ bool LSTMOperator::apply_onednn(
             PROFILE_SCOPE_HOST("rnn:onednn_pack_weights");
             vector<float> layer_weights;
             vector<float> iter_weights;
-            pack_onednn_gate_matrix(layer_weights,
-                                    {&input_weights, &forget_weights,
-                                     &candidate_weights, &output_weights},
-                                    input_features, output_features);
-            pack_onednn_gate_matrix(iter_weights,
-                                    {&input_recurrent_weights, &forget_recurrent_weights,
-                                     &candidate_recurrent_weights, &output_recurrent_weights},
-                                    output_features, output_features);
+            pack_onednn_gate_matrix(layer_weights, weights, input_features, output_features);
+            pack_onednn_gate_matrix(iter_weights, recurrent_weights, output_features, output_features);
             memory user_layer(plan->user_weights_layer_desc, cpu, layer_weights.data());
             memory user_iter(plan->user_weights_iter_desc, cpu, iter_weights.data());
             stream reorder_stream(cpu);
@@ -696,9 +670,7 @@ bool LSTMOperator::apply_onednn(
         }
 
         vector<float> bias;
-        pack_onednn_gate_matrix(bias,
-                                {&input_bias, &forget_bias, &candidate_bias, &output_bias},
-                                1, output_features);
+        pack_onednn_gate_matrix(bias, biases, 1, output_features);
         const memory bias_memory(plan->bias_desc, cpu, bias.data());
 
         // Zeroed every call: it cannot go stale behind the packed-weight cache.
@@ -814,17 +786,9 @@ bool LSTMOperator::apply_delta_onednn(
     vector<float> layer_weights;
     vector<float> iter_weights;
     vector<float> bias;
-    pack_onednn_gate_matrix(layer_weights,
-                            {&input_weights, &forget_weights,
-                             &candidate_weights, &output_weights},
-                            input_features, output_features);
-    pack_onednn_gate_matrix(iter_weights,
-                            {&input_recurrent_weights, &forget_recurrent_weights,
-                             &candidate_recurrent_weights, &output_recurrent_weights},
-                            output_features, output_features);
-    pack_onednn_gate_matrix(bias,
-                            {&input_bias, &forget_bias, &candidate_bias, &output_bias},
-                            1, output_features);
+    pack_onednn_gate_matrix(layer_weights, weights, input_features, output_features);
+    pack_onednn_gate_matrix(iter_weights, recurrent_weights, output_features, output_features);
+    pack_onednn_gate_matrix(bias, biases, 1, output_features);
 
     memory user_layer(plan->user_weights_layer_desc, cpu, layer_weights.data());
     memory user_iter(plan->user_weights_iter_desc, cpu, iter_weights.data());
@@ -933,17 +897,11 @@ bool LSTMOperator::apply_delta_onednn(
 
     const char* const deltas = scratch + plan->worker_offset(0);
     unpack_onednn_gate_matrix(reinterpret_cast<const float*>(deltas + plan->weights_layer_delta_offset),
-                              {&input_weight_gradient, &forget_weight_gradient,
-                               &candidate_weight_gradient, &output_weight_gradient},
-                              input_features, output_features);
+                              weight_gradients, input_features, output_features);
     unpack_onednn_gate_matrix(reinterpret_cast<const float*>(deltas + plan->weights_iter_delta_offset),
-                              {&input_recurrent_weight_gradient, &forget_recurrent_weight_gradient,
-                               &candidate_recurrent_weight_gradient, &output_recurrent_weight_gradient},
-                              output_features, output_features);
+                              recurrent_weight_gradients, output_features, output_features);
     unpack_onednn_gate_matrix(reinterpret_cast<const float*>(deltas + plan->bias_delta_offset),
-                              {&input_bias_gradient, &forget_bias_gradient,
-                               &candidate_bias_gradient, &output_bias_gradient},
-                              1, output_features);
+                              bias_gradients, 1, output_features);
 
     return true;
 #else
@@ -1018,9 +976,9 @@ void LSTMOperator::apply(const TensorView& input,
     // ordered arrays by index. They are deliberately not a structured binding
     // over those arrays: the OpenMP regions below capture them, and Apple Clang
     // cannot capture a structured binding inside an OpenMP region.
-    const array<const float*, GateCount> bias_data = gate_data<const float>(gate_biases());
-    const array<const float*, GateCount> weight_data = gate_data<const float>(gate_weights());
-    const array<const float*, GateCount> recurrent_data = gate_data<const float>(gate_recurrent_weights());
+    const array<const float*, GateCount> bias_data = gate_data<const float>(biases);
+    const array<const float*, GateCount> weight_data = gate_data<const float>(weights);
+    const array<const float*, GateCount> recurrent_data = gate_data<const float>(recurrent_weights);
 
     const float* const bf = bias_data[Forget];
     const float* const bi = bias_data[Input];
@@ -1039,9 +997,9 @@ void LSTMOperator::apply(const TensorView& input,
 
     if (H >= 96)
     {
-        const MatrixR Wcat = concat_gate_columns(gate_weights());
-        const MatrixR Ucat = concat_gate_columns(gate_recurrent_weights());
-        const VectorR bcat = concat_gate_biases(gate_biases());
+        const MatrixR Wcat = concat_gate_columns(weights);
+        const MatrixR Ucat = concat_gate_columns(recurrent_weights);
+        const VectorR bcat = concat_gate_biases(biases);
 
         const Index BT = batch_size * T;
         MatrixR Zin(BT, 4 * H);
@@ -1395,9 +1353,9 @@ void LSTMOperator::apply_delta(const TensorView& input, const TensorView& output
 {
     if (!input.get_data() || !output_delta.get_data() || output_features == 0 || time_steps == 0) return;
 
-    zero_linked(gate_bias_gradients());
-    zero_linked(gate_weight_gradients());
-    zero_linked(gate_recurrent_weight_gradients());
+    zero_linked(bias_gradients);
+    zero_linked(weight_gradients);
+    zero_linked(recurrent_weight_gradients);
 
     const Index B = input.get_shape()[0];
     const Index F = input_features;
@@ -1470,7 +1428,7 @@ void LSTMOperator::apply_delta(const TensorView& input, const TensorView& output
         using Step = Eigen::Map<MatrixR, 0, Stride>;
         using ConstStep = Eigen::Map<const MatrixR, 0, Stride>;
 
-        const MatrixR U = concat_gate_columns(gate_recurrent_weights());
+        const MatrixR U = concat_gate_columns(recurrent_weights);
 
         MatrixR dU = MatrixR::Zero(H, width);
         MatrixR dh = MatrixR::Zero(B, H);
@@ -1526,22 +1484,22 @@ void LSTMOperator::apply_delta(const TensorView& input, const TensorView& output
 
         if (dx)
         {
-            const MatrixR W = concat_gate_columns(gate_weights());
+            const MatrixR W = concat_gate_columns(weights);
 
             Eigen::Map<MatrixR>(dx, B * T, F).noalias() = all_d * W.transpose();
         }
 
-        accumulate_gate_columns(gate_weight_gradients(), dW);
-        accumulate_gate_columns(gate_recurrent_weight_gradients(), dU);
+        accumulate_gate_columns(weight_gradients, dW);
+        accumulate_gate_columns(recurrent_weight_gradients, dU);
 
         for (Index gate = 0; gate < GateCount; ++gate)
-            gate_bias_gradients()[gate]->as_vector() += db.segment(gate * H, H);
+            bias_gradients[size_t(gate)].as_vector() += db.segment(gate * H, H);
 
         return;
     }
 
-    const auto W = gate_data<const float>(gate_weights());
-    const auto U = gate_data<const float>(gate_recurrent_weights());
+    const auto W = gate_data<const float>(weights);
+    const auto U = gate_data<const float>(recurrent_weights);
 
     const int threads = omp_get_max_threads();
 
@@ -1675,24 +1633,22 @@ void LSTMOperator::apply_delta(const TensorView& input, const TensorView& output
         }
     };
 
-    reduce(gate_data<float>(gate_bias_gradients()), 0, H);
-    reduce(gate_data<float>(gate_weight_gradients()), w_offset, F * H);
-    reduce(gate_data<float>(gate_recurrent_weight_gradients()), u_offset, H * H);
+    reduce(gate_data<float>(bias_gradients), 0, H);
+    reduce(gate_data<float>(weight_gradients), w_offset, F * H);
+    reduce(gate_data<float>(recurrent_weight_gradients), u_offset, H * H);
 }
 
 #ifdef OPENNN_HAS_CUDA
 
 static array<const TensorView*, 2 * LSTMOperator::GateCount> cudnn_gate_pairs(
-    const LSTMOperator::GateViews& input, const LSTMOperator::GateViews& recurrent = {})
+    const LSTMOperator::Gates& input, const LSTMOperator::Gates* recurrent = nullptr)
 {
-    // cuDNN puts input before forget, for both weights and their gradients.
-    constexpr std::array order{LSTMOperator::Input, LSTMOperator::Forget,
-                               LSTMOperator::Candidate, LSTMOperator::Output};
-    array<const TensorView*, 2 * LSTMOperator::GateCount> views;
-    for (size_t gate = 0; gate < order.size(); ++gate)
+    array<const TensorView*, 2 * LSTMOperator::GateCount> views{};
+    for (size_t gate = 0; gate < LSTMOperator::GateCount; ++gate)
     {
-        views[gate] = input[order[gate]];
-        views[gate + order.size()] = recurrent[order[gate]];
+        const LSTMOperator::Gate native = LSTMOperator::native_gate_order[gate];
+        views[gate] = &input[native];
+        if (recurrent) views[gate + LSTMOperator::GateCount] = &(*recurrent)[native];
     }
     return views;
 }
@@ -1720,10 +1676,10 @@ void LSTMOperator::apply_gpu(const TensorView& input,
     const Index batch_size = input.get_shape()[0];
     if (!input.get_data() || output_features == 0 || time_steps == 0 || batch_size == 0) return;
 
-    const auto weights = cudnn_gate_pairs(gate_weights(), gate_recurrent_weights());
-    const auto biases = cudnn_gate_pairs(gate_biases());
+    const auto cudnn_weights = cudnn_gate_pairs(weights, &recurrent_weights);
+    const auto cudnn_biases = cudnn_gate_pairs(biases);
     cudnn.drive_cudnn_forward_({input_features, output_features, time_steps, return_seq, true, cudnn_config_()},
-                         {8, weights.data(), biases.data()},
+                         {8, cudnn_weights.data(), cudnn_biases.data()},
                          input, sequence_output_scratch, output,
                          cudnn_input_sequence, cudnn_output_sequence,
                          forward_state, is_training, parameters_version);
@@ -1746,10 +1702,10 @@ void LSTMOperator::apply_delta_gpu(const TensorView& input,
 
     if (input.get_shape()[0] == 0) return;
 
-    const auto weight_gradients = cudnn_gate_pairs(gate_weight_gradients(), gate_recurrent_weight_gradients());
-    const auto bias_gradients = cudnn_gate_pairs(gate_bias_gradients());
+    const auto cudnn_weight_gradients = cudnn_gate_pairs(weight_gradients, &recurrent_weight_gradients);
+    const auto cudnn_bias_gradients = cudnn_gate_pairs(bias_gradients);
     cudnn.drive_cudnn_backward_({input_features, output_features, time_steps, return_seq, true, cudnn_config_()},
-                         {8, weight_gradients.data(), bias_gradients.data()},
+                         {8, cudnn_weight_gradients.data(), cudnn_bias_gradients.data()},
                           input, sequence_output, output_delta,
                           cudnn_input_sequence, cudnn_output_sequence,
                           input_delta, sequence_delta_scratch, input_delta_scratch,
