@@ -49,7 +49,7 @@ void CombinationOperator::set_parameters_pytorch()
 {
 
     if (!owns_initializable_weights()) return;
-    const float limit = 1.0f / sqrt(float(input_features > 0 ? input_features : 1));
+    const float limit = pytorch_limit(input_features);
     set_random_uniform(weights.as_vector(), -limit, limit);
     if (!bias.empty()) set_random_uniform(bias.as_vector(), -limit, limit);
 }

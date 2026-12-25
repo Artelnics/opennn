@@ -90,7 +90,7 @@ void Normalization3d::set(Index new_sequence_length,
 
     set_label(new_label);
 
-    layer_normalization.set(sequence_length, embedding_dimension);
+    layer_normalization.set(embedding_dimension);
 }
 
 void Normalization3d::apply_input_shape(const Shape& new_input_shape)

@@ -1280,7 +1280,7 @@ GroupedQueryAttention::GroupedQueryAttention(const Shape& new_input_shape,
 vector<TensorSpec> GroupedQueryAttention::get_forward_specs(const Index batch_size) const
 {
     vector<TensorSpec> specs = attention.forward_scratch_specs();
-    specs.push_back({{batch_size, sequence_length, hidden}, compute_dtype});
+    specs.push_back({{batch_size, attention.sequence_length, attention.hidden}, compute_dtype});
     return specs;
 }
 
@@ -1290,26 +1290,19 @@ void GroupedQueryAttention::set(const Shape& new_input_shape,
                                 bool new_use_qk_norm,
                                 const string& new_label)
 {
-    sequence_length = new_input_shape.dim_or_zero(0);
-    hidden          = new_input_shape.dim_or_zero(1);
-    q_heads         = new_q_heads;
-    kv_heads        = new_kv_heads;
-    head_dim        = new_head_dim;
-    rope_theta      = new_rope_theta;
-    rms_epsilon     = new_rms_epsilon;
-    use_qk_norm     = new_use_qk_norm;
-
     set_label(new_label);
 
-    attention.set(sequence_length, hidden, q_heads, kv_heads, head_dim,
-                  rope_theta, rms_epsilon, use_qk_norm);
+    attention.set(new_input_shape.dim_or_zero(0), new_input_shape.dim_or_zero(1),
+                  new_q_heads, new_kv_heads, new_head_dim,
+                  new_rope_theta, new_rms_epsilon, new_use_qk_norm);
 }
 
 void GroupedQueryAttention::apply_input_shape(const Shape& new_input_shape)
 {
     if (new_input_shape.get_rank() < 2) return;
     set({new_input_shape[0], new_input_shape[1]},
-        q_heads, kv_heads, head_dim, rope_theta, rms_epsilon, use_qk_norm, label);
+        attention.q_heads, attention.kv_heads, attention.head_dim,
+        attention.rope_theta, attention.rms_epsilon, attention.use_qk_norm, label);
 }
 
 void GroupedQueryAttention::read_JSON_body(const Json* element)
@@ -1329,12 +1322,12 @@ void GroupedQueryAttention::read_JSON_body(const Json* element)
 void GroupedQueryAttention::write_JSON_body(Json& json) const
 {
     json.set({
-        {"QueryHeads",    q_heads},
-        {"KeyValueHeads", kv_heads},
-        {"HeadDim",       head_dim},
-        {"RopeTheta",     rope_theta},
-        {"RmsEpsilon",    rms_epsilon},
-        {"QKNorm",        use_qk_norm}
+        {"QueryHeads",    attention.q_heads},
+        {"KeyValueHeads", attention.kv_heads},
+        {"HeadDim",       attention.head_dim},
+        {"RopeTheta",     attention.rope_theta},
+        {"RmsEpsilon",    attention.rms_epsilon},
+        {"QKNorm",        attention.use_qk_norm}
     });
 }
 

@@ -89,4 +89,10 @@ namespace opennn
     {
         return sqrt(6.0f / static_cast<float>(fan_in + fan_out));
     }
+
+    // PyTorch's default bound for a layer that reads fan_in values.
+    inline float pytorch_limit(Index fan_in)
+    {
+        return 1.0f / sqrt(static_cast<float>(fan_in > 0 ? fan_in : 1));
+    }
 }

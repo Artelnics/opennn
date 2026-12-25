@@ -112,7 +112,7 @@ TEST(PrecisionStorageTest, Bf16MasterReleasePreservesSharedFp32SlotsGpu)
             : Layer(LayerType::Normalization3d), source(new_source)
         {
             input_shape = {1, 4};
-            normalization.set(1, 4);
+            normalization.set(4);
             normalization.output_slots = {1, 2, 3, 4};
             operators = {&normalization};
         }

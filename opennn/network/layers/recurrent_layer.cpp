@@ -61,7 +61,7 @@ void RecurrentOperator::set_parameters_glorot()
 
 void RecurrentOperator::set_parameters_pytorch()
 {
-    const float limit = 1.0f / sqrt(float(output_features > 0 ? output_features : 1));
+    const float limit = pytorch_limit(output_features);
     if (!input_weights.empty())     set_random_uniform(input_weights.as_vector(), -limit, limit);
     if (!recurrent_weights.empty()) set_random_uniform(recurrent_weights.as_vector(), -limit, limit);
     if (!bias.empty())              set_random_uniform(bias.as_vector(), -limit, limit);
@@ -793,7 +793,7 @@ vector<TensorSpec> Recurrent::get_forward_specs(Index batch_size) const
     const Shape step_input = gpu_only({batch_size, input_shape[1]});
     const Shape step_hidden = gpu_only({batch_size, output_features});
     const Shape input_sequence = gpu_only({
-        batch_size, input_shape[0], ((input_shape[1] + 7) / 8) * 8});
+        batch_size, input_shape[0], align_up(input_shape[1], 8)});
 
     return {
         {state_history, compute_dtype},
@@ -823,7 +823,7 @@ vector<TensorSpec> Recurrent::get_backward_specs(Index batch_size) const
         {step_out_shape,    compute_dtype},
         {step_in_shape,     compute_dtype},
         {{batch_size, input_shape[0], output_features}, compute_dtype},
-        {gpu_only({batch_size, input_shape[0], ((input_shape[1] + 7) / 8) * 8}), compute_dtype},
+        {gpu_only({batch_size, input_shape[0], align_up(input_shape[1], 8)}), compute_dtype},
     };
 }
 

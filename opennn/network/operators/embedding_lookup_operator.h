@@ -13,10 +13,6 @@ void embedding_lookup_forward(const TensorView&, const TensorView&,
                               Index, Index, Index,
                               bool scale_embedding, bool add_positional_encoding,
                               const TensorView& weight_scale = {});
-void embedding_lookup_backward(const TensorView&, const TensorView&,
-                               const TensorView&, const TensorView&,
-                               Index, Index, Index,
-                               bool scale_embedding);
 void compute_token_valid_lengths(const TensorView&, Index, vector<Index>&);
 
 class EmbeddingLookupOperator : public Operator

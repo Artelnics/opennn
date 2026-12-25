@@ -173,10 +173,10 @@ void embedding_lookup_forward(const TensorView& indices, const TensorView& weigh
                                  scale_embedding, add_positional_encoding);
 }
 
-void embedding_lookup_backward(const TensorView& indices, const TensorView& output_delta,
-                               const TensorView& weight_gradient, const TensorView& positional_gradient,
-                               Index sequence_length, Index embedding_dimension, Index vocabulary_size,
-                               bool scale_embedding)
+static void embedding_lookup_backward(const TensorView& indices, const TensorView& output_delta,
+                                      const TensorView& weight_gradient, const TensorView& positional_gradient,
+                                      Index sequence_length, Index embedding_dimension, Index vocabulary_size,
+                                      bool scale_embedding)
 {
     if (output_delta.is_cuda())
         return embedding_lookup_backward_gpu(indices, output_delta, weight_gradient, positional_gradient,

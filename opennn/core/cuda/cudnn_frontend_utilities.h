@@ -277,28 +277,28 @@ inline void set_nhwc_output(shared_ptr<graph::Tensor_attributes>& tensor,
 
 using VariantPack = unordered_map<shared_ptr<graph::Tensor_attributes>, void*>;
 
-inline vector<int64_t> bhsd_strides(int64_t h, int64_t s, int64_t d, bool interleaved)
+// [batch, heads, sequence, head dimension] with the heads interleaved in
+// memory, [batch, sequence, heads, head dimension], as the projections write them.
+inline vector<int64_t> bhsd_strides(int64_t h, int64_t s, int64_t d)
 {
-    return interleaved ? vector<int64_t>{s * h * d, d, h * d, 1}
-                       : vector<int64_t>{h * s * d, s * d, d, 1};
+    return {s * h * d, d, h * d, 1};
 }
 
 inline shared_ptr<graph::Tensor_attributes>
-bhsd_tensor(graph::Graph& graph, const char* name,
-            int64_t b, int64_t h, int64_t s, int64_t d, bool interleaved)
+bhsd_tensor(graph::Graph& graph, const char* name, int64_t b, int64_t h, int64_t s, int64_t d)
 {
     return graph.tensor(graph::Tensor_attributes()
                         .set_name(name)
                         .set_dim   ({b, h, s, d})
-                        .set_stride(bhsd_strides(h, s, d, interleaved)));
+                        .set_stride(bhsd_strides(h, s, d)));
 }
 
 inline void set_bhsd_output(shared_ptr<graph::Tensor_attributes>& tensor,
-                            int64_t b, int64_t h, int64_t s, int64_t d, bool interleaved)
+                            int64_t b, int64_t h, int64_t s, int64_t d)
 {
     tensor->set_output(true)
            .set_dim   ({b, h, s, d})
-           .set_stride(bhsd_strides(h, s, d, interleaved));
+           .set_stride(bhsd_strides(h, s, d));
 }
 
 inline shared_ptr<graph::Tensor_attributes>

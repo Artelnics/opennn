@@ -19,9 +19,9 @@ public:
     Index query_sequence_length = 0;
     Index source_sequence_length = 0;
     bool  use_causal_mask = false;
+    // SDPA reads Q, K and V with the heads interleaved, so whenever it runs the
+    // projections write them that way.
     bool use_sdpa = false;
-
-    bool interleaved_heads = false;
 
     bool zero_padded_queries = false;
 

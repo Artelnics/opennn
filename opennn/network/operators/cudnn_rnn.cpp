@@ -73,7 +73,7 @@ static Index cudnn_input_features(Index logical_features, bool persistent)
 {
     static const bool pad_features = env_flag_enabled("OPENNN_RNN_PAD_FEATURES", true);
     return !persistent && cudnn_rnn_time_major() && pad_features
-        ? ((logical_features + 7) / 8) * 8
+        ? align_up(logical_features, 8)
         : logical_features;
 }
 

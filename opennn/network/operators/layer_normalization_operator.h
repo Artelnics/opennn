@@ -13,25 +13,12 @@ enum class NormalizationMethod { LayerNorm, RMS };
 void layer_normalization_forward(const TensorView&, const TensorView&, const TensorView&,
                         TensorView&, TensorView&,
                         TensorView&, TensorView&, float);
-void layer_normalization_add_forward(const TensorView&, const TensorView&,
-                            const TensorView&, const TensorView&,
-                            TensorView&, TensorView&,
-                            TensorView&, TensorView&, TensorView&, float);
-void layer_normalization_backward(const TensorView&, const TensorView&,
-                         const TensorView&, const TensorView&,
-                         const TensorView&, const TensorView&,
-                         const TensorView&, const TensorView&,
-                         TensorView&, TensorView* = nullptr);
 void rms_normalization_forward(const TensorView&, const TensorView&,
                       TensorView&, TensorView&, TensorView&, float);
-void rms_normalization_backward(const TensorView&, const TensorView&,
-                       const TensorView&, const TensorView&, const TensorView&,
-                       const TensorView&, TensorView&);
 
 class LayerNormalizationOperator : public Operator
 {
 public:
-    Index sequence_length     = 0;
     Index embedding_dimension = 0;
 
     NormalizationMethod method = NormalizationMethod::LayerNorm;
@@ -46,7 +33,7 @@ public:
     TensorView gamma_gradient;
     TensorView beta_gradient;
 
-    void set(Index, Index);
+    void set(Index);
 
     vector<ParameterSlot> parameter_slots() override;
 

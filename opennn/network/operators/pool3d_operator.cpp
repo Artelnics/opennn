@@ -154,8 +154,8 @@ static void max_pooling_3d_forward_cpu(const TensorView& input, TensorView& outp
     }
 }
 
-void max_pooling_3d_forward(const TensorView& input, TensorView& output, TensorView& maximal_indices, bool is_training,
-                            const SequenceLengths valid_lengths)
+static void max_pooling_3d_forward(const TensorView& input, TensorView& output, TensorView& maximal_indices, bool is_training,
+                                   const SequenceLengths valid_lengths)
 {
     if (input.is_cuda()) { max_pooling_3d_forward_gpu(input, output, maximal_indices, is_training, valid_lengths.device); return; }
     max_pooling_3d_forward_cpu(input, output, maximal_indices, is_training, valid_lengths.host);
@@ -192,7 +192,7 @@ static void average_pooling_3d_forward_cpu(const TensorView& input, TensorView& 
     }
 }
 
-void average_pooling_3d_forward(
+static void average_pooling_3d_forward(
     const TensorView& input,
     TensorView& output,
     const SequenceLengths valid_lengths)
@@ -218,7 +218,7 @@ static void max_pooling_3d_backward_cpu(const TensorView& maximal_indices, const
             input_delta_map(batch_index, static_cast<Index>(max_indices(batch_index, feature_index)), feature_index) = output_delta_matrix(batch_index, feature_index);
 }
 
-void max_pooling_3d_backward(const TensorView& maximal_indices, const TensorView& output_delta, TensorView& input_delta)
+static void max_pooling_3d_backward(const TensorView& maximal_indices, const TensorView& output_delta, TensorView& input_delta)
 {
     if (output_delta.is_cuda())
         return max_pooling_3d_backward_gpu(maximal_indices, output_delta, input_delta);
@@ -301,7 +301,7 @@ static void first_token_3d_forward_cpu(const TensorView& input, TensorView& outp
     }
 }
 
-void first_token_3d_forward(const TensorView& input, TensorView& output)
+static void first_token_3d_forward(const TensorView& input, TensorView& output)
 {
     if (input.is_cuda()) { first_token_3d_forward_gpu(input, output); return; }
     first_token_3d_forward_cpu(input, output);
@@ -326,7 +326,7 @@ static void first_token_3d_backward_cpu(const TensorView& output_delta, TensorVi
     }
 }
 
-void first_token_3d_backward(const TensorView& output_delta, TensorView& input_delta)
+static void first_token_3d_backward(const TensorView& output_delta, TensorView& input_delta)
 {
     if (output_delta.is_cuda()) { first_token_3d_backward_gpu(output_delta, input_delta); return; }
     first_token_3d_backward_cpu(output_delta, input_delta);

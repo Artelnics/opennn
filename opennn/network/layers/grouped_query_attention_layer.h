@@ -123,15 +123,15 @@ public:
                           bool use_qk_norm = true,
                           const string& = "grouped_query_attention");
 
-    Shape get_input_shape() const noexcept override { return { sequence_length, hidden }; }
-    Shape get_output_shape() const override { return { sequence_length, hidden }; }
+    Shape get_input_shape() const noexcept override { return { attention.sequence_length, attention.hidden }; }
+    Shape get_output_shape() const override { return get_input_shape(); }
 
-    Index get_sequence_length() const { return sequence_length; }
-    Index get_hidden() const { return hidden; }
-    Index get_q_heads() const { return q_heads; }
-    Index get_kv_heads() const { return kv_heads; }
-    Index get_head_dim() const { return head_dim; }
-    bool  get_use_qk_norm() const { return use_qk_norm; }
+    Index get_sequence_length() const { return attention.sequence_length; }
+    Index get_hidden() const { return attention.hidden; }
+    Index get_q_heads() const { return attention.q_heads; }
+    Index get_kv_heads() const { return attention.kv_heads; }
+    Index get_head_dim() const { return attention.head_dim; }
+    bool  get_use_qk_norm() const { return attention.use_qk_norm; }
 
     vector<TensorSpec> get_forward_specs(Index) const override;
 
@@ -163,15 +163,7 @@ private:
     friend class Qwen3;
     void enable_compact_inference();
 
-    Index sequence_length = 0;
-    Index hidden          = 0;
-    Index q_heads         = 0;
-    Index kv_heads        = 0;
-    Index head_dim        = 0;
-    float rope_theta      = 1000000.0f;
-    float rms_epsilon     = 1.0e-6f;
-    bool  use_qk_norm     = true;
-
+    // The configuration lives in the operator alone, which this layer reads as a friend.
     GroupedQueryAttentionOperator attention;
 };
 

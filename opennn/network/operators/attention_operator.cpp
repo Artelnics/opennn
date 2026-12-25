@@ -197,7 +197,6 @@ struct AttentionOperator::SDPACache
         float dropout_rate   = 0.0f;
         bool  causal         = false;
         bool  is_training    = false;
-        bool  interleaved    = false;
 
         bool operator==(const CacheKey&) const = default;
     };
@@ -208,8 +207,7 @@ struct AttentionOperator::SDPACache
         {
             return hash_combine(k.batch_size, k.q_seq, k.src_seq, k.heads, k.head_dim,
                                 Index(k.dropout_active), Index(bit_cast<uint32_t>(k.dropout_rate)),
-                                Index(k.causal), Index(k.is_training),
-                                Index(k.interleaved));
+                                Index(k.causal), Index(k.is_training));
         }
     };
 
@@ -255,8 +253,6 @@ flash_attention_problem(const AttentionOperator::SDPACache::CacheKey& k,
         return nullopt;
 
     if (k.dropout_active) return nullopt;
-
-    if (!k.interleaved) return nullopt;
 
     const Index row  = k.heads * k.head_dim;
     const Index head = k.head_dim;
@@ -328,8 +324,7 @@ sdpa_cache_key(const AttentionOperator& op,
         dropout_in_graph,
         dropout_in_graph ? dropout_rate : 0.0f,
         op.use_causal_mask,
-        is_training,
-        op.interleaved_heads
+        is_training
     };
 }
 
@@ -350,9 +345,9 @@ static void build_sdpa_forward_graph(AttentionOperator::SDPACache::Entry& entry,
 {
     const auto graph = cudnn_frontend::new_graph(Type::BF16);
 
-    entry.fwd_Q = cudnn_frontend::bhsd_tensor(*graph, "Q", k.batch_size, k.heads, k.q_seq,   k.head_dim, k.interleaved);
-    entry.fwd_K = cudnn_frontend::bhsd_tensor(*graph, "K", k.batch_size, k.heads, k.src_seq, k.head_dim, k.interleaved);
-    entry.fwd_V = cudnn_frontend::bhsd_tensor(*graph, "V", k.batch_size, k.heads, k.src_seq, k.head_dim, k.interleaved);
+    entry.fwd_Q = cudnn_frontend::bhsd_tensor(*graph, "Q", k.batch_size, k.heads, k.q_seq,   k.head_dim);
+    entry.fwd_K = cudnn_frontend::bhsd_tensor(*graph, "K", k.batch_size, k.heads, k.src_seq, k.head_dim);
+    entry.fwd_V = cudnn_frontend::bhsd_tensor(*graph, "V", k.batch_size, k.heads, k.src_seq, k.head_dim);
     entry.fwd_SeqLenQ  = cudnn_frontend::seq_len_scalar(*graph, "SeqLenQ",  k.batch_size);
     entry.fwd_SeqLenKV = cudnn_frontend::seq_len_scalar(*graph, "SeqLenKV", k.batch_size);
 
@@ -374,7 +369,7 @@ static void build_sdpa_forward_graph(AttentionOperator::SDPACache::Entry& entry,
 
     auto [O, Stats] = graph->sdpa(entry.fwd_Q, entry.fwd_K, entry.fwd_V, sdpa_options);
 
-    cudnn_frontend::set_bhsd_output(O, k.batch_size, k.heads, k.q_seq, k.head_dim, k.interleaved);
+    cudnn_frontend::set_bhsd_output(O, k.batch_size, k.heads, k.q_seq, k.head_dim);
     entry.fwd_O = O;
 
     if (k.is_training && Stats)
@@ -394,14 +389,14 @@ static void build_sdpa_backward_graph(AttentionOperator::SDPACache::Entry& entry
 {
     const auto graph = cudnn_frontend::new_graph(Type::BF16);
 
-    entry.bwd_Q  = cudnn_frontend::bhsd_tensor(*graph, "Q_bwd",  k.batch_size, k.heads, k.q_seq,   k.head_dim, k.interleaved);
-    entry.bwd_K  = cudnn_frontend::bhsd_tensor(*graph, "K_bwd",  k.batch_size, k.heads, k.src_seq, k.head_dim, k.interleaved);
-    entry.bwd_V  = cudnn_frontend::bhsd_tensor(*graph, "V_bwd",  k.batch_size, k.heads, k.src_seq, k.head_dim, k.interleaved);
-    entry.bwd_dO = cudnn_frontend::bhsd_tensor(*graph, "dO_bwd", k.batch_size, k.heads, k.q_seq,   k.head_dim, k.interleaved);
+    entry.bwd_Q  = cudnn_frontend::bhsd_tensor(*graph, "Q_bwd",  k.batch_size, k.heads, k.q_seq,   k.head_dim);
+    entry.bwd_K  = cudnn_frontend::bhsd_tensor(*graph, "K_bwd",  k.batch_size, k.heads, k.src_seq, k.head_dim);
+    entry.bwd_V  = cudnn_frontend::bhsd_tensor(*graph, "V_bwd",  k.batch_size, k.heads, k.src_seq, k.head_dim);
+    entry.bwd_dO = cudnn_frontend::bhsd_tensor(*graph, "dO_bwd", k.batch_size, k.heads, k.q_seq,   k.head_dim);
     entry.bwd_SeqLenQ  = cudnn_frontend::seq_len_scalar(*graph, "SeqLenQ_bwd",  k.batch_size);
     entry.bwd_SeqLenKV = cudnn_frontend::seq_len_scalar(*graph, "SeqLenKV_bwd", k.batch_size);
 
-    entry.bwd_O = cudnn_frontend::bhsd_tensor(*graph, "O_bwd", k.batch_size, k.heads, k.q_seq, k.head_dim, true);
+    entry.bwd_O = cudnn_frontend::bhsd_tensor(*graph, "O_bwd", k.batch_size, k.heads, k.q_seq, k.head_dim);
 
     entry.bwd_Stats = graph->tensor(cudnn_frontend::graph::Tensor_attributes()
                                     .set_name("Stats_bwd")
@@ -428,9 +423,9 @@ static void build_sdpa_backward_graph(AttentionOperator::SDPACache::Entry& entry
                                               entry.bwd_O, entry.bwd_dO, entry.bwd_Stats,
                                               sdpa_bwd_options);
 
-    cudnn_frontend::set_bhsd_output(dQ, k.batch_size, k.heads, k.q_seq,   k.head_dim, k.interleaved);
-    cudnn_frontend::set_bhsd_output(dK, k.batch_size, k.heads, k.src_seq, k.head_dim, k.interleaved);
-    cudnn_frontend::set_bhsd_output(dV, k.batch_size, k.heads, k.src_seq, k.head_dim, k.interleaved);
+    cudnn_frontend::set_bhsd_output(dQ, k.batch_size, k.heads, k.q_seq,   k.head_dim);
+    cudnn_frontend::set_bhsd_output(dK, k.batch_size, k.heads, k.src_seq, k.head_dim);
+    cudnn_frontend::set_bhsd_output(dV, k.batch_size, k.heads, k.src_seq, k.head_dim);
 
     entry.bwd_dQ = dQ;
     entry.bwd_dK = dK;
@@ -464,7 +459,7 @@ void AttentionOperator::forward_propagate(ForwardPropagation& forward_propagatio
     const TensorView& query = get_input(forward_propagation, layer);
     const Shape& query_shape = query.get_shape();
 
-    const bool interleaved = heads_interleaved(interleaved_heads, query, pass);
+    const bool interleaved = heads_interleaved(use_sdpa, query, pass);
 
     TensorView attention_out = interleaved
         ? forward_slots[attention_output_slot]
@@ -583,7 +578,7 @@ void AttentionOperator::back_propagate(ForwardPropagation& forward_propagation, 
     const TensorView& attention_weights_dropped = get_output(forward_propagation, layer, 1);
     const TensorView& dropout_mask = forward_slots[dropout_mask_slot];
 
-    const bool sdpa_interleaved = use_sdpa && interleaved_heads && query.is_cuda();
+    const bool sdpa_interleaved = use_sdpa && query.is_cuda();
     if (!sdpa_interleaved) split_output_delta(forward_propagation, back_propagation, layer);
 
     const Shape& query_shape = query.get_shape();

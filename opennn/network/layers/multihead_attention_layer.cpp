@@ -326,7 +326,6 @@ bool MultiHeadAttention::should_use_sdpa() const
 void MultiHeadAttention::apply_sdpa_choice()
 {
     attention.use_sdpa = should_use_sdpa();
-    attention.interleaved_heads = attention.use_sdpa;
     for (auto* proj : {&query_projection, &key_projection, &value_projection})
         proj->interleaved_heads = attention.use_sdpa;
 }

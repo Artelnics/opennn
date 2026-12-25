@@ -224,7 +224,7 @@ void layer_normalization_forward(const TensorView& input, const TensorView& gamm
                               NormalizationMethod::LayerNorm);
 }
 
-void layer_normalization_add_forward(const TensorView& input, const TensorView& residual,
+static void layer_normalization_add_forward(const TensorView& input, const TensorView& residual,
                             const TensorView& gamma, const TensorView& beta,
                             TensorView& means, TensorView& standard_deviations,
                             TensorView& normalized, TensorView& sum, TensorView& output, float epsilon)
@@ -251,7 +251,7 @@ void layer_normalization_add_forward(const TensorView& input, const TensorView& 
                               NormalizationMethod::LayerNorm);
 }
 
-void layer_normalization_backward(const TensorView& input, const TensorView& output_delta,
+static void layer_normalization_backward(const TensorView& input, const TensorView& output_delta,
                          const TensorView& means, const TensorView& standard_deviations,
                          const TensorView& normalized, const TensorView& gamma,
                          const TensorView& gamma_gradient, const TensorView& beta_gradient,
@@ -275,7 +275,7 @@ void rms_normalization_forward(const TensorView& input, const TensorView& weight
                               NormalizationMethod::RMS);
 }
 
-void rms_normalization_backward(const TensorView& input, const TensorView& output_delta,
+static void rms_normalization_backward(const TensorView& input, const TensorView& output_delta,
                        const TensorView& inverse_rms, const TensorView& normalized,
                        const TensorView& weight, const TensorView& weight_gradient,
                        TensorView& input_delta)
@@ -288,9 +288,8 @@ void rms_normalization_backward(const TensorView& input, const TensorView& outpu
                                NormalizationMethod::RMS);
 }
 
-void LayerNormalizationOperator::set(Index new_sequence_length, Index new_embedding_dimension)
+void LayerNormalizationOperator::set(Index new_embedding_dimension)
 {
-    sequence_length     = new_sequence_length;
     embedding_dimension = new_embedding_dimension;
 }
 

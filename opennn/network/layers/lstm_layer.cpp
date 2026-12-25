@@ -182,7 +182,7 @@ void LSTMOperator::set_parameters_glorot()
 
 void LSTMOperator::set_parameters_pytorch()
 {
-    const float limit = 1.0f / sqrt(float(output_features > 0 ? output_features : 1));
+    const float limit = pytorch_limit(output_features);
 
     if (biases[Forget].get_data())
         set_random_uniform_linked(biases, -limit, limit);
@@ -1746,7 +1746,7 @@ vector<TensorSpec> LSTM::get_forward_specs(Index batch_size) const
     const Index T = get_time_steps();
     const Shape sequence_shape{batch_size, T, output_features};
     const Shape input_sequence_shape{
-        batch_size, T, ((get_input_features() + 7) / 8) * 8};
+        batch_size, T, align_up(get_input_features(), 8)};
 
     // Only the scalar CPU fallback keeps the gate, cell state and cell
     // activation sequences; cuDNN keeps its own in the layer state, and
@@ -1789,7 +1789,7 @@ vector<TensorSpec> LSTM::get_backward_specs(Index batch_size) const
     const Shape scratch_shape = scalar ? Shape{batch_size, output_features} : Shape{};
     const Shape output_sequence_shape = cuda ? Shape{batch_size, get_time_steps(), output_features} : Shape{};
     const Shape input_sequence_shape = cuda
-        ? Shape{batch_size, get_time_steps(), ((get_input_features() + 7) / 8) * 8}
+        ? Shape{batch_size, get_time_steps(), align_up(get_input_features(), 8)}
         : Shape{};
 
     return {
