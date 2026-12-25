@@ -159,8 +159,7 @@ void NonMaxSuppression::set(const Shape& new_input_shape,
                             float new_iou_threshold,
                             const string& new_label)
 {
-    if (!new_input_shape.empty())
-        check_rank(new_input_shape, {3}, "NonMaxSuppression", "input");
+    check_input_rank(new_input_shape);
 
     input_shape = new_input_shape;
     nms.boxes_per_cell = new_boxes_per_cell;

@@ -361,27 +361,15 @@ void MultiHeadAttention::apply_input_shape(const Shape& new_input_shape)
         return;
     }
 
-    const Index new_source_sequence_length =
-        source_sequence_length > 0 ? source_sequence_length : new_input_shape[0];
-
-    set(new_input_shape[0],
-        new_source_sequence_length,
-        new_input_shape[1],
-        heads_number,
-        attention.use_causal_mask ? CausalMask::Yes : CausalMask::No,
-        label);
+    reconfigure(new_input_shape[0],
+                source_sequence_length > 0 ? source_sequence_length : new_input_shape[0],
+                new_input_shape[1]);
 }
 
 void MultiHeadAttention::on_compute_dtype_changed()
 {
-    if (heads_number <= 0) return;
-
-    set(query_sequence_length,
-        source_sequence_length,
-        embedding_dimension,
-        heads_number,
-        attention.use_causal_mask ? CausalMask::Yes : CausalMask::No,
-        label);
+    if (heads_number > 0)
+        reconfigure(query_sequence_length, source_sequence_length, embedding_dimension);
 }
 
 void MultiHeadAttention::read_JSON_body(const Json* root_element)

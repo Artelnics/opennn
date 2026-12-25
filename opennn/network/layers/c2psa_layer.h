@@ -32,8 +32,6 @@ public:
             : ForwardSlotKind::Pooled;
     }
 
-    void on_compute_dtype_changed() override { c2psa.compute_dtype = get_compute_dtype(); }
-
 private:
 
     C2PSAOperator c2psa;

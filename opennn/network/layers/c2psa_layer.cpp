@@ -16,8 +16,7 @@ C2PSA::C2PSA(const Shape& new_input_shape, const string& new_label)
 
 void C2PSA::set(const Shape& new_input_shape, const string& new_label)
 {
-    if (!new_input_shape.empty())
-        check_rank(new_input_shape, {3}, "C2PSA", "input");
+    check_input_rank(new_input_shape);
     input_shape = new_input_shape;
     set_label(new_label);
     configure_operator();

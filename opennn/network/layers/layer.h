@@ -60,10 +60,7 @@ public:
 
     void set_input_shape(const Shape& new_input_shape)
     {
-        throw_if(!new_input_shape.empty() && !accepts_input_rank(new_input_shape.get_rank()),
-                 "{} layer does not accept an input of rank {}.",
-                 get_name(), new_input_shape.get_rank());
-
+        check_input_rank(new_input_shape);
         apply_input_shape(new_input_shape);
     }
 
@@ -73,8 +70,8 @@ public:
 
     Index get_parameters_number() const;
     const vector<Operator*>& get_operators() const noexcept { return operators; }
-    virtual vector<TensorSpec> get_parameter_specs() const;
-    virtual vector<TensorSpec> get_state_specs()     const;
+    vector<TensorSpec> get_parameter_specs() const;
+    vector<TensorSpec> get_state_specs()     const;
     virtual vector<TensorSpec> get_forward_specs(Index batch_size) const
     {
         return {{Shape{batch_size}.append(get_output_shape()), compute_dtype}};
@@ -146,7 +143,7 @@ public:
 
     virtual void load_state_from_JSON(const Json&);
 
-    virtual void to_JSON(Json&) const;
+    void to_JSON(Json&) const;
 
     virtual void write_JSON_body(Json&) const {}
 
@@ -166,7 +163,10 @@ public:
         on_compute_dtype_changed();
 
         for (Operator* op : operators)
+        {
+            op->compute_dtype = compute_dtype;
             op->set_weights_dtype(weights_dtype);
+        }
     }
 
     void set_compute_device(Device new_compute_device) { compute_device = new_compute_device; }
@@ -209,6 +209,13 @@ protected:
     virtual void apply_input_shape(const Shape& new_input_shape)
     {
         input_shape = new_input_shape;
+    }
+
+    // An empty shape passes: the layer is not configured yet.
+    void check_input_rank(const Shape& shape) const
+    {
+        throw_if(!shape.empty() && !accepts_input_rank(shape.get_rank()),
+                 "{} layer does not accept an input of rank {}.", get_name(), shape.get_rank());
     }
 
     static bool refresh_feature_storage(Buffer& storage, bool& dirty, Device device,

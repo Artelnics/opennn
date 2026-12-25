@@ -365,7 +365,7 @@ void Dense::set(const Shape& new_input_shape,
                 BatchNormalization new_batch_normalization,
                 const string& new_label)
 {
-    check_rank(new_input_shape, {1, 2}, "Dense", "input");
+    check_input_rank(new_input_shape);
     check_rank(new_output_shape, {1}, "Dense", "output");
 
     input_shape = new_input_shape;
@@ -378,7 +378,6 @@ void Dense::set(const Shape& new_input_shape,
 
 void Dense::apply_input_shape(const Shape& new_input_shape)
 {
-    check_rank(new_input_shape, {1, 2}, "Dense", "input");
     input_shape = new_input_shape;
     configure_operators();
 }

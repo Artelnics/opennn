@@ -118,8 +118,7 @@ DetectionV8::DetectionV8(const Shape& new_input_shape, Index reg_max, const stri
 
 void DetectionV8::set(const Shape& new_input_shape, Index reg_max, const string& new_label)
 {
-    if (!new_input_shape.empty())
-        check_rank(new_input_shape, {3}, "DetectionV8", "input");
+    check_input_rank(new_input_shape);
 
     input_shape = new_input_shape;
     set_label(new_label);

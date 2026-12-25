@@ -257,8 +257,7 @@ void Detection::set(const Shape& new_input_shape,
                     const vector<array<float, 2>>& new_anchors,
                     const string& new_label)
 {
-    if (!new_input_shape.empty())
-        check_rank(new_input_shape, {3}, "Detection", "input");
+    check_input_rank(new_input_shape);
 
     input_shape = new_input_shape;
     set_label(new_label);

@@ -15,7 +15,7 @@ Flatten::Flatten(const Shape& new_input_shape, const string& new_label)
 
 void Flatten::set(const Shape& new_input_shape, const string& new_label)
 {
-    check_rank(new_input_shape, {1, 2, 3}, "Flatten", "input");
+    check_input_rank(new_input_shape);
 
     input_shape = new_input_shape;
 

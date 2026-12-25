@@ -168,6 +168,14 @@ private:
     const ConvolutionOperator& widened_convolution(Index channels, bool weights_changed);
 #endif
 
+    // Weights written from outside training leave the folded inference parameters stale.
+    void invalidate_folded() noexcept
+    {
+#ifdef OPENNN_HAS_CUDA
+        folded_dirty = true;
+#endif
+    }
+
     // Folded inference on the GPU widens an input of one to three channels,
     // like an image's, to four with zeros, so that the convolution loads four
     // channels at a time: ResNet-50's first layer at batch 32 on an RTX 3060

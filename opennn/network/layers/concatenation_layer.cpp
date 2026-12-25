@@ -151,7 +151,7 @@ void Concatenation::set(const Shape& new_input_shape,
                         const vector<Index>& per_input_channels,
                         const string& new_label)
 {
-    check_rank(new_input_shape, {3}, "Concatenation", "input");
+    check_input_rank(new_input_shape);
 
     input_shape = new_input_shape;
     concatenation.input_channels = per_input_channels;

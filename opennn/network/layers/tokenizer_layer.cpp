@@ -21,7 +21,7 @@ Tokenizer::Tokenizer(const Shape& new_input_shape,
     set_label(new_label);
     variable_role = new_variable_role;
 
-    check_rank(input_shape, {1}, "Tokenizer", "input");
+    check_input_rank(input_shape);
 }
 
 void Tokenizer::set_tokenizer(unique_ptr<TokenizerOperator> new_tokenizer)

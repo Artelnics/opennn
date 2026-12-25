@@ -444,3 +444,48 @@ TEST(ConvolutionalLayerTest, ProjectionResidualReuseGradientMatchesNumerical)
     EXPECT_LT((gradient - numerical_gradient).array().abs().maxCoeff(),
               type(5.0e-3));
 }
+
+TEST(ConvolutionalLayerTest, FoldedOnnxLoadMatchesConvolutionWithBias)
+{
+    const Shape input_shape{4, 4, 2};
+    const Shape kernel_shape{3, 3, 2, 3};
+    const Index batch_size = 2;
+
+    vector<float> kernel(size_t(kernel_shape.size()));
+    for (size_t i = 0; i < kernel.size(); ++i)
+        kernel[i] = 0.02f * float(i % 7) - 0.05f;
+    const vector<float> bias{0.1f, -0.2f, 0.3f};
+
+    vector<type> input(size_t(batch_size * input_shape.size()));
+    for (size_t i = 0; i < input.size(); ++i)
+        input[i] = type(0.1) * type(i % 5) - type(0.2);
+
+    const auto run = [&](BatchNormalization batch_normalization)
+    {
+        Network network;
+        network.add_layer(make_unique<Convolutional>(input_shape, kernel_shape, "Identity",
+                                                     Shape{1, 1}, "Valid", batch_normalization));
+        network.compile();
+
+        auto& convolutional = static_cast<Convolutional&>(*network.get_layer(0));
+        if (batch_normalization == BatchNormalization::Yes)
+            convolutional.load_onnx_folded_conv_bn(kernel.data(), bias.data());
+        else
+            convolutional.load_onnx_conv_bias(bias.data(), kernel.data());
+
+        ForwardPropagation propagation(batch_size, &network);
+        network.forward_propagate(
+            {TensorView(input.data(), Shape{batch_size}.append(input_shape))},
+            propagation, ForwardPropagationMode::Inference);
+
+        const TensorView output = propagation.get_outputs();
+        return vector<type>(output.as<type>(), output.as<type>() + output.size());
+    };
+
+    const vector<type> folded = run(BatchNormalization::Yes);
+    const vector<type> with_bias = run(BatchNormalization::No);
+
+    ASSERT_EQ(folded.size(), with_bias.size());
+    for (size_t i = 0; i < folded.size(); ++i)
+        EXPECT_NEAR(folded[i], with_bias[i], 1.0e-4) << "at " << i;
+}

@@ -95,6 +95,13 @@ public:
 
 private:
 
+    // set() with the heads, mask and label the layer already has.
+    void reconfigure(Index query_length, Index source_length, Index embedding)
+    {
+        set(query_length, source_length, embedding, heads_number,
+            attention.use_causal_mask ? CausalMask::Yes : CausalMask::No, label);
+    }
+
     Index embedding_dimension = 0;
     Index heads_number = 0;
     Index query_sequence_length = 0;

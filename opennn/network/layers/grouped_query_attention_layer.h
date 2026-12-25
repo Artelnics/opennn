@@ -153,8 +153,6 @@ public:
 
     void apply_input_shape(const Shape&) override;
 
-    void on_compute_dtype_changed() override { attention.compute_dtype = get_compute_dtype(); }
-
     void read_JSON_body(const Json*) override;
     void write_JSON_body(Json&) const override;
 

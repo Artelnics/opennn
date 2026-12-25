@@ -212,7 +212,6 @@ void Convolutional::update_convolution_operator()
 
     convolution.padding_height = get_padding_height();
     convolution.padding_width  = get_padding_width();
-    convolution.compute_dtype  = compute_dtype;
 
     convolution.output_slots = batch_norm.active()
         ? vector<size_t>{ConvolutionView}
@@ -313,41 +312,21 @@ void Convolutional::set_batch_normalization(bool new_batch_normalization)
 
 void Convolutional::read_JSON_body(const Json* convolutional_layer_element)
 {
-    const Index new_kernel_height   = read_json_index(convolutional_layer_element, "KernelsHeight");
-    const Index new_kernel_width    = read_json_index(convolutional_layer_element, "KernelsWidth");
-    const Index new_kernel_channels = read_json_index(convolutional_layer_element, "KernelsChannels");
-    const Index new_kernels_number  = read_json_index(convolutional_layer_element, "KernelsNumber");
+    const auto read_index = [&](const char* field) { return read_json_index(convolutional_layer_element, field); };
 
-    const Shape stride_shape = string_to_shape(read_json_string(convolutional_layer_element, "StrideDimensions"));
-    const string convolution_type = read_json_string(convolutional_layer_element, "Convolution");
-    const bool new_batch_normalization = read_json_bool(convolutional_layer_element, "BatchNormalization");
-    const bool new_residual = convolutional_layer_element->has("Residual")
-                           && read_json_bool(convolutional_layer_element, "Residual");
+    // The activation follows from the operator's own JSON; set() validates the
+    // residual input against the batch normalization read here.
+    residual = read_json_bool(convolutional_layer_element, "Residual");
 
-    const Shape kernel_shape{
-        new_kernel_height,
-        new_kernel_width,
-        new_kernel_channels,
-        new_kernels_number
-    };
-
-    validate_convolution_configuration(get_input_shape(),
-                                       kernel_shape,
-                                       stride_shape,
-                                       convolution_type,
-                                       new_batch_normalization,
-                                       new_residual,
-                                       label);
-
-    convolution.kernel_height   = new_kernel_height;
-    convolution.kernel_width    = new_kernel_width;
-    convolution.kernel_channels = new_kernel_channels;
-    convolution.kernels_number  = new_kernels_number;
-    convolution.row_stride      = stride_shape[0];
-    convolution.column_stride   = stride_shape[1];
-    use_padding     = (convolution_type == "Same");
-    batch_norm.set_enabled(new_batch_normalization, convolution.kernels_number);
-    residual = new_residual;
+    set(get_input_shape(),
+        Shape{read_index("KernelsHeight"), read_index("KernelsWidth"),
+              read_index("KernelsChannels"), read_index("KernelsNumber")},
+        ActivationOperator::to_string(get_activation_function()),
+        string_to_shape(read_json_string(convolutional_layer_element, "StrideDimensions")),
+        read_json_string(convolutional_layer_element, "Convolution"),
+        read_json_bool(convolutional_layer_element, "BatchNormalization")
+            ? BatchNormalization::Yes : BatchNormalization::No,
+        label);
 }
 
 void Convolutional::write_JSON_body(Json& json) const
@@ -408,30 +387,17 @@ void Convolutional::load_darknet_weights(FILE* f)
     if (batch_norm.active())
         batch_norm.invalidate_inference_cache();
 
-#ifdef OPENNN_HAS_CUDA
-    folded_dirty = true;
-#endif
+    invalidate_folded();
 }
 
 void Convolutional::load_onnx_folded_conv_bn(const float* kernel_nchw,
                                              const float* folded_bias)
 {
-    const Index O = convolution.kernels_number;
-
-    float* dst = convolution.weights.as<float>();
-    for_each_kernel_weight(convolution, [&](Index ohwi, Index oihw, Index) { dst[ohwi] = kernel_nchw[oihw]; });
-
-    // BN is folded into the ONNX conv.bias.  Set BN to identity so the combined
-    // computation stays equivalent: BN(x) = 1*(x-0)/sqrt(1+eps) + folded_bias ≈ x + folded_bias.
-    std::fill(batch_norm.gamma.as<float>(),            batch_norm.gamma.as<float>()            + O, 1.0f);
-    std::copy(folded_bias,                             folded_bias                             + O, batch_norm.beta.as<float>());
-    std::fill(batch_norm.running_mean.as<float>(),     batch_norm.running_mean.as<float>()     + O, 0.0f);
-    std::fill(batch_norm.running_variance.as<float>(), batch_norm.running_variance.as<float>() + O, 1.0f);
-    batch_norm.invalidate_inference_cache();
-
-#ifdef OPENNN_HAS_CUDA
-    folded_dirty = true;
-#endif
+    // BN is folded into the ONNX conv.bias. An identity BN keeps the combined
+    // computation equivalent: BN(x) = 1*(x-0)/sqrt(1+eps) + folded_bias ≈ x + folded_bias.
+    const vector<float> ones(size_t(convolution.kernels_number), 1.0f);
+    const vector<float> zeros(size_t(convolution.kernels_number), 0.0f);
+    load_conv_batch_normalization(kernel_nchw, ones.data(), folded_bias, zeros.data(), ones.data());
 }
 
 void Convolutional::load_conv_batch_normalization(const float* kernel_oihw,
@@ -456,9 +422,7 @@ void Convolutional::load_conv_batch_normalization(const float* kernel_oihw,
     copy_n(running_variance, O, batch_norm.running_variance.as<float>());
     batch_norm.invalidate_inference_cache();
 
-#ifdef OPENNN_HAS_CUDA
-    folded_dirty = true;
-#endif
+    invalidate_folded();
 }
 
 void Convolutional::get_folded_parameters(vector<float>& kernel_oihw, vector<float>& bias) const
@@ -553,24 +517,15 @@ void Convolutional::load_onnx_conv_bias(const float* bias, const float* kernel_n
     float* dst = convolution.weights.as<float>();
     for_each_kernel_weight(convolution, [&](Index ohwi, Index oihw, Index) { dst[ohwi] = kernel_nchw[oihw]; });
 
-#ifdef OPENNN_HAS_CUDA
-    folded_dirty = true;
-#endif
+    invalidate_folded();
 }
 
 void Convolutional::reinit_onnx_cls_out(float prior_bias)
 {
-    const Index O  = convolution.kernels_number;
-    const Index kH = convolution.kernel_height;
-    const Index kW = convolution.kernel_width;
-    const Index I  = convolution.kernel_channels;
+    fill_n(convolution.bias.as<float>(), convolution.bias.size(), prior_bias);
+    fill_n(convolution.weights.as<float>(), convolution.weights.size(), 0.0f);
 
-    std::fill(convolution.bias.as<float>(),    convolution.bias.as<float>()    + O,            prior_bias);
-    std::fill(convolution.weights.as<float>(), convolution.weights.as<float>() + O*kH*kW*I,   0.0f);
-
-#ifdef OPENNN_HAS_CUDA
-    folded_dirty = true;
-#endif
+    invalidate_folded();
 }
 
 void Convolutional::forward_propagate(ForwardPropagation& forward_propagation, size_t layer, ForwardPropagationMode pass)

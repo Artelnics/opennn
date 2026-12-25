@@ -124,8 +124,7 @@ void Upsampling::set(const Shape& new_input_shape,
                      Index new_scale_factor,
                      const string& new_label)
 {
-    if (!new_input_shape.empty())
-        check_rank(new_input_shape, {3}, "Upsampling", "input");
+    check_input_rank(new_input_shape);
 
     input_shape = new_input_shape;
     upsampling.scale_factor = new_scale_factor;

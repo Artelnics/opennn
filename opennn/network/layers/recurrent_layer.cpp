@@ -857,7 +857,7 @@ void Recurrent::set(const Shape& new_input_shape,
         return;
     }
 
-    check_rank(new_input_shape,  {2}, "Recurrent", "input");
+    check_input_rank(new_input_shape);
     check_rank(new_output_shape, {1}, "Recurrent", "output");
 
     input_shape = new_input_shape;
@@ -871,7 +871,6 @@ void Recurrent::set(const Shape& new_input_shape,
 
 void Recurrent::apply_input_shape(const Shape& new_input_shape)
 {
-    check_rank(new_input_shape, {2}, "Recurrent", "input");
     input_shape = new_input_shape;
     configure_operators();
 }

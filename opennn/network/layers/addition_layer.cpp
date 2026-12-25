@@ -48,7 +48,7 @@ vector<TensorSpec> Addition::get_backward_specs(Index batch_size) const
 
 void Addition::set(const Shape& new_input_shape, const string& new_label, Index new_inputs_number)
 {
-    check_rank(new_input_shape, {2, 3}, "Addition", "input");
+    check_input_rank(new_input_shape);
 
     throw_if(new_inputs_number < 2, "Addition: inputs_number must be >= 2.");
 
