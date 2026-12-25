@@ -110,12 +110,16 @@ public:
 
     void read_JSON_body(const Json*) override;
     void write_JSON_body(Json&) const override;
-    void on_loaded() override { configure_operators(); }
+    // The activation operator has read the JSON's activation by now, as it is, so the
+    // single-output mapping set_activation_function makes has to be applied again.
+    void on_loaded() override { apply_activation(get_activation_function()); }
 
     string write_expression(const vector<string>&,
                             const vector<string>&) const override;
 
 private:
+
+    void apply_activation(ActivationFunction);
 
     Index output_features = 0;
 

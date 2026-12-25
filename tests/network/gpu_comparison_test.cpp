@@ -2878,6 +2878,56 @@ TEST_F(GpuComparison, WideAttentionForwardMatchesCpu)
         << " quality_init=" << quality_init;
 }
 
+// A sample of padding tokens alone exports length 0. CUDA masks all of it and so
+// attends evenly to the padding; the CPU used to give that sample's attention
+// zero weights instead, and had to take the masked path to agree. A normalization
+// with a nonzero shift makes the padded rows nonzero, so the two answers differ.
+TEST_F(GpuComparison, EmptySequenceAttentionForwardMatchesCpu)
+{
+    constexpr Index sequence = 16, width = 32, vocabulary = 24;
+    const std::array<Index, 3> lengths{sequence, 5, 0};
+
+    MatrixR tokens(Index(lengths.size()), sequence);
+    tokens.setZero();
+    for (Index sample = 0; sample < tokens.rows(); ++sample)
+        for (Index position = 0; position < lengths[size_t(sample)]; ++position)
+            tokens(sample, position) = float(1 + (sample * 7 + position * 5) % (vocabulary - 1));
+
+    const auto make_network = [&]
+    {
+        auto network = make_unique<Network>();
+        auto embedding = make_unique<Embedding>(Shape{vocabulary, sequence}, width, "embedding");
+        embedding->set_add_positional_encoding(true);
+        embedding->set_export_valid_lengths(true);
+        network->add_layer(std::move(embedding));
+        network->add_layer(make_unique<Normalization3d>(Shape{sequence, width}, "normalization"));
+
+        auto attention = make_unique<MultiHeadAttention>(Shape{sequence, width}, 2, "attention");
+        attention->set_dropout_rate(0.0f);
+        attention->set_sdpa_auto(false);
+        network->add_layer(std::move(attention));
+        network->compile();
+        return network;
+    };
+
+    Configuration::instance().set(Device::CPU, Type::FP32);
+    auto cpu = make_network();
+    cpu->set_parameters_random();
+    cpu->get_layer(1)->get_parameter_views()[1].as_vector().setConstant(0.25f);
+    const VectorR parameters = read_host_parameters(*cpu);
+    const MatrixR cpu_outputs = cpu->calculate_outputs(tokens);
+
+    Configuration::instance().set(Device::CUDA, Type::FP32);
+    auto gpu = make_network();
+    gpu->set_parameters(parameters);
+    const MatrixR gpu_outputs = gpu->calculate_outputs(tokens);
+
+    ASSERT_EQ(cpu_outputs.size(), gpu_outputs.size());
+    const VectorR cpu_flat = Map<const VectorR>(cpu_outputs.data(), cpu_outputs.size());
+    const VectorR gpu_flat = Map<const VectorR>(gpu_outputs.data(), gpu_outputs.size());
+    EXPECT_LT(relative_difference(cpu_flat, gpu_flat), 1.0e-3f);
+}
+
 TEST_F(GpuComparison, WideNormalizationForwardMatchesCpu)
 {
     constexpr Index batch = 2, sequence = 130;

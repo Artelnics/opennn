@@ -4,6 +4,7 @@
 #include "tests/common/pch.h"
 #include "tests/common/numerical_derivatives.h"
 
+#include "opennn/core/json.h"
 #include "opennn/core/tensor_types.h"
 #include "opennn/network/layers/layer.h"
 #include "opennn/network/layers/dense_layer.h"
@@ -103,6 +104,29 @@ TEST(Dense2dTest, BackwardGradientMatchesNumerical)
     const VectorR numerical_gradient = calculate_numerical_gradient(loss);
 
     EXPECT_LT((gradient - numerical_gradient).array().abs().maxCoeff(), type(1.0e-3));
+}
+
+TEST(Dense2dTest, SoftmaxReadFromJsonOverOneOutputLoadsAsSigmoid)
+{
+    // OpenNN writes Sigmoid for one output; a Softmax there, from another writer,
+    // must not survive the load, since over one output it is constantly one.
+    const auto load = [](const Index outputs, const string& written_as)
+    {
+        opennn::Dense written(Shape{3}, Shape{outputs}, "Sigmoid");
+        Json writer;
+        written.to_JSON(writer);
+        string json = writer.dump();
+        const size_t at = json.find("\"Sigmoid\"");
+        EXPECT_NE(at, string::npos);
+        json.replace(at, 9, "\"" + written_as + "\"");
+
+        opennn::Dense restored;
+        restored.from_JSON(Json::parse(json));
+        return restored.get_activation_function();
+    };
+
+    EXPECT_EQ(load(1, "Softmax"), ActivationFunction::Sigmoid);
+    EXPECT_EQ(load(4, "Softmax"), ActivationFunction::Softmax);
 }
 
 TEST(Dense3dTest, GeneralConstructor)

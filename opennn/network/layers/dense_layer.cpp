@@ -391,8 +391,12 @@ void Dense::set_output_shape(const Shape& new_output_shape)
 
 void Dense::set_activation_function(const string& name)
 {
-    ActivationFunction function = ActivationOperator::from_string(name);
+    apply_activation(ActivationOperator::from_string(name));
+}
 
+void Dense::apply_activation(ActivationFunction function)
+{
+    // Softmax over a single output is constantly one.
     if (function == ActivationFunction::Softmax && get_outputs_number() == 1)
         function = ActivationFunction::Sigmoid;
 

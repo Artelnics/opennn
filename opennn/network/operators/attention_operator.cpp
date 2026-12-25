@@ -48,6 +48,16 @@ void AttentionOperator::set(Index new_heads_number, Index new_head_dimension,
         causal_mask.resize(0, 0);
 }
 
+// The prefix fast paths need every sample to keep at least one source position
+// and none past the end. Other lengths take the masked path, which treats them
+// as CUDA does: an empty sample attends evenly to its padding, and a length
+// past the end masks nothing.
+static bool fits_prefix_paths(const vector<Index>& lengths, Index source_length)
+{
+    return ranges::all_of(lengths,
+        [&](const Index length) { return length > 0 && length <= source_length; });
+}
+
 static bool row_nonzero(const float* row, Index dim)
 {
     return Map<const Array<float, Dynamic, 1>>(row, dim).abs().maxCoeff() > EPSILON;
@@ -700,7 +710,7 @@ void AttentionOperator::apply_unfused(const TensorView& query,
         if (explicit_lengths.host && Index(explicit_lengths.host->size()) == source_input.get_shape()[0])
         {
             valid_lengths = *explicit_lengths.host;
-            have_lengths = true;
+            have_lengths = fits_prefix_paths(valid_lengths, source_input.get_shape()[1]);
             has_padding = ranges::any_of(valid_lengths,
                 [&](const Index length) { return length < source_input.get_shape()[1]; });
         }
@@ -1074,8 +1084,7 @@ void AttentionOperator::apply_delta_without_sdpa(const TensorView& query,
         if (forward_valid_lengths && Index(forward_valid_lengths->size()) == batch_size)
         {
             valid_lengths = *forward_valid_lengths;
-            valid_prefixes = ranges::all_of(valid_lengths,
-                [&](const Index length) { return length > 0 && length <= source_length; });
+            valid_prefixes = fits_prefix_paths(valid_lengths, source_length);
             has_padding = valid_prefixes && ranges::any_of(valid_lengths,
                 [&](const Index length) { return length < source_length; });
         }

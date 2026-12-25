@@ -812,7 +812,6 @@ void GroupedQueryAttentionOperator::link_parameter_scales(span<const TensorView>
 
 void GroupedQueryAttentionOperator::set_parameters_random()
 {
-
     if (q_norm.get_data()) q_norm.as_vector().setOnes();
     if (k_norm.get_data()) k_norm.as_vector().setOnes();
 }

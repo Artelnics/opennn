@@ -43,7 +43,11 @@ public:
     vector<TensorSpec> forward_scratch_specs() const;
     void link_parameters(span<const TensorView>) override;
     void link_parameter_scales(span<const TensorView>) override;
+
+    // Inference only: the projections are loaded, never trained, so every
+    // initializer leaves them at zero and only sets the QK-norm weights to one.
     void set_parameters_random() override;
+    void set_parameters_glorot() override { set_parameters_random(); }
 
     const Buffer* get_rope_tables() const noexcept { return rope_tables.get(); }
 

@@ -31,6 +31,8 @@ namespace
 {
 
 const filesystem::path writer_prefix(".opennn-write-");
+// Where a Windows commit moves the file it replaces, which a reader may still map.
+const filesystem::path replaced_name("replaced");
 
 filesystem::path reserve_temporary_path(const filesystem::path& destination, const filesystem::path& prefix)
 {
@@ -72,6 +74,7 @@ void discard_temporary_path(const filesystem::path& temporary, std::FILE* owner 
     error_code ignored;
     filesystem::remove(temporary, ignored);
     const auto directory = temporary.parent_path();
+    filesystem::remove(directory / replaced_name, ignored);
     if (owner) std::fclose(owner);
     filesystem::remove(directory / "owner", ignored);
     filesystem::remove(directory, ignored);
@@ -515,8 +518,16 @@ void FileWriter::discard_abandoned(const filesystem::path& directory)
         error_code ignored;
         if (!filesystem::is_directory(it->symlink_status(ignored))) continue;
         const auto payload = path / "payload";
-        if (!filesystem::is_regular_file(filesystem::symlink_status(payload, ignored))) continue;
-        if (!filesystem::is_regular_file(filesystem::symlink_status(path / "owner", ignored))) continue;
+        const bool has_payload = filesystem::is_regular_file(filesystem::symlink_status(payload, ignored));
+        const bool has_replaced = filesystem::is_regular_file(filesystem::symlink_status(path / replaced_name, ignored));
+        if (!has_payload && !has_replaced) continue;
+        // A committed writer leaves no owner behind, only the file it replaced
+        // if a reader still mapped it then.
+        if (!filesystem::is_regular_file(filesystem::symlink_status(path / "owner", ignored)))
+        {
+            if (!has_payload) discard_temporary_path(payload);
+            continue;
+        }
         if (std::FILE* owner = lock_owner(path, false))
             discard_temporary_path(payload, owner);
     }
@@ -558,9 +569,12 @@ void FileWriter::commit()
                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
     {
         DWORD error = ::GetLastError();
-        // ReplaceFile can publish the new cache while readers finish using the old file.
+        // ReplaceFile can publish the new cache while readers finish using the old
+        // file. It moves that file aside and cannot delete it while it is mapped, so
+        // it goes to this writer's directory, which is cleared once the reader is done.
+        const auto replaced = tmp_path_.parent_path() / replaced_name;
         if (error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION)
-            error = ::ReplaceFileW(destination_.c_str(), tmp_path_.c_str(), nullptr, 0, nullptr, nullptr)
+            error = ::ReplaceFileW(destination_.c_str(), tmp_path_.c_str(), replaced.c_str(), 0, nullptr, nullptr)
                   ? ERROR_SUCCESS : ::GetLastError();
         throw_if(error != ERROR_SUCCESS, "FileWriter: cannot replace {} with {} (Windows error {}).",
                  destination_.string(), tmp_path_.string(), error);

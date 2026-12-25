@@ -363,9 +363,11 @@ TEST(IoUtilitiesTest, ConcurrentWritersPublishOnlyCompleteFilesWhileReadersStayO
     reader.read_at(span(bytes), 0);
     EXPECT_EQ(string_view(bytes.data(), bytes.size()), "old");
 
-    // Windows Server can keep the replaced file a reader still holds under another
-    // name until the reader lets go; once it has, only the published file is left.
+    // Windows Server cannot delete the replaced file while the reader maps it, so
+    // the commit leaves it in the writer's directory; the next writer in the
+    // directory clears it once the reader has let go.
     reader.close();
+    FileWriter::discard_abandoned(dir.path);
     vector<string> entries;
     for (const auto& entry : filesystem::directory_iterator(dir.path))
         entries.push_back(entry.path().filename().string());

@@ -129,6 +129,33 @@ TEST(GroupedQueryAttentionTest, ForwardWithoutQKNormMatchesFreeOpRecipe)
     EXPECT_LT(layer_vs_recipe_max_diff( false), 1.0e-5f);
 }
 
+TEST(GroupedQueryAttentionTest, EveryInitializerSetsQKNormToOne)
+{
+    Network network;
+    network.add_layer(make_unique<GroupedQueryAttention>(
+        Shape{6, 32}, 4, 2, 16, 1000000.0f, 1.0e-6f, true, "attn"));
+    network.compile();
+
+    const auto norms_are_one = [&]
+    {
+        const auto& views = network.get_layer(Index(0))->get_parameter_views();
+        for (size_t slot : {size_t(4), size_t(5)})
+            for (Index i = 0; i < views[slot].size(); ++i)
+                if (views[slot].as<float>()[i] != 1.0f)
+                    return false;
+        return true;
+    };
+
+    network.set_parameters_glorot();
+    EXPECT_TRUE(norms_are_one());
+
+    auto& views = network.get_layer(Index(0))->get_parameter_views();
+    views[4].as_vector().setZero();
+    views[5].as_vector().setZero();
+    network.set_parameters_pytorch();
+    EXPECT_TRUE(norms_are_one());
+}
+
 TEST(GroupedQueryAttentionTest, PrefillAfterDecodeRestartsCache)
 {
     const Index max_seq = 8, hidden = 16;
