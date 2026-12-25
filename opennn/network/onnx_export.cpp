@@ -144,18 +144,15 @@ public:
         return name;
     }
 
-    string add_mask(const string& hint, const vector<bool>& mask)
+    string add_mask(const string& hint, const vector<unsigned char>& mask)
     {
         const string name = unique_name(hint);
-
-        string data;
-        for (const bool value : mask) data += char(value ? 1 : 0);
 
         Message tensor;
         tensor.add_int(1, int64_t(mask.size()));
         tensor.add_int(2, ElementBool);
         tensor.add_bytes(8, name);
-        tensor.add_bytes(9, data);
+        tensor.add_bytes(9, string(mask.begin(), mask.end()));
 
         initializers.push_back(tensor);
         return name;
@@ -247,45 +244,34 @@ vector<float> to_vector(const VectorR& values)
 string add_scaling(GraphBuilder& graph, const Scaling& layer, const string& input)
 {
     const bool inverse = layer.is_inverse();
-    const vector<Descriptives>& descriptives = layer.get_descriptives();
-    const vector<ScalerMethod>& scalers = layer.get_scalers();
+    const FeatureScaling& config = layer.get_feature_scaling();
     const Index features = layer.get_input_shape().back();
 
-    throw_if(ssize(scalers) != features || ssize(descriptives) != features,
-             "ONNX export: layer '{}' has {} scalers for {} features.", layer.get_label(), scalers.size(), features);
+    throw_if(ssize(config.scalers) != features, "ONNX export: layer '{}' has {} scalers for {} features.",
+             layer.get_label(), config.scalers.size(), features);
 
-    vector<float> slopes(size_t(features), 1.0f);
-    vector<float> offsets(size_t(features), 0.0f);
-    vector<bool> logarithmic(size_t(features), false);
-    bool any_affine = false;
-    bool any_logarithmic = false;
-
-    for (size_t i = 0; i < size_t(features); ++i)
-    {
-        if (scalers[i] == ScalerMethod::Logarithm)
-        {
-            logarithmic[i] = any_logarithmic = true;
-            continue;
-        }
-
-        const AffineMap affine = inverse
-            ? unscaling_affine(scalers[i], descriptives[i], layer.get_min_range(), layer.get_max_range())
-            : scaling_affine(scalers[i], descriptives[i], layer.get_min_range(), layer.get_max_range());
-
-        slopes[i] = affine.slope;
-        offsets[i] = affine.offset;
-        any_affine = any_affine || affine.slope != 1.0f || affine.offset != 0.0f;
-    }
-
+    const auto [centers, divisors, multipliers, offsets, logarithmic] = config.export_factors(inverse);
     string output = input;
-
-    if (any_affine)
+    const auto apply = [&](const char* op, const char* name, const vector<float>& values, float identity)
     {
-        output = graph.add_node("Mul", {input, graph.add_initializer(layer.get_label() + "_slope", slopes)});
-        output = graph.add_node("Add", {output, graph.add_initializer(layer.get_label() + "_offset", offsets)});
+        if (ranges::count(values, identity) != features)
+            output = graph.add_node(op, {output, graph.add_initializer(layer.get_label() + name, values)});
+    };
+    apply("Sub", "_center", centers, 0.0f);
+    apply("Div", "_divisor", divisors, 1.0f);
+    apply("Mul", "_multiplier", multipliers, 1.0f);
+    apply("Add", "_offset", offsets, 0.0f);
+
+    // A constant feature also ignores non-finite inputs.
+    if (ranges::find(multipliers, 0.0f) != multipliers.end())
+    {
+        vector<unsigned char> constant(features);
+        ranges::transform(multipliers, constant.begin(), [](float m) { return m == 0.0f; });
+        output = graph.add_node("Where", {graph.add_mask(layer.get_label() + "_constant", constant),
+                                          graph.add_initializer(layer.get_label() + "_constant_value", offsets), output});
     }
 
-    if (any_logarithmic)
+    if (ranges::find(logarithmic, 1) != logarithmic.end())
     {
         const string logarithm = inverse
             ? graph.add_node("Exp", {input})

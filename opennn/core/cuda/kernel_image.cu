@@ -55,7 +55,7 @@ __device__ float3 read_color(const uint8_t* input, Index pixel, Index channels, 
     return color_pixel({float(source[0]), float(source[1]), float(source[2])}, color);
 }
 
-template<typename Input, typename Output>
+template<bool Extended, typename Input, typename Output>
 __global__ void affine_kernel(const Input* input, Output* output, const ImageTransformParameters* parameters,
                                const ImageChannelScale* scales, ImageTransformBatch batch, Index count)
 {
@@ -82,7 +82,8 @@ __global__ void affine_kernel(const Input* input, Output* output, const ImageTra
                 value = float(input[((sample * batch.height + y) * batch.width + x) * batch.channels + c]);
             }
         }
-        output[i] = static_cast<Output>(__fadd_rn(__fmul_rn(value, scales[c].scale), scales[c].offset));
+        if constexpr (Extended) output[i] = static_cast<Output>(scales[c].apply(value));
+        else output[i] = static_cast<Output>(__fadd_rn(__fmul_rn(value, scales[c].scale), scales[c].offset));
     }
 }
 
@@ -252,12 +253,17 @@ void transform_images(const void* input, Output* output, const void* metadata, u
     const int blocks = grid_size_strided_for(checked_int(pixels));
     if (batch.kind == ImageTransformBatch::Kind::Affine)
     {
-        if (batch.float_input)
-            OPENNN_CUDA_LAUNCH((affine_kernel<<<blocks, block_size, 0, stream>>>(static_cast<const float*>(input), output,
-                parameters, scales, batch, pixels * batch.channels)));
-        else
-            OPENNN_CUDA_LAUNCH((affine_kernel<<<blocks, block_size, 0, stream>>>(static_cast<const uint8_t*>(input), output,
-                parameters, scales, batch, pixels * batch.channels)));
+        const auto launch = [&](auto* source)
+        {
+            if (batch.extended_scaling)
+                OPENNN_CUDA_LAUNCH((affine_kernel<true><<<blocks, block_size, 0, stream>>>(source, output,
+                    parameters, scales, batch, pixels * batch.channels)));
+            else
+                OPENNN_CUDA_LAUNCH((affine_kernel<false><<<blocks, block_size, 0, stream>>>(source, output,
+                    parameters, scales, batch, pixels * batch.channels)));
+        };
+        if (batch.float_input) launch(static_cast<const float*>(input));
+        else launch(static_cast<const uint8_t*>(input));
         return;
     }
     const auto* source = static_cast<const uint8_t*>(input);

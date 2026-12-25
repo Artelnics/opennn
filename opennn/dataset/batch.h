@@ -10,6 +10,8 @@
 
 #include <atomic>
 #include <array>
+#include <chrono>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -19,6 +21,8 @@ namespace opennn
 
 class Dataset;
 
+// Training and validation use the loss target units. Only training augments samples.
+// Inference supplies external model inputs and targets in the reported output units.
 enum class FillMode { Training, Validation, Inference };
 
 // Constant for a whole run, where the samples a batch draws change every call.
@@ -63,6 +67,7 @@ struct PackedImageInput
     int channels = 0;
     array<float, 4> scale{};
     array<float, 4> offset{};
+    optional<array<ImageChannelScale, 4>> transforms;
 };
 
 // Where a CUDA batch keeps its samples. Prefetch batches are filled on the host
@@ -185,9 +190,16 @@ struct BatchPools
     ThreadSafeQueue<Batch*>& validation_queue();
 };
 
-struct BatchPrefetchSession
+class BatchPrefetchSession
 {
+public:
+    using TimingCallback = std::function<void(std::chrono::steady_clock::duration queue_wait,
+                                              std::chrono::steady_clock::duration fill)>;
+
     BatchPrefetchSession(ThreadSafeQueue<Batch*>&, Index batches_number);
+    // The queue, sample indices and feature selection must outlive the workers.
+    BatchPrefetchSession(ThreadSafeQueue<Batch*>&, const vector<vector<Index>>& batches,
+                         const FeatureSelection&, FillMode, int workers_number, TimingCallback = {});
     ~BatchPrefetchSession();
 
     BatchPrefetchSession(const BatchPrefetchSession&) = delete;

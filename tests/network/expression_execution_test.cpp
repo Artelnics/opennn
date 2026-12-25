@@ -103,7 +103,7 @@ string run_exported_python_model(const filesystem::path& directory,
                           ModelExpression::ProgrammingLanguage::Python);
 
     ostringstream driver;
-    driver << "import sys\n"
+    driver << setprecision(9) << "import sys\n"
            << "sys.path.insert(0, " << "r'" << directory.string() << "'" << ")\n"
            << "from opennn_exported_model import Network\n"
            << "network = Network()\n"
@@ -426,8 +426,10 @@ unique_ptr<ApproximationNetwork> build_logarithmic_network()
 
 MatrixR logarithmic_inputs()
 {
-    MatrixR inputs(3, 2);
-    inputs << 0.5f, -0.5f,
+    MatrixR inputs(5, 2);
+    inputs << -1.0f, 1.0f,
+              0.0f, 0.0f,
+              0.5f, -0.5f,
               7.0f,  0.25f,
              80.0f,  0.9f;
     return inputs;
@@ -523,7 +525,7 @@ void expect_export_matches(Target target, const string& directory_name,
         const size_t end = html.find("</script>", begin);
         ASSERT_NE(end, string::npos);
         ostringstream script;
-        script << html.substr(begin + 9, end - begin - 9) << '\n';
+        script << setprecision(9) << html.substr(begin + 9, end - begin - 9) << '\n';
         for (Index row = 0; row < inputs.rows(); ++row)
         {
             script << "console.log(calculate_outputs([";
@@ -962,6 +964,39 @@ TEST(ExpressionExecution, CModelReproducesDegenerateScaling)
 
     expect_export_matches(Target::C, "opennn_degenerate_c",
                           *network, inputs, expected);
+}
+
+TEST(ExpressionExecution, CenteredScalingAndThresholdsMatchEveryExecutableTarget)
+{
+    using enum ScalerMethod;
+    Network network;
+    const Descriptives large(9999999, 10000008, 9999999, 3);
+    const Descriptives threshold(7, 7, 7, EPSILON);
+    auto direct = make_unique<Scaling>(Shape{4});
+    direct->set_feature_scaling({{large, large, large, large},
+                                 {MeanStandardDeviation, MinimumMaximum, ImageMinMax, None}, -2, 4});
+    network.add_layer(std::move(direct));
+    auto inverse = make_unique<Scaling>(Scaling::Direction::Inverse, Shape{4});
+    inverse->set_feature_scaling({{large, large, large, threshold}, {None, None, Logarithm, StandardDeviation}});
+    network.add_layer(std::move(inverse));
+    network.compile();
+    network.set_input_variables(vector<Variable>(4));
+    network.set_output_variables(vector<Variable>(4));
+    network.set_input_names({"temperature", "pressure", "pixel", "constant"});
+    network.set_output_names({"a", "b", "c", "d"});
+
+    MatrixR inputs(1, 4), expected(1, 4);
+    inputs << 10000000, 10000000, 255, 8388608;
+    expected << 1.0f / 3, 6.0f / 9 - 2, exp(1.0f), 7;
+    bool ran = false;
+    for (const Target target : {Target::Python, Target::C, Target::CEmbedded, Target::JavaScript, Target::CSharp, Target::PHP})
+    {
+        if (!target_available(target)) continue;
+        ran = true;
+        SCOPED_TRACE(target_name(target));
+        expect_export_matches(target, "opennn_centered_scaling", network, inputs, expected);
+    }
+    if (!ran) GTEST_SKIP() << "No export target is available.";
 }
 
 TEST(ExpressionExecution, LogarithmicScalingMatchesEveryExecutableTarget)

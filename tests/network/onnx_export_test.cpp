@@ -307,6 +307,34 @@ TEST(OnnxExport, ClampingAndSoftmaxMatchOnnxruntime)
     expect_onnxruntime_matches(classification, scaled_inputs(), "softmax");
 }
 
+TEST(OnnxExport, MixedLogarithmicAndConstantFeaturesMatchOnnxruntime)
+{
+    if (!onnxruntime_is_available()) GTEST_SKIP() << "ONNX Runtime is unavailable.";
+
+    Network network;
+    auto scaling = make_unique<Scaling>(Shape{6});
+    const Descriptives ranged(-2.0f, 2.0f, 0.0f, 1.0f);
+    const Descriptives constant(7.0f, 7.0f, 7.0f, 0.0f);
+    const Descriptives large(9999999, 10000008, 9999999, 3);
+    const Descriptives threshold(7, 7, 7, EPSILON);
+    using enum ScalerMethod;
+    scaling->set_feature_scaling({{ranged, ranged, constant, ranged, large, large},
+                                  {Logarithm, MinimumMaximum, MinimumMaximum, ImageMinMax, MeanStandardDeviation, MinimumMaximum}, 0.0f, 1.0f});
+    network.add_layer(std::move(scaling));
+
+    auto unscaling = make_unique<Scaling>(Scaling::Direction::Inverse, Shape{6});
+    unscaling->set_feature_scaling({{ranged, ranged, threshold, constant, ranged, ranged},
+                                    {None, Logarithm, StandardDeviation, MinimumMaximum, None, None}});
+    network.add_layer(std::move(unscaling));
+    network.compile();
+
+    MatrixR inputs(3, 6);
+    inputs << -1, -2, 9, 0, 10000000, 10000000,
+               0,  1, 0, 1, 9999999, 9999999,
+               2,  2, 4, 3, 10000001, 10000001;
+    expect_onnxruntime_matches(network, inputs, "mixed_scaling");
+}
+
 TEST(OnnxExport, WritesYoloV8AsAnUltralyticsDetector)
 {
     const unique_ptr<Yolo> network = build_small_yolo_v8(2);

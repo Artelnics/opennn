@@ -4,6 +4,7 @@
 #include "tests/common/pch.h"
 
 #include "opennn/network/layers/dense_layer.h"
+#include "opennn/network/layers/scaling_layer.h"
 #include "opennn/models/models.h"
 #include "opennn/dataset/dataset.h"
 #include "opennn/dataset/text_dataset.h"
@@ -29,8 +30,47 @@ public:
     using Optimizer::Optimizer;
 
     void prepare() { prepare_training_artifacts(); }
+
+    auto prepared_inputs()
+    {
+        FullBatchContext context;
+        prepare_full_batch_training(context, "");
+        return tuple{context.training_forward_propagation->get_execution_start_layer(),
+                     context.validation_forward_propagation->get_execution_start_layer(),
+                     context.training_batch->get_inputs().front().as_float()[0],
+                     context.validation_batch->get_inputs().front().as_float()[0]};
+    }
 };
 
+}
+
+TEST(Training, ScalingIsDelegatedWhenABranchReadsTheOriginalInput)
+{
+    for (bool raw_branch : {false, true})
+    {
+        TabularDataset dataset(2, {1}, {1});
+        MatrixR data(2, 2);
+        data << 5, 0, 7, 0;
+        dataset.set_data(data);
+        dataset.set_sample_roles("Training");
+        dataset.set_sample_role(1, SampleRole::Validation);
+        dataset.set_variable_scalers("MeanStandardDeviation");
+        Network network;
+        auto scale = make_unique<Scaling>(Shape{1}, ScalerMethod::MeanStandardDeviation);
+        scale->set_descriptives({Descriptives(0, 10, 5, 2)});
+        network.add_layer(std::move(scale));
+        network.add_layer(make_unique<opennn::Dense>(Shape{1}, Shape{1}, "Identity"), {raw_branch ? -1 : 0});
+        network.compile(Device::CPU);
+        Loss loss(&network, &dataset);
+        TrainingArtifactProbe optimizer(&loss);
+        optimizer.set_display(false);
+        optimizer.set_refit_scaling(false);
+        const auto [training_start, validation_start, training, validation] = optimizer.prepared_inputs();
+        EXPECT_EQ(training_start, raw_branch ? 0 : 1);
+        EXPECT_EQ(validation_start, training_start);
+        EXPECT_FLOAT_EQ(training, raw_branch ? 5 : 0);
+        EXPECT_FLOAT_EQ(validation, raw_branch ? 7 : 1);
+    }
 }
 
 TEST(Training, DefaultConstructor)

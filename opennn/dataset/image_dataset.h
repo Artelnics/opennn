@@ -48,6 +48,7 @@ public:
         VariableRole,
         const FeatureScaling&,
         Index) override;
+    bool configure_training_inputs(bool apply_in_batch) override;
     void clear_training_scaling() noexcept override;
 
     VectorI calculate_target_distribution() const override;
@@ -92,8 +93,8 @@ private:
 
     ImageAugmentationPolicy augmentation_policy;
 
-    vector<float> input_scale;
-    vector<float> input_offset;
+    vector<ImageChannelScale> input_channels;
+    bool extended_scaling = false;
 
     filesystem::path cache_path;
     mutable FileReader cache_reader;

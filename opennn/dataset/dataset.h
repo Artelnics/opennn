@@ -166,6 +166,8 @@ public:
 
     Shape get_input_shape() const noexcept { return input_shape; }
     Shape get_target_shape() const noexcept { return target_shape; }
+    // Batch::get_inputs places a decoder before the primary input when one is present.
+    Index get_input_source_index() const noexcept { return decoder_shape.empty() ? -1 : -2; }
 
     void record_memory(const string& stage) const;
 

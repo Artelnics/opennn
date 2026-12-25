@@ -10,6 +10,12 @@
 namespace opennn
 {
 
+class Network;
+
+// The input endpoint reads the external input directly. The output endpoint follows the last trainable layer.
+const FeatureScalingEndpoint* find_scaling_endpoint(const Network&, VariableRole, optional<Index> input_source = {});
+FeatureScalingEndpoint* find_scaling_endpoint(Network&, VariableRole, optional<Index> input_source = {});
+
 void scale(const TensorView&,
            const TensorView&, const TensorView&,
            const TensorView&, const TensorView&,
@@ -73,7 +79,7 @@ public:
 
     void set(const Shape& = {});
     bool accepts_input_rank(Index rank) const override { return is_one_of(rank, 1, 2, 3); }
-    bool skip_for_pre_scaled_input() const noexcept override { return true; }
+    bool skip_for_pre_scaled_input() const noexcept override { return !is_inverse(); }
 
     void apply_input_shape(const Shape&) override;
 
@@ -96,6 +102,7 @@ public:
 
     float* link_states(float*, Device) override;
 
+    void from_JSON(const Json&) override;
     void read_JSON_body(const Json*) override;
     void write_JSON_body(Json&) const override;
 
@@ -104,10 +111,8 @@ public:
 
 private:
 
-    void set_inverse(Index, const string&);
-    void apply_inverse_input_shape(const Shape&);
-    void read_inverse_JSON(const Json*);
-    void write_inverse_JSON(Json&) const;
+    void configure_shape(const Shape&, bool reset_scaling);
+    void apply_feature_scaling(FeatureScaling);
 
     FeatureScaling config;
 
@@ -117,8 +122,6 @@ private:
     ScaleOperator scale_op;
 
     void refresh_op_storage(Device);
-    static string affine_expression(string_view input, const AffineMap&);
-    string write_scaling_expression(const vector<string>&, const vector<string>&, bool inverse) const;
 };
 
 }

@@ -773,16 +773,6 @@ constexpr const char* nn_dense_forward_source =
                    "\t\toutputs[j] = nn_activation_forward(activation, sum);\n"
                    "\t}\n}\n\n";
 
-constexpr const char* nn_affine_forward_source =
-    "static void nn_affine_forward(const float* inputs, const float* a, const float* b,\n"
-                   "                              int features, int total, float* outputs)\n{\n"
-                   "\tint f = 0;\n"
-                   "\tfor (int i = 0; i < total; ++i)\n"
-                   "\t{\n"
-                   "\t\toutputs[i] = NN_READ_FLOAT(&a[f]) * inputs[i] + NN_READ_FLOAT(&b[f]);\n"
-                   "\t\tif (++f == features) f = 0;\n"
-                   "\t}\n}\n\n";
-
 constexpr const char* nn_recurrent_forward_source =
     "static void nn_recurrent_forward(const float* inputs, int time_steps, int input_features,\n"
                    "                                 const float* input_weights, const float* recurrent_weights,\n"
@@ -999,105 +989,41 @@ string ModelExpression::get_expression_c_embedded() const
                          LayerType::Scaling,
                          LayerType::Unscaling))
             {
-                const Scaling* scaling =
-                    static_cast<const Scaling*>(layers[i].get());
+                const auto& scaling = static_cast<const Scaling&>(*layers[i]);
+                const FeatureScaling& config = scaling.get_feature_scaling();
+                const Index total_number = scaling.get_outputs_number();
+                const Index features_number = ssize(config.scalers);
 
-                const vector<Descriptives>& descriptives =
-                    scaling->get_descriptives();
-
-                const vector<ScalerMethod>& scalers =
-                    scaling->get_scalers();
-
-                const float min_range = scaling->get_min_range();
-                const float max_range = scaling->get_max_range();
-
-                const Index total_number =
-                    layers[i]->get_outputs_number();
-
-                const Index features_number = ssize(scalers);
-
-                const bool is_unscaling =
-                    layer_type == LayerType::Unscaling;
-
-                throw_if(features_number == 0
-                         || total_number % features_number != 0
-                         || ssize(descriptives) != features_number,
+                throw_if(features_number == 0 || total_number % features_number != 0,
                          "ModelExpression: layer '{}' is not configured.",
                          layer_labels[i]);
 
-                vector<float> slopes(static_cast<size_t>(features_number));
-                vector<float> offsets(static_cast<size_t>(features_number));
-
-                vector<unsigned char> log_pre(
-                    size_t(features_number), 0);
-
-                vector<unsigned char> exp_post(
-                    size_t(features_number), 0);
-
-                bool any_flag = false;
-
-                for(Index f = 0; f < features_number; ++f)
+                const bool inverse = scaling.is_inverse();
+                const auto [centers, divisors, multipliers, offsets, logarithmic] = config.export_factors(inverse);
+                const auto table = [&](const char* suffix, const vector<float>& values, float identity) -> string
                 {
-                    const ScalerMethod scaler = scalers[size_t(f)];
-
-                    const auto [slope, offset] = is_unscaling
-                        ? unscaling_affine(scaler, descriptives[size_t(f)], min_range, max_range)
-                        : scaling_affine(scaler, descriptives[size_t(f)], min_range, max_range);
-
-                    if(scaler == ScalerMethod::Logarithm)
-                    {
-                        (is_unscaling ? exp_post : log_pre)[size_t(f)] = 1;
-                        any_flag = true;
-                    }
-
-                    slopes[size_t(f)] = slope;
-                    offsets[size_t(f)] = offset;
-                }
-
-                emit_float_array(
-                    table_prefix + "_a",
-                    slopes);
-
-                emit_float_array(
-                    table_prefix + "_b",
-                    offsets);
-
-                const string_view target = take_buffer();
-
-                if(any_flag)
+                    if (ranges::count(values, identity) == features_number) return "0";
+                    const string name = table_prefix + suffix;
+                    emit_float_array(name, values);
+                    return name;
+                };
+                const string center = table("_center", centers, 0.0f);
+                const string divisor = table("_divisor", divisors, 1.0f);
+                const string multiplier = table("_multiplier", multipliers, 1.0f);
+                const string offset = table("_offset", offsets, 0.0f);
+                string mask = "0";
+                if (ranges::find(logarithmic, 1) != logarithmic.end())
                 {
                     uses_affine_flags = true;
-
-                    emit_byte_array(
-                        table_prefix + "_log_pre",
-                        log_pre);
-
-                    emit_byte_array(
-                        table_prefix + "_exp_post",
-                        exp_post);
-
-                    body << "\tnn_affine_flags_forward("
-                         << current << ", "
-                         << table_prefix << "_log_pre, "
-                         << table_prefix << "_a, "
-                         << table_prefix << "_b, "
-                         << table_prefix << "_exp_post, "
-                         << features_number << ", "
-                         << total_number << ", "
-                         << target << ");\n";
+                    mask = table_prefix + "_logarithmic";
+                    emit_byte_array(mask, logarithmic);
                 }
-                else
-                {
-                    uses_affine = true;
 
-                    body << "\tnn_affine_forward("
-                         << current << ", "
-                         << table_prefix << "_a, "
-                         << table_prefix << "_b, "
-                         << features_number << ", "
-                         << total_number << ", "
-                         << target << ");\n";
-                }
+                uses_affine = true;
+                const string_view target = take_buffer();
+                body << "\tnn_affine_forward(" << current << ", " << center << ", " << divisor << ", "
+                     << multiplier << ", " << offset << ", " << mask << ", " << int(inverse) << ", "
+                     << features_number << ", " << total_number << ", " << target << ");\n";
 
                 current = target;
                 max_width = max(max_width, total_number);
@@ -1501,25 +1427,26 @@ string ModelExpression::get_expression_c_embedded() const
 
         if(uses_dense) buffer << nn_dense_forward_source;
 
-        if(uses_affine) buffer << nn_affine_forward_source;
-
-        if(uses_affine_flags)
+        if (uses_affine)
         {
-            buffer << "#define NN_LOG_EPSILON " << c_float_literal(EPSILON) << "\n";
-            buffer
-                << "static void nn_affine_flags_forward(const float* inputs, const unsigned char* log_pre,\n"
-                   "                                    const float* a, const float* b,\n"
-                   "                                    const unsigned char* exp_post, int features, int total,\n"
-                   "                                    float* outputs)\n{\n"
-                   "\tint f = 0;\n"
-                   "\tfor (int i = 0; i < total; ++i)\n"
-                   "\t{\n"
-                   "\t\tconst float clamped = inputs[i] > NN_LOG_EPSILON ? inputs[i] : NN_LOG_EPSILON;\n"
-                   "\t\tfloat value = NN_READ_BYTE(&log_pre[f]) ? logf(clamped) : inputs[i];\n"
-                   "\t\tvalue = NN_READ_FLOAT(&a[f]) * value + NN_READ_FLOAT(&b[f]);\n"
-                   "\t\toutputs[i] = NN_READ_BYTE(&exp_post[f]) ? expf(value) : value;\n"
-                   "\t\tif (++f == features) f = 0;\n"
-                   "\t}\n}\n\n";
+            buffer << "static void nn_affine_forward(const float* inputs, const float* center, const float* divisor,\n"
+                      "    const float* multiplier, const float* offset, const unsigned char* logarithmic,\n"
+                      "    int inverse, int features, int total, float* outputs)\n{\n"
+                      "    for (int i = 0, f = 0; i < total; ++i)\n    {\n"
+                      "        const float x = inputs[i];\n";
+            if (uses_affine_flags)
+            {
+                buffer << "        if (logarithmic && NN_READ_BYTE(&logarithmic[f]))\n"
+                       << "            outputs[i] = inverse ? expf(x) : logf(x < " << c_float_literal(EPSILON)
+                       << " ? " << c_float_literal(EPSILON) << " : x);\n"
+                       << "        else\n";
+            }
+            buffer << "        {\n"
+                      "            const float m = multiplier ? NN_READ_FLOAT(&multiplier[f]) : 1.0f;\n"
+                      "            const float b = offset ? NN_READ_FLOAT(&offset[f]) : 0.0f;\n"
+                      "            outputs[i] = m == 0 ? b : (x - (center ? NN_READ_FLOAT(&center[f]) : 0.0f))\n"
+                      "                / (divisor ? NN_READ_FLOAT(&divisor[f]) : 1.0f) * m + b;\n"
+                      "        }\n        if (++f == features) f = 0;\n    }\n}\n\n";
         }
 
         if(uses_recurrent) buffer << nn_recurrent_forward_source;

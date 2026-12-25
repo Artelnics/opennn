@@ -484,10 +484,15 @@ void Batch::upload_to_device_batch_async(Batch& destination, DeviceStream stream
     // delays the completion event, which costs short steps more than the copy.
     const PackedImageInput& image = *packed_image_input;
     wait_h2d_on_compute_stream();
-    unpack_image_pixels_cuda(destination.packed_input_staging.as<uint8_t>(),
-                             destination.input.buffer.data(), destination.input.type == Type::BF16,
-                             input_values_count, image.channels,
-                             image.scale.data(), image.offset.data(), device::get_compute_stream());
+    const auto* pixels = destination.packed_input_staging.as<uint8_t>();
+    void* output = destination.input.buffer.data();
+    const bool bf16 = destination.input.type == Type::BF16;
+    const auto compute_stream = device::get_compute_stream();
+    if (image.transforms)
+        unpack_image_pixels_cuda(pixels, output, bf16, input_values_count, image.channels, image.transforms->data(), compute_stream);
+    else
+        unpack_image_pixels_cuda(pixels, output, bf16, input_values_count, image.channels,
+                                 image.scale.data(), image.offset.data(), compute_stream);
 }
 
 #else
@@ -533,6 +538,49 @@ BatchPrefetchSession::BatchPrefetchSession(ThreadSafeQueue<Batch*>& queue, const
 {
     for (atomic<SlotState>& state : slot_states)
         state.store(SlotState::Pending, memory_order_relaxed);
+}
+
+BatchPrefetchSession::BatchPrefetchSession(ThreadSafeQueue<Batch*>& queue,
+                                           const vector<vector<Index>>& batches,
+                                           const FeatureSelection& features, FillMode mode,
+                                           int workers_number, TimingCallback record)
+    : BatchPrefetchSession(queue, Index(batches.size()))
+{
+    throw_if(workers_number <= 0, "BatchPrefetchSession requires at least one worker.");
+
+    const auto worker = [this, &batches, &features, mode, record = std::move(record)](stop_token stop)
+    {
+        Batch* batch = nullptr;
+        ScopeExit recycle([&] { if (batch) release(batch); });
+
+        try
+        {
+            for (;;)
+            {
+                const auto pop_begin = chrono::steady_clock::now();
+                if (!acquire(batch) || !batch || stop.stop_requested()) return;
+
+                const auto fill_begin = chrono::steady_clock::now();
+                const Index iteration = claim_iteration();
+                if (iteration >= Index(batches.size())) return;
+
+                batch->wait_h2d_complete();
+                batch->fill(batches[size_t(iteration)], features, mode);
+                const auto fill_end = chrono::steady_clock::now();
+
+                if (!publish(iteration, batch)) return;
+                batch = nullptr; // The consumer returns the published batch to the queue.
+                if (record) record(fill_begin - pop_begin, fill_end - fill_begin);
+            }
+        }
+        catch (...)
+        {
+            capture_current_exception();
+        }
+    };
+
+    for (int i = 0; i < workers_number; ++i)
+        add_worker(worker);
 }
 
 BatchPrefetchSession::~BatchPrefetchSession()

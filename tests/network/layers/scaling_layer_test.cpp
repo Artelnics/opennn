@@ -3,6 +3,7 @@
 
 #include "tests/common/pch.h"
 
+#include "opennn/core/json.h"
 #include "opennn/network/network.h"
 #include "opennn/network/layers/scaling_layer.h"
 #include "opennn/core/statistics.h"
@@ -58,6 +59,60 @@ TEST(ScalingLayerTest, ImplementsFeatureScalingEndpoint)
     EXPECT_FLOAT_EQ(actual.max_range, 1.0f);
 }
 
+TEST(ScalingLayerTest, ReshapingPreservesPredictionsAndSavedConfiguration)
+{
+    for (const auto direction : {Scaling::Direction::Direct, Scaling::Direction::Inverse})
+    {
+        Network network;
+        auto layer = make_unique<Scaling>(direction, Shape{1}, "temperature");
+        Scaling& scaling = *layer;
+        network.add_layer(std::move(layer));
+        network.compile(Device::CPU);
+        scaling.set_feature_scaling({{Descriptives(10, 20, 15, 2)}, {ScalerMethod::MinimumMaximum}, 0, 1});
+        MatrixR input(1, 1);
+        input(0, 0) = scaling.is_inverse() ? 0.0f : 10.0f;
+        const float expected = scaling.is_inverse() ? 10.0f : 0.0f;
+        EXPECT_FLOAT_EQ(network.calculate_outputs(input)(0, 0), expected);
+
+        network.set_input_shape({1});
+        network.compile(Device::CPU);
+        EXPECT_FLOAT_EQ(network.calculate_outputs(input)(0, 0), expected);
+        Json document;
+        scaling.to_JSON(document);
+        Scaling loaded(direction);
+        loaded.from_JSON(document);
+        EXPECT_EQ(loaded.get_label(), "temperature");
+        EXPECT_FLOAT_EQ(loaded.get_min_range(), 0.0f);
+        EXPECT_FLOAT_EQ(loaded.get_max_range(), 1.0f);
+        ASSERT_EQ(loaded.get_scalers(), vector<ScalerMethod>{ScalerMethod::MinimumMaximum});
+        EXPECT_FLOAT_EQ(loaded.get_descriptives().front().minimum, 10.0f);
+
+        scaling.set_input_shape({3});
+        EXPECT_EQ(scaling.get_label(), "temperature");
+        EXPECT_FLOAT_EQ(scaling.get_min_range(), -1.0f);
+        EXPECT_EQ(scaling.get_scalers(), vector<ScalerMethod>(3, scaling.is_inverse()
+                  ? ScalerMethod::MinimumMaximum : ScalerMethod::MeanStandardDeviation));
+    }
+}
+
+TEST(ScalingLayerTest, ConstructionAndReshapingUseTheLastDimensionForFeatures)
+{
+    for (const Shape shape : {Shape{2, 5}, Shape{2, 3, 5}})
+    {
+        Scaling direct(shape);
+        EXPECT_EQ(direct.get_input_shape(), shape);
+        EXPECT_EQ(direct.get_feature_scaling().size(), 5);
+        Scaling inverse(Scaling::Direction::Inverse, shape);
+        EXPECT_EQ(inverse.get_input_shape(), Shape{5});
+        EXPECT_EQ(inverse.get_feature_scaling().size(), 5);
+        inverse.set_input_shape({7, 5});
+        EXPECT_EQ(inverse.get_input_shape(), Shape{5});
+        inverse.set_input_shape({});
+        EXPECT_EQ(inverse.get_input_shape(), Shape{0});
+        EXPECT_EQ(inverse.get_feature_scaling().size(), 0);
+    }
+}
+
 TEST(ScalingLayerTest, ScalingAndUnscalingExpressionsShareAffineFormatting)
 {
     const vector<Descriptives> descriptives = {
@@ -73,7 +128,7 @@ TEST(ScalingLayerTest, ScalingAndUnscalingExpressionsShareAffineFormatting)
     unscaling.set_scalers("MeanStandardDeviation");
 
     EXPECT_EQ(scaling.write_expression({"x"}, {}),
-              "scaled_x = x*0.5-2.5;\n");
+              "scaled_x = (x-5.0)/2.0;\n");
     EXPECT_EQ(unscaling.write_expression({"x"}, {"y"}),
               "y=x*2.0+5.0;\n");
 }
@@ -257,5 +312,86 @@ TEST(ScalingLayerTest, ForwardPropagateScalerModes)
         EXPECT_NEAR(output_view.as<type>()[0], type(0), TOLERANCE);
         EXPECT_NEAR(output_view.as<type>()[1], type(1), TOLERANCE);
         EXPECT_NEAR(output_view.as<type>()[2], type(2), TOLERANCE);
+    }
+}
+
+TEST(ScalingLayerTest, ValidatesRangeBeforeChangingConfiguration)
+{
+    for (const auto direction : {Scaling::Direction::Direct, Scaling::Direction::Inverse})
+    {
+        Scaling layer(direction, {1});
+        auto config = layer.get_feature_scaling();
+        config.min_range = 0;
+        config.max_range = EPSILON;
+        ASSERT_NO_THROW(layer.set_feature_scaling(config));
+        Json saved;
+        layer.to_JSON(saved);
+        Scaling restored(direction);
+        ASSERT_NO_THROW(restored.from_JSON(saved));
+        EXPECT_FLOAT_EQ(restored.get_max_range(), EPSILON);
+        saved[layer.get_name()].set("MaxRange", 0.0f);
+        EXPECT_THROW(restored.from_JSON(saved), runtime_error);
+        EXPECT_FLOAT_EQ(restored.get_max_range(), EPSILON);
+        for (const float high : {0.0f, nextafter(EPSILON, 0.0f), numeric_limits<float>::infinity()})
+        {
+            config.max_range = high;
+            EXPECT_THROW(layer.set_feature_scaling(config), runtime_error);
+            EXPECT_FLOAT_EQ(layer.get_max_range(), EPSILON);
+        }
+    }
+}
+
+TEST(ScalingLayerTest, SavedFormatsPreservePredictionsAndRejectPartialUpdates)
+{
+    const auto columns = Json::parse(R"({
+        "Scaling":{"Label":"inputs","InputDimensions":"2","OutputDimensions":"2","Trainable":false,
+        "MinRange":-2,"MaxRange":2,"Minimums":"10 -3","Maximums":"20 9","Means":"15 1",
+        "StandardDeviations":"5 2","Scalers":"MinimumMaximum MeanStandardDeviation"}})");
+    const auto neurons = Json::parse(R"({
+        "Unscaling":{"Label":"outputs","InputDimensions":"2","OutputDimensions":"2","Trainable":false,
+        "MinRange":-2,"MaxRange":2,"Neurons":[{"Descriptives":"10 20 15 5","Scaler":"MinimumMaximum"},
+        {"Descriptives":"-3 9 1 2","Scaler":"MeanStandardDeviation"}]}})");
+    MatrixR physical(1, 2), normalized(1, 2);
+    physical << 15, 7;
+    normalized << 0, 3;
+    for (bool inverse : {false, true})
+    {
+        const auto direction = inverse ? Scaling::Direction::Inverse : Scaling::Direction::Direct;
+        Json saved = inverse ? neurons : columns;
+        const auto& input = inverse ? normalized : physical;
+        const auto& expected = inverse ? physical : normalized;
+        for (int load = 0; load < 2; ++load)
+        {
+            Network network;
+            auto layer = make_unique<Scaling>(direction);
+            Scaling& scaling = *layer;
+            scaling.from_JSON(saved);
+            network.add_layer(std::move(layer));
+            network.compile(Device::CPU);
+            EXPECT_EQ(scaling.get_scalers(), (vector<ScalerMethod>{ScalerMethod::MinimumMaximum,
+                                                                   ScalerMethod::MeanStandardDeviation}));
+            EXPECT_FLOAT_EQ(scaling.get_min_range(), -2);
+            EXPECT_FLOAT_EQ(scaling.get_max_range(), 2);
+            EXPECT_TRUE(network.calculate_outputs(input).isApprox(expected));
+            Json written;
+            scaling.to_JSON(written);
+            saved = Json::parse(written.dump());
+            auto broken = saved;
+            auto& body = broken[scaling.get_name()];
+            body.set("MinRange", -8);
+            body.set("Label", "invalid");
+            body.set("Trainable", true);
+            if (inverse) body["Neurons"].as_array().back().set("Descriptives", "0 1 bad 4");
+            else body.set("Scalers", "None UnknownMethod");
+            for (const string width : {"2", "3"})
+            {
+                body.set("InputDimensions", width);
+                EXPECT_THROW(scaling.from_JSON(broken), runtime_error);
+                Json after;
+                scaling.to_JSON(after);
+                EXPECT_EQ(after.dump(), written.dump());
+                EXPECT_TRUE(network.calculate_outputs(input).isApprox(expected));
+            }
+        }
     }
 }

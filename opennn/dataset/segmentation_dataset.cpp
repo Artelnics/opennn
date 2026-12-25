@@ -251,14 +251,9 @@ FeatureScaling channel_stats(const MatrixR& mat,
             }
     }
 
-    const vector<ScalerMethod>& scalers_src =
-        (reference.scalers.size() == size_t(C))
-        ? reference.scalers
-        : vector<ScalerMethod>(size_t(C), ScalerMethod::None);
-
     FeatureScaling fs;
     fs.descriptives.resize(size_t(C));
-    fs.scalers      = scalers_src;
+    fs.scalers      = reference.scalers;
     fs.min_range    = reference.min_range;
     fs.max_range    = reference.max_range;
 
@@ -282,7 +277,11 @@ FeatureScaling SegmentationDataset::prepare_training_scaling(
     VariableRole role, const FeatureScaling& requested, Index expected_features)
 {
     if (role == VariableRole::Target)
-        return requested;
+    {
+        FeatureScaling masks = requested;
+        ranges::fill(masks.scalers, ScalerMethod::None);
+        return masks;
+    }
 
     throw_if(role != VariableRole::Input,
              "SegmentationDataset::prepare_training_scaling: unsupported role.");
@@ -291,13 +290,19 @@ FeatureScaling SegmentationDataset::prepare_training_scaling(
              "expected {} feature descriptives (one per channel), got {}.",
              input_shape[2], expected_features);
 
-    vector<Index> samples = get_sample_indices(SampleRole::Training);
-    if (samples.empty())
-        samples = get_used_sample_indices();
+    FeatureScaling effective = requested;
+    if (effective.scalers.empty() && !effective.keep_descriptives)
+        effective.scalers.resize(size_t(expected_features), ScalerMethod::None);
+    throw_if(ssize(effective.scalers) != expected_features ||
+             (requested.keep_descriptives && requested.size() != expected_features),
+             "SegmentationDataset training scaling expects one method and one saved descriptive per channel.");
+    // The decoder already divided the bytes by 255, including during inference.
+    ranges::replace(effective.scalers, ScalerMethod::ImageMinMax, ScalerMethod::None);
+    if (requested.keep_descriptives) return effective;
 
-    return channel_stats(data, samples,
-                         input_shape[0], input_shape[1], input_shape[2],
-                         requested);
+    vector<Index> samples = get_sample_indices(SampleRole::Training);
+    if (samples.empty()) samples = get_used_sample_indices();
+    return channel_stats(data, samples, input_shape[0], input_shape[1], input_shape[2], effective);
 }
 
 FeatureScaling SegmentationDataset::calculate_used_feature_scaling(VariableRole role) const

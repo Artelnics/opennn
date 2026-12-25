@@ -149,6 +149,32 @@ TEST(ImageDataset, ReportsSkippedFormatsAndIgnoresHiddenFiles)
     EXPECT_NE(warning.find("skipped 2 file(s) with extension .webp"), string::npos) << warning;
 }
 
+TEST(ImageDataset, MixedChannelScalingUsesOriginalPixelsOnce)
+{
+    ImageFixtureThreeClasses fixture(7, 5, 2);
+    ImageDataset dataset(fixture.root);
+    const auto features = dataset.get_feature_selection();
+    vector<float> raw(dataset.get_input_shape().size()), actual(raw.size());
+    dataset.fill_inputs({0}, features.inputs, raw.data(), FillMode::Inference);
+    dataset.set_input_scaling(vector<Descriptives>(3, Descriptives(0, 255, 17, 3)),
+        {ScalerMethod::Logarithm, ScalerMethod::MeanStandardDeviation, ScalerMethod::ImageMinMax}, -1, 1);
+    for (FillMode mode : {FillMode::Training, FillMode::Validation})
+    {
+        dataset.fill_inputs({0}, features.inputs, actual.data(), mode);
+        for (size_t i = 0; i < raw.size(); i += 3)
+        {
+            EXPECT_FLOAT_EQ(actual[i], log(max(raw[i], EPSILON)));
+            EXPECT_FLOAT_EQ(actual[i + 1], (raw[i + 1] - 17) / 3);
+            EXPECT_FLOAT_EQ(actual[i + 2], raw[i + 2] / 255);
+        }
+    }
+    dataset.fill_inputs({0}, features.inputs, actual.data(), FillMode::Inference);
+    EXPECT_EQ(actual, raw);
+    EXPECT_FALSE(dataset.configure_training_inputs(false));
+    dataset.fill_inputs({0}, features.inputs, actual.data(), FillMode::Training);
+    EXPECT_EQ(actual, raw);
+}
+
 TEST(ImageDataset, PackedCudaBatchesMatchHostScaling)
 {
     if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
@@ -160,14 +186,10 @@ TEST(ImageDataset, PackedCudaBatchesMatchHostScaling)
     for (Type dtype : {Type::FP32, Type::BF16})
     {
         if (dtype == Type::BF16 && device::cuda_compute_capability() < 80) continue;
-        Batch host(3, &dataset, {Device::CPU, Type::FP32, 0});
-        Batch staged(3, &dataset, {Device::CUDA, dtype, 0}, true);
-        Batch destination(3, &dataset, {Device::CUDA, dtype, 0});
-        staged.pack_image_input = true;
-        for (bool configured : {false, true})
+        for (int configuration : {0, 1, 2})
         {
             dataset.clear_training_scaling();
-            if (configured)
+            if (configuration == 1)
             {
                 vector<Descriptives> descriptives(3);
                 for (int i = 0; i < 3; ++i)
@@ -178,15 +200,25 @@ TEST(ImageDataset, PackedCudaBatchesMatchHostScaling)
                 dataset.set_input_scaling(descriptives, vector<ScalerMethod>(3, ScalerMethod::MinimumMaximum),
                                           -0.5f, 1.5f);
             }
-            for (bool augmentation : {false, true})
+            if (configuration == 2)
+                dataset.set_input_scaling(vector<Descriptives>(3, Descriptives(0, 255, 17, 3)),
+                    {ScalerMethod::Logarithm, ScalerMethod::MeanStandardDeviation, ScalerMethod::ImageMinMax}, -1, 1);
+            for (auto [augmentation, resident] : {pair{false, false}, {true, false}, {false, true}})
             {
                 dataset.set_augmentation_policy({.enabled = augmentation});
+                if (resident) dataset.enable_device_residency();
+                ASSERT_EQ(dataset.is_device_resident(), resident);
+                Batch host(3, &dataset, {Device::CPU, Type::FP32, 0});
+                Batch staged(3, &dataset, {Device::CUDA, dtype, 0}, true);
+                Batch destination(3, &dataset, {Device::CUDA, dtype, 0});
+                staged.pack_image_input = !resident;
                 for (FillMode mode : {FillMode::Training, FillMode::Validation, FillMode::Inference})
                 {
                     staged.wait_h2d_complete();
                     host.fill(indices, features, mode);
                     staged.fill(indices, features, mode);
-                    EXPECT_EQ(staged.packed_image_input.has_value(), !augmentation && mode == FillMode::Training);
+                    EXPECT_EQ(staged.packed_image_input.has_value(), !augmentation && !resident && mode == FillMode::Training);
+                    EXPECT_EQ(staged.device_gather.has_value(), resident && mode != FillMode::Inference);
                     EXPECT_EQ(staged.image_transform.has_value(), augmentation && mode == FillMode::Training);
                     staged.upload_to_device_batch_async(destination, device::get_transfer_stream());
                     staged.wait_h2d_on_compute_stream();

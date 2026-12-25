@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
-// Scaling is the only preprocessing stage with two independent implementations:
-// scale_cpu in tensor_operations.cpp and the scale kernel in kernel_layers.cu.
-// Nothing forces them to agree, so this file walks every scaler in both
-// directions - including features with no spread, where the guards live - and
-// asserts the two paths produce the same numbers.
-
 #include "tests/common/pch.h"
 
 #include "opennn/core/tensor_types.h"
@@ -52,15 +46,15 @@ struct ScalerInputs
     Index rows = 0, features = 0;
     vector<float> input, minimums, maximums, means, standard_deviations, scalers;
 
-    ScalerInputs()
-        : rows(Index(row_values.size())), features(Index(features_under_test.size()))
+    ScalerInputs(const vector<Feature>& columns = features_under_test, const vector<float>& values = row_values)
+        : rows(Index(values.size())), features(Index(columns.size()))
     {
         input.resize(size_t(rows * features));
         for (Index r = 0; r < rows; ++r)
             for (Index f = 0; f < features; ++f)
-                input[size_t(r * features + f)] = row_values[size_t(r)];
+                input[size_t(r * features + f)] = values[size_t(r)];
 
-        for (const Feature& feature : features_under_test)
+        for (const Feature& feature : columns)
         {
             minimums.push_back(feature.minimum);
             maximums.push_back(feature.maximum);
@@ -133,6 +127,54 @@ vector<float> run_on_cpu(const ScalerInputs& in, bool inverse, float min_range, 
     return output_data.to_vector(data.input.size());
 }
 
+// These expected values are independent of the production coefficient helpers.
+struct ScalingCase
+{
+    Feature feature;
+    float input, scaled, unscaled;
+};
+
+vector<ScalingCase> boundary_cases()
+{
+    using enum ScalerMethod;
+    const float below = nextafter(EPSILON, 0.0f);
+    const float above = nextafter(EPSILON, 1.0f);
+    const float large = 8388608.0f;
+    vector<ScalingCase> cases = {
+        {{"identity", None, 0, 0, 0, 0}, -2, -2, -2},
+        {{"minmax", MinimumMaximum, 2, 10, 6, 3}, 4, -0.5f, 10},
+        {{"centered", MeanStandardDeviation, 0, 0, large - 1, 3}, large, 1.0f / 3, (large - 1) + large * 3},
+        {{"near_minimum", MinimumMaximum, large - 1, large + 8, 0, 1}, large,
+         -2.0f + 6.0f / 9, (large + 2.0f) / 6 * 9 + (large - 1)},
+        {{"deviation", StandardDeviation, 0, 0, 7, 4}, 2, 0.5f, 8},
+        {{"negative_log", Logarithm, 0, 0, 0, 0}, -1, log(EPSILON), exp(-1.0f)},
+        {{"zero_log", Logarithm, 0, 0, 0, 0}, 0, log(EPSILON), 1},
+        {{"image", ImageMinMax, 0, 0, 0, 0}, 255, 1, 65025}
+    };
+    for (const float spread : {0.0f, below, EPSILON, above})
+    {
+        cases.push_back({{"minmax_threshold", MinimumMaximum, 0, spread, 0, 0}, EPSILON,
+                         spread < EPSILON ? 0.0f : EPSILON / spread * 6 - 2,
+                         spread < EPSILON ? 0.0f : (EPSILON + 2) / 6 * spread});
+        cases.push_back({{"meanstd_threshold", MeanStandardDeviation, 0, 0, 7, spread}, large,
+                         spread <= EPSILON ? 0.0f : (large - 7) / spread,
+                         spread <= EPSILON ? 7.0f : large * spread + 7});
+        cases.push_back({{"std_threshold", StandardDeviation, 0, 0, 7, spread}, large,
+                         spread <= EPSILON ? 0.0f : large / spread,
+                         spread <= EPSILON ? 7.0f : large * spread});
+    }
+    return cases;
+}
+
+ScalerInputs mixed_inputs(const vector<ScalingCase>& cases)
+{
+    vector<Feature> columns;
+    for (const auto& c : cases) columns.push_back(c.feature);
+    ScalerInputs inputs(columns, {0.0f});
+    for (size_t i = 0; i < cases.size(); ++i) inputs.input[i] = cases[i].input;
+    return inputs;
+}
+
 #ifdef OPENNN_HAS_CUDA
 
 // Owns one device allocation for the lifetime of a test body.
@@ -141,8 +183,9 @@ struct DeviceArray
     float* data = nullptr;
     Index bytes = 0;
 
-    explicit DeviceArray(const vector<float>& host)
-        : bytes(Index(host.size() * sizeof(float)))
+    template<typename T>
+    explicit DeviceArray(const vector<T>& host)
+        : bytes(Index(host.size() * sizeof(T)))
     {
         data = static_cast<float*>(device::allocate(Device::CUDA, bytes));
         device::copy_async(data, host.data(), bytes, device::CopyKind::HostToDevice);
@@ -154,13 +197,14 @@ struct DeviceArray
         data = static_cast<float*>(device::allocate(Device::CUDA, bytes));
     }
 
-    vector<float> to_host() const
+    template<typename T>
+    vector<float> to_host(size_t count) const
     {
-        vector<float> host(size_t(bytes) / sizeof(float));
+        vector<T> host(count);
         device::synchronize();
-        device::copy_async(host.data(), data, bytes, device::CopyKind::DeviceToHost);
+        device::copy_async(host.data(), data, Index(count * sizeof(T)), device::CopyKind::DeviceToHost);
         device::synchronize();
-        return host;
+        return vector<float>(host.begin(), host.end());
     }
 
     ~DeviceArray() { device::deallocate(Device::CUDA, data, bytes); }
@@ -169,9 +213,12 @@ struct DeviceArray
     DeviceArray& operator=(const DeviceArray&) = delete;
 };
 
+template<typename T = float>
 vector<float> run_on_gpu(const ScalerInputs& in, bool inverse, float min_range, float max_range)
 {
-    DeviceArray input(in.input);
+    const vector<T> values(in.input.begin(), in.input.end());
+    DeviceArray input(values);
+    constexpr Type precision = std::is_same_v<T, float> ? Type::FP32 : Type::BF16;
     DeviceArray minimums(in.minimums);
     DeviceArray maximums(in.maximums);
     DeviceArray means(in.means);
@@ -182,13 +229,13 @@ vector<float> run_on_gpu(const ScalerInputs& in, bool inverse, float min_range, 
     const Shape matrix_shape{in.rows, in.features};
     const Shape vector_shape{in.features};
 
-    const TensorView input_view(input.data, matrix_shape, Type::FP32, Device::CUDA);
+    const TensorView input_view(input.data, matrix_shape, precision, Device::CUDA);
     const TensorView minimums_view(minimums.data, vector_shape, Type::FP32, Device::CUDA);
     const TensorView maximums_view(maximums.data, vector_shape, Type::FP32, Device::CUDA);
     const TensorView means_view(means.data, vector_shape, Type::FP32, Device::CUDA);
     const TensorView deviations_view(deviations.data, vector_shape, Type::FP32, Device::CUDA);
     const TensorView scalers_view(scalers.data, vector_shape, Type::FP32, Device::CUDA);
-    TensorView output_view(output.data, matrix_shape, Type::FP32, Device::CUDA);
+    TensorView output_view(output.data, matrix_shape, precision, Device::CUDA);
 
     if (inverse)
         unscale(input_view, minimums_view, maximums_view, means_view, deviations_view,
@@ -197,7 +244,7 @@ vector<float> run_on_gpu(const ScalerInputs& in, bool inverse, float min_range, 
         scale(input_view, minimums_view, maximums_view, means_view, deviations_view,
               scalers_view, min_range, max_range, output_view);
 
-    return output.to_host();
+    return output.to_host<T>(values.size());
 }
 
 // Reports the first mismatch by feature name, so a failure says which scaler
@@ -294,3 +341,43 @@ TEST(ScalerParity, CpuRoundTripRecoversInvertibleFeatures)
                 << "round trip lost feature '" << feature.name << "'";
         }
 }
+
+
+TEST(ScalerParity, MixedBoundaryCasesMatchScalarAndCpu)
+{
+    const auto cases = boundary_cases();
+    const auto inputs = mixed_inputs(cases);
+    const auto scaled = run_on_cpu(inputs, false, -2, 4);
+    const auto unscaled = run_on_cpu(inputs, true, -2, 4);
+    for (size_t i = 0; i < cases.size(); ++i)
+    {
+        const auto& c = cases[i];
+        const auto& f = c.feature;
+        SCOPED_TRACE(f.name);
+        EXPECT_FLOAT_EQ(scaled[i], c.scaled);
+        EXPECT_FLOAT_EQ(unscaled[i], c.unscaled);
+        EXPECT_FLOAT_EQ(scale_value(f.scaler, {f.minimum, f.maximum, f.mean, f.standard_deviation},
+                                    c.input, -2, 4), c.scaled);
+    }
+}
+
+#ifdef OPENNN_HAS_CUDA
+TEST(ScalerParity, MixedBoundaryCasesMatchCudaFp32AndBf16)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+    const auto cases = boundary_cases();
+    const auto inputs = mixed_inputs(cases);
+    for (bool inverse : {false, true})
+    {
+        const auto fp32 = run_on_gpu(inputs, inverse, -2, 4);
+        const auto bf16 = run_on_gpu<Eigen::bfloat16>(inputs, inverse, -2, 4);
+        for (size_t i = 0; i < cases.size(); ++i)
+        {
+            SCOPED_TRACE(cases[i].feature.name);
+            const float expected = inverse ? cases[i].unscaled : cases[i].scaled;
+            EXPECT_FLOAT_EQ(fp32[i], expected);
+            EXPECT_FLOAT_EQ(bf16[i], float(Eigen::bfloat16(expected)));
+        }
+    }
+}
+#endif

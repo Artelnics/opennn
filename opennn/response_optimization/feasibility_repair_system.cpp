@@ -430,8 +430,6 @@ static bool calculate_scaling_derivatives(const Scaling& layer, VectorR& values,
         const Descriptives& descriptive = descriptives[size_t(i)];
         derivatives(i) = (layer.is_inverse() ? unscaling_affine : scaling_affine)
             (scaler, descriptive, layer.get_min_range(), layer.get_max_range()).slope;
-        if (layer.is_inverse() && scaler == ScalerMethod::StandardDeviation
-         && descriptive.standard_deviation <= EPSILON) derivatives(i) = 0.0f;
     }
     TensorView buffer(values.data(), {1, values.size()}, Type::FP32, Device::CPU);
     (layer.is_inverse() ? unscale : scale)(buffer, operation->minimums, operation->maximums,

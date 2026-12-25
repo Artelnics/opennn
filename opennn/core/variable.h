@@ -5,6 +5,7 @@
 
 #include "opennn/core/opennn_types.h"
 #include "opennn/core/enum_map.h"
+#include "opennn/core/scaling_math.h"
 
 namespace opennn
 {
@@ -34,16 +35,6 @@ inline VariableType string_to_variable_type(string_view name)
 {
     return variable_type_map().from_string(name);
 }
-
-enum class ScalerMethod
-{
-    None,
-    MinimumMaximum,
-    MeanStandardDeviation,
-    StandardDeviation,
-    Logarithm,
-    ImageMinMax
-};
 
 inline const EnumMap<ScalerMethod>& scaler_method_map()
 {

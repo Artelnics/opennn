@@ -148,6 +148,7 @@ public:
         VariableRole,
         const FeatureScaling&,
         Index) override;
+    bool configure_training_inputs(bool apply_in_batch) override;
     void clear_training_scaling() noexcept override;
     void enable_device_residency() override;
 
@@ -209,7 +210,7 @@ protected:
     pair<vector<Index>, Index> correlation_lags(Index) const;
     void fill_window_features(const vector<Index>&, const vector<Index>&, float*,
                               Index row_offset, Index steps, bool feature_major,
-                              ColumnContiguity) const;
+                              FillMode, ColumnContiguity) const;
 
     string missing_values_label = "NA";
     NumberFormat number_format;
@@ -229,7 +230,7 @@ protected:
     void fill_features(const vector<Index>&,
                        const vector<Index>&,
                        float*,
-                       ColumnContiguity column_contiguity = ColumnContiguity::Unknown) const;
+                       FillMode, ColumnContiguity column_contiguity = ColumnContiguity::Unknown) const;
 
     void fill_from_binary_cache(const vector<Index>&,
                                 const vector<Index>&,
@@ -254,6 +255,8 @@ protected:
     void clear_cache_derived_state();
     void refresh_cache_statistics();
     vector<Descriptives> compute_descriptives_streaming(const vector<Index>&) const;
+    vector<Descriptives> fit_scaling_descriptives(const vector<Index>& features,
+                                                  vector<Descriptives>& binary_descriptives) const;
 
     DateFormat configure_csv_columns(vector<string_view>&, char, bool);
     void load_csv_data(const vector<string_view>&, char, bool, DateFormat);
@@ -285,6 +288,7 @@ protected:
     };
 
     vector<TrainingTransform> training_transforms;
+    bool defer_input_scaling = false;
 
     DateFormat infer_column_types(const vector<string_view>&, char, bool has_quotes = false);
 

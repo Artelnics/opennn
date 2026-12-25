@@ -1234,7 +1234,7 @@ static VectorR calculate_class_weights(const Dataset& dataset)
     const vector<Index> target_indices = dataset.get_feature_indices(VariableRole::Target);
 
     MatrixR targets(ssize(training_indices), ssize(target_indices));
-    dataset.fill_targets(training_indices, target_indices, targets.data(), FillMode::Inference);
+    dataset.fill_targets(training_indices, target_indices, targets.data(), FillMode::Validation);
 
     const VectorR counts = targets.colwise().sum().transpose();
     const auto present = counts.array() > 0.0f;
@@ -1265,7 +1265,7 @@ void Loss::set_normalization_coefficient()
         dataset->fill_targets(training_indices,
                               dataset->get_feature_indices(VariableRole::Target),
                               targets.data(),
-                              FillMode::Inference);
+                              FillMode::Validation);
 
         const VectorR targets_mean = mean(targets);
         const float coefficient = (targets.rowwise() - targets_mean.transpose()).squaredNorm();

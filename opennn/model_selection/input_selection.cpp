@@ -8,6 +8,7 @@
 #include "opennn/model_selection/growing_inputs.h"
 #include "opennn/model_selection/selection_utilities.h"
 #include "opennn/network/network.h"
+#include "opennn/network/layers/scaling_layer.h"
 #include "opennn/training/training.h"
 
 namespace opennn
@@ -51,7 +52,8 @@ void InputSelection::install_optimal_inputs(Network* network,
     configure_network_inputs(network, dataset,
                                     dataset->get_features_number(VariableRole::Input));
 
-    apply_input_scaling(network, capture_input_scaling(dataset));
+    if (auto* endpoint = find_scaling_endpoint(*network, VariableRole::Input, dataset->get_input_source_index()))
+        apply_input_scaling(*endpoint, capture_input_scaling(dataset));
 }
 
 InputSelectionResult::InputSelectionResult(const Index maximum_epochs)

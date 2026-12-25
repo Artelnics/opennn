@@ -45,6 +45,7 @@ struct ParameterSnapshot
 FeatureScaling capture_input_scaling(Dataset*);
 
 void apply_input_scaling(Network*, FeatureScaling);
+void apply_input_scaling(FeatureScalingEndpoint&, FeatureScaling);
 
 ParameterSnapshot capture_parameter_snapshot(Network*);
 

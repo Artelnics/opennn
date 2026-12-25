@@ -35,6 +35,40 @@ public:
 
 }
 
+TEST(Evaluation, ActiveTrainingScalingKeepsInferenceInModelUnits)
+{
+    TabularDataset dataset(3, {1}, {1});
+    MatrixR data(3, 2);
+    data << 5, 50, 7, 70, 9, 90;
+    dataset.set_data(data);
+    dataset.set_sample_roles("Testing");
+    dataset.set_variable_scalers("MeanStandardDeviation");
+    FeatureScaling saved{{Descriptives(0, 10, 5, 2)}, {ScalerMethod::MeanStandardDeviation}};
+    saved.keep_descriptives = true;
+    auto input = dataset.prepare_training_scaling(VariableRole::Input, saved, 1);
+    saved.descriptives = {Descriptives(0, 100, 50, 20)};
+    auto target = dataset.prepare_training_scaling(VariableRole::Target, saved, 1);
+    Network network;
+    auto scale = make_unique<Scaling>(Shape{1});
+    scale->set_feature_scaling(input);
+    network.add_layer(std::move(scale));
+    auto unscale = make_unique<Scaling>(Scaling::Direction::Inverse, Shape{1});
+    unscale->set_feature_scaling(target);
+    network.add_layer(std::move(unscale));
+    network.compile(Device::CPU);
+    const auto [targets, predictions] = Evaluation(&network, &dataset).get_targets_and_outputs("Testing");
+    EXPECT_TRUE(targets.isApprox(data.rightCols(1)));
+    EXPECT_TRUE(predictions.isApprox(targets));
+    const auto features = dataset.get_feature_selection();
+    for (FillMode mode : {FillMode::Training, FillMode::Validation})
+    {
+        Batch batch(3, &dataset, {Device::CPU, Type::FP32, 0});
+        batch.fill({0, 1, 2}, features, mode);
+        EXPECT_FLOAT_EQ(batch.get_inputs().front().as_float()[2], 2);
+        EXPECT_FLOAT_EQ(batch.get_targets().as_float()[2], 2);
+    }
+}
+
 TEST(Evaluation, BatchedInferenceReadsTargetsOnceAndPreservesSampleOrderAndShape)
 {
     const ScopeExit reset_configuration([] { Configuration::instance().set(Device::CPU, Type::FP32); });
@@ -115,6 +149,38 @@ TEST(Evaluation, RegressionAnalysisRequiresNetworkDatasetAndTestingSamples)
         EXPECT_THROW(evaluation.calculate_error_data(), runtime_error);
         EXPECT_THROW(evaluation.calculate_percentage_error_data(), runtime_error);
     }
+}
+
+TEST(Evaluation, ErrorRangesOnlyUseOutputScalingAfterTheTrainableLayers)
+{
+    Network network;
+    auto internal = make_unique<Scaling>(Scaling::Direction::Inverse, Shape{1});
+    internal->set_feature_scaling({{Descriptives(0, 100, 0, 1)}, {ScalerMethod::None}});
+    network.add_layer(std::move(internal));
+    network.add_layer(make_unique<opennn::Dense>(Shape{1}, Shape{1}, "Identity"));
+    network.compile(Device::CPU);
+    TabularDataset dataset(1, {1}, {1});
+    MatrixR data(1, 2);
+    data << 0, 3;
+    dataset.set_data(data);
+    dataset.set_sample_roles("Testing");
+    Evaluation evaluation(&network, &dataset);
+    EXPECT_NO_THROW(evaluation.get_targets_and_outputs("Testing"));
+    try
+    {
+        evaluation.calculate_percentage_error_data();
+        FAIL() << "A percentage error needs an output scaling range.";
+    }
+    catch (const runtime_error& error)
+    {
+        EXPECT_STREQ(error.what(), "Output scaling endpoint not found.\n");
+    }
+    auto output = make_unique<Scaling>(Scaling::Direction::Inverse, Shape{1});
+    output->set_feature_scaling({{Descriptives(0, 6, 0, 1)}, {ScalerMethod::None}});
+    network.add_layer(std::move(output));
+    network.compile(Device::CPU);
+    network.get_parameters_map().setZero();
+    EXPECT_FLOAT_EQ(abs(evaluation.calculate_percentage_error_data()(0, 0)), 50.0f);
 }
 
 TEST(Evaluation, ErrorData)

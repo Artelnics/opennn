@@ -7,6 +7,7 @@
 #include "opennn/dataset/dataset.h"
 #include "opennn/model_selection/cross_validation.h"
 #include "opennn/network/network.h"
+#include "opennn/network/layers/scaling_layer.h"
 #include "opennn/training/training_result.h"
 #include "opennn/training/training.h"
 
@@ -206,17 +207,16 @@ FeatureScaling capture_input_scaling(Dataset* dataset)
 
 void apply_input_scaling(Network* network, FeatureScaling input_scaling)
 {
-    for (const unique_ptr<Layer>& layer : network->get_layers())
-    {
-        auto* const endpoint = dynamic_cast<FeatureScalingEndpoint*>(layer.get());
-        if (!endpoint || endpoint->get_scaling_role() != VariableRole::Input)
-            continue;
+    if (auto* endpoint = find_scaling_endpoint(*network, VariableRole::Input))
+        apply_input_scaling(*endpoint, std::move(input_scaling));
+}
 
-        const FeatureScaling& current = endpoint->get_feature_scaling();
-        input_scaling.min_range = current.min_range;
-        input_scaling.max_range = current.max_range;
-        return endpoint->set_feature_scaling(input_scaling);
-    }
+void apply_input_scaling(FeatureScalingEndpoint& endpoint, FeatureScaling input_scaling)
+{
+    const FeatureScaling& current = endpoint.get_feature_scaling();
+    input_scaling.min_range = current.min_range;
+    input_scaling.max_range = current.max_range;
+    endpoint.set_feature_scaling(input_scaling);
 }
 
 }

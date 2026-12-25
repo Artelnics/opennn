@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
 #include "tests/common/pch.h"
+#include "tests/common/test_helpers.h"
 
 #include "opennn/dataset/dataset.h"
 #include "opennn/dataset/tabular_dataset.h"
@@ -1185,6 +1186,47 @@ TEST(TabularDataset, BinaryFileStorageStreamsCsvToCache)
 
     filesystem::remove(csv_path);
     filesystem::remove(cache_path);
+}
+
+TEST(TabularDataset, UnscalingTargetsKeepsTheFittedInputStatistics)
+{
+    const opennn_test::TempDir dir("scaling_roles");
+    const auto csv = dir.path / "values.csv";
+    create_temp_csv_file(csv.string(), "x;y\n0;1\n10;2\n20;3\n100;4\n");
+    for (const auto storage : {Dataset::StorageMode::Matrix, Dataset::StorageMode::BinaryFile})
+    {
+        TabularDataset dataset;
+        dataset.set_display(false);
+        dataset.set_storage_mode(storage);
+        dataset.set_binary_cache_path(dir.path / "values.bin");
+        dataset.set_data_path(csv);
+        dataset.set_separator(Dataset::Separator::Semicolon);
+        dataset.set_has_header(true);
+        dataset.read_csv();
+        dataset.set_variable_indices({0}, {1});
+        dataset.set_variable_scalers("MinimumMaximum");
+        dataset.set_sample_roles(SampleRole::Training);
+        dataset.set_sample_role(3, SampleRole::Validation);
+
+        const auto inputs = dataset.scale_features("Input");
+        const auto targets = dataset.scale_features("Target");
+        float value;
+        dataset.fill_inputs({2}, {0}, &value, FillMode::Training);
+        EXPECT_FLOAT_EQ(value, 1.0f);
+        dataset.unscale_features("Target", targets);
+        dataset.fill_inputs({2}, {0}, &value, FillMode::Training);
+        EXPECT_FLOAT_EQ(value, 1.0f);
+        dataset.fill_targets({2}, {1}, &value, FillMode::Training);
+        EXPECT_FLOAT_EQ(value, 3.0f);
+
+        dataset.unscale_features("Input", inputs);
+        dataset.fill_inputs({2}, {0}, &value, FillMode::Training);
+        EXPECT_FLOAT_EQ(value, 20.0f);
+        dataset.set_sample_roles(SampleRole::Training);
+        dataset.scale_features("Input");
+        dataset.fill_inputs({2}, {0}, &value, FillMode::Training);
+        EXPECT_FLOAT_EQ(value, -0.6f);
+    }
 }
 
 TEST(TabularDataset, ConcurrentBinaryFillsReadPreparedStatistics)

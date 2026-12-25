@@ -4,6 +4,7 @@
 #pragma once
 
 #include "opennn/core/opennn_types.h"
+#include "opennn/core/scaling_math.h"
 
 namespace opennn
 {
@@ -60,10 +61,20 @@ struct ImageTransformParameters
     Index cut_y = 0;
 };
 
-struct ImageChannelScale
+// Region records follow the channel scales in the shared CPU/CUDA metadata buffer.
+struct alignas(ImageRegion) ImageChannelScale
 {
     float scale = 1.0f / 255.0f;
     float offset = 0.0f;
+    float center = 0.0f;
+    float divisor = 1.0f;
+    bool logarithmic = false;
+
+    EIGEN_DEVICE_FUNC float apply(float x) const
+    {
+        if (logarithmic) return scaling_detail::scale_logarithm(x);
+        return scale == 0.0f ? offset : scaling_detail::Factors{center, divisor, scale, offset}.apply(x);
+    }
 };
 
 struct ImageTransformBatch
@@ -81,6 +92,7 @@ struct ImageTransformBatch
     bool float_input = false;
     bool enabled = false;
     bool mosaic = false;
+    bool extended_scaling = false;
 
     Index pixels() const { return height * width * channels; }
     Index source_bytes() const { return sources * pixels() * (float_input ? sizeof(float) : 1); }

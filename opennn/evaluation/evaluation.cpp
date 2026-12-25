@@ -10,7 +10,7 @@
 
 #include "opennn/dataset/dataset.h"
 #include "opennn/core/parallel_algorithms.h"
-#include "opennn/core/scaling.h"
+#include "opennn/network/layers/scaling_layer.h"
 #include "opennn/network/network.h"
 #include "opennn/core/statistics.h"
 #include "opennn/training/error_functions.h"
@@ -20,18 +20,11 @@
 namespace opennn
 {
 
-static const FeatureScaling& get_output_scaling(const Network& network)
+static VectorR get_scaling_ranges(const Network& network, Index outputs_number)
 {
-    for (const unique_ptr<Layer>& layer : network.get_layers())
-        if (const auto* endpoint = dynamic_cast<const FeatureScalingEndpoint*>(layer.get());
-            endpoint && endpoint->get_scaling_role() == VariableRole::Target)
-            return endpoint->get_feature_scaling();
-
-    throw runtime_error("Output scaling endpoint not found.\n");
-}
-
-static VectorR get_scaling_ranges(const FeatureScaling& scaling, Index outputs_number)
-{
+    const auto* endpoint = find_scaling_endpoint(network, VariableRole::Target);
+    if (!endpoint) throw runtime_error("Output scaling endpoint not found.\n");
+    const auto& scaling = endpoint->get_feature_scaling();
     throw_if(ssize(scaling.descriptives) != outputs_number,
              "Output scaling expects {} features, got {}.",
              outputs_number, scaling.descriptives.size());
@@ -207,8 +200,7 @@ Tensor3 Evaluation::calculate_error_data() const
     const Index testing_samples_number = testing.first.rows();
     const Index outputs_number = testing.second.cols();
 
-    const VectorR ranges = get_scaling_ranges(
-        get_output_scaling(*network), outputs_number);
+    const VectorR ranges = get_scaling_ranges(*network, outputs_number);
 
     Tensor3 error_data(testing_samples_number, 3, outputs_number);
 
@@ -230,8 +222,7 @@ MatrixR Evaluation::calculate_percentage_error_data() const
 {
     const auto [targets, outputs] = get_targets_and_outputs("Testing");
 
-    const VectorR ranges = get_scaling_ranges(
-        get_output_scaling(*network), outputs.cols());
+    const VectorR ranges = get_scaling_ranges(*network, outputs.cols());
     const MatrixR errors = targets - outputs;
     MatrixR error_data = ((errors.array() * 100.0f).rowwise() / ranges.transpose().array()).matrix();
     error_data = error_data.array().isFinite().select(error_data.array(), 0.0f).matrix();

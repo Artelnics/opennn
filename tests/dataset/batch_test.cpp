@@ -65,8 +65,6 @@ TEST(BatchTest, PrefetchSessionWakesWaitersWithTheWorkerError)
     EXPECT_THROW(session.wait(0), runtime_error);
 }
 
-#ifdef OPENNN_HAS_CUDA
-
 namespace
 {
 
@@ -85,13 +83,78 @@ public:
     bool fail = false;
 };
 
-std::array<float, 4> read_cuda_dataset_batch(TabularDataset& dataset)
+}
+
+TEST(BatchTest, PrefetchReturnsBatchToQueueWhenFillThrows)
+{
+    ThreadRecordingDataset dataset;
+    dataset.fail = true;
+    const auto features = dataset.get_feature_selection();
+    const vector<vector<Index>> batches{{0, 1}};
+    Batch batch(2, &dataset, {Device::CPU, Type::FP32, 0});
+    ThreadSafeQueue<Batch*> queue;
+    queue.push(&batch);
+    {
+        BatchPrefetchSession session(queue, batches, features, FillMode::Training, 1);
+        try
+        {
+            session.wait(0);
+            FAIL() << "Expected the fill error from the prefetch worker";
+        }
+        catch (const runtime_error& error)
+        {
+            EXPECT_STREQ(error.what(), "test fill failure");
+        }
+    }
+
+    queue.close();
+    Batch* returned = nullptr;
+    ASSERT_TRUE(queue.wait_pop(returned));
+    EXPECT_EQ(returned, &batch);
+    EXPECT_FALSE(queue.wait_pop(returned));
+}
+
+TEST(BatchTest, PrefetchWorkersDeliverBatchesInIterationOrder)
+{
+    TabularDataset dataset(4, {1}, {1});
+    MatrixR data(4, 2);
+    data << 10, 0, 20, 1, 30, 0, 40, 1;
+    dataset.set_data(data);
+    const auto features = dataset.get_feature_selection();
+    const vector<vector<Index>> batches{{3}, {1}, {0}, {2}};
+    const EffectiveConfig config{Device::CPU, Type::FP32, 0};
+    Batch first(1, &dataset, config), second(1, &dataset, config);
+    ThreadSafeQueue<Batch*> queue;
+    queue.push(&first);
+    queue.push(&second);
+    atomic<int> fills{0};
+    {
+        BatchPrefetchSession session(queue, batches, features, FillMode::Validation, 2,
+                                     [&](auto, auto) { ++fills; });
+        for (Index i = 0; i < Index(batches.size()); ++i)
+        {
+            Batch* batch = session.wait(i);
+            ASSERT_NE(batch, nullptr);
+            EXPECT_EQ(*batch->get_inputs().front().as<float>(), data(batches[size_t(i)][0], 0));
+            queue.push(batch);
+        }
+    }
+    EXPECT_EQ(fills.load(), 4);
+}
+
+#ifdef OPENNN_HAS_CUDA
+
+namespace
+{
+
+std::array<float, 4> read_cuda_dataset_batch(TabularDataset& dataset, FillMode mode = FillMode::Validation,
+                                            bool expect_resident = true)
 {
     const EffectiveConfig config{Device::CUDA, Type::FP32, 0};
     Batch staged(2, &dataset, config, true);
     Batch destination(2, &dataset, config);
-    staged.fill({0, 1}, dataset.get_feature_selection(), FillMode::Inference);
-    EXPECT_TRUE(staged.device_gather.has_value());
+    staged.fill({0, 1}, dataset.get_feature_selection(), mode);
+    EXPECT_EQ(staged.device_gather.has_value(), expect_resident);
     const DeviceStream stream = device::get_compute_stream();
     staged.upload_to_device_batch_async(destination, stream);
     std::array<float, 4> values{};
@@ -172,6 +235,8 @@ TEST(BatchTest, TrainingScalingRefreshesCudaBatchesWithoutLosingInputTransform)
     dataset.enable_device_residency();
     EXPECT_EQ(read_cuda_dataset_batch(dataset),
               (std::array<float, 4>{-1.0f, 1.0f, -1.0f, 1.0f}));
+    EXPECT_EQ(read_cuda_dataset_batch(dataset, FillMode::Inference, false),
+              (std::array<float, 4>{1.0f, 2.0f, 10.0f, 20.0f}));
 
     FeatureScaling target_scaling;
     target_scaling.min_range = 0.0f;

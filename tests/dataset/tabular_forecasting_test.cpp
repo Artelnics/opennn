@@ -90,10 +90,14 @@ TEST(TabularForecasting, WindowLayoutsAndScaledPaddingAreIndependentOfColumnOrde
     dataset.prepare_training_scaling(VariableRole::Input, scaling, 2);
     std::array<float, 4> contiguous;
     std::array<float, 4> reordered;
-    dataset.fill_inputs({7}, {0, 1}, contiguous.data(), FillMode::Inference);
-    dataset.fill_inputs({7}, {1, 0}, reordered.data(), FillMode::Inference);
+    dataset.fill_inputs({7}, {0, 1}, contiguous.data(), FillMode::Validation);
+    dataset.fill_inputs({7}, {1, 0}, reordered.data(), FillMode::Validation);
     EXPECT_EQ(contiguous, (std::array<float, 4>{1.25f, 1.25f, 0, 0}));
     EXPECT_EQ(reordered, contiguous);
+    dataset.fill_inputs({7}, {0, 1}, contiguous.data(), FillMode::Inference);
+    dataset.fill_inputs({7}, {1, 0}, reordered.data(), FillMode::Inference);
+    EXPECT_EQ(contiguous, (std::array<float, 4>{17.5f, 114.5f, 0, 0}));
+    EXPECT_EQ(reordered, (std::array<float, 4>{114.5f, 17.5f, 0, 0}));
 }
 
 TEST(TabularForecasting, BinaryWindowsShareStorageScalingAndJsonMetadata)
@@ -140,20 +144,6 @@ TEST(TabularForecasting, BinaryWindowsShareStorageScalingAndJsonMetadata)
         dataset->prepare_training_scaling(VariableRole::Input, FeatureScaling{}, 2);
         dataset->prepare_training_scaling(VariableRole::Target, FeatureScaling{}, 4);
     }
-    for (const vector<Index>& columns : {vector<Index>{0, 1}, vector<Index>{1, 0}})
-    {
-        std::array<float, 18> expected;
-        std::array<float, 18> actual;
-        memory.fill_inputs({0, 4, 7}, columns, expected.data(), FillMode::Inference);
-        binary.fill_inputs({0, 4, 7}, columns, actual.data(), FillMode::Inference);
-        for (size_t i = 0; i < actual.size(); ++i) EXPECT_NEAR(actual[i], expected[i], 1.0e-6f);
-    }
-    std::array<float, 12> expected_targets;
-    std::array<float, 12> actual_targets;
-    memory.fill_targets({0, 4, 7}, {2, 3}, expected_targets.data(), FillMode::Inference);
-    binary.fill_targets({0, 4, 7}, {2, 3}, actual_targets.data(), FillMode::Inference);
-    for (size_t i = 0; i < actual_targets.size(); ++i)
-        EXPECT_NEAR(actual_targets[i], expected_targets[i], 1.0e-6f);
 
     Json document;
     binary.to_JSON(document);
@@ -167,9 +157,27 @@ TEST(TabularForecasting, BinaryWindowsShareStorageScalingAndJsonMetadata)
     EXPECT_EQ(restored.get_sample_roles(), binary.get_sample_roles());
     restored.prepare_training_scaling(VariableRole::Input, FeatureScaling{}, 2);
     restored.prepare_training_scaling(VariableRole::Target, FeatureScaling{}, 4);
-    restored.fill_targets({0, 4, 7}, {2, 3}, actual_targets.data(), FillMode::Inference);
-    for (size_t i = 0; i < actual_targets.size(); ++i)
-        EXPECT_NEAR(actual_targets[i], expected_targets[i], 1.0e-6f);
+
+    for (auto mode : {FillMode::Validation, FillMode::Inference})
+    {
+        for (const vector<Index>& columns : {vector<Index>{0, 1}, vector<Index>{1, 0}})
+        {
+            std::array<float, 18> expected;
+            std::array<float, 18> actual;
+            memory.fill_inputs({0, 4, 7}, columns, expected.data(), mode);
+            binary.fill_inputs({0, 4, 7}, columns, actual.data(), mode);
+            for (size_t i = 0; i < actual.size(); ++i) EXPECT_NEAR(actual[i], expected[i], 1.0e-6f);
+        }
+        std::array<float, 12> expected_targets;
+        std::array<float, 12> actual_targets;
+        memory.fill_targets({0, 4, 7}, {2, 3}, expected_targets.data(), mode);
+        binary.fill_targets({0, 4, 7}, {2, 3}, actual_targets.data(), mode);
+        for (size_t i = 0; i < actual_targets.size(); ++i)
+            EXPECT_NEAR(actual_targets[i], expected_targets[i], 1.0e-6f);
+        restored.fill_targets({0, 4, 7}, {2, 3}, actual_targets.data(), mode);
+        for (size_t i = 0; i < actual_targets.size(); ++i)
+            EXPECT_NEAR(actual_targets[i], expected_targets[i], 1.0e-6f);
+    }
 }
 
 TEST(TabularForecasting, MissingRowsExcludeEveryAffectedWindow)
@@ -265,30 +273,33 @@ TEST(TabularForecasting, CudaWindowsMatchHostForResidentAndBf16Staging)
     const vector<Index> samples{0, 4, 7};
     std::array<float, 18> expected_inputs;
     std::array<float, 12> expected_targets;
-    dataset.fill_inputs(samples, {0, 1}, expected_inputs.data(), FillMode::Inference);
-    dataset.fill_targets(samples, {2, 3}, expected_targets.data(), FillMode::Inference);
-    for (const Type precision : {Type::FP32, Type::BF16})
+    for (FillMode mode : {FillMode::Validation, FillMode::Inference})
     {
-        if (precision == Type::BF16 && device::cuda_compute_capability() < 80) continue;
-        SCOPED_TRACE(precision == Type::FP32 ? "FP32" : "BF16");
-        const EffectiveConfig config{Device::CUDA, precision, 0};
-        Batch staged(3, &dataset, config, true);
-        Batch destination(3, &dataset, config);
-        staged.fill(samples, dataset.get_feature_selection(), FillMode::Inference);
-        EXPECT_EQ(staged.device_gather.has_value(), precision == Type::FP32);
-        const DeviceStream stream = device::get_compute_stream();
-        staged.upload_to_device_batch_async(destination, stream);
-        std::array<float, 18> actual_inputs;
-        std::array<float, 12> actual_targets;
-        copy_device_to_host_float(destination.input.buffer.data(), precision,
-                                  Index(actual_inputs.size()), actual_inputs.data(), stream);
-        copy_device_to_host_float(destination.target.buffer.data(), Type::FP32,
-                                  Index(actual_targets.size()), actual_targets.data(), stream);
-        device::synchronize(stream);
-        for (size_t i = 0; i < actual_inputs.size(); ++i)
-            EXPECT_NEAR(actual_inputs[i], expected_inputs[i], precision == Type::BF16 ? 0.004f : 1.0e-6f);
-        for (size_t i = 0; i < actual_targets.size(); ++i)
-            EXPECT_NEAR(actual_targets[i], expected_targets[i], 1.0e-6f);
+        dataset.fill_inputs(samples, {0, 1}, expected_inputs.data(), mode);
+        dataset.fill_targets(samples, {2, 3}, expected_targets.data(), mode);
+        for (const Type precision : {Type::FP32, Type::BF16})
+        {
+            if (precision == Type::BF16 && device::cuda_compute_capability() < 80) continue;
+            SCOPED_TRACE(precision == Type::FP32 ? "FP32" : "BF16");
+            const EffectiveConfig config{Device::CUDA, precision, 0};
+            Batch staged(3, &dataset, config, true);
+            Batch destination(3, &dataset, config);
+            staged.fill(samples, dataset.get_feature_selection(), mode);
+            EXPECT_EQ(staged.device_gather.has_value(), precision == Type::FP32 && mode == FillMode::Validation);
+            const DeviceStream stream = device::get_compute_stream();
+            staged.upload_to_device_batch_async(destination, stream);
+            std::array<float, 18> actual_inputs;
+            std::array<float, 12> actual_targets;
+            copy_device_to_host_float(destination.input.buffer.data(), precision,
+                                      Index(actual_inputs.size()), actual_inputs.data(), stream);
+            copy_device_to_host_float(destination.target.buffer.data(), Type::FP32,
+                                      Index(actual_targets.size()), actual_targets.data(), stream);
+            device::synchronize(stream);
+            for (size_t i = 0; i < actual_inputs.size(); ++i)
+                EXPECT_NEAR(actual_inputs[i], expected_inputs[i], precision == Type::BF16 ? 0.004f : 1.0e-6f);
+            for (size_t i = 0; i < actual_targets.size(); ++i)
+                EXPECT_NEAR(actual_targets[i], expected_targets[i], 1.0e-6f);
+        }
     }
     dataset.configure_forecasting(2);
     EXPECT_FALSE(dataset.is_device_resident());
@@ -496,4 +507,36 @@ TEST(TabularForecasting, TrainingScalingExpandsMultiStepTargetsWithoutMutatingDa
     EXPECT_FLOAT_EQ(effective.descriptives[0].maximum,
                     effective.descriptives[1].maximum);
     EXPECT_TRUE(dataset.Dataset::get_data().isApprox(raw, 0.0f));
+}
+
+TEST(TabularForecasting, ReusedDescriptivesFollowTheTargetThenHorizonLayout)
+{
+    TabularDataset dataset(8, {2}, {2});
+    dataset.set_data(forecasting_rows(8));
+    dataset.set_variable_scalers("MinimumMaximum");
+    dataset.configure_forecasting(2, 3, true);
+    dataset.set_sample_roles(SampleRole::Training);
+    FeatureScaling fitted = dataset.prepare_training_scaling(VariableRole::Target, {}, 6);
+    ASSERT_EQ(fitted.size(), 6);
+    ASSERT_NE(fitted.descriptives[0].minimum, fitted.descriptives[3].minimum);
+    std::array<float, 6> expected;
+    dataset.fill_targets({0}, {2, 3}, expected.data(), FillMode::Training);
+    fitted.keep_descriptives = true;
+    FeatureScaling per_variable = fitted;
+    per_variable.descriptives = {fitted.descriptives[0], fitted.descriptives[3]};
+    per_variable.scalers.resize(2);
+    for (const FeatureScaling* saved : {&fitted, &per_variable})
+    {
+        dataset.clear_training_scaling();
+        const auto restored = dataset.prepare_training_scaling(VariableRole::Target, *saved, 6);
+        ASSERT_EQ(restored.size(), 6);
+        for (size_t i = 0; i < 6; ++i)
+        {
+            EXPECT_FLOAT_EQ(restored.descriptives[i].minimum, fitted.descriptives[i].minimum);
+            EXPECT_FLOAT_EQ(restored.descriptives[i].maximum, fitted.descriptives[i].maximum);
+        }
+        std::array<float, 6> actual;
+        dataset.fill_targets({0}, {2, 3}, actual.data(), FillMode::Training);
+        EXPECT_EQ(actual, expected);
+    }
 }

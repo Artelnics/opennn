@@ -1103,9 +1103,6 @@ void Dataset::fill_batch(Batch& batch,
                          const FeatureSelection& features,
                          FillMode mode) const
 {
-    throw_if(Index(sample_indices.size()) != batch.batch_size,
-             "fill_batch sample count does not match the batch size.");
-
     if (can_device_gather(batch, features))
     {
         start_device_gather(batch, sample_indices, features);
@@ -1126,13 +1123,18 @@ DeviceGather& Dataset::start_device_gather(Batch& batch,
                                            const vector<Index>& sample_indices,
                                            const FeatureSelection& features) const
 {
+    throw_if(ssize(sample_indices) != batch.batch_size, "fill_batch sample count does not match the batch size.");
     DeviceGather& gather = batch.device_gather
         ? *batch.device_gather
         : batch.device_gather.emplace();
 
     gather.row_indices.resize(sample_indices.size());
-    ranges::transform(sample_indices, gather.row_indices.begin(),
-                      [](Index sample_index) { return int(sample_index); });
+    const Index rows = get_samples_number();
+    ranges::transform(sample_indices, gather.row_indices.begin(), [rows](Index row)
+    {
+        throw_if(row < 0 || row >= rows, "Resident batch sample index {} is outside the dataset.", row);
+        return int(row);
+    });
     gather.input_col_offset = features.inputs.empty() ? 0 : features.inputs.front();
     gather.target_col_offset = features.targets.empty() ? 0 : features.targets.front();
 
@@ -1144,6 +1146,7 @@ void Dataset::fill_batch_host(Batch& batch,
                               const FeatureSelection& features,
                               FillMode mode) const
 {
+    throw_if(ssize(sample_indices) != batch.batch_size, "fill_batch sample count does not match the batch size.");
     const vector<Index>& input_indices = features.inputs;
     const vector<Index>& decoder_indices = features.decoder;
     const vector<Index>& target_indices = features.targets;

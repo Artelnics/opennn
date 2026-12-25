@@ -13,6 +13,8 @@
 #include "opennn/training/training.h"
 #include "opennn/model_selection/model_selection.h"
 #include "opennn/models/models.h"
+#include "opennn/network/layers/dense_layer.h"
+#include "opennn/network/layers/scaling_layer.h"
 #include "opennn/model_selection/growing_neurons.h"
 #include "opennn/model_selection/growing_inputs.h"
 #include "opennn/model_selection/genetic_algorithm.h"
@@ -27,6 +29,8 @@ namespace
 class InputSelectionProbe final : public InputSelection
 {
 public:
+    using InputSelection::install_optimal_inputs;
+
     void configure(Network* network, Dataset* dataset, Index input_features)
     {
         configure_network_inputs(network, dataset, input_features);
@@ -392,6 +396,33 @@ TEST(ModelSelectionTest, AppliesInputScalingThroughEndpointContract)
     EXPECT_FLOAT_EQ(actual.descriptives[1].maximum, 6.0f);
     EXPECT_FLOAT_EQ(actual.min_range, -2.0f);
     EXPECT_FLOAT_EQ(actual.max_range, 2.0f);
+}
+
+TEST(ModelSelectionTest, InputScalingOnlyConfiguresAnExternalEndpoint)
+{
+    FeatureScaling selected{{Descriptives(10, 20, 15, 2)}, {ScalerMethod::MinimumMaximum}};
+    Network network;
+    network.add_layer(make_unique<opennn::Dense>(Shape{1}, Shape{1}, "Identity"));
+    network.add_layer(make_unique<Scaling>(Shape{1}, ScalerMethod::None));
+    EXPECT_NO_THROW(apply_input_scaling(&network, selected));
+    struct DatasetWithoutScaling : TabularDataset
+    {
+        using TabularDataset::TabularDataset;
+        FeatureScaling calculate_used_feature_scaling(VariableRole role) const override
+        {
+            return Dataset::calculate_used_feature_scaling(role);
+        }
+    };
+    DatasetWithoutScaling dataset(2, {1}, {1});
+    InputSelectionProbe selection;
+    EXPECT_NO_THROW(selection.install_optimal_inputs(&network, &dataset, {0}, {1}, {}));
+    EXPECT_EQ(static_cast<Scaling&>(*network.get_layer(1)).get_scalers().front(), ScalerMethod::None);
+
+    Network two_inputs;
+    two_inputs.add_layer(make_unique<Scaling>(Shape{1}), {-2});
+    EXPECT_EQ(find_scaling_endpoint(two_inputs, VariableRole::Input, -1), nullptr);
+    EXPECT_NE(find_scaling_endpoint(two_inputs, VariableRole::Input, -2), nullptr);
+    EXPECT_EQ(find_scaling_endpoint(two_inputs, VariableRole::Target), nullptr);
 }
 
 TEST(InputSelectionFactoryTest, EveryNameConstructs)

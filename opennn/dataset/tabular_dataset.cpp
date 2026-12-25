@@ -301,9 +301,7 @@ void TabularDataset::fill_from_binary_cache(const vector<Index>& sample_indices,
 
         if (method == ScalerMethod::None) continue;
 
-        const Descriptives& desc = cache_transform_descriptives.empty()
-                                 ? cache_feature_descriptives[size_t(column)]
-                                 : cache_transform_descriptives[size_t(column)];
+        const Descriptives& desc = cache_transform_descriptives[size_t(column)];
 
         for (Index i = 0; i < batch_size; ++i)
         {
@@ -378,7 +376,7 @@ vector<Descriptives> TabularDataset::compute_descriptives_streaming(const vector
 }
 
 void TabularDataset::fill_features(const vector<Index>& sample_indices, const vector<Index>& feature_indices,
-                                   float* output, ColumnContiguity column_contiguity) const
+                                   float* output, FillMode mode, ColumnContiguity column_contiguity) const
 {
     if (storage_mode == StorageMode::BinaryFile)
         fill_from_binary_cache(sample_indices, feature_indices, output, column_contiguity);
@@ -387,7 +385,7 @@ void TabularDataset::fill_features(const vector<Index>& sample_indices, const ve
                          span<float>(output, size_t(ssize(sample_indices) * ssize(feature_indices))),
                          column_contiguity);
 
-    apply_training_scaling(feature_indices, output, ssize(sample_indices));
+    if (mode != FillMode::Inference) apply_training_scaling(feature_indices, output, ssize(sample_indices));
 }
 
 float TabularDataset::apply_training_scaling(Index feature_index, float value) const
@@ -425,26 +423,27 @@ void TabularDataset::apply_training_scaling(const vector<Index>& feature_indices
 }
 
 void TabularDataset::fill_inputs(const vector<Index>& sample_indices, const vector<Index>& input_indices,
-                                 float* input_data, FillMode, ColumnContiguity column_contiguity) const
+                                 float* input_data, FillMode mode, ColumnContiguity column_contiguity) const
 {
+    if (defer_input_scaling) mode = FillMode::Inference;
     if (is_forecasting())
         fill_window_features(sample_indices, input_indices, input_data, 0, past_time_steps,
-                              false, column_contiguity);
+                              false, mode, column_contiguity);
     else
-        fill_features(sample_indices, input_indices, input_data, column_contiguity);
+        fill_features(sample_indices, input_indices, input_data, mode, column_contiguity);
 }
 
 void TabularDataset::fill_decoder(const vector<Index>& sample_indices, const vector<Index>& decoder_indices,
-                                  float* decoder_data, FillMode, ColumnContiguity column_contiguity) const
+                                  float* decoder_data, FillMode mode, ColumnContiguity column_contiguity) const
 {
-    fill_features(sample_indices, decoder_indices, decoder_data, column_contiguity);
+    fill_features(sample_indices, decoder_indices, decoder_data, mode, column_contiguity);
 }
 
 void TabularDataset::fill_targets(const vector<Index>& sample_indices, const vector<Index>& target_indices,
-                                  float* target_data, FillMode, ColumnContiguity column_contiguity) const
+                                  float* target_data, FillMode mode, ColumnContiguity column_contiguity) const
 {
     if (!is_forecasting())
-        return fill_features(sample_indices, target_indices, target_data, column_contiguity);
+        return fill_features(sample_indices, target_indices, target_data, mode, column_contiguity);
 
     const Index steps = multi_target ? future_time_steps : 1;
     throw_if(target_shape.size() != detail::checked_index_multiply(
@@ -452,7 +451,7 @@ void TabularDataset::fill_targets(const vector<Index>& sample_indices, const vec
              "TabularDataset target shape does not match the forecasting horizon.");
     fill_window_features(sample_indices, target_indices, target_data,
                           past_time_steps + (multi_target ? 0 : future_time_steps - 1),
-                          steps, multi_target, column_contiguity);
+                          steps, multi_target, mode, column_contiguity);
 }
 
 void TabularDataset::resize_data_from_JSON(Index samples_number)
@@ -966,70 +965,12 @@ FeatureScaling TabularDataset::calculate_used_feature_scaling(VariableRole role)
 void TabularDataset::apply_scaler(Index feature_index, ScalerMethod method,
                                   const Descriptives& desc, bool unscale)
 {
-    if (method == ScalerMethod::None)
+    // The explicit tabular inverse historically leaves these columns untouched.
+    if (unscale && method == ScalerMethod::StandardDeviation && abs(desc.standard_deviation) < EPSILON)
         return;
 
-    auto column = data.col(feature_index);
-
-    constexpr float min_range = -1.0f;
-    constexpr float max_range = 1.0f;
-
-    using enum ScalerMethod;
-    switch (method)
-    {
-    case None:
-        break;
-
-    case MinimumMaximum:
-        if (unscale)
-        {
-            column.array() = (column.array() - min_range) / (max_range - min_range)
-                           * (desc.maximum - desc.minimum) + desc.minimum;
-            break;
-        }
-
-        if (desc.maximum - desc.minimum < EPSILON)
-            column.setZero();
-        else
-            column.array() = scale_minimum_maximum_formula(column.array(), desc, min_range, max_range);
-        break;
-
-    case MeanStandardDeviation:
-        if (!unscale)
-        {
-            if (desc.standard_deviation > EPSILON)
-                column.array() = scale_mean_standard_deviation_formula(column.array(), desc);
-            else
-                column.setZero();
-            break;
-        }
-
-        if (desc.standard_deviation < EPSILON)
-            column.setConstant(desc.mean);
-        else
-            column.array() = desc.mean + column.array() * desc.standard_deviation;
-        break;
-
-    case StandardDeviation:
-        column *= unscale
-            ? (abs(desc.standard_deviation) < EPSILON ? 1.0f : desc.standard_deviation)
-            : (desc.standard_deviation > EPSILON ? 1.0f / desc.standard_deviation : 0.0f);
-        break;
-
-    case Logarithm:
-        if (unscale)
-        {
-            column.array() = column.array().exp();
-            break;
-        }
-        column.array() = column.array().max(EPSILON).log();
-        break;
-
-    case ImageMinMax:
-        if (unscale) column *= 255.0f;
-        else         column /= 255.0f;
-        break;
-    }
+    auto column = data.col(feature_index).array();
+    transform_scaling_column(column, method, desc, -1.0f, 1.0f, unscale);
 }
 
 vector<Descriptives> TabularDataset::scale_data()
@@ -1047,38 +988,39 @@ vector<Descriptives> TabularDataset::scale_data()
     return feature_descriptives;
 }
 
+vector<Descriptives> TabularDataset::fit_scaling_descriptives(const vector<Index>& features,
+                                                              vector<Descriptives>& binary_descriptives) const
+{
+    if (storage_mode != StorageMode::BinaryFile || binary_descriptives.empty())
+    {
+        vector<Index> samples = get_sample_indices(SampleRole::Training);
+        if (samples.empty()) samples = get_used_sample_indices();
+        if (storage_mode != StorageMode::BinaryFile) return descriptives(data, samples, features);
+        binary_descriptives = compute_descriptives_streaming(samples);
+    }
+
+    vector<Descriptives> result(features.size());
+    ranges::transform(features, result.begin(), [&](Index column) { return binary_descriptives[size_t(column)]; });
+    return result;
+}
+
 vector<Descriptives> TabularDataset::scale_features(const string& variable_role)
 {
     invalidate_data();
     const vector<Index> feature_indices = get_feature_indices(variable_role);
-    const vector<ScalerMethod> scalers =
-        get_feature_scaler_methods(string_to_variable_role(variable_role));
-
-    vector<Index> statistic_sample_indices = get_sample_indices(SampleRole::Training);
-    if (statistic_sample_indices.empty())
-        statistic_sample_indices = get_used_sample_indices();
+    const vector<ScalerMethod> scalers = get_feature_scaler_methods(string_to_variable_role(variable_role));
+    const auto feature_descriptives = fit_scaling_descriptives(feature_indices, cache_transform_descriptives);
 
     if (storage_mode == StorageMode::BinaryFile)
     {
-
-        if (cache_transform_descriptives.empty())
-            cache_transform_descriptives = compute_descriptives_streaming(statistic_sample_indices);
-
         if (cache_feature_transforms.empty())
             cache_feature_transforms.assign(size_t(cache_columns_number), ScalerMethod::None);
 
         for (size_t i = 0; i < feature_indices.size(); ++i)
             cache_feature_transforms[size_t(feature_indices[i])] = scalers[i];
 
-        vector<Descriptives> feature_descriptives(feature_indices.size());
-        ranges::transform(feature_indices, feature_descriptives.begin(),
-                          [this](Index feature_index) { return cache_transform_descriptives[size_t(feature_index)]; });
-
         return feature_descriptives;
     }
-
-    const vector<Descriptives> feature_descriptives =
-        calculate_feature_descriptives(variable_role, statistic_sample_indices);
 
     #pragma omp parallel for
     for (Index i = 0; i < Index(feature_indices.size()); ++i)
@@ -1094,8 +1036,7 @@ FeatureScaling TabularDataset::prepare_training_scaling(
 {
     throw_if(!is_one_of(role, VariableRole::Input, VariableRole::Target),
              "TabularDataset supports training scaling only for inputs and targets.");
-    throw_if(!(requested.min_range < requested.max_range),
-             "TabularDataset training scaling range is invalid.");
+    validate_scaling_range(requested.min_range, requested.max_range);
 
     const vector<Index> feature_indices = get_feature_indices(role);
     const vector<Index> input_feature_indices =
@@ -1110,10 +1051,6 @@ FeatureScaling TabularDataset::prepare_training_scaling(
              "TabularDataset {} training scaling expects {} features, got {}.",
              variable_role_to_string(role), scaling_features, expected_features);
 
-    vector<Index> statistic_sample_indices = get_sample_indices(SampleRole::Training);
-    if (statistic_sample_indices.empty())
-        statistic_sample_indices = get_used_sample_indices();
-
     vector<Descriptives> feature_descriptives;
     if (requested.keep_descriptives)
     {
@@ -1121,27 +1058,17 @@ FeatureScaling TabularDataset::prepare_training_scaling(
                  "TabularDataset {} training scaling has no descriptives to keep.",
                  variable_role_to_string(role));
 
-        // One per feature: the first block when they repeat per step ahead.
-        feature_descriptives.assign(requested.descriptives.begin(),
-                                    requested.descriptives.begin() + ssize(feature_indices));
-    }
-    else if (storage_mode == StorageMode::BinaryFile)
-    {
-        const vector<Descriptives> all_descriptives =
-            compute_descriptives_streaming(statistic_sample_indices);
+        // The network stores all horizons of one target together. A compact request
+        // already has one set of descriptives per original column.
+        const size_t stride = requested.size() == scaling_features ? size_t(target_steps) : 1;
         feature_descriptives.reserve(feature_indices.size());
-        ranges::transform(feature_indices,
-                          back_inserter(feature_descriptives),
-                          [&](Index feature)
-                          {
-                              return all_descriptives[size_t(feature)];
-                          });
+        for (size_t i = 0; i < feature_indices.size(); ++i)
+            feature_descriptives.push_back(requested.descriptives[i * stride]);
     }
     else
     {
-        feature_descriptives =
-            calculate_feature_descriptives(variable_role_to_string(role),
-                                            statistic_sample_indices);
+        vector<Descriptives> binary_descriptives;
+        feature_descriptives = fit_scaling_descriptives(feature_indices, binary_descriptives);
     }
 
     const vector<ScalerMethod> feature_scalers = get_feature_scaler_methods(role);
@@ -1197,15 +1124,27 @@ FeatureScaling TabularDataset::prepare_training_scaling(
     return effective;
 }
 
+bool TabularDataset::configure_training_inputs(bool apply_in_batch)
+{
+    defer_input_scaling = !apply_in_batch && !training_transforms.empty()
+        && ranges::any_of(get_feature_indices(VariableRole::Input), [&](Index i)
+           { return training_transforms[i].configured && training_transforms[i].scaler != ScalerMethod::None; });
+    if (defer_input_scaling) disable_device_residency();
+    return apply_in_batch;
+}
+
 void TabularDataset::clear_training_scaling() noexcept
 {
     training_transforms.clear();
+    defer_input_scaling = false;
 
     if (is_device_resident()) disable_device_residency();
 }
 
 void TabularDataset::enable_device_residency()
 {
+    // One resident matrix cannot hold both raw inputs and scaled targets in overlapping columns.
+    if (defer_input_scaling) return;
     if (training_transforms.empty())
         return Dataset::enable_device_residency();
 
@@ -1232,7 +1171,11 @@ void TabularDataset::unscale_features(const string& variable_role,
         for (const Index feature_index : feature_indices)
             cache_feature_transforms[size_t(feature_index)] = ScalerMethod::None;
 
-        cache_transform_descriptives.clear();
+        if (ranges::all_of(cache_feature_transforms, [](ScalerMethod method) { return method == ScalerMethod::None; }))
+        {
+            cache_feature_transforms.clear();
+            cache_transform_descriptives.clear();
+        }
 
         return;
     }
@@ -1874,7 +1817,7 @@ Tensor3 TabularDataset::get_sequence_data(const string& sample_role, const strin
 void TabularDataset::fill_window_features(const vector<Index>& samples,
                                           const vector<Index>& features,
                                           float* output, Index row_offset, Index steps,
-                                          bool feature_major, ColumnContiguity column_contiguity) const
+                                          bool feature_major, FillMode mode, ColumnContiguity column_contiguity) const
 {
     if (samples.empty() || features.empty()) return;
     const Index row_count = get_samples_number();
@@ -1908,14 +1851,14 @@ void TabularDataset::fill_window_features(const vector<Index>& samples,
                     memcpy(destination + step * feature_count,
                            data.data() + (start + step) * data.cols() + features.front(),
                            size_t(feature_count) * sizeof(float));
-            apply_training_scaling(features, destination, valid_steps);
+            if (mode != FillMode::Inference) apply_training_scaling(features, destination, valid_steps);
         }
         else
         {
             vector<Index> rows(size_t(valid_steps), 0);
             iota(rows.begin(), rows.end(), start);
             vector<float> gathered(feature_major ? size_t(valid_steps * feature_count) : 0);
-            fill_features(rows, features, feature_major ? gathered.data() : destination, column_contiguity);
+            fill_features(rows, features, feature_major ? gathered.data() : destination, mode, column_contiguity);
             if (feature_major)
             {
                 for (Index feature = 0; feature < feature_count; ++feature)
@@ -2008,7 +1951,12 @@ void TabularDataset::fill_batch(Batch& batch,
     const Shape expected_target = target_shape.empty() ? Shape{} : Shape({batch.batch_size}).append(target_shape);
     throw_if(batch.input.shape != expected_input || batch.target.shape != expected_target,
              "TabularDataset batch shape is stale; recreate it after changing the dataset layout.");
-    if (!is_forecasting()) return Dataset::fill_batch(batch, sample_indices, features, mode);
+    if (!is_forecasting())
+    {
+        if (mode == FillMode::Inference && !training_transforms.empty())
+            return fill_batch_host(batch, sample_indices, features, mode);
+        return Dataset::fill_batch(batch, sample_indices, features, mode);
+    }
     const vector<Index>& input_indices = features.inputs;
     const vector<Index>& target_indices = features.targets;
 
@@ -2021,6 +1969,7 @@ void TabularDataset::fill_batch(Batch& batch,
              "TabularDataset batch shape does not match the forecasting window.");
 
     if (batch.input.type != Type::BF16
+        && (mode != FillMode::Inference || training_transforms.empty())
         && can_device_gather(batch, features))
     {
         DeviceGather& gather = start_device_gather(batch, sample_indices, features);

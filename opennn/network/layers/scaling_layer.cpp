@@ -4,12 +4,11 @@
 #include "opennn/network/layers/scaling_layer.h"
 
 #include "opennn/core/device_backend.h"
-#include "opennn/core/json.h"
 #include "opennn/core/scaling.h"
-#include "opennn/core/string_utilities.h"
 #include "opennn/core/tensor_operations.h"
 #include "opennn/network/back_propagation.h"
 #include "opennn/network/forward_propagation.h"
+#include "opennn/network/network.h"
 #include "opennn/network/layers/layer_registry.h"
 #ifdef OPENNN_HAS_CUDA
 #include "opennn/network/layers/kernel_scaling.cuh"
@@ -17,6 +16,34 @@
 
 namespace opennn
 {
+
+const FeatureScalingEndpoint* find_scaling_endpoint(const Network& network, VariableRole role, optional<Index> input_source)
+{
+    span<const unique_ptr<Layer>> layers = network.get_layers();
+    if (role == VariableRole::Input)
+    {
+        if (layers.empty()) return nullptr;
+        const auto& sources = network.get_source_layers().front();
+        if (sources.size() != 1 || sources.front() >= 0 || (input_source && sources.front() != *input_source))
+            return nullptr;
+        layers = layers.first(1);
+    }
+    else if (role == VariableRole::Target)
+        layers = layers.subspan(size_t(network.get_last_trainable_layer_index() + 1));
+    else
+        return nullptr;
+
+    for (const auto& layer : layers)
+        if (auto* endpoint = dynamic_cast<const FeatureScalingEndpoint*>(layer.get());
+            endpoint && endpoint->get_scaling_role() == role)
+            return endpoint;
+    return nullptr;
+}
+
+FeatureScalingEndpoint* find_scaling_endpoint(Network& network, VariableRole role, optional<Index> input_source)
+{
+    return const_cast<FeatureScalingEndpoint*>(find_scaling_endpoint(as_const(network), role, input_source));
+}
 
 #ifdef OPENNN_HAS_CUDA
 
@@ -48,81 +75,6 @@ static void scale_gpu(const TensorView& input,
 OPENNN_CUDA_TEMPLATE_STUB(scale_gpu)
 
 #endif
-
-template<typename Column>
-static void scale_column_cpu(Column& column, ScalerMethod method,
-                             const Descriptives& descriptives,
-                             float min_range, float max_range)
-{
-    using enum ScalerMethod;
-
-    switch (method)
-    {
-    case MinimumMaximum:
-        if (descriptives.maximum - descriptives.minimum < EPSILON)
-            column.setZero();
-        else
-            column = scale_minimum_maximum_formula(column, descriptives, min_range, max_range);
-        break;
-    case MeanStandardDeviation:
-        if (descriptives.standard_deviation > EPSILON)
-            column = scale_mean_standard_deviation_formula(column, descriptives);
-        else
-            column.setZero();
-        break;
-    case StandardDeviation:
-        column *= descriptives.standard_deviation > EPSILON
-                ? 1.0f / descriptives.standard_deviation
-                : 0.0f;
-        break;
-    case Logarithm:
-        column = column.max(EPSILON).log();
-        break;
-    case ImageMinMax:
-        column /= 255.0f;
-        break;
-    case None:
-    default:
-        break;
-    }
-}
-
-template<typename Column>
-static void unscale_column_cpu(Column& column, ScalerMethod method,
-                               const Descriptives& descriptives,
-                               float min_range, float max_range)
-{
-    using enum ScalerMethod;
-
-    switch (method)
-    {
-    case MinimumMaximum:
-        throw_if(max_range - min_range < EPSILON, "The range values are not valid.");
-        if (descriptives.maximum - descriptives.minimum < EPSILON)
-            column.setConstant(descriptives.minimum);
-        else
-            column = unscale_minimum_maximum_formula(column, descriptives, min_range, max_range);
-        break;
-    case MeanStandardDeviation:
-        column = unscale_mean_standard_deviation_formula(column, descriptives);
-        break;
-    case StandardDeviation:
-        if (descriptives.standard_deviation > EPSILON)
-            column *= descriptives.standard_deviation;
-        else
-            column.setConstant(descriptives.mean);
-        break;
-    case Logarithm:
-        column = column.exp();
-        break;
-    case ImageMinMax:
-        column *= 255.0f;
-        break;
-    case None:
-    default:
-        break;
-    }
-}
 
 static void scale_cpu(const TensorView& input,
                const TensorView& minimums, const TensorView& maximums,
@@ -157,10 +109,7 @@ static void scale_cpu(const TensorView& input,
                                         means_vector(feature_index),
                                         standard_deviations_vector(feature_index));
 
-        if (inverse)
-            unscale_column_cpu(column, method, descriptives, min_range, max_range);
-        else
-            scale_column_cpu(column, method, descriptives, min_range, max_range);
+        transform_scaling_column(column, method, descriptives, min_range, max_range, inverse);
     }
 }
 
@@ -171,6 +120,7 @@ static void apply_scaling(const TensorView& input,
                           float min_range, float max_range,
                           TensorView& output, bool inverse)
 {
+    validate_scaling_range(min_range, max_range);
     if (input.is_cuda())
         return scale_gpu(input, minimums, maximums, means, standard_deviations, scalers,
                          min_range, max_range, output, inverse);
@@ -237,35 +187,27 @@ VectorR Scaling::get_standard_deviations() const { return descriptives_field(con
 
 void Scaling::set(const Shape& new_input_shape)
 {
-    if (is_inverse()) return set_inverse(new_input_shape.dim_or_zero(0), "unscaling_layer");
-
-    input_shape = new_input_shape;
-
-    set_label("scaling_layer");
-
-    const Index features = input_shape.empty() ? 0 : input_shape.back();
-    config.descriptives.assign(size_t(features), Descriptives(-1.0f, 1.0f, 0.0f, 1.0f));
-    config.scalers.assign(size_t(features), ScalerMethod::MeanStandardDeviation);
-    config.min_range = -1.0f;
-    config.max_range = 1.0f;
-    op_storage_dirty = true;
-
-    check_rank(input_shape, {1, 2, 3}, "Scaling", "input");
+    configure_shape(new_input_shape, true);
+    set_label(is_inverse() ? "unscaling_layer" : "scaling_layer");
 }
 
 void Scaling::apply_input_shape(const Shape& new_input_shape)
 {
-    if (is_inverse()) return apply_inverse_input_shape(new_input_shape);
+    configure_shape(new_input_shape, false);
+}
 
-    const string previous_label = get_label();
-    FeatureScaling previous_config = config;
-
-    set(new_input_shape);
-
-    set_label(previous_label);
-
-    if (previous_config.size() == config.size())
-        config = std::move(previous_config);
+void Scaling::configure_shape(const Shape& shape, bool reset_scaling)
+{
+    check_rank(shape, {1, 2, 3}, is_inverse() ? "Unscaling" : "Scaling", "input");
+    const Index features = shape.empty() ? 0 : shape.back();
+    if (reset_scaling || features != config.size())
+    {
+        const auto method = is_inverse() ? ScalerMethod::MinimumMaximum : ScalerMethod::MeanStandardDeviation;
+        config = {vector<Descriptives>(size_t(features), Descriptives(-1.0f, 1.0f, 0.0f, 1.0f)),
+                  vector<ScalerMethod>(size_t(features), method)};
+        op_storage_dirty = true;
+    }
+    input_shape = is_inverse() ? Shape{features} : shape;
 }
 
 void Scaling::set_descriptives(const vector<Descriptives>& new_descriptives)
@@ -302,16 +244,20 @@ void Scaling::set_scalers(const string& scaler)
 
 void Scaling::set_feature_scaling(const FeatureScaling& scaling)
 {
+    apply_feature_scaling(scaling);
+}
+
+void Scaling::apply_feature_scaling(FeatureScaling scaling)
+{
     throw_if(scaling.descriptives.size() != config.descriptives.size()
              || scaling.scalers.size() != config.scalers.size(),
              "{}::set_feature_scaling: size mismatch (expected {}, got {} descriptives and {} scalers).",
              get_name(), config.descriptives.size(), scaling.descriptives.size(),
              scaling.scalers.size());
-    throw_if(!(scaling.min_range < scaling.max_range),
-             "{}::set_feature_scaling: minimum range must be smaller than maximum range.",
-             get_name());
+    validate_scaling_range(scaling.min_range, scaling.max_range);
 
-    config = {scaling.descriptives, scaling.scalers, scaling.min_range, scaling.max_range};
+    scaling.keep_descriptives = false;
+    config = std::move(scaling);
     op_storage_dirty = true;
     refresh_op_storage(op_storage.get_device());
 }
@@ -413,64 +359,6 @@ void Scaling::refresh_op_storage(Device device)
     scale_op.scalers             = TensorView(base + 4 * features, shape, Type::FP32, device);
 }
 
-void Scaling::read_JSON_body(const Json* scaling_layer_element)
-{
-    if (is_inverse()) return read_inverse_JSON(scaling_layer_element);
-    if (!scaling_layer_element) return;
-
-    const auto parse_field = [&](const string& field, float Descriptives::* member)
-    {
-        if (!scaling_layer_element->has(field)) return;
-        VectorR values;
-        string_to_vector(read_json_string(scaling_layer_element, field), values);
-        throw_if(values.size() != ssize(config.descriptives),
-                 "Scaling::read_JSON_body: field \"{}\" has size {}, expected {}.",
-                        field, values.size(), config.descriptives.size());
-        for (Index i = 0; i < values.size(); ++i)
-            config.descriptives[size_t(i)].*member = values(i);
-    };
-
-    parse_field("Minimums",           &Descriptives::minimum);
-    parse_field("Maximums",           &Descriptives::maximum);
-    parse_field("Means",              &Descriptives::mean);
-    parse_field("StandardDeviations", &Descriptives::standard_deviation);
-
-    if (scaling_layer_element->has("Scalers"))
-    {
-        const vector<string> tokens = get_tokens(
-            read_json_string(scaling_layer_element, "Scalers"), " ");
-        throw_if(ssize(tokens) != ssize(config.scalers),
-                 "Scaling::read_JSON_body: \"Scalers\" has {} entries, expected {}.",
-                        tokens.size(), config.scalers.size());
-        ranges::transform(tokens, config.scalers.begin(), string_to_scaler_method);
-    }
-
-    if (scaling_layer_element->has("MinRange"))
-        config.min_range = parse_float(read_json_string(scaling_layer_element, "MinRange"), "Scaling: MinRange");
-    if (scaling_layer_element->has("MaxRange"))
-        config.max_range = parse_float(read_json_string(scaling_layer_element, "MaxRange"), "Scaling: MaxRange");
-
-    op_storage_dirty = true;
-    refresh_op_storage(op_storage.get_device());
-}
-
-void Scaling::write_JSON_body(Json& json) const
-{
-    if (is_inverse()) return write_inverse_JSON(json);
-    vector<string> scaler_names(config.scalers.size());
-    ranges::transform(config.scalers, scaler_names.begin(), scaler_method_to_string);
-
-    json.set({
-        {"Means",              vector_to_string(get_means())},
-        {"StandardDeviations", vector_to_string(get_standard_deviations())},
-        {"Minimums",           vector_to_string(get_minimums())},
-        {"Maximums",           vector_to_string(get_maximums())},
-        {"Scalers",            vector_to_string(scaler_names)},
-        {"MinRange",           config.min_range},
-        {"MaxRange",           config.max_range}
-    });
-}
-
 namespace
 {
 
@@ -488,30 +376,26 @@ string expression_literal(float value)
     return text;
 }
 
+string affine_expression(const string& input, const scaling_detail::Factors& f)
+{
+    if (f.multiplier == 0.0f) return expression_literal(f.offset);
+
+    string expression = input;
+    if (f.center != 0.0f)
+        expression = "(" + input + (f.center > 0.0f ? "-" : "+") + expression_literal(abs(f.center)) + ")";
+    if (f.divisor != 1.0f) expression += "/" + expression_literal(f.divisor);
+    if (f.multiplier != 1.0f) expression += "*" + expression_literal(f.multiplier);
+    if (f.offset > 0.0f) expression += "+";
+    if (f.offset != 0.0f) expression += expression_literal(f.offset);
+    return expression;
 }
 
-string Scaling::affine_expression(string_view input, const AffineMap& affine)
-{
-    if (affine.slope == 0.0f)
-        return expression_literal(affine.offset);
-    if (affine.slope == 1.0f && affine.offset == 0.0f)
-        return string(input);
-
-    string expression = string(input) + "*" + expression_literal(affine.slope);
-    if (affine.offset > 0.0f) expression += "+";
-    if (affine.offset != 0.0f) expression += expression_literal(affine.offset);
-    return expression;
 }
 
 string Scaling::write_expression(const vector<string>& input_names,
                                  const vector<string>& output_names) const
 {
-    return write_scaling_expression(input_names, output_names, is_inverse());
-}
-
-string Scaling::write_scaling_expression(const vector<string>& input_names,
-                                         const vector<string>& output_names, bool inverse) const
-{
+    const bool inverse = is_inverse();
     const Index outputs_number = get_outputs_number();
     throw_if(outputs_number == 0 || ssize(config.scalers) == 0
              || outputs_number % ssize(config.scalers) != 0,
@@ -526,24 +410,22 @@ string Scaling::write_scaling_expression(const vector<string>& input_names,
     for (Index i = 0; i < outputs_number; ++i)
     {
         const size_t feature = size_t(i % ssize(config.scalers));
-        const ScalerMethod scaler = config.scalers[feature];
         const string& input = input_names[i];
 
         // Empty forward output names retain the standalone legacy shorthand.
         const string output = output_names.empty() ? "scaled_" + input : output_names[i];
         buffer << output << (inverse ? "=" : " = ");
 
-        if (scaler == ScalerMethod::Logarithm)
+        if (config.scalers[feature] == ScalerMethod::Logarithm)
         {
             if (inverse) buffer << "exp(" << input << ")";
-            else         buffer << "log(max(" << input << ", " << EPSILON << "))";
+            else         buffer << "log(max(" << input << ", " << expression_literal(EPSILON) << "))";
         }
         else
         {
-            const AffineMap affine = inverse
-                ? unscaling_affine(scaler, config.descriptives[feature], config.min_range, config.max_range)
-                : scaling_affine(scaler, config.descriptives[feature], config.min_range, config.max_range);
-            buffer << affine_expression(input, affine);
+            const auto f = scaling_factors(inverse, config.scalers[feature], config.descriptives[feature],
+                                           config.min_range, config.max_range);
+            buffer << affine_expression(input, f);
         }
         buffer << ";\n";
     }

@@ -7,6 +7,7 @@
 #include "opennn/network/network.h"
 #include "opennn/models/models.h"
 #include "opennn/network/layers/convolutional_layer.h"
+#include "opennn/network/layers/addition_layer.h"
 #include "opennn/network/layers/dense_layer.h"
 #include "opennn/network/layers/embedding_layer.h"
 #include "opennn/network/layers/layer.h"
@@ -570,6 +571,41 @@ TEST(NetworkTest, PreScaledInputBoundaryIsPlannedOnce)
 
     EXPECT_NE(raw_training.inputs[1][0].get_data(), inputs.data());
     EXPECT_EQ(preprocessed_inference.inputs[1][0].get_data(), inputs.data());
+}
+
+TEST(NetworkTest, PreScaledInputSkipsOnlyTheFirstDirectScaling)
+{
+    Network network;
+    network.add_layer(make_unique<Scaling>(Shape{1}, ScalerMethod::ImageMinMax));
+    auto second = make_unique<Scaling>(Shape{1}, ScalerMethod::MeanStandardDeviation);
+    second->set_descriptives({Descriptives(0, 1, 0.5f, 0.25f)});
+    network.add_layer(std::move(second));
+    network.compile();
+    for (bool prepared : {false, true})
+    {
+        MatrixR x(1, 1);
+        x(0, 0) = prepared ? 1.0f : 255.0f;
+        ForwardPropagation forward(1, &network, ForwardPropagationMode::Inference, {}, prepared);
+        EXPECT_EQ(forward.get_execution_start_layer(), prepared ? 1 : 0);
+        network.forward_propagate({TensorView(x.data(), {1, 1})}, forward, ForwardPropagationMode::Inference);
+        EXPECT_FLOAT_EQ(forward.get_outputs().as_float()[0], 2.0f);
+    }
+    EXPECT_FALSE(Scaling(Scaling::Direction::Inverse, {1}).skip_for_pre_scaled_input());
+}
+
+TEST(NetworkTest, PreScaledInputFeedsTheSecondSlotOfAMerge)
+{
+    Network network;
+    network.add_layer(make_unique<Scaling>(Shape{1, 1}, ScalerMethod::ImageMinMax));
+    auto second = make_unique<Scaling>(Shape{1, 1}, ScalerMethod::MeanStandardDeviation);
+    second->set_descriptives({Descriptives(0, 1, 0.5f, 0.25f)});
+    network.add_layer(std::move(second));
+    network.add_layer(make_unique<Addition>(Shape{1, 1}), {1, 0});
+    network.compile(Device::CPU);
+    MatrixR prepared = MatrixR::Ones(1, 1);
+    ForwardPropagation forward(1, &network, ForwardPropagationMode::Inference, {}, true);
+    network.forward_propagate({TensorView(prepared.data(), {1, 1, 1})}, forward, ForwardPropagationMode::Inference);
+    EXPECT_FLOAT_EQ(forward.get_outputs().as_float()[0], 3.0f);
 }
 
 TEST(NetworkTest, PreScaledBoundaryLeavesTextInputPipelineActive)

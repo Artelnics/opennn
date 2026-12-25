@@ -1,6 +1,8 @@
 #include "tests/common/pch.h"
 
 #include "opennn/dataset/segmentation_dataset.h"
+#include "opennn/network/layers/scaling_layer.h"
+#include "opennn/network/network.h"
 #include "opennn/core/json.h"
 #include "opennn/core/variable.h"
 
@@ -289,6 +291,9 @@ TEST(SegmentationDataset, PrepareTrainingScalingComputesRealStats)
         VariableRole::Input, requested, 3);
 
     ASSERT_EQ(fs.descriptives.size(), 3u);
+    const auto defaults = dataset.prepare_training_scaling(VariableRole::Input, {}, 3);
+    EXPECT_EQ(defaults.scalers, vector<ScalerMethod>(3, ScalerMethod::None));
+    EXPECT_FLOAT_EQ(defaults.descriptives[0].mean, fs.descriptives[0].mean);
 
     constexpr float tol = 1e-4f;
 
@@ -303,6 +308,40 @@ TEST(SegmentationDataset, PrepareTrainingScalingComputesRealStats)
     // channel 2 (B): 200/255 and 100/255
     EXPECT_NEAR(fs.descriptives[2].mean,               300.f / (2.f * 255.f), tol);
     EXPECT_NEAR(fs.descriptives[2].standard_deviation, 100.f / (2.f * 255.f), tol);
+}
+
+TEST(SegmentationDataset, SavedScalingUsesUnitPixelsAndLeavesMasksBinary)
+{
+    SegmentationFixture fixture(4, 2, 1);
+    SegmentationDataset dataset(fixture.images(), fixture.masks(), Shape{2, 4, 3});
+    FeatureScaling saved{vector<Descriptives>(3, Descriptives(0, 1, 1, 2)),
+        {ScalerMethod::MeanStandardDeviation, ScalerMethod::ImageMinMax, ScalerMethod::Logarithm}};
+    saved.keep_descriptives = true;
+    const auto effective = dataset.prepare_training_scaling(VariableRole::Input, saved, 3);
+    EXPECT_FLOAT_EQ(effective.descriptives[0].mean, 1);
+    EXPECT_EQ(effective.scalers[1], ScalerMethod::None);
+    Network network;
+    auto layer = make_unique<Scaling>(dataset.get_input_shape());
+    layer->set_feature_scaling(effective);
+    network.add_layer(std::move(layer));
+    network.compile(Device::CPU);
+    const auto features = dataset.get_feature_selection();
+    for (auto mode : {FillMode::Training, FillMode::Validation, FillMode::Inference})
+    {
+        Batch batch(1, &dataset, {Device::CPU, Type::FP32, 0});
+        batch.fill({0}, features, mode);
+        const bool prepared = mode != FillMode::Inference && dataset.configure_training_inputs(true);
+        ForwardPropagation forward(1, &network, ForwardPropagationMode::Inference, {}, prepared);
+        network.forward_propagate(batch.get_inputs(), forward, ForwardPropagationMode::Inference);
+        const float* values = forward.get_outputs().as_float();
+        EXPECT_FLOAT_EQ(values[0], (200.0f / 255 - 1) / 2);
+        EXPECT_FLOAT_EQ(values[1], 100.0f / 255);
+        EXPECT_FLOAT_EQ(values[2], log(50.0f / 255));
+        const auto mask = batch.get_targets();
+        EXPECT_EQ(mask.size(), 8);
+        for (Index i = 0; i < mask.size(); ++i)
+            EXPECT_FLOAT_EQ(mask.as_float()[i], i % 4 < 2 ? 1.0f : 0.0f);
+    }
 }
 
 TEST(SegmentationDataset, JsonRoundTripRestoresShapes)

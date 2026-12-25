@@ -83,6 +83,27 @@ TEST(NormalizedSquaredErrorTest, SetNormalizationCoefficientFromTrainingTargets)
     EXPECT_NEAR(calculate_numerical_error(loss), 1.2f, 1.0e-6f);
 }
 
+TEST(NormalizedSquaredErrorTest, NormalizationUsesTheSameScaledTargetsAsTheLoss)
+{
+    TabularDataset dataset(4, {1}, {1});
+    MatrixR data(4, 2);
+    data << 0, -2, 0, 0, 0, 2, 0, 4;
+    dataset.set_data(data);
+    dataset.set_sample_roles("Training");
+    dataset.set_variable_scalers("MeanStandardDeviation");
+    FeatureScaling config{{Descriptives(-2, 4, 1, 2)}, {ScalerMethod::MeanStandardDeviation}};
+    config.keep_descriptives = true;
+    dataset.prepare_training_scaling(VariableRole::Target, config, 1);
+    Network network;
+    network.add_layer(make_unique<opennn::Dense>(Shape{1}, Shape{1}, "Identity"));
+    network.compile(Device::CPU);
+    network.set_parameters(VectorR::Zero(network.get_parameters_buffer_size()));
+    Loss loss(&network, &dataset);
+    loss.set_error(Loss::Error::NormalizedSquaredError);
+    loss.set_normalization_coefficient();
+    EXPECT_NEAR(calculate_numerical_error(loss), 1.0f, 1e-6f);
+}
+
 // The normalization coefficient is a constant over the whole training set, and
 // the optimizer averages the per-batch errors, so a mini-batch error has to
 // carry the training/batch sample ratio or the epoch value comes out as the

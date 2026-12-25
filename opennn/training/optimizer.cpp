@@ -24,7 +24,7 @@
 #include "opennn/core/device_backend.h"
 #include "opennn/core/profiler.h"
 #include "opennn/core/random_utilities.h"
-#include "opennn/core/scaling.h"
+#include "opennn/network/layers/scaling_layer.h"
 #include "opennn/core/string_utilities.h"
 #include "opennn/core/variable.h"
 #include "opennn/dataset/batch.h"
@@ -117,15 +117,15 @@ static void clip_gradient_slices_device(
 namespace
 {
 
-FeatureScalingEndpoint* find_scaling_endpoint(Network& network,
-                                              VariableRole role)
+bool configure_training_inputs(Dataset& dataset, Network& network)
 {
-    for (const unique_ptr<Layer>& layer : network.get_layers())
-        if (auto* endpoint = dynamic_cast<FeatureScalingEndpoint*>(layer.get());
-            endpoint && endpoint->get_scaling_role() == role)
-            return endpoint;
-
-    return nullptr;
+    const Index source = dataset.get_input_source_index();
+    // A branch reading the original external input needs it in the model's input units.
+    const bool can_skip = find_scaling_endpoint(network, VariableRole::Input, source)
+        && network.get_layer(0)->skip_for_pre_scaled_input()
+        && ranges::none_of(network.get_source_layers() | views::drop(1), [source](const auto& inputs)
+           { return ranges::find(inputs, source) != inputs.end(); });
+    return dataset.configure_training_inputs(can_skip);
 }
 
 InferenceShapePolicy loss_inference_policy(const Loss& loss)
@@ -191,37 +191,27 @@ struct Optimizer::WorkerProfileCounters
     atomic<int64_t> fill_us{0};
     atomic<long> fills{0};
 
-    void record(chrono::steady_clock::time_point pop_begin,
-                chrono::steady_clock::time_point fill_begin,
-                chrono::steady_clock::time_point fill_end)
+    void record(chrono::steady_clock::duration queue_wait, chrono::steady_clock::duration fill)
     {
         pop_us.fetch_add(
-            chrono::duration_cast<chrono::microseconds>(fill_begin - pop_begin).count(),
+            chrono::duration_cast<chrono::microseconds>(queue_wait).count(),
             memory_order_relaxed);
         fill_us.fetch_add(
-            chrono::duration_cast<chrono::microseconds>(fill_end - fill_begin).count(),
+            chrono::duration_cast<chrono::microseconds>(fill).count(),
             memory_order_relaxed);
         fills.fetch_add(1, memory_order_relaxed);
-    }
-
-    void publish() const
-    {
-        const long calls = fills.load();
-        if (calls <= 0) return;
-
-        profiler::stats().set("worker:fill",
-                              double(fill_us.load()) / 1000.0,
-                              calls);
-        profiler::stats().set("worker:queue_wait",
-                              double(pop_us.load()) / 1000.0,
-                              calls);
     }
 
     void print_epoch(const chrono::steady_clock::time_point& epoch_t0,
                      const char* banner,
                      int workers_number) const
     {
-        publish();
+        const long calls = fills.load();
+        if (calls > 0)
+        {
+            profiler::stats().set("worker:fill", double(fill_us.load()) / 1000.0, calls);
+            profiler::stats().set("worker:queue_wait", double(pop_us.load()) / 1000.0, calls);
+        }
 
         const double epoch_ms =
             chrono::duration<double, milli>(chrono::steady_clock::now() - epoch_t0).count();
@@ -394,68 +384,12 @@ unique_ptr<BatchPrefetchSession> Optimizer::start_batch_prefetch(
     FillMode mode,
     WorkerProfileCounters* profile_counters)
 {
-    const Index batches_number = Index(batches.size());
+    BatchPrefetchSession::TimingCallback record;
+    if (profile_counters)
+        record = [profile_counters](auto wait, auto fill) { profile_counters->record(wait, fill); };
 
-    auto session = make_unique<BatchPrefetchSession>(empty_queue, batches_number);
-    BatchPrefetchSession* const session_ptr = session.get();
-    const auto* const batches_ptr = &batches;
-    const auto* const features_ptr = &features;
-
-    auto worker_body = [batches_ptr,
-                        features_ptr,
-                        session_ptr,
-                        batches_number,
-                        mode,
-                        profile_counters](stop_token stop)
-    {
-        try
-        {
-            for (;;)
-            {
-                const auto t_pop0 = chrono::steady_clock::now();
-                Batch* batch = nullptr;
-                const bool received_batch = session_ptr->acquire(batch);
-                const auto t_fill0 = chrono::steady_clock::now();
-
-                if (!received_batch || !batch || stop.stop_requested())
-                {
-                    if (batch) session_ptr->release(batch);
-                    return;
-                }
-
-                const Index it = session_ptr->claim_iteration();
-                if (it >= batches_number)
-                {
-                    session_ptr->release(batch);
-                    return;
-                }
-
-                batch->wait_h2d_complete();
-                batch->fill((*batches_ptr)[size_t(it)], *features_ptr, mode);
-
-                const auto t_fill1 = chrono::steady_clock::now();
-                if (!session_ptr->publish(it, batch))
-                {
-                    session_ptr->release(batch);
-                    return;
-                }
-
-                if (profile_counters)
-                    profile_counters->record(t_pop0, t_fill0, t_fill1);
-            }
-        }
-        catch (...)
-        {
-            session_ptr->capture_current_exception();
-        }
-    };
-
-    const int batch_workers_number = workers_number;
-
-    for (int i = 0; i < batch_workers_number; ++i)
-        session->add_worker(worker_body);
-
-    return session;
+    return make_unique<BatchPrefetchSession>(empty_queue, batches, features, mode, workers_number,
+                                             std::move(record));
 }
 
 const int Optimizer::default_workers_number =
@@ -692,7 +626,7 @@ void Optimizer::prepare_training_artifacts()
     const auto prepare_endpoint = [&](VariableRole role)
     {
         FeatureScalingEndpoint* const endpoint =
-            find_scaling_endpoint(*network, role);
+            find_scaling_endpoint(*network, role, dataset->get_input_source_index());
         if (!endpoint) return;
 
         FeatureScaling requested = endpoint->get_feature_scaling();
@@ -920,6 +854,7 @@ TrainingResult Optimizer::train()
     set_names();
     ScopeExit scaling_cleanup([dataset] { dataset->clear_training_scaling(); });
     prepare_training_artifacts();
+    const bool inputs_pre_scaled = configure_training_inputs(*dataset, *network);
 
     // Upload the fitted training representation before admitting batch memory.
     // Preparing scaling after upload would invalidate the resident matrix.
@@ -967,7 +902,7 @@ TrainingResult Optimizer::train()
                       training_session);
 
     TrainingContext training_context(training_batch_size, *loss,
-                                     /*inputs_pre_scaled*/ true,
+                                     inputs_pre_scaled,
                                      nullptr,
                                      uses_joint_gradient_arena());
 
@@ -984,7 +919,7 @@ TrainingResult Optimizer::train()
                                             &training_forward_propagation.arena,
                                             ForwardPropagationMode::Inference,
                                             loss_inference_policy(*loss),
-                                            true);
+                                            inputs_pre_scaled);
     }
 
     ForwardPropagation* validation_fp = validation_forward_propagation.get();
@@ -1178,6 +1113,7 @@ void Optimizer::prepare_full_batch_training(FullBatchContext& context, const cha
     set_names();
     ScopeExit scaling_cleanup([dataset] { dataset->clear_training_scaling(); });
     prepare_training_artifacts();
+    const bool inputs_pre_scaled = configure_training_inputs(*dataset, *network);
 
     context.training_batch = make_unique<Batch>(context.training_samples_number,
                                                 dataset,
@@ -1195,14 +1131,14 @@ void Optimizer::prepare_full_batch_training(FullBatchContext& context, const cha
             network,
             ForwardPropagationMode::Training,
             InferenceShapePolicy{},
-            true);
+            inputs_pre_scaled);
 
     if (context.validation_samples_number > 0)
         context.validation_forward_propagation =
             make_unique<ForwardPropagation>(context.validation_samples_number, network,
                                             ForwardPropagationMode::Inference,
                                             loss_inference_policy(*loss),
-                                            true);
+                                            inputs_pre_scaled);
 
     loss->set_normalization_coefficient();
 }
@@ -2013,7 +1949,7 @@ struct Optimizer::TrainingEpochContext
             tail.batch = make_unique<Batch>(tail_size, optimizer.loss->get_dataset(),
                                             network->get_config());
             tail.context = make_unique<TrainingContext>(
-                tail_size, *optimizer.loss, true, &main_context,
+                tail_size, *optimizer.loss, main_context.forward.get_execution_start_layer() != 0, &main_context,
                 main_context.backward.has_joint_gradient_arena());
             tail.size = tail_size;
             tail.capture_failed = false;
@@ -2293,7 +2229,7 @@ Loss::EvaluationResult Optimizer::evaluate_epoch(
             network,
             ForwardPropagationMode::Inference,
             loss_inference_policy(*loss),
-            true);
+            forward_propagation.get_execution_start_layer() != 0);
         network->forward_propagate(batch.get_inputs(),
                                           tail_forward_propagation,
                                           ForwardPropagationMode::Inference);

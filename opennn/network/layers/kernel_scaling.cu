@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
-#include <cfloat>
+#include "opennn/core/scaling_math.h"
 
 #include "opennn/core/cuda/kernel_common.cuh"
 #include "opennn/network/layers/kernel_scaling.cuh"
@@ -39,43 +39,9 @@ __device__ __forceinline__ float scaled_value(const float x, const int f,
                                               const float* __restrict__ scalers,
                                               const float min_range, const float max_range)
 {
-    switch (static_cast<int>(scalers[f]))
-    {
-    case 1:
-        if constexpr (Inverse)
-            return (max_range - min_range < FLT_EPSILON)
-                ? minimums[f]
-                : (x - min_range) / (max_range - min_range)
-                    * (maximums[f] - minimums[f]) + minimums[f];
-        else
-        {
-            const float range = maximums[f] - minimums[f];
-            return (range < FLT_EPSILON) ? 0.0f
-                 : (x - minimums[f]) / range * (max_range - min_range) + min_range;
-        }
-    case 2:
-        if constexpr (Inverse)
-            return means[f] + x * stds[f];
-        else
-            return (stds[f] > FLT_EPSILON) ? (x - means[f]) / stds[f] : 0.0f;
-    case 3:
-        if constexpr (Inverse)
-            return (stds[f] > FLT_EPSILON) ? x * stds[f] : means[f];
-        else
-            return (stds[f] > FLT_EPSILON) ? x / stds[f] : 0.0f;
-    case 4:
-        if constexpr (Inverse)
-            return expf(x);
-        else
-            return logf(fmaxf(x, FLT_EPSILON));
-    case 5:
-        if constexpr (Inverse)
-            return x * 255.0f;
-        else
-            return x / 255.0f;
-    default:
-        return x;
-    }
+    const auto method = static_cast<opennn::ScalerMethod>(static_cast<int>(scalers[f]));
+    return opennn::scaling_detail::transform<Inverse>(x, method, minimums[f], maximums[f],
+                                                       means[f], stds[f], min_range, max_range);
 }
 
 template<typename TIn, typename TOut, bool Inverse>

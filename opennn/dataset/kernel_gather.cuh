@@ -8,6 +8,11 @@
 
 #include "opennn/core/cuda/kernel_prelude.cuh"
 
+namespace opennn { struct ImageChannelScale; }
+
+void unpack_image_pixels_cuda(const uint8_t*, void*, bool output_bf16, Index count, int channels,
+                              const opennn::ImageChannelScale*, cudaStream_t);
+
 void unpack_image_pixels_cuda(const uint8_t* input, void* output, bool output_bf16,
                                Index count, int channels, const float* scale,
                                const float* offset, cudaStream_t stream);

@@ -294,6 +294,27 @@ TEST(ScalingTest, UnscaleStandardDeviationZeroDeviationIsNoOp)
     EXPECT_TRUE(unscaled.array().isFinite().all());
 }
 
+
+TEST(ScalingTest, TabularInverseOnlyKeepsStandardDeviationValuesBelowEpsilon)
+{
+    MatrixR values = MatrixR::Constant(1, 3, 8388608.0f);
+    TabularDataset dataset(1, {3}, {0});
+    dataset.set_data(values);
+    dataset.set_variable_scalers("StandardDeviation");
+    const float above = nextafter(EPSILON, 1.0f);
+    const vector<Descriptives> stats = {{0, 0, 7, nextafter(EPSILON, 0.0f)}, {0, 0, 7, EPSILON}, {0, 0, 7, above}};
+    dataset.unscale_features("Input", stats);
+    EXPECT_FLOAT_EQ(dataset.get_data()(0, 0), values(0, 0));
+    EXPECT_FLOAT_EQ(dataset.get_data()(0, 1), 7.0f);
+    EXPECT_FLOAT_EQ(dataset.get_data()(0, 2), values(0, 2) * above);
+
+    FeatureScaling config{stats, vector<ScalerMethod>(3, ScalerMethod::StandardDeviation)};
+    const auto [slopes, offsets, mask] = config.export_coefficients(true);
+    EXPECT_EQ(slopes, (vector<float>{0, 0, above}));
+    EXPECT_EQ(offsets, (vector<float>{7, 7, 0}));
+    EXPECT_EQ(mask, vector<unsigned char>(3, 0));
+}
+
 TEST(ScalingTest, ScaleValueMinimumMaximumUsesMinusOneOneRange)
 {
     Descriptives descriptives;

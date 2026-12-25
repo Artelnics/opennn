@@ -191,19 +191,30 @@ void ImageDataset::set_input_scaling(const vector<Descriptives>& descriptives,
     throw_if(ssize(descriptives) != channels || ssize(scalers) != channels,
              "ImageDataset::set_input_scaling: channel count mismatch.");
 
-    disable_device_residency();
-    input_scale.resize(size_t(channels));
-    input_offset.resize(size_t(channels));
-
-    for (Index i = 0; i < channels; ++i)
+    validate_scaling_range(min_range, max_range);
+    vector<ImageChannelScale> prepared;
+    bool extended = false;
+    if (!ranges::all_of(scalers, [](auto method) { return method == ScalerMethod::ImageMinMax; }))
     {
-        const AffineMap affine = scaling_affine(scalers[size_t(i)],
-                                                    descriptives[size_t(i)],
-                                                    min_range,
-                                                    max_range);
-        input_scale[size_t(i)] = affine.slope;
-        input_offset[size_t(i)] = affine.offset;
+        prepared.resize(channels);
+        for (Index i = 0; i < channels; ++i)
+        {
+            const auto f = scaling_factors(false, scalers[i], descriptives[i], min_range, max_range);
+            const float slope = f.multiplier / f.divisor;
+            const bool log = scalers[i] == ScalerMethod::Logarithm;
+            if (log || f.center != 0.0f || (f.divisor != 1.0f && f.multiplier != 1.0f)
+                || (f.multiplier != 0.0f && !std::isnormal(slope)))
+            {
+                prepared[i] = {f.multiplier, f.offset, f.center, f.divisor, log};
+                extended = true;
+            }
+            else prepared[i] = {slope, f.offset};
+        }
     }
+
+    disable_device_residency();
+    input_channels = std::move(prepared);
+    extended_scaling = extended;
 }
 
 FeatureScaling ImageDataset::prepare_training_scaling(
@@ -224,10 +235,22 @@ FeatureScaling ImageDataset::prepare_training_scaling(
     return requested;
 }
 
+bool ImageDataset::configure_training_inputs(bool apply_in_batch)
+{
+    if (!apply_in_batch)
+    {
+        // The network consumes raw pixels, including any branch that reads the external input.
+        disable_device_residency();
+        input_channels.assign(get_channels_number(), ImageChannelScale{1.0f, 0.0f});
+        extended_scaling = false;
+    }
+    return apply_in_batch;
+}
+
 void ImageDataset::clear_training_scaling() noexcept
 {
-    input_scale.clear();
-    input_offset.clear();
+    input_channels.clear();
+    extended_scaling = false;
 
     if (is_device_resident()) disable_device_residency();
 }
@@ -657,6 +680,7 @@ optional<ImageTransformBatch> ImageDataset::get_gpu_image_transform(Index sample
     transform.width = transform.output_width = input_shape[1];
     transform.channels = input_shape[2];
     transform.float_input = storage_mode == StorageMode::Matrix;
+    transform.extended_scaling = extended_scaling;
     transform.enabled = true;
     return transform;
 }
@@ -670,10 +694,8 @@ void ImageDataset::fill_augmented_batch(Batch& batch, const vector<Index>& sampl
     const vector<ImageAffineTransform> transforms = sample_augmentation_transforms(samples);
     const auto transform = *get_gpu_image_transform(batch.batch_size);
     const auto parameters = batch.prepare_image_transform(transform);
-    const auto scales = batch.image_channel_scales();
-    if (ssize(input_scale) == transform.channels && ssize(input_offset) == transform.channels)
-        for (Index c = 0; c < transform.channels; ++c)
-            scales[size_t(c)] = {input_scale[size_t(c)], input_offset[size_t(c)]};
+    if (!input_channels.empty())
+        ranges::copy(input_channels, batch.image_channel_scales().begin());
     for (Index i = 0; i < batch.batch_size; ++i)
     {
         auto& affine = parameters[size_t(i)].affine;
@@ -698,6 +720,9 @@ void ImageDataset::fill_batch(Batch& batch,
 {
     batch.image_transform.reset();
     batch.packed_image_input.reset();
+    // Resident pixels are in training units. Inference takes the original pixels.
+    if (mode == FillMode::Inference && is_device_resident())
+        return fill_batch_host(batch, sample_indices, features, mode);
     if (batch.uses_cuda() && mode == FillMode::Training && augmentation_policy.enabled)
         return fill_augmented_batch(batch, sample_indices, features);
     if (!batch.pack_image_input || !batch.uses_cuda() || !supports_byte_inputs()
@@ -709,13 +734,13 @@ void ImageDataset::fill_batch(Batch& batch,
     batch.device_gather.reset();
     PackedImageInput& packed = batch.packed_image_input.emplace();
     packed.channels = int(get_channels_number());
-    // Training always scales: the configured affine map, or bytes to [0, 1].
-    const bool configured = ssize(input_scale) == packed.channels
-                         && ssize(input_offset) == packed.channels;
-    for (int channel = 0; channel < packed.channels; ++channel)
+    if (extended_scaling)
+        ranges::copy(input_channels, packed.transforms.emplace().begin());
+    else for (int c = 0; c < packed.channels; ++c)
     {
-        packed.scale[size_t(channel)] = configured ? input_scale[size_t(channel)] : 1.0f / 255.0f;
-        packed.offset[size_t(channel)] = configured ? input_offset[size_t(channel)] : 0.0f;
+        const auto channel = input_channels.empty() ? ImageChannelScale{} : input_channels[c];
+        packed.scale[c] = channel.scale;
+        packed.offset[c] = channel.offset;
     }
     for (Index i = 0; i < batch.batch_size; ++i)
     {
@@ -742,8 +767,6 @@ void ImageDataset::fill_inputs(const vector<Index>& sample_indices,
     const span<float> input_span(input_data, size_t(batch_size * pixels_per_image));
 
     const bool apply_scaling = mode != FillMode::Inference;
-    const bool has_scaling = ssize(input_scale) == channels
-                          && ssize(input_offset) == channels;
     const bool apply_augmentation = mode == FillMode::Training && augmentation_policy.enabled;
     const AugmentedSamples samples = apply_augmentation
         ? resolve_augmented_samples(sample_indices)
@@ -753,18 +776,22 @@ void ImageDataset::fill_inputs(const vector<Index>& sample_indices,
     {
         if (!apply_scaling) return;
 
-        if (!has_scaling)
+        if (input_channels.empty())
         {
             Map<Array<float, Dynamic, 1>>(sample, pixels_per_image) *= 1.0f / 255.0f;
             return;
         }
 
-        const Map<const Array<float, 1, Dynamic>> scale_row(input_scale.data(), 1, channels);
-        const Map<const Array<float, 1, Dynamic>> offset_row(input_offset.data(), 1, channels);
-
-        Map<MatrixR> image_pixels(sample, pixels_per_channel, channels);
-        image_pixels.array().rowwise() *= scale_row;
-        image_pixels.array().rowwise() += offset_row;
+        Map<MatrixR> pixels(sample, pixels_per_channel, channels);
+        for (Index c = 0; c < channels; ++c)
+        {
+            auto values = pixels.col(c).array();
+            const auto& channel = input_channels[c];
+            if (channel.logarithmic) values = values.max(EPSILON).log();
+            else if (channel.scale == 0.0f) values.setConstant(channel.offset);
+            else if (!extended_scaling) values = values * channel.scale + channel.offset;
+            else values = scaling_detail::Factors{channel.center, channel.divisor, channel.scale, channel.offset}.apply(values);
+        }
     };
 
     const bool scale_in_fill = !apply_augmentation && storage_mode != StorageMode::Matrix;
