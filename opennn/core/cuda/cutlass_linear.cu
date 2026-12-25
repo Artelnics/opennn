@@ -4,13 +4,8 @@
 #include "opennn/core/cuda/kernel_common.cuh"
 #include "opennn/core/cuda/cutlass_linear.cuh"
 
-namespace
-{
-
 // The narrowest block of hidden units behind one partial sum of the ReLU head.
-constexpr int relu_head_narrowest_tile = 128;
-
-}
+static constexpr int relu_head_narrowest_tile = 128;
 
 int cutlass_relu_head_most_tiles(int outputs)
 {

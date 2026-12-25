@@ -4,14 +4,11 @@
 #include "opennn/core/cuda/kernel_common.cuh"
 #include "opennn/core/cuda/kernel_pooling.cuh"
 
-namespace
-{
-
 template<typename T, int VEC>
-__global__ void max_pooling_forward_kernel(const Index groups, const MaxPoolGeometry s,
-                                           const T* __restrict__ x,
-                                           T* __restrict__ y,
-                                           uint8_t* __restrict__ mask)
+static __global__ void max_pooling_forward_kernel(const Index groups, const MaxPoolGeometry s,
+                                                  const T* __restrict__ x,
+                                                  T* __restrict__ y,
+                                                  uint8_t* __restrict__ mask)
 {
     for (Index gi = Index(blockIdx.x) * blockDim.x + threadIdx.x; gi < groups;
          gi += Index(gridDim.x) * blockDim.x)
@@ -48,10 +45,10 @@ __global__ void max_pooling_forward_kernel(const Index groups, const MaxPoolGeom
 }
 
 template<typename T, int VEC>
-__global__ void max_pooling_backward_kernel(const Index groups, const MaxPoolGeometry s,
-                                            const T* __restrict__ dy,
-                                            const uint8_t* __restrict__ mask,
-                                            T* __restrict__ dx)
+static __global__ void max_pooling_backward_kernel(const Index groups, const MaxPoolGeometry s,
+                                                   const T* __restrict__ dy,
+                                                   const uint8_t* __restrict__ mask,
+                                                   T* __restrict__ dx)
 {
     for (Index gi = Index(blockIdx.x) * blockDim.x + threadIdx.x; gi < groups;
          gi += Index(gridDim.x) * blockDim.x)
@@ -95,12 +92,10 @@ __global__ void max_pooling_backward_kernel(const Index groups, const MaxPoolGeo
 }
 
 template<typename T, typename F>
-void with_vector_width(Index channels, F&& launch)
+static void with_vector_width(Index channels, F&& launch)
 {
     if (channels % vec16<T> != 0) launch.template operator()<1>();
     else launch.template operator()<vec16<T>>();
-}
-
 }
 
 template<typename T>

@@ -31,30 +31,27 @@ namespace opennn
 bool env_flag_enabled(const char*, bool default_value) noexcept;
 }
 
-namespace
-{
-
-constexpr int tile_rows = 64;
-constexpr int tile_columns = 64;
-constexpr int padded_contraction = 32;
-constexpr int threads = 128;
-constexpr int warps = threads / 32;
+static constexpr int tile_rows = 64;
+static constexpr int tile_columns = 64;
+static constexpr int padded_contraction = 32;
+static constexpr int threads = 128;
+static constexpr int warps = threads / 32;
 
 // Weights tile row stride: 144 bytes keeps the uint4 fills aligned and the
 // fragment gathers (k = 2t, n = g) conflict-free.
-constexpr int weights_stride = tile_columns + 8;
+static constexpr int weights_stride = tile_columns + 8;
 
 // Staged output row stride in 32-bit words: 36 spreads the scattered
 // fragment stores over all 32 banks and keeps the row reads 16-byte aligned.
-constexpr int stage_stride = 36;
+static constexpr int stage_stride = 36;
 
-__device__ __forceinline__ uint32_t pack_bf16x2(float low, float high)
+static __device__ __forceinline__ uint32_t pack_bf16x2(float low, float high)
 {
     const __nv_bfloat162 pair = __floats2bfloat162_rn(low, high);
     return *reinterpret_cast<const uint32_t*>(&pair);
 }
 
-__device__ __forceinline__ void mma_bf16_16x8x16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1)
+static __device__ __forceinline__ void mma_bf16_16x8x16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
@@ -67,7 +64,7 @@ __device__ __forceinline__ void mma_bf16_16x8x16(float* c, const uint32_t* a, ui
 }
 
 template<typename BiasT, bool Relu>
-__global__ void __launch_bounds__(threads)
+static __global__ void __launch_bounds__(threads)
 small_k_linear_kernel(const int rows, const int contraction, const int columns, const int row_tiles,
                       const __nv_bfloat16* __restrict__ input,
                       const __nv_bfloat16* __restrict__ weights,
@@ -223,7 +220,7 @@ small_k_linear_kernel(const int rows, const int contraction, const int columns, 
 }
 
 template<typename BiasT, bool Relu>
-int resident_blocks()
+static int resident_blocks()
 {
     static const int blocks = []
     {
@@ -246,7 +243,7 @@ int resident_blocks()
 
 // Whole columns of tiles per block, so a block's weights tile is loaded once,
 // and as few blocks as keep every SM full, so the tiles split evenly.
-int grid_size(int row_tiles, int column_tiles, int resident)
+static int grid_size(int row_tiles, int column_tiles, int resident)
 {
     const long long tiles = (long long)row_tiles * column_tiles;
     const long long per_block = std::max(1LL, (tiles + resident - 1) / resident);
@@ -256,9 +253,9 @@ int grid_size(int row_tiles, int column_tiles, int resident)
 }
 
 template<typename BiasT, bool Relu>
-bool launch(int rows, int contraction, int columns,
-            const __nv_bfloat16* input, const __nv_bfloat16* weights, const BiasT* bias,
-            __nv_bfloat16* output, cudaStream_t stream)
+static bool launch(int rows, int contraction, int columns,
+                   const __nv_bfloat16* input, const __nv_bfloat16* weights, const BiasT* bias,
+                   __nv_bfloat16* output, cudaStream_t stream)
 {
     const int resident = resident_blocks<BiasT, Relu>();
     if (resident == 0) return false;
@@ -272,11 +269,9 @@ bool launch(int rows, int contraction, int columns,
     return true;
 }
 
-bool aligned(const void* pointer, size_t bytes)
+static bool aligned(const void* pointer, size_t bytes)
 {
     return reinterpret_cast<uintptr_t>(pointer) % bytes == 0;
-}
-
 }
 
 bool small_k_linear_forward_cuda(Index rows, Index contraction, Index out_features,

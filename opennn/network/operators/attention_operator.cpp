@@ -255,13 +255,10 @@ struct AttentionOperator::SDPACache
     }
 };
 
-namespace
-{
-
-constexpr size_t sdpa_statistics_state = 0;
-constexpr size_t sdpa_query_lengths_state = 1;
-constexpr size_t sdpa_source_lengths_state = 2;
-constexpr size_t sdpa_dropout_state = 3;
+static constexpr size_t sdpa_statistics_state = 0;
+static constexpr size_t sdpa_query_lengths_state = 1;
+static constexpr size_t sdpa_source_lengths_state = 2;
+static constexpr size_t sdpa_dropout_state = 3;
 
 static optional<flash_attention::Problem>
 flash_attention_problem(const AttentionOperator::SDPACache::CacheKey& k,
@@ -297,10 +294,10 @@ flash_attention_problem(const AttentionOperator::SDPACache::CacheKey& k,
     return problem;
 }
 
-void refresh_sdpa_sequence_lengths(const AttentionOperator::SDPACache::CacheKey& k,
-                                   const TensorView& source_input,
-                                   int32_t* query_lengths,
-                                   int32_t* source_lengths)
+static void refresh_sdpa_sequence_lengths(const AttentionOperator::SDPACache::CacheKey& k,
+                                          const TensorView& source_input,
+                                          int32_t* query_lengths,
+                                          int32_t* source_lengths)
 {
     const Shape& shape = source_input.get_shape();
     const bool ok = shape.get_rank() == 3
@@ -320,8 +317,6 @@ void refresh_sdpa_sequence_lengths(const AttentionOperator::SDPACache::CacheKey&
                                            query_lengths,
                                            source_lengths);
     });
-}
-
 }
 
 // Forward and backward key the cache on the same shape and mask, and differ

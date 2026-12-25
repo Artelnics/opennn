@@ -444,13 +444,10 @@ void ConvolutionOperator::back_propagate(ForwardPropagation& forward_propagation
     }
 }
 
-namespace
-{
-
 // Gather copies images into patches; scatter accumulates their gradients back
 // in the same window order, retaining the contiguous-row path in both cases.
 template<bool scatter>
-void transform_patches(conditional_t<scatter, float, const float>* image,
+static void transform_patches(conditional_t<scatter, float, const float>* image,
             Index input_height, Index input_width, Index channels,
             Index kernel_height, Index kernel_width,
             Index padding_height, Index padding_width,
@@ -505,8 +502,6 @@ void transform_patches(conditional_t<scatter, float, const float>* image,
                 }
             }
         }
-}
-
 }
 
 void ConvolutionOperator::apply_cpu(const TensorView& input, TensorView& output) const

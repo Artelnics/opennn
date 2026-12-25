@@ -1438,11 +1438,7 @@ CompiledExpression compile_elementary_symmetric(const vector<Index>& variables,
     return result;
 }
 
-
-namespace
-{
-
-ExpressionNodePtr parse_for_network(const string& expression, const Network* network)
+static ExpressionNodePtr parse_for_network(const string& expression, const Network* network)
 {
     throw_if(!network, "The neural network has not been set.");
 
@@ -1450,9 +1446,6 @@ ExpressionNodePtr parse_for_network(const string& expression, const Network* net
                                  get_variable_columns(network->get_input_variables()),
                                  get_variable_columns(network->get_output_variables()));
 }
-
-}
-
 
 CompiledExpression compile_integrality(const string& expression, const Network* network)
 {
@@ -2355,15 +2348,11 @@ bool is_bare_variable(const CompiledExpression& expression)
     return terms.front().second == 1.0f;
 }
 
-
-namespace
-{
-
 template<typename Vector>
-void calculate_input_gradient(const CompiledExpression& expression,
-                              const Vector& point,
-                              const Vector& output,
-                              Vector& gradient)
+static void calculate_input_gradient(const CompiledExpression& expression,
+                                     const Vector& point,
+                                     const Vector& output,
+                                     Vector& gradient)
 {
     gradient.setZero(point.size());
 
@@ -2379,10 +2368,10 @@ void calculate_input_gradient(const CompiledExpression& expression,
 
 
 template<typename Vector>
-void calculate_output_gradient(const CompiledExpression& expression,
-                               const Vector& point,
-                               const Vector& output,
-                               Vector& gradient)
+static void calculate_output_gradient(const CompiledExpression& expression,
+                                      const Vector& point,
+                                      const Vector& output,
+                                      Vector& gradient)
 {
     gradient.setZero(output.size());
 
@@ -2393,9 +2382,6 @@ void calculate_output_gradient(const CompiledExpression& expression,
         for (const auto& [column, program] : expression.output_gradient)
             gradient(column) = evaluate_program(program, point, output);
 }
-
-}
-
 
 void evaluate_input_gradient(const CompiledExpression& expression,
                              const VectorR& point,

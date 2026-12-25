@@ -205,10 +205,7 @@ void DetectionOperator::back_propagate(ForwardPropagation& forward_propagation, 
     }
 }
 
-namespace
-{
-
-const EnumMap<DetectionOperator::ClassActivation>& class_activation_map()
+static const EnumMap<DetectionOperator::ClassActivation>& class_activation_map()
 {
     using ClassActivation = DetectionOperator::ClassActivation;
     static const EnumMap<ClassActivation> map{
@@ -218,7 +215,7 @@ const EnumMap<DetectionOperator::ClassActivation>& class_activation_map()
     return map;
 }
 
-string anchors_to_string(const vector<array<float, 2>>& anchors)
+static string anchors_to_string(const vector<array<float, 2>>& anchors)
 {
     ostringstream buffer;
     for (size_t i = 0; i < anchors.size(); ++i)
@@ -229,7 +226,7 @@ string anchors_to_string(const vector<array<float, 2>>& anchors)
     return buffer.str();
 }
 
-vector<array<float, 2>> string_to_anchors(string_view text)
+static vector<array<float, 2>> string_to_anchors(string_view text)
 {
     const vector<float> values = parse_number_list<float>(text, "Detection anchors");
     throw_if(values.size() % 2 != 0, "Detection anchors require width-height pairs.");
@@ -239,8 +236,6 @@ vector<array<float, 2>> string_to_anchors(string_view text)
         anchors[i] = {values[2 * i], values[2 * i + 1]};
 
     return anchors;
-}
-
 }
 
 Detection::Detection(const Shape& new_input_shape,

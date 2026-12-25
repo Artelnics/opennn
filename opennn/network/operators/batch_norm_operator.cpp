@@ -337,12 +337,9 @@ namespace cudnn_frontend
 {
 using namespace ::cudnn_frontend;
 
-namespace
-{
-
-void build_bn_forward(BatchNormalizationOperator::BatchNormalizationGraphCache::Entry& entry,
-                      int64_t batch, int64_t channels, int64_t spatial,
-                      bool fuse_relu, bool fuse_add, Type dtype)
+static void build_bn_forward(BatchNormalizationOperator::BatchNormalizationGraphCache::Entry& entry,
+                             int64_t batch, int64_t channels, int64_t spatial,
+                             bool fuse_relu, bool fuse_add, Type dtype)
 {
     auto graph = new_graph(dtype);
 
@@ -388,9 +385,9 @@ void build_bn_forward(BatchNormalizationOperator::BatchNormalizationGraphCache::
     entry.fwd.build(graph, "batchnorm forward");
 }
 
-void build_bn_backward(BatchNormalizationOperator::BatchNormalizationGraphCache::Entry& entry,
-                       int64_t batch, int64_t channels, int64_t spatial,
-                       bool fuse_relu, Type dtype, bool fork_residual_delta = false)
+static void build_bn_backward(BatchNormalizationOperator::BatchNormalizationGraphCache::Entry& entry,
+                              int64_t batch, int64_t channels, int64_t spatial,
+                              bool fuse_relu, Type dtype, bool fork_residual_delta = false)
 {
     auto graph = new_graph(dtype);
 
@@ -445,8 +442,6 @@ void build_bn_backward(BatchNormalizationOperator::BatchNormalizationGraphCache:
     entry.bwd_DBias  = dbias;
 
     entry.bwd.build(graph, "batchnorm backward");
-}
-
 }
 
 }

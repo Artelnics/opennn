@@ -255,10 +255,7 @@ SamplingConfig ChatTemplate::default_sampling(ReasoningMode mode) const
     return resolve_reasoning_mode(mode) == ReasoningMode::Enabled ? *reasoning_sampling : direct_sampling;
 }
 
-namespace
-{
-
-vector<Index> render_qwen3(const vector<ChatMessage>& messages, ReasoningMode mode, const TokenizerOperator& tokenizer)
+static vector<Index> render_qwen3(const vector<ChatMessage>& messages, ReasoningMode mode, const TokenizerOperator& tokenizer)
 {
     string prompt;
     for (const ChatMessage& message : messages)
@@ -278,7 +275,7 @@ vector<Index> render_qwen3(const vector<ChatMessage>& messages, ReasoningMode mo
     return encode_required(tokenizer, prompt, "chat prompt");
 }
 
-GenerationParserSpec qwen3_parser_spec(ReasoningMode mode, const TokenizerOperator& tokenizer)
+static GenerationParserSpec qwen3_parser_spec(ReasoningMode mode, const TokenizerOperator& tokenizer)
 {
     GenerationParserSpec parser;
     parser.initial_channel = mode == ReasoningMode::Enabled
@@ -291,8 +288,6 @@ GenerationParserSpec qwen3_parser_spec(ReasoningMode mode, const TokenizerOperat
         encode_required(tokenizer, "<|endoftext|>", "<|endoftext|>")
     };
     return parser;
-}
-
 }
 
 ChatTemplate ChatTemplate::qwen3()

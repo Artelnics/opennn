@@ -20,10 +20,7 @@
 namespace opennn
 {
 
-namespace
-{
-
-const FeatureScaling& get_output_scaling(const Network& network)
+static const FeatureScaling& get_output_scaling(const Network& network)
 {
     for (const unique_ptr<Layer>& layer : network.get_layers())
         if (const auto* endpoint = dynamic_cast<const FeatureScalingEndpoint*>(layer.get());
@@ -33,7 +30,7 @@ const FeatureScaling& get_output_scaling(const Network& network)
     throw runtime_error("Output scaling endpoint not found.\n");
 }
 
-VectorR get_scaling_ranges(const FeatureScaling& scaling, Index outputs_number)
+static VectorR get_scaling_ranges(const FeatureScaling& scaling, Index outputs_number)
 {
     throw_if(ssize(scaling.descriptives) != outputs_number,
              "Output scaling expects {} features, got {}.",
@@ -49,7 +46,7 @@ VectorR get_scaling_ranges(const FeatureScaling& scaling, Index outputs_number)
     return ranges;
 }
 
-void check_classification_data(const MatrixR& targets, const MatrixR& outputs, bool binary = false)
+static void check_classification_data(const MatrixR& targets, const MatrixR& outputs, bool binary = false)
 {
     throw_if(targets.rows() != outputs.rows() || targets.cols() != outputs.cols()
              || targets.cols() == 0 || (binary && targets.cols() != 1),
@@ -58,8 +55,8 @@ void check_classification_data(const MatrixR& targets, const MatrixR& outputs, b
 }
 
 template<typename Visit>
-void for_each_classification(const MatrixR& targets, const MatrixR& outputs, float threshold, Visit&& visit,
-                             bool binary_only = false)
+static void for_each_classification(const MatrixR& targets, const MatrixR& outputs, float threshold, Visit&& visit,
+                                    bool binary_only = false)
 {
     check_classification_data(targets, outputs, binary_only);
     const bool binary = outputs.cols() == 1;
@@ -73,17 +70,15 @@ void for_each_classification(const MatrixR& targets, const MatrixR& outputs, flo
     }
 }
 
-Index count_binary_positives(const MatrixR& targets, const MatrixR& outputs)
+static Index count_binary_positives(const MatrixR& targets, const MatrixR& outputs)
 {
     check_classification_data(targets, outputs, true);
     return (targets.array() >= 0.5f).count();
 }
 
-float classification_ratio(float numerator, Index denominator)
+static float classification_ratio(float numerator, Index denominator)
 {
     return denominator == 0 ? 0.0f : numerator / float(denominator);
-}
-
 }
 
 Evaluation::Evaluation(Network* new_network, Dataset* new_dataset)

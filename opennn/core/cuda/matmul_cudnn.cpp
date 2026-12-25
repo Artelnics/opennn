@@ -16,21 +16,18 @@ namespace opennn::matmul::cudnn
 namespace fe = ::cudnn_frontend;
 namespace house = ::opennn::cudnn_frontend;
 
-namespace
-{
-
 // The variant pack is keyed by uid, as in cudnn_matmul_probe.cu, rather than
 // by tensor pointer as the convolution and attention graphs are. Those graphs
 // keep their Tensor_attributes alive in the cache entry beside the graph and
 // index the pack with them; here the pack is rebuilt on every call with new
 // device pointers, and four integers are cheaper to carry and impossible to
 // dangle. It is the same pack the frontend accepts either way.
-constexpr int64_t uid_left   = 1;   // cuBLASLt's B operand: the samples
-constexpr int64_t uid_right  = 2;   // cuBLASLt's A operand: the weights
-constexpr int64_t uid_bias   = 3;
-constexpr int64_t uid_output = 4;
+static constexpr int64_t uid_left   = 1;   // cuBLASLt's B operand: the samples
+static constexpr int64_t uid_right  = 2;   // cuBLASLt's A operand: the weights
+static constexpr int64_t uid_bias   = 3;
+static constexpr int64_t uid_output = 4;
 
-bool enabled()
+static bool enabled()
 {
     static const bool on = env_flag_enabled("OPENNN_CUDNN_MATMUL", true);
     return on;
@@ -49,7 +46,7 @@ bool enabled()
 // run_lt_matmul_cached ensures ITS workspace on every call, which may exceed
 // the cuBLASLt algorithm's. The shared-scratch Buffer never shrinks, so both
 // are permanent for the process. Lower this knob if peak memory moves.
-int64_t workspace_cap_bytes()
+static int64_t workspace_cap_bytes()
 {
     static const int64_t bytes =
         int64_t(clamp(env_int_or("OPENNN_CUDNN_MATMUL_WORKSPACE_MB", 32), 0LL, 4096LL))
@@ -65,14 +62,14 @@ int64_t workspace_cap_bytes()
 // on was fitted on an L2-resident compute-bound GEMM of that size. Under a
 // few GFLOP a bf16 GEMM on this class of part is dominated by launch and
 // epilogue, where nothing here has been measured at all.
-double minimum_gflop()
+static double minimum_gflop()
 {
     static const double gflop =
         double(clamp(env_int_or("OPENNN_CUDNN_MATMUL_MIN_GFLOP", 8), 0LL, 1000000LL));
     return gflop;
 }
 
-int64_t minimum_dimension()
+static int64_t minimum_dimension()
 {
     static const int64_t dimension =
         int64_t(clamp(env_int_or("OPENNN_CUDNN_MATMUL_MIN_DIM", 128), 1LL, 1000000LL));
@@ -84,14 +81,14 @@ int64_t minimum_dimension()
 // enumeration is a property of the cuDNN build, not something this file can
 // assume: capping the search is a way to trade warmup for the risk of missing
 // an engine, and that trade should be the operator's to make, not a constant.
-int64_t candidate_limit()
+static int64_t candidate_limit()
 {
     static const int64_t limit =
         int64_t(clamp(env_int_or("OPENNN_CUDNN_MATMUL_CANDIDATES", 0), 0LL, 4096LL));
     return limit;
 }
 
-string plan_name(fe::graph::Graph& graph, int64_t index)
+static string plan_name(fe::graph::Graph& graph, int64_t index)
 {
     string name;
     try
@@ -103,8 +100,6 @@ string plan_name(fe::graph::Graph& graph, int64_t index)
         return "?";
     }
     return name;
-}
-
 }
 
 class Plan

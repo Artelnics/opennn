@@ -948,10 +948,7 @@ void GroupedQueryAttentionOperator::forward_propagate(ForwardPropagation& forwar
 
 #ifdef OPENNN_HAS_CUDA
 
-namespace
-{
-
-GroupedQueryAttentionOperator::GraphCache::Entry& gqa_sdpa(
+static GroupedQueryAttentionOperator::GraphCache::Entry& gqa_sdpa(
     GroupedQueryAttentionOperator::GraphCache& cache,
     Index max_q, Index max_kv,
     Index q_heads, Index kv_heads, Index head_dim)
@@ -966,9 +963,9 @@ GroupedQueryAttentionOperator::GraphCache::Entry& gqa_sdpa(
         cache.prefill_entries, key);
 }
 
-void gqa_sdpa_build(GroupedQueryAttentionOperator::GraphCache::PrefillPlan& s,
-                    Index max_q, Index max_kv,
-                    Index q_heads, Index kv_heads, Index head_dim, float scale)
+static void gqa_sdpa_build(GroupedQueryAttentionOperator::GraphCache::PrefillPlan& s,
+                           Index max_q, Index max_kv,
+                           Index q_heads, Index kv_heads, Index head_dim, float scale)
 {
     PROFILE_SCOPE_HOST("gqa:sdpa_build");
 
@@ -1005,9 +1002,9 @@ void gqa_sdpa_build(GroupedQueryAttentionOperator::GraphCache::PrefillPlan& s,
 // process-wide registry of weak references. Only a plan that built is
 // registered; the failure flag and the bounded cache stay per operator; and
 // a plan lives exactly as long as some operator's entry holds it.
-void gqa_sdpa_acquire(GroupedQueryAttentionOperator::GraphCache::Entry& s,
-                      Index max_q, Index max_kv,
-                      Index q_heads, Index kv_heads, Index head_dim, float scale)
+static void gqa_sdpa_acquire(GroupedQueryAttentionOperator::GraphCache::Entry& s,
+                             Index max_q, Index max_kv,
+                             Index q_heads, Index kv_heads, Index head_dim, float scale)
 {
     using Plan = GroupedQueryAttentionOperator::GraphCache::PrefillPlan;
     using Key = tuple<Index, Index, Index, Index, Index, uint32_t>;
@@ -1041,8 +1038,6 @@ void gqa_sdpa_acquire(GroupedQueryAttentionOperator::GraphCache::Entry& s,
     s.SeqQ  = plan->SeqQ;
     s.SeqKV = plan->SeqKV;
     s.shared_prefill = plan;
-}
-
 }
 
 void GroupedQueryAttentionOperator::forward_gpu(TensorView& input, TensorView& output, Index batch, Index past,

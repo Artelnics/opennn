@@ -9,20 +9,17 @@
 namespace opennn
 {
 
-namespace
-{
-
-pair<VectorR, VectorR> local_domain(const VectorR& center,
-                                    const VectorR& half_interval,
-                                    const pair<VectorR, VectorR>& initial_domain)
+static pair<VectorR, VectorR> local_domain(const VectorR& center,
+                                           const VectorR& half_interval,
+                                           const pair<VectorR, VectorR>& initial_domain)
 {
     return {(center - half_interval).cwiseMax(initial_domain.first),
             (center + half_interval).cwiseMin(initial_domain.second)};
 }
 
 
-VectorR initial_half_interval(const pair<VectorR, VectorR>& domain,
-                              const vector<pair<Index, Index>>& blocks)
+static VectorR initial_half_interval(const pair<VectorR, VectorR>& domain,
+                                     const vector<pair<Index, Index>>& blocks)
 {
     VectorR half_interval = (domain.second - domain.first)/2.0f;
 
@@ -33,9 +30,9 @@ VectorR initial_half_interval(const pair<VectorR, VectorR>& domain,
 }
 
 
-vector<pair<VectorR, VectorR>> local_domains_around(const MatrixR& centers,
-                                                    const VectorR& half_interval,
-                                                    const pair<VectorR, VectorR>& initial_domain)
+static vector<pair<VectorR, VectorR>> local_domains_around(const MatrixR& centers,
+                                                           const VectorR& half_interval,
+                                                           const pair<VectorR, VectorR>& initial_domain)
 {
     vector<pair<VectorR, VectorR>> domains(size_t(centers.rows()));
 
@@ -44,9 +41,6 @@ vector<pair<VectorR, VectorR>> local_domains_around(const MatrixR& centers,
 
     return domains;
 }
-
-}
-
 
 DomainContraction::DomainContraction(Network* new_network)
     : ResponseOptimization(new_network)

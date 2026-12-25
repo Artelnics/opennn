@@ -68,33 +68,23 @@ private:
 namespace opennn::device
 {
 
-namespace
-{
+static thread_local int active_lane_index = 0;
 
-thread_local int active_lane_index = 0;
-
-DeviceStream create_stream_handle(unsigned flags)
-{
 #ifdef OPENNN_HAS_CUDA
+
+static DeviceStream create_stream_handle(unsigned flags)
+{
     DeviceStream stream = nullptr;
     CHECK_CUDA(cudaStreamCreateWithFlags(&stream, flags));
     return stream;
-#else
-    (void)flags;
-    return nullptr;
-#endif
 }
 
-void destroy_stream_handle(DeviceStream stream) noexcept
+static void destroy_stream_handle(DeviceStream stream) noexcept
 {
-    if (!stream) return;
+    if (stream) cudaStreamDestroy(stream);
+}
 
-#ifdef OPENNN_HAS_CUDA
-    cudaStreamDestroy(stream);
 #endif
-}
-
-}
 
 int lanes_available() noexcept
 {

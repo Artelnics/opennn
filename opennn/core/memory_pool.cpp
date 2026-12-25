@@ -6,10 +6,7 @@
 namespace opennn
 {
 
-namespace
-{
-
-Index lowest_free_offset(const vector<pair<Index, Index>>& occupied, Index bytes)
+static Index lowest_free_offset(const vector<pair<Index, Index>>& occupied, Index bytes)
 {
     Index offset = 0;
     for (const auto& [begin, end] : occupied)
@@ -25,7 +22,7 @@ Index lowest_free_offset(const vector<pair<Index, Index>>& occupied, Index bytes
     return offset;
 }
 
-Index memory_pool_live_bytes_lower_bound(const vector<MemoryPoolEntry>& entries)
+static Index memory_pool_live_bytes_lower_bound(const vector<MemoryPoolEntry>& entries)
 {
     Index last_step = 0;
     for(const MemoryPoolEntry& entry : entries)
@@ -54,7 +51,7 @@ Index memory_pool_live_bytes_lower_bound(const vector<MemoryPoolEntry>& entries)
     return lower_bound;
 }
 
-std::array<Index, 4> memory_pool_priority(const MemoryPoolEntry& entry,
+static std::array<Index, 4> memory_pool_priority(const MemoryPoolEntry& entry,
                                         MemoryPoolStrategy strategy)
 {
     // Compare priorities from left to right; negate descending fields.
@@ -78,8 +75,6 @@ std::array<Index, 4> memory_pool_priority(const MemoryPoolEntry& entry,
         default:
             return {last - first, -bytes, first, -last};
     }
-}
-
 }
 
 MemoryPoolPlan plan_memory_pool(const vector<MemoryPoolEntry>& entries,

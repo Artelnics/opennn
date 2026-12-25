@@ -374,12 +374,9 @@ YoloDetection YoloLetterbox::decode_box(const float* candidate) const
     return detection;
 }
 
-namespace
-{
-
-vector<YoloDetection> nms_and_unwarp(vector<array<float, 6>>& candidates,
-                                     const YoloLetterbox& letterbox,
-                                     float iou_threshold)
+static vector<YoloDetection> nms_and_unwarp(vector<array<float, 6>>& candidates,
+                                            const YoloLetterbox& letterbox,
+                                            float iou_threshold)
 {
     suppress_yolo_overlaps(candidates, iou_threshold);
 
@@ -389,8 +386,6 @@ vector<YoloDetection> nms_and_unwarp(vector<array<float, 6>>& candidates,
                       { return letterbox.decode_box(candidate.data()); });
 
     return detections;
-}
-
 }
 
 vector<YoloDetection> decode_yolo_fpn_detections(const vector<YoloFpnHead>& heads,

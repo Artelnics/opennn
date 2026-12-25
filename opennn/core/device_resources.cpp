@@ -21,17 +21,14 @@ void GraphExecDeleter::operator()(DeviceGraphExec exec) const noexcept
 #endif
 }
 
-namespace
-{
-
 #ifndef OPENNN_HAS_CUDA
-[[noreturn]] void throw_cuda_unavailable()
+[[noreturn]] static void throw_cuda_unavailable()
 {
     throw runtime_error("CUDA support is not compiled in.");
 }
 #endif
 
-void* allocate_pinned_host(Index byte_count)
+static void* allocate_pinned_host(Index byte_count)
 {
     throw_if(byte_count < 0, "pinned host allocation size cannot be negative.");
 
@@ -48,7 +45,7 @@ void* allocate_pinned_host(Index byte_count)
 #endif
 }
 
-void deallocate_pinned_host(void* pointer) noexcept
+static void deallocate_pinned_host(void* pointer) noexcept
 {
     if (!pointer) return;
 
@@ -59,7 +56,7 @@ void deallocate_pinned_host(void* pointer) noexcept
 #endif
 }
 
-cudaEvent_t create_event_handle(unsigned flags)
+static cudaEvent_t create_event_handle(unsigned flags)
 {
 #ifdef OPENNN_HAS_CUDA
     cudaEvent_t event = nullptr;
@@ -71,16 +68,13 @@ cudaEvent_t create_event_handle(unsigned flags)
 #endif
 }
 
-void destroy_event_handle(cudaEvent_t event) noexcept
+static void destroy_event_handle(cudaEvent_t event) noexcept
 {
     if (!event) return;
 
 #ifdef OPENNN_HAS_CUDA
     cudaEventDestroy(event);
 #endif
-}
-
-
 }
 
 PinnedBuffer::PinnedBuffer(const Index byte_count)

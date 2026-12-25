@@ -64,12 +64,9 @@ using network_detail::finalize_int8_scales;
 using network_detail::quantize_int8_host;
 #endif
 
-namespace
-{
-
 template<typename NetworkType>
-auto& get_tokenizer_layer(NetworkType& network, const string& label,
-                          const source_location location = source_location::current())
+static auto& get_tokenizer_layer(NetworkType& network, const string& label,
+                                 const source_location location = source_location::current())
 {
     using TokenizerType = conditional_t<is_const_v<NetworkType>, const Tokenizer, Tokenizer>;
     TokenizerType* tokenizer = nullptr;
@@ -86,7 +83,7 @@ auto& get_tokenizer_layer(NetworkType& network, const string& label,
 }
 
 #ifdef OPENNN_HAS_CUDA
-vector<CombinationOperator*> get_combination_operators(Layer& layer)
+static vector<CombinationOperator*> get_combination_operators(Layer& layer)
 {
     vector<CombinationOperator*> combinations;
     combinations.reserve(layer.get_operators().size());
@@ -99,11 +96,11 @@ vector<CombinationOperator*> get_combination_operators(Layer& layer)
 }
 #endif
 
-void wire_drelu_fusions(vector<unique_ptr<Layer>>& layers,
-                        const vector<vector<Index>>& source_layers,
-                        const vector<vector<pair<size_t, size_t>>>& consumer_edges,
-                        Device device,
-                        Type training_type)
+static void wire_drelu_fusions(vector<unique_ptr<Layer>>& layers,
+                               const vector<vector<Index>>& source_layers,
+                               const vector<vector<pair<size_t, size_t>>>& consumer_edges,
+                               Device device,
+                               Type training_type)
 {
     for (auto& layer : layers)
         if (auto* dense = dynamic_cast<Dense*>(layer.get()))
@@ -135,8 +132,8 @@ void wire_drelu_fusions(vector<unique_ptr<Layer>>& layers,
 
 // Layer i and the next as one inference step, when the next can compute
 // through layer i's output without storing it.
-bool forward_propagate_with_next(const vector<unique_ptr<Layer>>& layers,
-                                 ForwardPropagation& forward_propagation, size_t i)
+static bool forward_propagate_with_next(const vector<unique_ptr<Layer>>& layers,
+                                        ForwardPropagation& forward_propagation, size_t i)
 {
     Layer& producer = *layers[i];
     Layer& next = *layers[i + 1];
@@ -155,8 +152,6 @@ bool forward_propagate_with_next(const vector<unique_ptr<Layer>>& layers,
 #else
     return false;
 #endif
-}
-
 }
 
 Network::Network()
@@ -768,23 +763,20 @@ void Network::initialize_parameters(void (Operator::*initializer)())
             (op->*initializer)();
 }
 
-namespace
-{
-
-TensorView single_input_view(const MatrixR& inputs)
+static TensorView single_input_view(const MatrixR& inputs)
 {
     return TensorView(const_cast<float*>(inputs.data()),
                       {inputs.rows(), inputs.cols()}, Type::FP32);
 }
 
-TensorView single_input_view(const Tensor3& inputs)
+static TensorView single_input_view(const Tensor3& inputs)
 {
     return TensorView(const_cast<float*>(inputs.data()),
                       {inputs.dimension(0), inputs.dimension(1), inputs.dimension(2)},
                       Type::FP32);
 }
 
-TensorView single_input_view(const Tensor4& inputs)
+static TensorView single_input_view(const Tensor4& inputs)
 {
     return TensorView(const_cast<float*>(inputs.data()),
                       {inputs.dimension(0), inputs.dimension(1), inputs.dimension(2),
@@ -795,15 +787,13 @@ TensorView single_input_view(const Tensor4& inputs)
 // A row-major matrix is read row by row with the network's input width, so a
 // matrix with extra columns (for instance, the targets of a data file) would be
 // read at shifted offsets from the second row on instead of failing.
-TensorView single_input_view(const Network& network, const MatrixR& inputs)
+static TensorView single_input_view(const Network& network, const MatrixR& inputs)
 {
     throw_if(!network.is_empty() && inputs.cols() != network.get_inputs_number(),
              "Network::calculate_outputs: the inputs have {} columns and the network expects {}.",
              inputs.cols(), network.get_inputs_number());
 
     return single_input_view(inputs);
-}
-
 }
 
 void Network::calculate_outputs(const MatrixR& inputs, MatrixR& outputs)
@@ -1847,11 +1837,8 @@ MatrixR Network::calculate_outputs_device(const vector<TensorView>& input_views_
     return result;
 }
 
-namespace
-{
-
-bool same_input_pointers(const vector<TensorView>& inputs,
-                         const vector<const void*>& captured)
+static bool same_input_pointers(const vector<TensorView>& inputs,
+                                const vector<const void*>& captured)
 {
     if (captured.size() != inputs.size()) return false;
 
@@ -1861,9 +1848,7 @@ bool same_input_pointers(const vector<TensorView>& inputs,
     return true;
 }
 
-constexpr Index inference_graph_warmup_calls = 2;
-
-}
+static constexpr Index inference_graph_warmup_calls = 2;
 
 TensorView Network::calculate_outputs_resident(const vector<TensorView>& gpu_inputs,
                                                      ForwardPropagation& forward_propagation,

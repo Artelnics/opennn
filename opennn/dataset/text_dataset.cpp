@@ -13,26 +13,24 @@
 
 namespace opennn
 {
-namespace
-{
 
-const EnumMap<TextDataset::Task> task_names{
+static const EnumMap<TextDataset::Task> task_names{
     {TextDataset::Task::Classification, "Classification"},
     {TextDataset::Task::SequenceToSequence, "SequenceToSequence"},
     {TextDataset::Task::NextToken, "NextToken"}};
-const EnumMap<TextDataset::InputLayout> layout_names{
+static const EnumMap<TextDataset::InputLayout> layout_names{
     {TextDataset::InputLayout::Tokens, "Tokens"},
     {TextDataset::InputLayout::TokensAndMask, "TokensAndMask"}};
-const vector<string> sequence_reserved{"[PAD]", "[UNK]", "[START]", "[END]"};
-const vector<string> corpus_reserved{"[PAD]", "[UNK]"};
+static const vector<string> sequence_reserved{"[PAD]", "[UNK]", "[START]", "[END]"};
+static const vector<string> corpus_reserved{"[PAD]", "[UNK]"};
 
-Index maximum_length(const vector<vector<string>>& documents)
+static Index maximum_length(const vector<vector<string>>& documents)
 {
     const auto found = ranges::max_element(documents, {}, [](const auto& row) { return row.size(); });
     return found == documents.end() ? 0 : Index(found->size());
 }
 
-vector<string> make_column_markers(const vector<string>& columns)
+static vector<string> make_column_markers(const vector<string>& columns)
 {
     vector<string> markers;
     unordered_set<string> used(sequence_reserved.begin(), sequence_reserved.end());
@@ -51,7 +49,7 @@ vector<string> make_column_markers(const vector<string>& columns)
     return markers;
 }
 
-Json columns_to_JSON(const vector<TextDataset::Column>& columns)
+static Json columns_to_JSON(const vector<TextDataset::Column>& columns)
 {
     Json array = Json::make_array();
     for (const TextDataset::Column& column : columns)
@@ -64,7 +62,7 @@ Json columns_to_JSON(const vector<TextDataset::Column>& columns)
     return array;
 }
 
-vector<Index> share_budget(span<const Index> lengths, Index budget)
+static vector<Index> share_budget(span<const Index> lengths, Index budget)
 {
     vector<Index> taken(lengths.size(), 0);
     while (budget > 0)
@@ -83,13 +81,13 @@ vector<Index> share_budget(span<const Index> lengths, Index budget)
     return taken;
 }
 
-Index framed_multi_column_length(span<const Index> lengths)
+static Index framed_multi_column_length(span<const Index> lengths)
 {
     return accumulate(lengths.begin(), lengths.end(), Index(2 + ssize(lengths)));
 }
 
-void fit_corpus_tokenizer(TokenizerOperator& tokenizer, const vector<string_view>& tokens,
-                          Index maximum_vocabulary_size, Index minimum_token_frequency)
+static void fit_corpus_tokenizer(TokenizerOperator& tokenizer, const vector<string_view>& tokens,
+                                 Index maximum_vocabulary_size, Index minimum_token_frequency)
 {
     unordered_map<string_view, size_t> counts;
 #ifdef _OPENMP
@@ -113,12 +111,10 @@ void fit_corpus_tokenizer(TokenizerOperator& tokenizer, const vector<string_view
 }
 
 template <typename T>
-void map_token_ids(span<const Index> ids, span<T> tokens)
+static void map_token_ids(span<const Index> ids, span<T> tokens)
 {
     if (ids.empty()) return;
     for (T& token : tokens) token = T(ids[size_t(token)]);
-}
-
 }
 
 TextDataset::TextDataset() : TextDataset(Options{}) {}

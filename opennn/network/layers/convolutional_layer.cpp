@@ -15,16 +15,13 @@
 namespace opennn
 {
 
-namespace
-{
-
-void validate_convolution_configuration(const Shape& input_shape,
-                                        const Shape& kernel_shape,
-                                        const Shape& stride_shape,
-                                        const string& convolution_type,
-                                        bool batch_normalization,
-                                        bool residual,
-                                        const string& label)
+static void validate_convolution_configuration(const Shape& input_shape,
+                                               const Shape& kernel_shape,
+                                               const Shape& stride_shape,
+                                               const string& convolution_type,
+                                               bool batch_normalization,
+                                               bool residual,
+                                               const string& label)
 {
     throw_if(input_shape.get_rank() != 3,
              "Convolutional layer '{}': input shape must have 3 dimensions, read {}.",
@@ -70,7 +67,7 @@ void validate_convolution_configuration(const Shape& input_shape,
 }
 
 template<typename Visit>
-void for_each_kernel_weight(const ConvolutionOperator& convolution, Visit&& visit)
+static void for_each_kernel_weight(const ConvolutionOperator& convolution, Visit&& visit)
 {
     const Index O  = convolution.kernels_number;
     const Index kH = convolution.kernel_height;
@@ -82,8 +79,6 @@ void for_each_kernel_weight(const ConvolutionOperator& convolution, Visit&& visi
             for (Index w = 0; w < kW; ++w)
                 for (Index i = 0; i < I; ++i)
                     visit(o*kH*kW*I + h*kW*I + w*I + i, o*I*kH*kW + i*kH*kW + h*kW + w, o);
-}
-
 }
 
 Convolutional::Convolutional(const Shape& new_input_shape,
@@ -570,17 +565,12 @@ void Convolutional::recompute_forward_slot(ForwardPropagation& forward_propagati
 
 #ifdef OPENNN_HAS_CUDA
 
-namespace
-{
-
 // folded_parameters holds the fp32 scale and shift, then either the shift
 // again in bf16, for weights that carry the scale, or, for fp32 weights, the
 // scale and shift interleaved for the CUTLASS convolution's epilogue.
-Index folded_tail_offset(Index kernels)
+static Index folded_tail_offset(Index kernels)
 {
     return get_aligned_bytes(2 * kernels * Index(sizeof(float)));
-}
-
 }
 
 void Convolutional::on_inference_deployment(bool deployed)

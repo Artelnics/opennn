@@ -13,12 +13,9 @@
 namespace opennn
 {
 
-namespace
-{
-
-vector<bool> find_passthrough_layers(const vector<unique_ptr<Layer>>& layers,
-                                     const vector<vector<TensorSpec>>& backward_specs,
-                                     Index batch_size)
+static vector<bool> find_passthrough_layers(const vector<unique_ptr<Layer>>& layers,
+                                            const vector<vector<TensorSpec>>& backward_specs,
+                                            Index batch_size)
 {
     vector<bool> passthrough(layers.size());
     for (size_t i = 0; i < layers.size(); ++i)
@@ -26,9 +23,6 @@ vector<bool> find_passthrough_layers(const vector<unique_ptr<Layer>>& layers,
                       && layers[i]->get_forward_specs(batch_size).empty();
     return passthrough;
 }
-
-}
-
 
 struct TrainingArenaPlan::Impl
 {

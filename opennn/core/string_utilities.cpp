@@ -8,10 +8,7 @@
 namespace opennn
 {
 
-namespace
-{
-
-bool equal_ignoring_case(string_view left, string_view right) noexcept
+static bool equal_ignoring_case(string_view left, string_view right) noexcept
 {
     return left.size() == right.size()
         && ranges::equal(left, right,
@@ -22,7 +19,7 @@ bool equal_ignoring_case(string_view left, string_view right) noexcept
 }
 
 template <typename Emit>
-void for_each_token(string_view document, Emit&& emit)
+static void for_each_token(string_view document, Emit&& emit)
 {
     size_t i = 0;
     while (i < document.size())
@@ -43,7 +40,7 @@ void for_each_token(string_view document, Emit&& emit)
 }
 
 template <typename Emit>
-void for_each_quoted_field(string_view line, char separator, string& scratch, Emit&& emit)
+static void for_each_quoted_field(string_view line, char separator, string& scratch, Emit&& emit)
 {
     enum class Phase { Leading, Bare, Quoted };
 
@@ -109,8 +106,6 @@ void for_each_quoted_field(string_view line, char separator, string& scratch, Em
     }
 
     emit(pending_field());
-}
-
 }
 
 float parse_float(string_view text, string_view context)

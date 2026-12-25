@@ -510,11 +510,8 @@ void Network::to_JSON(Json& json) const
     write_variables_array(outputs_json, output_variables, "Output");
 }
 
-namespace
-{
-
-void read_network_variables(const Json* parent, const char* tag,
-                            vector<Variable>& variables, const char* default_role)
+static void read_network_variables(const Json* parent, const char* tag,
+                                   vector<Variable>& variables, const char* default_role)
 {
     const Json* items = parent->find(tag);
     const size_t count = items && items->is_array() ? items->as_array().size() : 0;
@@ -536,8 +533,8 @@ void read_network_variables(const Json* parent, const char* tag,
     });
 }
 
-const Json* read_network_layers(const Json* container, Index expected,
-                                vector<unique_ptr<Layer>>& layers)
+static const Json* read_network_layers(const Json* container, Index expected,
+                                       vector<unique_ptr<Layer>>& layers)
 {
     layers.clear();
     layers.reserve(expected);
@@ -554,9 +551,9 @@ const Json* read_network_layers(const Json* container, Index expected,
     return items;
 }
 
-void read_network_sources(const Json* container,
-                          const vector<unique_ptr<Layer>>& layers,
-                          vector<vector<Index>>& sources)
+static void read_network_sources(const Json* container,
+                                 const vector<unique_ptr<Layer>>& layers,
+                                 vector<vector<Index>>& sources)
 {
     sources.assign(layers.size(), {});
     const Json* source_container = container->find("SourceLayers");
@@ -589,7 +586,7 @@ void read_network_sources(const Json* container,
     }
 }
 
-void read_tied_weights(const Json* container, vector<unique_ptr<Layer>>& layers)
+static void read_tied_weights(const Json* container, vector<unique_ptr<Layer>>& layers)
 {
     const Json* entries = container->find("TiedWeights");
     if(!entries || !entries->is_array()) return;
@@ -610,7 +607,7 @@ void read_tied_weights(const Json* container, vector<unique_ptr<Layer>>& layers)
     }
 }
 
-void load_layer_states(const Json* items, vector<unique_ptr<Layer>>& layers)
+static void load_layer_states(const Json* items, vector<unique_ptr<Layer>>& layers)
 {
     if(!items || !items->is_array()) return;
     Index layer = 0;
@@ -620,8 +617,6 @@ void load_layer_states(const Json* items, vector<unique_ptr<Layer>>& layers)
         if(layer >= ssize(layers)) break;
         layers[size_t(layer++)]->load_state_from_JSON(item);
     }
-}
-
 }
 
 void Network::from_JSON(const Json& document)

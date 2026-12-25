@@ -27,14 +27,11 @@
 namespace opennn
 {
 
-namespace
-{
-
-const filesystem::path writer_prefix(".opennn-write-");
+static const filesystem::path writer_prefix(".opennn-write-");
 // Where a Windows commit moves the file it replaces, which a reader may still map.
-const filesystem::path replaced_name("replaced");
+static const filesystem::path replaced_name("replaced");
 
-filesystem::path reserve_temporary_path(const filesystem::path& destination, const filesystem::path& prefix)
+static filesystem::path reserve_temporary_path(const filesystem::path& destination, const filesystem::path& prefix)
 {
     const filesystem::path parent = destination.parent_path();
     if (!parent.empty()) filesystem::create_directories(parent);
@@ -49,7 +46,7 @@ filesystem::path reserve_temporary_path(const filesystem::path& destination, con
 
 // A live writer holds this lock from before it creates the payload until after
 // publication or rollback. The OS releases it even if the process is killed.
-std::FILE* lock_owner(const filesystem::path& directory, bool create)
+static std::FILE* lock_owner(const filesystem::path& directory, bool create)
 {
     const auto path = directory / "owner";
 #if defined(_WIN32)
@@ -68,7 +65,7 @@ std::FILE* lock_owner(const filesystem::path& directory, bool create)
 #endif
 }
 
-void discard_temporary_path(const filesystem::path& temporary, std::FILE* owner = nullptr)
+static void discard_temporary_path(const filesystem::path& temporary, std::FILE* owner = nullptr)
 {
     if (temporary.empty()) return;
     error_code ignored;
@@ -78,8 +75,6 @@ void discard_temporary_path(const filesystem::path& temporary, std::FILE* owner 
     if (owner) std::fclose(owner);
     filesystem::remove(directory / "owner", ignored);
     filesystem::remove(directory, ignored);
-}
-
 }
 
 void download_if_missing(const filesystem::path& path, const string& url)
@@ -138,13 +133,10 @@ string read_text_file(const filesystem::path& path)
     return contents;
 }
 
-namespace
-{
-
 template <typename Kind>
-vector<filesystem::path> list_entries(const filesystem::path& directory,
-                                      Kind is_wanted_kind,
-                                      std::function<bool(const filesystem::path&)> predicate)
+static vector<filesystem::path> list_entries(const filesystem::path& directory,
+                                             Kind is_wanted_kind,
+                                             std::function<bool(const filesystem::path&)> predicate)
 {
     vector<filesystem::path> paths;
 
@@ -154,8 +146,6 @@ vector<filesystem::path> list_entries(const filesystem::path& directory,
 
     ranges::sort(paths);
     return paths;
-}
-
 }
 
 vector<filesystem::path> list_files(const filesystem::path& directory,
@@ -198,10 +188,7 @@ bool is_file_current(const filesystem::path& file,
     return true;
 }
 
-namespace
-{
-
-string disk_size_text(const uintmax_t bytes)
+static string disk_size_text(const uintmax_t bytes)
 {
     if (bytes < 1024) return format("{} bytes", bytes);
 
@@ -216,8 +203,6 @@ string disk_size_text(const uintmax_t bytes)
     }
 
     return format("{:.1f} {}", value, units[unit]);
-}
-
 }
 
 void throw_if_not_enough_disk_space(const filesystem::path& directory,

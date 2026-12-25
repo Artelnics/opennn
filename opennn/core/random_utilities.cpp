@@ -11,21 +11,16 @@
 namespace opennn
 {
 
-namespace
-{
+static mutex rng_mutex;
+static atomic<unsigned> global_seed{random_device{}()};
+static mt19937 generator{global_seed.load()};
 
-mutex rng_mutex;
-atomic<unsigned> global_seed{random_device{}()};
-mt19937 generator{global_seed.load()};
-
-uint64_t mix_seed(uint64_t value) noexcept
+static uint64_t mix_seed(uint64_t value) noexcept
 {
     value += 0x9E3779B97F4A7C15ull;
     value = (value ^ (value >> 30)) * 0xBF58476D1CE4E5B9ull;
     value = (value ^ (value >> 27)) * 0x94D049BB133111EBull;
     return value ^ (value >> 31);
-}
-
 }
 
 void set_seed(unsigned seed)

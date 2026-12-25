@@ -55,11 +55,8 @@
 namespace opennn
 {
 
-namespace
-{
-
 template<typename T>
-array<T*, LSTMOperator::GateCount> gate_data(const LSTMOperator::Gates& gates)
+static array<T*, LSTMOperator::GateCount> gate_data(const LSTMOperator::Gates& gates)
 {
     array<T*, LSTMOperator::GateCount> data;
     for (size_t gate = 0; gate < gates.size(); ++gate)
@@ -67,7 +64,7 @@ array<T*, LSTMOperator::GateCount> gate_data(const LSTMOperator::Gates& gates)
     return data;
 }
 
-MatrixR concat_gate_columns(span<const TensorView> gates)
+static MatrixR concat_gate_columns(span<const TensorView> gates)
 {
     const MatrixMap first = gates[0].as_matrix();
     const Index rows = first.rows();
@@ -81,14 +78,14 @@ MatrixR concat_gate_columns(span<const TensorView> gates)
     return concatenated;
 }
 
-void accumulate_gate_columns(span<const TensorView> gates, const MatrixR& gradient)
+static void accumulate_gate_columns(span<const TensorView> gates, const MatrixR& gradient)
 {
     const Index columns = gradient.cols() / Index(gates.size());
     for (size_t gate = 0; gate < gates.size(); ++gate)
         gates[gate].as_matrix() += gradient.middleCols(Index(gate) * columns, columns);
 }
 
-VectorR concat_gate_biases(span<const TensorView> gates)
+static VectorR concat_gate_biases(span<const TensorView> gates)
 {
     const Index size = gates[0].as_vector().size();
 
@@ -100,21 +97,19 @@ VectorR concat_gate_biases(span<const TensorView> gates)
     return concatenated;
 }
 
-void zero_if_linked(const TensorView& view)
+static void zero_if_linked(const TensorView& view)
 {
     if (view.get_data()) view.setZero();
 }
 
-void zero_linked(span<const TensorView> views)
+static void zero_linked(span<const TensorView> views)
 {
     for (const TensorView& view : views) zero_if_linked(view);
 }
 
-void set_random_uniform_linked(span<const TensorView> views, float min, float max)
+static void set_random_uniform_linked(span<const TensorView> views, float min, float max)
 {
     for (const TensorView& view : views) set_random_uniform(view.as_vector(), min, max);
-}
-
 }
 
 void LSTMOperator::set(Index new_input_features,
@@ -555,15 +550,13 @@ bool LSTMOperator::runs_on_onednn() const
 }
 
 #ifdef OPENNN_HAS_ONEDNN
-namespace
-{
 
 // Runs slice(slice, worker, stream) over every slice of the batch: inline
 // with oneDNN threading each execution when there is one slice, otherwise
 // one execution per thread at a time, slices handed out as threads free up.
 // An exception may not leave an OpenMP region, so the first is carried out.
 template<typename Slice>
-void for_each_slice(const engine& cpu, Index slices, Index workers, const Slice& slice)
+static void for_each_slice(const engine& cpu, Index slices, Index workers, const Slice& slice)
 {
     const ScopedStaticOmpTeams static_teams;
 
@@ -591,7 +584,6 @@ void for_each_slice(const engine& cpu, Index slices, Index workers, const Slice&
     if (failure) rethrow_exception(failure);
 }
 
-}
 #endif
 
 bool LSTMOperator::apply_onednn(

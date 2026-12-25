@@ -18,10 +18,7 @@
 namespace opennn
 {
 
-namespace
-{
-
-void set_confidence_interval(Correlation& correlation, Index sample_count)
+static void set_confidence_interval(Correlation& correlation, Index sample_count)
 {
     const float z = r_correlation_to_z_correlation(correlation.coefficient);
     const auto [ci_lower, ci_upper] = confidence_interval_z_correlation(z, sample_count);
@@ -29,7 +26,7 @@ void set_confidence_interval(Correlation& correlation, Index sample_count)
     correlation.upper_confidence = z_correlation_to_r_correlation(ci_upper);
 }
 
-float output_target_correlation(Network& network, TabularDataset& dataset, Index& sample_count)
+static float output_target_correlation(Network& network, TabularDataset& dataset, Index& sample_count)
 {
     const MatrixR inputs = dataset.get_feature_data("Input");
     const MatrixR targets = dataset.get_feature_data("Target");
@@ -40,10 +37,10 @@ float output_target_correlation(Network& network, TabularDataset& dataset, Index
     return linear_correlation(outputs.reshaped(), targets.reshaped()).coefficient;
 }
 
-Correlation fit_softmax_correlation(const MatrixR& x_filter,
-                                    const MatrixR& y_filter,
-                                    Correlation correlation,
-                                    Index maximum_epochs)
+static Correlation fit_softmax_correlation(const MatrixR& x_filter,
+                                           const MatrixR& y_filter,
+                                           Correlation correlation,
+                                           Index maximum_epochs)
 {
     MatrixR data(x_filter.rows(), x_filter.cols() + y_filter.cols());
     data << x_filter, y_filter;
@@ -93,8 +90,6 @@ Correlation fit_softmax_correlation(const MatrixR& x_filter,
     set_confidence_interval(correlation, sample_count);
 
     return correlation;
-}
-
 }
 
 VectorR autocorrelations(const VectorR& x, Index past_time_steps)

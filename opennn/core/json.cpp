@@ -21,10 +21,7 @@
 namespace opennn
 {
 
-namespace
-{
-
-bool parse_double_exact(std::string_view text, double& value)
+static bool parse_double_exact(std::string_view text, double& value)
 {
 #if defined(__APPLE__) && defined(_LIBCPP_VERSION)
     // Xcode 16's libc++ declares floating-point from_chars but does not
@@ -39,8 +36,6 @@ bool parse_double_exact(std::string_view text, double& value)
     const auto [end, error] = std::from_chars(first, last, value);
     return error == std::errc{} && end == last;
 #endif
-}
-
 }
 
 Json Json::make_object()

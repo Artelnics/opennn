@@ -10,10 +10,7 @@
 namespace opennn
 {
 
-namespace
-{
-
-const Json* get_layer_json_root(const Json& document, const Layer& layer)
+static const Json* get_layer_json_root(const Json& document, const Layer& layer)
 {
     if (const Json* root = document.find(layer.get_name()))
         return root;
@@ -29,7 +26,7 @@ const Json* get_layer_json_root(const Json& document, const Layer& layer)
 }
 
 template <typename T>
-vector<T> collect_from_operators(const vector<Operator*>& operators, vector<T> (Operator::*collect)() const)
+static vector<T> collect_from_operators(const vector<Operator*>& operators, vector<T> (Operator::*collect)() const)
 {
     vector<T> result;
     for (Operator* op : operators)
@@ -41,8 +38,6 @@ vector<T> collect_from_operators(const vector<Operator*>& operators, vector<T> (
     }
 
     return result;
-}
-
 }
 
 vector<TensorSpec> Layer::get_parameter_specs() const

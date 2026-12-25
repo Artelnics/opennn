@@ -13,12 +13,9 @@
 namespace opennn
 {
 
-namespace
-{
+static constexpr size_t maximum_expanded_data_bytes = size_t(2) * 1024 * 1024 * 1024;
 
-constexpr size_t maximum_expanded_data_bytes = size_t(2) * 1024 * 1024 * 1024;
-
-bool looks_like_id_variable(const Variable& variable, const Index samples_number)
+static bool looks_like_id_variable(const Variable& variable, const Index samples_number)
 {
     if (!variable.is_categorical() || samples_number == 0)
         return false;
@@ -38,8 +35,6 @@ bool looks_like_id_variable(const Variable& variable, const Index samples_number
                       || name.ends_with(".id");
 
     return id_name && categories_number * 10 >= samples_number * 9;
-}
-
 }
 
 static float parse_float_or_nan(string_view token, const NumberFormat& number_format)
@@ -521,19 +516,16 @@ void TabularDataset::read_csv()
     if (is_forecasting()) configure_forecasting(past_time_steps, future_time_steps, multi_target);
 }
 
-namespace
-{
-
-bool parsed_from_csv(const Variable& variable)
+static bool parsed_from_csv(const Variable& variable)
 {
     return variable.type != VariableType::None && variable.type != VariableType::Constant;
 }
 
 // Column of each variable, found by header name: the columns left out at
 // import have no variable. Removes the header line.
-vector<Index> csv_variable_columns(vector<string_view>& lines, const vector<Variable>& variables,
-                                   const bool has_header, const Index id_offset,
-                                   const char separator, const bool has_quotes)
+static vector<Index> csv_variable_columns(vector<string_view>& lines, const vector<Variable>& variables,
+                                          const bool has_header, const Index id_offset,
+                                          const char separator, const bool has_quotes)
 {
     string scratch;
     const vector<string_view> first = get_token_views_maybe_quoted(lines[0], separator, has_quotes, scratch);
@@ -560,9 +552,9 @@ vector<Index> csv_variable_columns(vector<string_view>& lines, const vector<Vari
 }
 
 // The date format is not stored with the model: the first date in the file decides it.
-DateFormat csv_date_format(const vector<string_view>& lines, const vector<Variable>& variables,
-                           const vector<Index>& columns, const char separator, const bool has_quotes,
-                           const string& missing_label)
+static DateFormat csv_date_format(const vector<string_view>& lines, const vector<Variable>& variables,
+                                  const vector<Index>& columns, const char separator, const bool has_quotes,
+                                  const string& missing_label)
 {
     if (ranges::none_of(variables, [](const Variable& v) { return v.type == VariableType::DateTime; }))
         return Auto;
@@ -588,8 +580,8 @@ DateFormat csv_date_format(const vector<string_view>& lines, const vector<Variab
 }
 
 // A value missing on either side, imputed or cleaned since the import, is not compared.
-bool same_row(const MatrixR& stored, const Index stored_row, const MatrixR& read, const Index read_row,
-              const vector<Variable>& variables, const vector<vector<Index>>& feature_indices)
+static bool same_row(const MatrixR& stored, const Index stored_row, const MatrixR& read, const Index read_row,
+                     const vector<Variable>& variables, const vector<vector<Index>>& feature_indices)
 {
     for (size_t i = 0; i < variables.size(); ++i)
         if (parsed_from_csv(variables[i]))
@@ -605,8 +597,8 @@ bool same_row(const MatrixR& stored, const Index stored_row, const MatrixR& read
 
 // Every used variable has a value the model knows: an unknown category leaves
 // all its indicators at zero.
-bool usable_row(const MatrixR& rows, const Index row,
-                const vector<Variable>& variables, const vector<vector<Index>>& feature_indices)
+static bool usable_row(const MatrixR& rows, const Index row,
+                       const vector<Variable>& variables, const vector<vector<Index>>& feature_indices)
 {
     for (size_t i = 0; i < variables.size(); ++i)
     {
@@ -627,8 +619,8 @@ bool usable_row(const MatrixR& rows, const Index row,
 }
 
 // The first rows of the file are parsed again, in chunks, and compared with the samples held.
-void verify_csv_rows(CsvDataParser& parser, const Index rows_number,
-                     const vector<string>& file_ids, const TabularDataset& dataset)
+static void verify_csv_rows(CsvDataParser& parser, const Index rows_number,
+                            const vector<string>& file_ids, const TabularDataset& dataset)
 {
     constexpr Index chunk_size = 16384;
 
@@ -650,8 +642,6 @@ void verify_csv_rows(CsvDataParser& parser, const Index rows_number,
                      "the rows already imported, unchanged and in order, before the new ones.",
                      row + first_line, row + 1);
     }
-}
-
 }
 
 Index TabularDataset::append_csv(const filesystem::path& path, const Index verified_rows)

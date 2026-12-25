@@ -328,10 +328,7 @@ void PoolOperator::back_propagate(ForwardPropagation& forward_propagation, BackP
                         method == Max);
 }
 
-namespace
-{
-
-const EnumMap<PoolingMethod>& pooling_method_map()
+static const EnumMap<PoolingMethod>& pooling_method_map()
 {
     static const EnumMap<PoolingMethod> map{
         {PoolingMethod::MaxPooling,     "MaxPooling"},
@@ -341,11 +338,11 @@ const EnumMap<PoolingMethod>& pooling_method_map()
     return map;
 }
 
-void validate_pooling_configuration(const Shape& input_shape,
-                                    const Shape& pool_shape,
-                                    const Shape& stride_shape,
-                                    const Shape& padding_shape,
-                                    const string& label)
+static void validate_pooling_configuration(const Shape& input_shape,
+                                           const Shape& pool_shape,
+                                           const Shape& stride_shape,
+                                           const Shape& padding_shape,
+                                           const string& label)
 {
     throw_if(input_shape.get_rank() != 3,
              "Pooling layer '{}': input shape must have 3 dimensions, read {}.",
@@ -382,8 +379,6 @@ void validate_pooling_configuration(const Shape& input_shape,
     throw_if(stride_shape[0] > padded_height || stride_shape[1] > padded_width,
              "Pooling layer '{}': stride {} cannot be bigger than padded input shape {}.",
              label, shape_to_string(stride_shape), shape_to_string(padded_input_shape));
-}
-
 }
 
 const string& pooling_method_to_string(PoolingMethod method)

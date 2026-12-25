@@ -14,17 +14,12 @@
 namespace opennn
 {
 
-namespace
-{
-
-void require_grows_by_neurons(const Layer& layer)
+static void require_grows_by_neurons(const Layer& layer)
 {
     throw_if(!layer.accepts_input_rank(1),
              "GrowingNeurons: the last trainable layer is {}, which does not accept a "
              "rank-1 input shape. Neuron selection needs a Dense-like layer there.",
              layer.get_name());
-}
-
 }
 
 GrowingNeurons::GrowingNeurons(Training* new_training)

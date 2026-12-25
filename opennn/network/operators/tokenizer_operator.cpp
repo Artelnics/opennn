@@ -344,10 +344,7 @@ vector<Index> WordLevelTokenizer::encode(string_view text) const
     return ids;
 }
 
-namespace
-{
-
-optional<uint32_t> next_utf8_codepoint(string_view text, size_t& position)
+static optional<uint32_t> next_utf8_codepoint(string_view text, size_t& position)
 {
     if (position >= text.size()) return nullopt;
 
@@ -384,7 +381,7 @@ optional<uint32_t> next_utf8_codepoint(string_view text, size_t& position)
     return codepoint;
 }
 
-vector<uint32_t> utf8_to_codepoints(string_view text)
+static vector<uint32_t> utf8_to_codepoints(string_view text)
 {
     vector<uint32_t> codepoints;
     codepoints.reserve(text.size());
@@ -396,31 +393,31 @@ vector<uint32_t> utf8_to_codepoints(string_view text)
     return codepoints;
 }
 
-bool is_whitespace(uint32_t cp)
+static bool is_whitespace(uint32_t cp)
 {
     return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x00A0;
 }
 
-bool is_control(uint32_t cp)
+static bool is_control(uint32_t cp)
 {
     if (cp == '\t' || cp == '\n' || cp == '\r') return false;
     return cp < 0x20 || (cp >= 0x7F && cp <= 0x9F);
 }
 
-bool is_combining_mark(uint32_t cp)
+static bool is_combining_mark(uint32_t cp)
 {
     return (cp >= 0x0300 && cp <= 0x036F)
         || (cp >= 0x1DC0 && cp <= 0x1DFF)
         || (cp >= 0xFE20 && cp <= 0xFE2F);
 }
 
-bool is_punctuation(uint32_t cp)
+static bool is_punctuation(uint32_t cp)
 {
     return (cp >= 33 && cp <= 47)  || (cp >= 58 && cp <= 64)
         || (cp >= 91 && cp <= 96)  || (cp >= 123 && cp <= 126);
 }
 
-bool is_cjk(uint32_t cp)
+static bool is_cjk(uint32_t cp)
 {
     return (cp >= 0x4E00  && cp <= 0x9FFF)
         || (cp >= 0x3400  && cp <= 0x4DBF)
@@ -432,12 +429,12 @@ bool is_cjk(uint32_t cp)
         || (cp >= 0x2F800 && cp <= 0x2FA1F);
 }
 
-uint32_t to_lower_ascii(uint32_t cp)
+static uint32_t to_lower_ascii(uint32_t cp)
 {
     return (cp >= 'A' && cp <= 'Z') ? cp + 32 : cp;
 }
 
-constexpr array<pair<uint32_t, uint32_t>, 173> case_fold_table = {{
+static constexpr array<pair<uint32_t, uint32_t>, 173> case_fold_table = {{
     {0x00C0,0x0061},{0x00C1,0x0061},{0x00C2,0x0061},{0x00C3,0x0061},{0x00C4,0x0061},
     {0x00C5,0x0061},{0x00C6,0x00E6},{0x00C7,0x0063},{0x00C8,0x0065},{0x00C9,0x0065},
     {0x00CA,0x0065},{0x00CB,0x0065},{0x00CC,0x0069},{0x00CD,0x0069},{0x00CE,0x0069},
@@ -475,7 +472,7 @@ constexpr array<pair<uint32_t, uint32_t>, 173> case_fold_table = {{
     {0x017C,0x007A},{0x017D,0x007A},{0x017E,0x007A},
 }};
 
-uint32_t fold_uncased(uint32_t cp)
+static uint32_t fold_uncased(uint32_t cp)
 {
     if (cp >= 'A' && cp <= 'Z') return cp + 32;
     if (cp < 0x00C0 || cp > 0x017E) return cp;
@@ -485,7 +482,7 @@ uint32_t fold_uncased(uint32_t cp)
     return (it != case_fold_table.end() && it->first == cp) ? it->second : cp;
 }
 
-vector<string> split_codepoints(string_view text)
+static vector<string> split_codepoints(string_view text)
 {
     vector<string> characters;
     size_t position = 0;
@@ -497,16 +494,14 @@ vector<string> split_codepoints(string_view text)
     return characters;
 }
 
-bool is_ascii_digit(uint32_t cp) { return cp >= '0' && cp <= '9'; }
+static bool is_ascii_digit(uint32_t cp) { return cp >= '0' && cp <= '9'; }
 
-bool is_letter(uint32_t cp)
+static bool is_letter(uint32_t cp)
 {
     if (cp < 0x80)
         return (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z');
 
     return cp != 0x00D7 && cp != 0x00F7 && !is_whitespace(cp);
-}
-
 }
 
 WordPieceTokenizer::WordPieceTokenizer(const vector<string>& new_vocabulary)

@@ -9,46 +9,41 @@
 namespace opennn::device
 {
 
-namespace
-{
+static atomic_bool cuda_allocation_growth_forbidden_runtime{false};
+static atomic_bool cuda_matmul_plan_creation_forbidden_runtime{false};
 
-atomic_bool cuda_allocation_growth_forbidden_runtime{false};
-atomic_bool cuda_matmul_plan_creation_forbidden_runtime{false};
+static constexpr int64_t conv_workspace_auto_ceiling = int64_t(256) * 1024 * 1024;
+static atomic<int64_t> conv_workspace_cap_mode{-1};
+static atomic<int64_t> conv_workspace_auto_bytes{conv_workspace_auto_ceiling};
+static atomic_bool conv_autotune_enabled_flag{false};
 
-constexpr int64_t conv_workspace_auto_ceiling = int64_t(256) * 1024 * 1024;
-atomic<int64_t> conv_workspace_cap_mode{-1};
-atomic<int64_t> conv_workspace_auto_bytes{conv_workspace_auto_ceiling};
-atomic_bool conv_autotune_enabled_flag{false};
-
-atomic_bool& allow_tf32_setting() noexcept
+static atomic_bool& allow_tf32_setting() noexcept
 {
     static atomic_bool setting{env_flag_enabled("OPENNN_ALLOW_TF32", true)};
     return setting;
 }
 
-template<typename Rung> atomic<Rung>& rung_setting() noexcept
+template<typename Rung> static atomic<Rung>& rung_setting() noexcept
 {
     static atomic<Rung> setting{Rung::Auto};
     return setting;
 }
 
-thread_local GraphWorkspaceRequirements* active_graph_workspace_requirements = nullptr;
-thread_local const GraphWorkspaceViews* active_graph_workspace_views = nullptr;
+static thread_local GraphWorkspaceRequirements* active_graph_workspace_requirements = nullptr;
+static thread_local const GraphWorkspaceViews* active_graph_workspace_views = nullptr;
 
-void throw_if_auto(Device device_type)
+static void throw_if_auto(Device device_type)
 {
     throw_if(device_type == Device::Auto,
              "device backend expects a resolved device.");
 }
 
 #ifndef OPENNN_HAS_CUDA
-[[noreturn]] void throw_cuda_unavailable()
+[[noreturn]] static void throw_cuda_unavailable()
 {
     throw runtime_error("CUDA support is not compiled in.");
 }
 #endif
-
-}
 
 #ifdef OPENNN_HAS_CUDA
 bool cuda_matmul_plan_creation_forbidden() noexcept

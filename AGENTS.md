@@ -51,6 +51,12 @@ constraint-container lifetimes; a failed repair does not prove infeasibility.
 | Constants | `UPPER_CASE` `constexpr` | `POS_INFINITY`, `ALIGN_BYTES` |
 | Template rank params | `Rank` (semantic); generic types `T`, `TIn`, `TOut` | `template <int Rank>` |
 
+### File-local code
+
+Functions and variables used only in their own file are `static`. An anonymous
+namespace is only for file-local types (structs, classes, enums, aliases); the
+helpers declared next to such types may stay in it with them.
+
 ### Tensor and matrix types
 
 All owned storage uses row-major layout: `constexpr int Layout = Eigen::RowMajor`.

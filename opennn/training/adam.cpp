@@ -14,10 +14,7 @@
 namespace opennn
 {
 
-namespace
-{
-
-bool bf16_first_moment_default()
+static bool bf16_first_moment_default()
 {
     static const bool enabled = env_flag_enabled("OPENNN_ADAM_BF16_MOMENT", true);
     return enabled;
@@ -29,9 +26,9 @@ bool bf16_first_moment_default()
 // a BF16 mirror when one exists. Counting those passes is what puts the
 // optimizer step on the same footing as the layer kernels in the OPENNN_PROFILE
 // bandwidth column, and it is usually a larger share than people expect.
-double adam_bytes(const vector<BackPropagation::GradientSlice>& slices,
-                  bool has_mirror,
-                  bool first_moment_bf16)
+static double adam_bytes(const vector<BackPropagation::GradientSlice>& slices,
+                         bool has_mirror,
+                         bool first_moment_bf16)
 {
     constexpr double float_bytes = double(sizeof(float));
 
@@ -53,15 +50,13 @@ double adam_bytes(const vector<BackPropagation::GradientSlice>& slices,
 
 // The first-moment slot is FP32 or BF16, so a per-slice offset has to be taken in
 // the element type the slot was allocated with rather than always in floats.
-void* get_moment_slice(const TensorView& first_moment, const Index offset)
+static void* get_moment_slice(const TensorView& first_moment, const Index offset)
 {
     return first_moment.is_bf16()
         ? static_cast<void*>(first_moment.as<bfloat16>() + offset)
         : static_cast<void*>(first_moment.as<float>() + offset);
 }
 #endif
-
-}
 
 Adam::Adam(Loss* new_loss)
     : Optimizer(new_loss)

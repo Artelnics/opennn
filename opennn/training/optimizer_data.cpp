@@ -8,14 +8,9 @@
 namespace opennn
 {
 
-namespace
-{
-
-Type get_slot_type(const vector<Type>& slot_types, size_t slot)
+static Type get_slot_type(const vector<Type>& slot_types, size_t slot)
 {
     return slot < slot_types.size() ? slot_types[slot] : Type::FP32;
-}
-
 }
 
 void OptimizerData::set(const vector<Shape>& slot_shapes, Device device)
