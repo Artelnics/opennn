@@ -99,6 +99,7 @@ __global__ void masked_softmax_rows_kernel(const int rows, const int source_sequ
 
     float values[MAX_ELEMS];
     float row_max = -1e30f;
+    bool any_valid = false;
 
     #pragma unroll
     for (int e = 0; e < MAX_ELEMS; ++e)
@@ -110,9 +111,23 @@ __global__ void masked_softmax_rows_kernel(const int rows, const int source_sequ
             const bool masked = (use_causal_mask && sk > sq)
                              || static_cast<float>(pad_row[sk]) > 0.5f;
             value = masked ? -1e9f : static_cast<float>(row_values[sk]);
+            any_valid = any_valid || !masked;
         }
         values[e] = value;
         row_max = fmaxf(row_max, value);
+    }
+
+    // A row with every source position masked attends to nothing.
+    if (!__any_sync(0xffffffffu, any_valid))
+    {
+        #pragma unroll
+        for (int e = 0; e < MAX_ELEMS; ++e)
+        {
+            const int sk = lane + e * 32;
+            if (sk < source_sequence_length)
+                row_values[sk] = static_cast<T>(0.0f);
+        }
+        return;
     }
 
     row_max = warp_reduce_max(row_max);
@@ -296,6 +311,52 @@ void attention_sdpa_lengths_cuda(const int batch_size, const int query_sequence_
     launch_elementwise(batch_size, attention_sdpa_lengths_kernel,
                        query_sequence_length, source_sequence_length, record, query_lengths, source_lengths);
 }
+
+// One block per sample. A sample is empty when its exported length is not
+// positive or, without lengths, when its first source token is padding: the
+// prefix the SDPA lengths are read from.
+template<typename T, typename S>
+__global__ void zero_empty_samples_kernel(const Index sample_elements, T* __restrict__ data,
+                                          const int* __restrict__ lengths,
+                                          const S* __restrict__ source_input,
+                                          const int source_length, const int embedding_dimension)
+{
+    __shared__ bool empty;
+    const int sample = blockIdx.x;
+
+    if (threadIdx.x < 32)
+    {
+        const S* first_token = source_input + Index(sample) * source_length * embedding_dimension;
+        const bool sample_empty = lengths
+            ? lengths[sample] <= 0
+            : __all_sync(0xffffffffu,
+                         token_is_padding_strided(first_token, embedding_dimension, int(threadIdx.x), 32));
+        if (threadIdx.x == 0) empty = sample_empty;
+    }
+    __syncthreads();
+
+    if (!empty) return;
+
+    T* sample_data = data + Index(sample) * sample_elements;
+    for (Index i = threadIdx.x; i < sample_elements; i += blockDim.x)
+        sample_data[i] = static_cast<T>(0.0f);
+}
+
+template<typename T, typename S>
+void attention_zero_empty_samples_cuda(const int batch_size, const Index sample_elements, T* data,
+                                       const int* lengths, const S* source_input,
+                                       const int source_length, const int embedding_dimension)
+{
+    if (batch_size == 0 || sample_elements == 0) return;
+
+    OPENNN_CUDA_LAUNCH((zero_empty_samples_kernel<T, S><<<batch_size, 256, 0, opennn::device::get_compute_stream()>>>(
+        sample_elements, data, lengths, source_input, source_length, embedding_dimension)));
+}
+
+#define INSTANTIATE_ZERO_EMPTY(T, S) \
+    template void attention_zero_empty_samples_cuda<T, S>(int, Index, T*, const int*, const S*, int, int);
+OPENNN_INSTANTIATE_FLOAT_BF16_2(INSTANTIATE_ZERO_EMPTY)
+#undef INSTANTIATE_ZERO_EMPTY
 
 template<typename T, int SIGN>
 __global__ void rope_apply_kernel(const int seq, const int model_dim, const int head_dim, const int rotary_dim, const int offset, const T* __restrict__ in, T* __restrict__ out, const float* __restrict__ cos, const float* __restrict__ sin)

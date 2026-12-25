@@ -292,8 +292,11 @@ void Convolutional::apply_input_shape(const Shape& new_input_shape)
 
 void Convolutional::set_activation_function(const string& new_activation_function)
 {
-    const ActivationFunction function = ActivationOperator::from_string(new_activation_function);
+    apply_activation(ActivationOperator::from_string(new_activation_function));
+}
 
+void Convolutional::apply_activation(ActivationFunction function)
+{
     throw_if(function == ActivationFunction::Softmax,
              "Softmax is not a valid activation for a convolutional layer.");
     throw_if(activation_needs_input(function),

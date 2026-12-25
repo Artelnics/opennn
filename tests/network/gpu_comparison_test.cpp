@@ -2878,10 +2878,9 @@ TEST_F(GpuComparison, WideAttentionForwardMatchesCpu)
         << " quality_init=" << quality_init;
 }
 
-// A sample of padding tokens alone exports length 0. CUDA masks all of it and so
-// attends evenly to the padding; the CPU used to give that sample's attention
-// zero weights instead, and had to take the masked path to agree. A normalization
-// with a nonzero shift makes the padded rows nonzero, so the two answers differ.
+// A sample of padding tokens alone exports length 0, and attends to nothing on
+// either device. A normalization with a nonzero shift makes the padded rows
+// nonzero, so the exported length is the only thing that marks them as padding.
 TEST_F(GpuComparison, EmptySequenceAttentionForwardMatchesCpu)
 {
     constexpr Index sequence = 16, width = 32, vocabulary = 24;
@@ -2926,6 +2925,77 @@ TEST_F(GpuComparison, EmptySequenceAttentionForwardMatchesCpu)
     const VectorR cpu_flat = Map<const VectorR>(cpu_outputs.data(), cpu_outputs.size());
     const VectorR gpu_flat = Map<const VectorR>(gpu_outputs.data(), gpu_outputs.size());
     EXPECT_LT(relative_difference(cpu_flat, gpu_flat), 1.0e-3f);
+}
+
+// The CUDA side of MultiHeadAttentionTest.EmptySampleAttendsToNothing, on both
+// paths: the unfused kernels mask every source position of an empty sample, and
+// cuDNN's fused attention, which needs a length of at least one, has the output
+// and gradients of that sample zeroed afterwards. Either way the gradient is the
+// CPU one, which reaches the output projection's bias and nothing else.
+TEST_F(GpuComparison, EmptySampleAttentionGradientMatchesCpu)
+{
+    constexpr Index sequence = 16, width = 32, heads = 2, vocabulary = 24;
+    const std::array<Index, 3> lengths{sequence, 5, 0};
+
+    Configuration::instance().set(Device::CPU, Type::FP32);
+
+    TabularDataset dataset(Index(lengths.size()), Shape{sequence}, Shape{sequence * width});
+    set_seed(17);
+    dataset.set_data_random();
+    dataset.set_sample_roles("Training");
+    MatrixR data = dataset.get_data();
+    for (Index sample = 0; sample < Index(lengths.size()); ++sample)
+        for (Index position = 0; position < sequence; ++position)
+            data(sample, position) = position < lengths[size_t(sample)]
+                ? float(1 + (sample * 7 + position * 5) % (vocabulary - 1))
+                : 0.0f;
+    dataset.set_data(std::move(data));
+
+    const auto build = [&](const bool fused)
+    {
+        auto network = make_unique<Network>();
+        auto embedding = make_unique<Embedding>(Shape{vocabulary, sequence}, width, "embedding");
+        embedding->set_add_positional_encoding(true);
+        embedding->set_export_valid_lengths(true);
+        network->add_layer(std::move(embedding));
+
+        auto attention = make_unique<MultiHeadAttention>(Shape{sequence, width}, heads, "attention");
+        attention->set_dropout_rate(0.0f);
+        attention->set_sdpa_min_sequence_length(1);
+        attention->set_sdpa_auto(fused);
+        network->add_layer(std::move(attention));
+        network->add_layer(make_unique<Flatten>(network->get_output_shape()));
+        network->compile();
+        return network;
+    };
+
+    const auto gradient_of = [&](Network& network)
+    {
+        Loss loss(&network, &dataset);
+        loss.set_error(Loss::Error::MeanSquaredError);
+        return calculate_gradient(loss);
+    };
+
+    const auto cpu_network = build(false);
+    cpu_network->set_parameters_random();
+    const VectorR parameters = read_host_parameters(*cpu_network);
+    const VectorR cpu_gradient = gradient_of(*cpu_network);
+
+    Configuration::instance().set(Device::CUDA, Type::FP32);
+
+    const auto unfused_network = build(false);
+    unfused_network->set_parameters(parameters);
+    EXPECT_LT(relative_difference(cpu_gradient, gradient_of(*unfused_network)), 1.0e-3f);
+
+    if (!AttentionOperator::sdpa_supported(Type::FP32, Device::CUDA))
+        GTEST_SKIP() << "SDPA is not available in this build.";
+
+    const auto fused_network = build(true);
+    fused_network->set_parameters(parameters);
+    ASSERT_TRUE(static_cast<MultiHeadAttention*>(fused_network->get_layer(1).get())->should_use_sdpa());
+
+    // The tolerance of the other fused tests: cuDNN computes an FP32 network in BF16.
+    EXPECT_LT(relative_difference(cpu_gradient, gradient_of(*fused_network)), 2.0e-2f);
 }
 
 TEST_F(GpuComparison, WideNormalizationForwardMatchesCpu)

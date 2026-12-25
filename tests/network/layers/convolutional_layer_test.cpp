@@ -198,6 +198,30 @@ TEST(ConvolutionalLayerTest, JsonRejectsInvalidSameAndResidualConfigurations)
     EXPECT_THROW(layer.read_JSON_body(&residual_without_batch_norm), runtime_error);
 }
 
+TEST(ConvolutionalLayerTest, JsonRejectsActivationsTheLayerCannotRun)
+{
+    // The activation operator reads a JSON's activation directly, so the load must
+    // make the checks of set_activation_function.
+    const auto load = [](const string& written_as)
+    {
+        Convolutional written({8, 8, 3}, {3, 3, 3, 4}, "ReLU");
+        Json writer;
+        written.to_JSON(writer);
+        string json = writer.dump();
+        const size_t at = json.find("\"ReLU\"");
+        EXPECT_NE(at, string::npos);
+        json.replace(at, 6, "\"" + written_as + "\"");
+
+        Convolutional restored;
+        restored.from_JSON(Json::parse(json));
+        return restored.get_activation_function();
+    };
+
+    EXPECT_EQ(load("Tanh"), ActivationFunction::Tanh);
+    EXPECT_THROW(load("SiLU"), runtime_error);
+    EXPECT_THROW(load("Softmax"), runtime_error);
+}
+
 TEST(ConvolutionalLayerTest, JsonAcceptsValidConfiguration)
 {
     Convolutional layer({8, 8, 3}, {3, 3, 3, 4});

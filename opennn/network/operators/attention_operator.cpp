@@ -50,8 +50,8 @@ void AttentionOperator::set(Index new_heads_number, Index new_head_dimension,
 
 // The prefix fast paths need every sample to keep at least one source position
 // and none past the end. Other lengths take the masked path, which treats them
-// as CUDA does: an empty sample attends evenly to its padding, and a length
-// past the end masks nothing.
+// as CUDA does: an empty sample attends to nothing, so its attention, its output
+// and the gradients through it are zero, and a length past the end masks nothing.
 static bool fits_prefix_paths(const vector<Index>& lengths, Index source_length)
 {
     return ranges::all_of(lengths,
@@ -181,6 +181,24 @@ bool AttentionOperator::sdpa_supported(Type dtype, Device device)
 }
 
 #ifdef OPENNN_HAS_CUDA
+
+// cuDNN needs every sample to keep a source position, so the SDPA lengths keep
+// one even for an empty sample; its slice of the output, and of the gradients,
+// is zeroed here instead.
+static void zero_empty_samples(const TensorView& tensor, Index batch_size,
+                               const int* lengths, const TensorView& source_input)
+{
+    const Shape& source_shape = source_input.get_shape();
+    const Index sample_elements = tensor.size() / tensor.get_shape()[0];
+
+    source_input.dispatch([&]<typename S>() {
+        tensor.dispatch([&]<typename T>() {
+            attention_zero_empty_samples_cuda<T, S>(to_int(batch_size), sample_elements, tensor.as<T>(),
+                                                    lengths, source_input.as<S>(),
+                                                    to_int(source_shape[1]), to_int(source_shape[2]));
+        });
+    });
+}
 
 struct AttentionOperator::SDPACache
 {
@@ -604,13 +622,22 @@ void AttentionOperator::back_propagate(ForwardPropagation& forward_propagation, 
                  "assign sdpa_state_slot.");
 
         const auto& slots = back_propagation.slots[layer];
-        return apply_sdpa_backward(query, key, value, forward_slots[attention_output_slot],
-                                   output_delta,
-                                   query_delta, key_delta, value_delta,
-                                   span<const TensorView>(forward_slots.data() + sdpa_state_slot,
-                                                          sdpa_state_slots_count),
-                                   span<const TensorView>(slots.data() + sdpa_gradient_slot,
-                                                          sdpa_scratch_slots_count));
+        apply_sdpa_backward(query, key, value, forward_slots[attention_output_slot],
+                            output_delta,
+                            query_delta, key_delta, value_delta,
+                            span<const TensorView>(forward_slots.data() + sdpa_state_slot,
+                                                   sdpa_state_slots_count),
+                            span<const TensorView>(slots.data() + sdpa_gradient_slot,
+                                                   sdpa_scratch_slots_count));
+
+        // The forward gave an empty sample no attention, so nothing flows back through it.
+        const auto& src_views = get_inputs(forward_propagation, layer);
+        const TensorView& source_input = src_views[min(size_t{1}, src_views.size() - 1)];
+        const int* lengths = forward_propagation.input_sequence_lengths(
+            layer, forward_propagation.inputs[layer].size() - 1).device;
+        for (const TensorView* delta : {&query_delta, &key_delta, &value_delta})
+            zero_empty_samples(*delta, query_shape[0], lengths, source_input);
+        return;
     }
 #endif
     const SequenceLengths backward_lengths =
@@ -760,6 +787,7 @@ void AttentionOperator::apply_unfused(const TensorView& query,
     const Index source_length = source_input.get_shape()[1];
     const Index embedding_dimension = source_input.get_shape()[2];
     const Index query_length = attention_weights.get_shape()[2];
+    vector<char> empty_samples;
 
 #ifdef OPENNN_HAS_CUDA
     const InterleavedHeads heads{heads_number, query_length, source_length, head_dimension};
@@ -805,11 +833,14 @@ void AttentionOperator::apply_unfused(const TensorView& query,
         const bool use_exported_lengths =
             explicit_lengths.host && Index(explicit_lengths.host->size()) == batch_size;
 
+        empty_samples.assign(size_t(batch_size), 0);
+
         #pragma omp parallel for
         for (Index batch_index = 0; batch_index < batch_size; ++batch_index)
         {
             const float* source_batch = source_input.as<float>() + batch_index * source_length * embedding_dimension;
             float*       attention_batch = attention_weights.as<float>() + batch_index * att_rows_per_batch * source_length;
+            Index padded = 0;
 
             for (Index source_index = 0; source_index < source_length; ++source_index)
             {
@@ -819,9 +850,12 @@ void AttentionOperator::apply_unfused(const TensorView& query,
 
                 if (!is_padding) continue;
 
+                ++padded;
                 for (Index row_index = 0; row_index < att_rows_per_batch; ++row_index)
                     attention_batch[row_index * source_length + source_index] = SOFTMAX_MASK_VALUE;
             }
+
+            empty_samples[size_t(batch_index)] = padded == source_length;
         }
 
         if (use_causal_mask)
@@ -835,6 +869,12 @@ void AttentionOperator::apply_unfused(const TensorView& query,
     if (!attention_weights.is_cuda())
     {
         softmax(attention_weights);
+
+        // A sample with every source position masked attends to nothing.
+        const Index sample_weights = heads_number * query_length * source_length;
+        for (Index batch_index = 0; batch_index < batch_size; ++batch_index)
+            if (empty_samples[size_t(batch_index)])
+                fill_n(attention_weights.as<float>() + batch_index * sample_weights, sample_weights, 0.0f);
 
         if (zero_padded_queries)
         {
@@ -1012,6 +1052,8 @@ void AttentionOperator::apply_sdpa_forward(const TensorView& query,
     }
     if (fp32_via_bf16)
         cast_bf16_to_fp32(output.size(), output_bf16, output.as<float>());
+
+    zero_empty_samples(output, cache_key.batch_size, explicit_lengths, source_input);
 }
 
 #endif

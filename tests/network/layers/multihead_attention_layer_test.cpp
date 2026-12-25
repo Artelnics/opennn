@@ -7,6 +7,7 @@
 #include <cmath>
 #include <utility>
 
+#include "opennn/core/random_utilities.h"
 #include "opennn/core/tensor_types.h"
 #include "opennn/network/layers/multihead_attention_layer.h"
 #include "opennn/network/layers/embedding_layer.h"
@@ -156,6 +157,55 @@ TEST(MultiHeadAttentionTest, ForwardSelfAttentionMatchesHandComputed)
     EXPECT_NEAR(output_data[1], low,  1.0e-5f);
     EXPECT_NEAR(output_data[2], low,  1.0e-5f);
     EXPECT_NEAR(output_data[3], high, 1.0e-5f);
+}
+
+// A sample of padding alone has no source position to attend to. Its attention is
+// zero, so the layer gives the output projection's bias at each of its positions,
+// and nothing flows back through the attention to the query, key and value
+// projections or the embedding. Attending evenly to the padding instead trained
+// them on padding.
+TEST(MultiHeadAttentionTest, EmptySampleAttendsToNothing)
+{
+    constexpr Index sequence = 6, width = 8, heads = 2, vocabulary = 10;
+
+    TabularDataset dataset(1, Shape{sequence}, Shape{sequence * width});
+    set_seed(5);
+    dataset.set_data_random();
+    dataset.set_sample_roles("Training");
+    MatrixR data = dataset.get_data();
+    data.leftCols(sequence).setZero();   // token id 0 is padding
+    dataset.set_data(std::move(data));
+
+    Network network;
+    auto embedding = make_unique<Embedding>(Shape{vocabulary, sequence}, width, "embedding");
+    embedding->set_add_positional_encoding(true);
+    embedding->set_export_valid_lengths(true);
+    network.add_layer(std::move(embedding));
+    network.add_layer(make_unique<MultiHeadAttention>(Shape{sequence, width}, heads));
+    network.add_layer(make_unique<Flatten>(network.get_output_shape()));
+    network.compile();
+    network.set_parameters_random();
+
+    const VectorR output_bias = network.get_layer(1)->get_parameter_views()[6].as_vector();
+    const MatrixR outputs = network.calculate_outputs(MatrixR(dataset.get_data().leftCols(sequence)));
+    for (Index position = 0; position < sequence; ++position)
+        for (Index feature = 0; feature < width; ++feature)
+            EXPECT_NEAR(outputs(0, position * width + feature), output_bias(feature), 1.0e-5f);
+
+    Loss loss(&network, &dataset);
+    loss.set_error(Loss::Error::MeanSquaredError);
+    const VectorR gradient = calculate_gradient(loss);
+
+    // The attention's parameters are the query, key, value and output
+    // projections in turn, each a bias then its weights. The gradient is laid
+    // out as the parameters are, alignment gaps included.
+    const vector<TensorView>& attention_parameters = network.get_layer(1)->get_parameter_views();
+    const Index output_bias_offset = attention_parameters[6].as<float>() - network.get_parameters_data();
+    const Index output_weights_offset = attention_parameters[7].as<float>() - network.get_parameters_data();
+    ASSERT_LE(output_weights_offset + width * width, gradient.size());
+    EXPECT_EQ(gradient.head(output_bias_offset).cwiseAbs().maxCoeff(), 0.0f);
+    EXPECT_GT(gradient.segment(output_bias_offset, width).cwiseAbs().maxCoeff(), 0.0f);
+    EXPECT_EQ(gradient.segment(output_weights_offset, width * width).cwiseAbs().maxCoeff(), 0.0f);
 }
 
 TEST(MultiHeadAttentionTest, CausalMaskForward)

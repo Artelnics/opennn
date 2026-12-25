@@ -129,7 +129,9 @@ public:
     void read_JSON_body(const Json*) override;
     string write_expression(const vector<string>&, const vector<string>&) const override;
     void write_JSON_body(Json&) const override;
-    void on_loaded() override { update_convolution_operator(); }
+    // The activation operator reads the JSON's activation without the checks of
+    // set_activation_function, so they run here.
+    void on_loaded() override { apply_activation(get_activation_function()); }
 
     void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
 
@@ -150,6 +152,8 @@ public:
     bool forward_propagate_widened(ForwardPropagation&, size_t, const function<bool(TensorView&)>& fill);
 
 private:
+
+    void apply_activation(ActivationFunction);
 
 #ifdef OPENNN_HAS_CUDA
     Buffer folded_parameters;

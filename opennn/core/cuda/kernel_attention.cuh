@@ -39,6 +39,13 @@ void attention_sdpa_lengths_cuda(const int batch_size, const int query_sequence_
                                  const int source_sequence_length, const int* record,
                                  int32_t* query_lengths, int32_t* source_lengths);
 
+// Zeroes the slice of data of each sample with no valid source position, read from
+// the exported lengths if there are any, else from the source input.
+template<typename T, typename S>
+void attention_zero_empty_samples_cuda(const int batch_size, const Index sample_elements, T* data,
+                                       const int* lengths, const S* source_input,
+                                       const int source_length, const int embedding_dimension);
+
 template<typename T>
 void rope_forward_cuda(const int rows, const int seq, const int model_dim, const int head_dim, const int rotary_dim, const int offset, const T* in, T* out, const float* cos, const float* sin);
 
