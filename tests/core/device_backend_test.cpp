@@ -265,19 +265,15 @@ TEST(DeviceBackendTest, CopyHostToHostCopiesBytes)
         EXPECT_FLOAT_EQ(destination[static_cast<size_t>(i)], source[static_cast<size_t>(i)]);
 }
 
-TEST(DeviceBackendTest, CopyCpuToCpuCopiesBytes)
+TEST(DeviceBackendTest, CopyKindFollowsTheDevices)
 {
-    const Index count = 4;
-    const Index byte_count = count * static_cast<Index>(sizeof(int));
-
-    vector<int> source = { 10, 20, 30, 40 };
-    vector<int> destination(static_cast<size_t>(count), 0);
-
-    device::copy_async(destination.data(), source.data(), byte_count,
-                       Device::CPU, Device::CPU, nullptr);
-
-    for (Index i = 0; i < count; i++)
-        EXPECT_EQ(destination[static_cast<size_t>(i)], source[static_cast<size_t>(i)]);
+    using device::CopyKind;
+    EXPECT_EQ(device::copy_kind(Device::CPU, Device::CPU), CopyKind::HostToHost);
+    EXPECT_EQ(device::copy_kind(Device::CPU, Device::CUDA), CopyKind::HostToDevice);
+    EXPECT_EQ(device::copy_kind(Device::CUDA, Device::CPU), CopyKind::DeviceToHost);
+    EXPECT_EQ(device::copy_kind(Device::CUDA, Device::CUDA), CopyKind::DeviceToDevice);
+    EXPECT_THROW(device::copy_kind(Device::Auto, Device::CPU), runtime_error);
+    EXPECT_THROW(device::copy_kind(Device::CPU, Device::Auto), runtime_error);
 }
 
 TEST(DeviceBackendTest, CopyNegativeBytesThrows)

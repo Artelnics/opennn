@@ -1124,7 +1124,7 @@ void Network::forward_propagate(const vector<TensorView>& input_view,
     if (first_layer_index > last_layer_index && last_layer_index >= 0)
     {
         auto& final_inputs = forward_propagation.inputs[size_t(last_layer_index)];
-        if (!final_inputs.empty()) final_inputs.front() = pick_input(0);
+        if (!final_inputs.empty()) final_inputs.front() = pick_input(size_t(-source_layers[last_layer_index].front() - 1));
         return;
     }
 
@@ -1153,8 +1153,6 @@ void Network::forward_propagate(const vector<TensorView>& input_view,
 
             if (source_layer < 0)
                 input_slot[source_index] = pick_input(size_t(-source_layer - 1));
-            else if (source_layer < forward_propagation.get_execution_start_layer())
-                input_slot[source_index] = pick_input(source_index);
         }
 
         if (i == forward_propagation.get_final_output_layer())
@@ -1671,9 +1669,9 @@ void Network::upload_parameters_bf16_inference()
                                host_scales.data(), host_int8.data());
 
             device::copy_async(int8_storage + slot.int8_offset, host_int8.data(),
-                               size, Device::CPU, Device::CUDA, stream);
+                               size, device::CopyKind::HostToDevice, stream);
             device::copy_async(fp32_compact + slot.fp32_offset, host_scales.data(),
-                               channels * Index(sizeof(float)), Device::CPU, Device::CUDA, stream);
+                               channels * Index(sizeof(float)), device::CopyKind::HostToDevice, stream);
             device::synchronize(stream);
         }
         else if (slot.dtype == Type::BF16 && mirror)
@@ -1682,12 +1680,12 @@ void Network::upload_parameters_bf16_inference()
             ranges::transform(span<const float>(source, static_cast<size_t>(size)),
                               host_bf16.begin(), float_to_bfloat16_host);
             device::copy_async(mirror + slot.bf16_offset, host_bf16.data(),
-                               size * Index(sizeof(uint16_t)), Device::CPU, Device::CUDA, stream);
+                               size * Index(sizeof(uint16_t)), device::CopyKind::HostToDevice, stream);
             device::synchronize(stream);
         }
         else if (fp32_compact)
             device::copy_async(fp32_compact + slot.fp32_offset, source,
-                               size * Index(sizeof(float)), Device::CPU, Device::CUDA, stream);
+                               size * Index(sizeof(float)), device::CopyKind::HostToDevice, stream);
     });
     device::synchronize(stream);
 

@@ -1050,7 +1050,7 @@ void Network::read_parameters_bf16_inference_binary(
                 device::copy_async(
                     destination + done, slot.host.data(),
                     chunk * Index(sizeof(uint16_t)),
-                    Device::CPU, Device::CUDA, stream);
+                    device::CopyKind::HostToDevice, stream);
                 device::record_event(slot.copied.get(), stream);
                 slot.pending = true;
                 done += chunk;
@@ -1067,7 +1067,7 @@ void Network::read_parameters_bf16_inference_binary(
                 device::copy_async(
                     destination + copied, fp32_chunk.data(),
                     chunk * Index(sizeof(float)),
-                    Device::CPU, Device::CUDA, stream);
+                    device::CopyKind::HostToDevice, stream);
                 device::synchronize(stream);
             });
         };
@@ -1107,14 +1107,14 @@ void Network::read_parameters_bf16_inference_binary(
                                    scales.data(), int8_chunk.data());
                 device::copy_async(
                     destination + processed, int8_chunk.data(),
-                    chunk, Device::CPU, Device::CUDA, stream);
+                    chunk, device::CopyKind::HostToDevice, stream);
                 device::synchronize(stream);
             });
 
             device::copy_async(
                 scale_destination, scales.data(),
                 channels * Index(sizeof(float)),
-                Device::CPU, Device::CUDA, stream);
+                device::CopyKind::HostToDevice, stream);
             device::synchronize(stream);
         };
 

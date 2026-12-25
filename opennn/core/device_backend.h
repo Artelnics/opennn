@@ -287,7 +287,8 @@ void set_zero(void*, Index, Device);
 void set_zero_async(void*, Index, DeviceStream = nullptr);
 
 void copy_async(void*, const void*, Index, CopyKind, DeviceStream = nullptr);
-void copy_async(void*, const void*, Index, Device, Device, DeviceStream = nullptr);
+// The kind of a copy from the first device to the second.
+CopyKind copy_kind(Device, Device);
 void synchronize(DeviceStream = nullptr);
 void check_last_error();
 void reset_last_error() noexcept;

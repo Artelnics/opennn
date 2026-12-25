@@ -28,22 +28,6 @@ public:
     ThreadPoolDevice* get_thread_pool_device();
     void set_threads_number(int);
 
-    static BlasHandle get_cublas_handle() { return instance().cublas(device::active_lane()); }
-    static void apply_math_mode() { instance().set_math_mode_on_handles(); }
-    static BlasLtHandle get_cublas_lt_handle()
-    {
-        Backend& backend = instance();
-        backend.ensure_cuda();
-        return backend.cublas_lt_handle;
-    }
-    static DnnHandle get_cudnn_handle() { return instance().cudnn(device::active_lane()); }
-    static DnnOpTensorDescriptor get_op_tensor_add_descriptor()
-    {
-        Backend& backend = instance();
-        backend.cudnn(0);
-        return backend.op_tensor_add_descriptor;
-    }
-
 private:
     Backend();
     ~Backend();
@@ -62,14 +46,21 @@ private:
     BlasLtHandle cublas_lt_handle = nullptr;
     DnnOpTensorDescriptor op_tensor_add_descriptor = nullptr;
     std::mutex lane_mutex;
+#ifdef OPENNN_HAS_CUDA
     std::array<DeviceStream, device::MAX_LANES> lane_streams{};
     std::array<BlasHandle, device::MAX_LANES> cublas_handles{};
     std::array<DnnHandle, device::MAX_LANES> cudnn_handles{};
+#endif
     DeviceStream transfer_stream = nullptr;
 
     friend DeviceStream device::get_compute_stream();
     friend DeviceStream device::get_transfer_stream();
     friend DeviceStream device::lane_stream(int);
+    friend BlasHandle device::get_cublas_handle();
+    friend BlasLtHandle device::get_cublas_lt_handle();
+    friend DnnHandle device::get_cudnn_handle();
+    friend DnnOpTensorDescriptor device::get_op_tensor_add_descriptor();
+    friend void device::refresh_blas_math_mode();
 };
 
 }
@@ -79,6 +70,8 @@ namespace opennn::device
 
 namespace
 {
+
+thread_local int active_lane_index = 0;
 
 DeviceStream create_stream_handle(unsigned flags)
 {
@@ -101,13 +94,6 @@ void destroy_stream_handle(DeviceStream stream) noexcept
 #endif
 }
 
-
-}
-
-
-namespace
-{
-thread_local int active_lane_index = 0;
 }
 
 int lanes_available() noexcept
@@ -149,28 +135,32 @@ DeviceStream get_transfer_stream()
 
 BlasHandle get_cublas_handle()
 {
-    return Backend::get_cublas_handle();
+    return Backend::instance().cublas(active_lane_index);
 }
 
 BlasLtHandle get_cublas_lt_handle()
 {
-    return Backend::get_cublas_lt_handle();
+    Backend& backend = Backend::instance();
+    backend.ensure_cuda();
+    return backend.cublas_lt_handle;
 }
 
 DnnHandle get_cudnn_handle()
 {
-    return Backend::get_cudnn_handle();
+    return Backend::instance().cudnn(active_lane_index);
 }
 
 DnnOpTensorDescriptor get_op_tensor_add_descriptor()
 {
-    return Backend::get_op_tensor_add_descriptor();
+    Backend& backend = Backend::instance();
+    backend.cudnn(0);
+    return backend.op_tensor_add_descriptor;
 }
 
 
 void refresh_blas_math_mode()
 {
-    Backend::apply_math_mode();
+    Backend::instance().set_math_mode_on_handles();
 }
 
 }

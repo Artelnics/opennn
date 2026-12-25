@@ -83,7 +83,7 @@ vector<float> logits_row(const ForwardPropagation& forward_propagation, Index po
     if (output.is_cuda())
     {
         cudaStream_t stream = device::get_compute_stream();
-        device::copy_async(host.data(), source, Index(host.size()), Device::CUDA, Device::CPU, stream);
+        device::copy_async(host.data(), source, Index(host.size()), device::CopyKind::DeviceToHost, stream);
         device::synchronize(stream);
     }
     else

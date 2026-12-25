@@ -378,22 +378,14 @@ void copy_async(void* destination,
 #endif
 }
 
-void copy_async(void* destination,
-                const void* source,
-                Index byte_count,
-                Device source_device,
-                Device target_device,
-                DeviceStream stream)
+CopyKind copy_kind(Device source_device, Device target_device)
 {
     throw_if_auto(source_device);
     throw_if_auto(target_device);
 
-    CopyKind kind = CopyKind::HostToHost;
-    if (source_device == Device::CUDA && target_device == Device::CUDA) kind = CopyKind::DeviceToDevice;
-    else if (source_device == Device::CUDA)                             kind = CopyKind::DeviceToHost;
-    else if (target_device == Device::CUDA)                             kind = CopyKind::HostToDevice;
-
-    copy_async(destination, source, byte_count, kind, stream);
+    if (source_device == Device::CUDA)
+        return target_device == Device::CUDA ? CopyKind::DeviceToDevice : CopyKind::DeviceToHost;
+    return target_device == Device::CUDA ? CopyKind::HostToDevice : CopyKind::HostToHost;
 }
 
 void synchronize(DeviceStream stream)

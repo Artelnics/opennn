@@ -661,12 +661,6 @@ VectorR ResponseOptimization::calculate_random_input(const pair<VectorR, VectorR
 }
 
 
-void ResponseOptimization::assign_random_categories(VectorR& point, const float probability) const
-{
-    assign_random_categories(point, input_bounds, probability);
-}
-
-
 void ResponseOptimization::assign_random_categories(VectorR& point, const pair<VectorR, VectorR>& domain,
                                                     const float probability) const
 {

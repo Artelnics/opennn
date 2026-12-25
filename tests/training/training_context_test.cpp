@@ -63,14 +63,14 @@ void expect_optimizer_slot_layout_and_reset(Device allocation_device)
     {
         vector<uint8_t> bytes(size_t(state.data.byte_size()), 0xff);
         device::copy_async(bytes.data(), state.data.data(), state.data.byte_size(),
-                           allocation_device, Device::CPU, stream);
+                           device::copy_kind(allocation_device, Device::CPU), stream);
         if (allocation_device == Device::CUDA) device::synchronize(stream);
         EXPECT_TRUE(ranges::all_of(bytes, [](uint8_t value) { return value == 0; }));
     };
     expect_zero_bytes();
     const vector<uint8_t> dirty_bytes(size_t(state.data.byte_size()), 0xa5);
     device::copy_async(state.data.data(), dirty_bytes.data(), state.data.byte_size(),
-                       Device::CPU, allocation_device, stream);
+                       device::copy_kind(Device::CPU, allocation_device), stream);
     // Reuse the allocation: reset must clear payload and alignment padding,
     // ordered after the preceding upload on the CUDA compute stream.
     state.set(shapes, types, allocation_device);

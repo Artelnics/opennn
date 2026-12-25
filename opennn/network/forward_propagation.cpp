@@ -805,11 +805,8 @@ void ForwardPropagation::set(
              source_layers.size(),
              layers_number);
 
-    execution_start_layer = 0;
-    if (new_inputs_pre_scaled)
-        while (size_t(execution_start_layer) < layers_number
-              && layers[size_t(execution_start_layer)]->skip_for_pre_scaled_input())
-            ++execution_start_layer;
+    execution_start_layer = new_inputs_pre_scaled && !layers.empty() && layers.front()->skip_for_pre_scaled_input()
+                          ? 1 : 0;
 
     for (Index i = 0; i < execution_start_layer; ++i)
         forward_specs[size_t(i)].clear();
@@ -1199,7 +1196,7 @@ void ForwardPropagation::gather_output_window()
             static_cast<const char*>(capacity_input.get_data())
                 + (sample * sequence + window.start) * row_bytes,
             window_bytes,
-            capacity_input.get_device(), capacity_input.get_device(),
+            device::copy_kind(capacity_input.get_device(), capacity_input.get_device()),
             device::get_compute_stream());
 }
 

@@ -474,7 +474,7 @@ public:
 
         target_buffer.resize_bytes(allocated_bytes, target_device);
         device::copy_async(target_buffer.pointer, pointer, allocated_bytes,
-                           allocation_device, target_device, stream);
+                           device::copy_kind(allocation_device, target_device), stream);
         if (stream) device::synchronize(stream);
 
         swap(target_buffer);

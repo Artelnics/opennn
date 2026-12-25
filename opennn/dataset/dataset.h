@@ -192,13 +192,12 @@ public:
         VariableRole,
         const FeatureScaling&,
         Index);
+    // Called once after fitting. Return whether the first layer's result is supplied by the batch.
+    virtual bool configure_training_inputs(bool apply_in_batch) { return apply_in_batch; }
     virtual void clear_training_scaling() noexcept {}
 
-    virtual const TokenizerOperator* get_training_tokenizer() const { return nullptr; }
-    virtual const TokenizerOperator* get_training_tokenizer(VariableRole role) const
-    {
-        return role == VariableRole::Input ? get_training_tokenizer() : nullptr;
-    }
+    virtual const TokenizerOperator* get_training_tokenizer(VariableRole) const { return nullptr; }
+    const TokenizerOperator* get_training_tokenizer() const { return get_training_tokenizer(VariableRole::Input); }
 
     void set_sample_roles(SampleRole);
     void set_sample_roles(string_view role) { set_sample_roles(string_to_sample_role(role)); }

@@ -80,7 +80,7 @@ public:
 
     // The tokenizer the network keeps: words absent from the Training samples are
     // renamed [unused_N], so that the network reads them as [UNK].
-    const TokenizerOperator* get_training_tokenizer() const override { return get_training_tokenizer(VariableRole::Input); }
+    using Dataset::get_training_tokenizer;
     const TokenizerOperator* get_training_tokenizer(VariableRole) const override;
     bool supports_bf16_inputs() const override { return options.input_layout == InputLayout::TokensAndMask; }
     VectorI calculate_target_distribution() const override;

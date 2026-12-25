@@ -71,15 +71,6 @@ cudaEvent_t create_event_handle(unsigned flags)
 #endif
 }
 
-cudaEvent_t create_event_handle()
-{
-#ifdef OPENNN_HAS_CUDA
-    return create_event_handle(cudaEventDisableTiming);
-#else
-    return nullptr;
-#endif
-}
-
 void destroy_event_handle(cudaEvent_t event) noexcept
 {
     if (!event) return;
@@ -188,7 +179,9 @@ CudaEvent::~CudaEvent() noexcept
 void CudaEvent::create()
 {
     reset();
-    handle = create_event_handle();
+#ifdef OPENNN_HAS_CUDA
+    handle = create_event_handle(cudaEventDisableTiming);
+#endif
 }
 
 void CudaEvent::create_blocking()

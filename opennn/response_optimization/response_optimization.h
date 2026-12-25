@@ -106,7 +106,6 @@ protected:
 
     VectorR calculate_random_input(const pair<VectorR, VectorR>&) const;
 
-    void assign_random_categories(VectorR&, float probability = 1.0f) const;
     void assign_random_categories(VectorR&, const pair<VectorR, VectorR>&, float probability = 1.0f) const;
 
     MatrixR evaluate_objectives(const MatrixR&, const MatrixR&) const;
