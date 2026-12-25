@@ -362,7 +362,14 @@ TEST(IoUtilitiesTest, ConcurrentWritersPublishOnlyCompleteFilesWhileReadersStayO
     std::array<char, 3> bytes;
     reader.read_at(span(bytes), 0);
     EXPECT_EQ(string_view(bytes.data(), bytes.size()), "old");
-    EXPECT_EQ(distance(filesystem::directory_iterator(dir.path), filesystem::directory_iterator{}), 1);
+
+    // Windows Server can keep the replaced file a reader still holds under another
+    // name until the reader lets go; once it has, only the published file is left.
+    reader.close();
+    vector<string> entries;
+    for (const auto& entry : filesystem::directory_iterator(dir.path))
+        entries.push_back(entry.path().filename().string());
+    EXPECT_EQ(entries, vector<string>{"data.bin"});
 }
 
 TEST(IoUtilitiesTest, AbortedAndFailedCommitsDiscardOnlyTheirOwnTemporary)
