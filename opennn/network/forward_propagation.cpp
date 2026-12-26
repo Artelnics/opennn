@@ -735,7 +735,7 @@ void ForwardPropagation::set(
     // MKL then shrinks its team for small products, libgomp rebuilds its pool
     // between each of them and the next OpenMP region, and the scalar LSTM
     // tests ran more than ten times slower.
-    (void)get_device();
+    (void)get_threads_number();
 
     PROFILE_SCOPE_HOST("fp:set");
 

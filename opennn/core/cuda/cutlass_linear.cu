@@ -28,6 +28,16 @@ int cutlass_relu_head_most_tiles(int outputs)
 #include "cutlass/epilogue/thread/linear_combination_relu.h"
 #include "cutlass/epilogue/threadblock/fusion/visitors.hpp"
 
+#include "opennn/core/device_backend.h"
+
+// The tiles are built on Ampere's TF32 and BF16 mma, which trap below compute
+// capability 8.0: there the kernels report no variants and callers use cuBLASLt.
+static bool has_tensor_core_tiles()
+{
+    static const bool supported = opennn::device::cuda_compute_capability() >= 80;
+    return supported;
+}
+
 namespace cutlass::epilogue::threadblock
 {
 
@@ -283,7 +293,7 @@ bool loadable(bool bf16, int rows, int inputs, int outputs, std::initializer_lis
 
 int cutlass_linear_variant_count()
 {
-    return int(std::size(linear_runners<false>));
+    return has_tensor_core_tiles() ? int(std::size(linear_runners<false>)) : 0;
 }
 
 bool cutlass_linear_forward(int variant, int rows, int inputs, int outputs, const float* input,
@@ -300,6 +310,7 @@ bool cutlass_linear_forward(int variant, int rows, int inputs, int outputs, cons
 
 int cutlass_relu_head_variant_count(bool bf16)
 {
+    if (!has_tensor_core_tiles()) return 0;
     return bf16 ? int(std::size(bf16_heads)) : int(std::size(fp32_heads));
 }
 

@@ -12,6 +12,16 @@
 #include "cutlass/conv/kernel/default_conv2d_fprop_with_broadcast.h"
 #include "cutlass/conv/device/implicit_gemm_convolution.h"
 
+#include "opennn/core/device_backend.h"
+
+// The tiles are built on Ampere's TF32 and BF16 mma, which trap below compute
+// capability 8.0: there the kernels report no variants and callers use cuDNN.
+static bool has_tensor_core_tiles()
+{
+    static const bool supported = opennn::device::cuda_compute_capability() >= 80;
+    return supported;
+}
+
 namespace
 {
 
@@ -182,7 +192,7 @@ bool aligned(const void* pointer, size_t bytes)
 
 int cutlass_convolution_variant_count()
 {
-    return variant_count;
+    return has_tensor_core_tiles() ? variant_count : 0;
 }
 
 bool cutlass_convolution_forward(int variant, const CutlassConvolutionShape& shape,
@@ -191,7 +201,8 @@ bool cutlass_convolution_forward(int variant, const CutlassConvolutionShape& sha
                                  float* output, bool relu, cudaStream_t stream)
 {
     // Four floats per access, and the pairs as 32-byte groups of four channels.
-    if (variant < 0 || variant >= variant_count || shape.channels % 4 != 0 || shape.kernels % 4 != 0)
+    if (variant < 0 || variant >= cutlass_convolution_variant_count()
+        || shape.channels % 4 != 0 || shape.kernels % 4 != 0)
         return false;
     if (!aligned(input, 16) || !aligned(weights, 16) || !aligned(output, 16)
         || (residual && !aligned(residual, 16)) || !aligned(scale_shift, 32))

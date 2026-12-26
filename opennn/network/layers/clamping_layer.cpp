@@ -28,8 +28,8 @@ static void apply_clamping_gpu(const TensorView& input,
     visit_type_pair<Type::FP32, Type::BF16>(input.get_type(), output.get_type(), [&]<typename TIn, typename TOut>() {
         clamping_cuda<TIn, TOut>(output.size(), to_int(lower_bounds.size()),
                                  input.as<TIn>(),
-                                 lower_bounds.as_float(),
-                                 upper_bounds.as_float(),
+                                 lower_bounds.as<float>(),
+                                 upper_bounds.as<float>(),
                                  output.as<TOut>());
     });
 }

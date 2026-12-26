@@ -120,7 +120,7 @@ using cudnnRNNDataDescriptor_t     = void*;
 
 #endif
 
-#define OPENNN_CUDA_STUB_BODY(name) { throw runtime_error(#name " requires CUDA support."); }
+#define OPENNN_CUDA_STUB_BODY(name) { ::opennn::throw_cuda_required(#name); }
 #define OPENNN_CUDA_STUB(ret, name, sig) static ret name sig OPENNN_CUDA_STUB_BODY(name)
 
 #define OPENNN_CUDA_TEMPLATE_STUB(name)                        template<typename... Ts, typename... As>                   static void name(As&&...) OPENNN_CUDA_STUB_BODY(name)
@@ -131,6 +131,12 @@ using Eigen::Index;
 using type = float;
 
 namespace opennn {
+
+// The one message a build without CUDA gives for an operation that needs it.
+[[noreturn]] inline void throw_cuda_required(const char* name)
+{
+    throw std::runtime_error(std::string(name) + " requires CUDA support.");
+}
 
 using DeviceStream = cudaStream_t;
 using DeviceEvent = cudaEvent_t;

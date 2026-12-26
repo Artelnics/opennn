@@ -315,11 +315,7 @@ vector<Descriptives> TabularDataset::compute_descriptives_streaming(const vector
 {
     const Index columns_number = cache_columns_number;
 
-    vector<float> minimums(size_t(columns_number), POS_INFINITY);
-    vector<float> maximums(size_t(columns_number), NEG_INFINITY);
-    vector<double> sums(size_t(columns_number), 0.0);
-    vector<double> squared_sums(size_t(columns_number), 0.0);
-    vector<Index> counts(size_t(columns_number), 0);
+    vector<MomentAccumulator> moments(static_cast<size_t>(columns_number));
 
     vector<float> row(static_cast<size_t>(columns_number));
 
@@ -329,48 +325,13 @@ vector<Descriptives> TabularDataset::compute_descriptives_streaming(const vector
                              uint64_t(sample_index) * uint64_t(columns_number) * sizeof(float));
 
         for (Index j = 0; j < columns_number; ++j)
-        {
-            const float value = row[size_t(j)];
-
-            if (isnan(value)) continue;
-
-            minimums[size_t(j)] = std::min(minimums[size_t(j)], value);
-            maximums[size_t(j)] = std::max(maximums[size_t(j)], value);
-
-            sums[size_t(j)] += value;
-            squared_sums[size_t(j)] += double(value) * double(value);
-            ++counts[size_t(j)];
-        }
+            moments[size_t(j)].add(row[size_t(j)]);
     }
 
     vector<Descriptives> feature_descriptives(static_cast<size_t>(columns_number));
 
     for (Index j = 0; j < columns_number; ++j)
-    {
-        const Index count = counts[size_t(j)];
-
-        if (count == 0)
-        {
-            minimums[size_t(j)] = 0;
-            maximums[size_t(j)] = 0;
-        }
-
-        const double mean = count > 0 ? sums[size_t(j)] / double(count) : 0.0;
-
-        double standard_deviation = 0.0;
-
-        if (count > 1)
-        {
-            const double variance = (squared_sums[size_t(j)] - sums[size_t(j)] * sums[size_t(j)] / double(count))
-                                  / (double(count) - 1.0);
-            standard_deviation = sqrt(max(0.0, variance));
-        }
-
-        feature_descriptives[size_t(j)].set(minimums[size_t(j)],
-                                            maximums[size_t(j)],
-                                            float(mean),
-                                            float(standard_deviation));
-    }
+        feature_descriptives[size_t(j)] = moments[size_t(j)].descriptives();
 
     return feature_descriptives;
 }
@@ -1440,7 +1401,7 @@ void TabularDataset::missing_values_from_JSON(const Json *missing_values_element
 
     for (const string& token : tokens)
         if (!token.empty())
-            counts.push_back(parse_number<Index>(token, "VariablesMissingValuesNumber", "integer"));
+            counts.push_back(parse_number<Index>(token, "VariablesMissingValuesNumber"));
 
     variables_missing_values_number = VectorI::Zero(ssize(counts));
 
@@ -1450,7 +1411,7 @@ void TabularDataset::missing_values_from_JSON(const Json *missing_values_element
     if (variables_missing_values_number.sum() != missing_values_number)
         variables_missing_values_number.resize(0);
 
-    rows_missing_values_number = parse_long(read_json_string_fallback(missing_values_element,
+    rows_missing_values_number = parse_number<Index>(read_json_string_fallback(missing_values_element,
         {"SamplesMissingValuesNumber", "RowsMissingValuesNumber"}), "SamplesMissingValuesNumber");
 }
 

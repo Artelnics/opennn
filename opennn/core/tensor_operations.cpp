@@ -159,7 +159,7 @@ static void sgemm_rows(int m, int n, int k, const float* a, const float* b, floa
 template<typename Work>
 static bool blocked_rows(Index rows, double work_flops, Work&& work)
 {
-    const Index threads = get_device().numThreads();
+    const Index threads = get_threads_number();
     const Index block_rows = gemm_block_rows(rows, threads);
     const Index blocks = (rows + block_rows - 1) / block_rows;
 
@@ -216,7 +216,7 @@ static bool backward_weight_gradient(int rows, int in_features, int out_features
     };
 
     const double flops = double(rows) * double(in_features) * double(out_features);
-    const Index workers = max<Index>(1, get_device().numThreads());
+    const Index workers = max<Index>(1, get_threads_number());
 
     // The batch is this product's reduction axis, so unlike the forward GEMM
     // it cannot be the axis we split. Splitting only `in_features` -- what this
@@ -273,7 +273,7 @@ static bool backward_weight_gradient(int rows, int in_features, int out_features
 static void blocked_linear_forward(int m, int n, int k, const float* a, const float* b, float* c,
                                    const float* bias, bool fuse_relu)
 {
-    const Index threads = get_device().numThreads();
+    const Index threads = get_threads_number();
     const Index block_rows = gemm_block_rows(Index(m), threads);
     const Index blocks = (Index(m) + block_rows - 1) / block_rows;
 
@@ -391,8 +391,7 @@ const EnumMap<ActivationFunction>& activation_function_map()
         {ActivationFunction::Identity,  "Linear"},
         {ActivationFunction::Sigmoid,   "Logistic"},
         {ActivationFunction::Tanh,      "HyperbolicTangent"},
-        {ActivationFunction::ReLU,      "RectifiedLinear"},
-        {ActivationFunction::ReLU,      "ScaledExponentialLinear"}
+        {ActivationFunction::ReLU,      "RectifiedLinear"}
     };
     return map;
 }
@@ -952,7 +951,7 @@ static void linear_backward_cpu(const TensorView& output_delta, const TensorView
 
         auto gradient = bias_gradient.as_vector();
         const Index rows = delta.rows();
-        const Index block_rows = gemm_block_rows(rows, get_device().numThreads());
+        const Index block_rows = gemm_block_rows(rows, get_threads_number());
         const Index blocks = (rows + block_rows - 1) / block_rows;
 
         if (blocks < 2 || omp_in_parallel())
@@ -1119,6 +1118,30 @@ bool linear_forward_batched(const TensorView& input,
 }
 
 #ifdef OPENNN_HAS_CUDA
+// The operand in target_type: itself, or converted into a thread workspace. A bias
+// converted for a GEMM uses its own workspace, so the input conversion stays live.
+static const void* data_for_gemm_dtype(const TensorView& input, Type target_type,
+                                       device::GraphWorkspaceKind bf16_kind = device::GraphWorkspaceKind::Bf16Input)
+{
+    if (input.get_type() == target_type) return input.get_data();
+
+    if (input.is_fp32() && target_type == Type::BF16)
+    {
+        bfloat16* dst = ensure_workspace<bfloat16>(bf16_kind, input.size());
+        cast_fp32_to_bf16(input.size(), input.as<float>(), dst);
+        return dst;
+    }
+
+    if (input.is_bf16() && target_type == Type::FP32)
+    {
+        float* dst = ensure_bf16_to_fp32_workspace(input.size());
+        cast_bf16_to_fp32(input.size(), input.as<bfloat16>(), dst);
+        return dst;
+    }
+
+    throw runtime_error("data_for_gemm_dtype: unsupported type pair");
+}
+
 // Whether the operands have the shapes, types and placement the fused kernel reads.
 static bool relu_head_operands_serve(const TensorView& input, const TensorView& weights, const TensorView& bias,
                                      const TensorView& head_weights, const TensorView& head_bias,
@@ -1214,7 +1237,9 @@ bool relu_head_forward(const TensorView& input, const TensorView& weights, const
     const int inputs = to_int(input.flat_columns());
     const int hidden = to_int(weights.flat_columns());
     const bool bf16 = input.is_bf16();
-    const void* hidden_bias = (bf16 && bias.is_fp32()) ? bias_for_gemm_bf16(bias) : bias.get_data();
+    const void* hidden_bias = (bf16 && bias.is_fp32())
+        ? data_for_gemm_dtype(bias, Type::BF16, device::GraphWorkspaceKind::Bf16Gradient)
+        : bias.get_data();
     float* const partials = static_cast<float*>(scratch.get_data());
 
     const auto run_fused = [&](int variant)
@@ -1635,7 +1660,7 @@ static void linear_forward_lt_gpu(const TensorView& input, const TensorView& wei
         return;
 
     const void* bias_for_gemm = (bias.get_data() && output.is_bf16() && bias.is_fp32())
-        ? bias_for_gemm_bf16(bias)
+        ? data_for_gemm_dtype(bias, Type::BF16, device::GraphWorkspaceKind::Bf16Gradient)
         : bias.get_data();
 
     // Everything below reaches the GPU through run_lt_matmul_cached, and that

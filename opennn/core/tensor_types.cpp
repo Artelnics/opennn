@@ -50,7 +50,7 @@ CudnnDescriptor<cudnnTensorDescriptor_t> TensorView::get_descriptor() const OPEN
 
 static void fill_cuda(const TensorView&, float)
 {
-    throw runtime_error("TensorView::fill requires CUDA support for CUDA tensors.");
+    throw_cuda_required("TensorView::fill on a CUDA tensor");
 }
 
 #endif
@@ -75,7 +75,7 @@ void TensorView::fill(float value) const
     std::fill(values, values + size(), value);
 }
 
-string shape_to_string(const Shape& shape, const string& separator)
+string shape_to_string(const Shape& shape)
 {
     ostringstream buffer;
 
@@ -83,21 +83,19 @@ string shape_to_string(const Shape& shape, const string& separator)
              "Dimensions size must be greater than 0.\n");
 
     for (size_t i = 0; i < shape.get_rank(); ++i)
-        buffer << shape[i] << separator;
+        buffer << shape[i] << ' ';
 
     return buffer.str();
 }
 
-Shape string_to_shape(const string& text, const string& separator)
+Shape string_to_shape(const string& text)
 {
     Shape result;
 
     throw_if(text.empty(),
              "Input string must not be empty.\n");
-    throw_if(separator.empty(),
-             "Shape separator must not be empty.\n");
 
-    for (const Index value : parse_number_list<Index>(text, "Shape", separator[0]))
+    for (const Index value : parse_number_list<Index>(text, "Shape", ' '))
         result.push_back(value);
 
     return result;

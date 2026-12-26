@@ -87,6 +87,8 @@ if(CMAKE_CUDA_COMPILER AND NOT OpenNN_DISABLE_CUDA)
         "Head dimensions to build FlashAttention-2 kernels for")
     set(OpenNN_FLASH_ATTENTION_SOURCE_DIR "" CACHE PATH
         "Existing flash-attention checkout (empty: fetch it)")
+    set(OpenNN_CUTLASS_INCLUDE_DIR "" CACHE PATH
+        "CUTLASS include directory, the one holding cutlass/cutlass.h (empty: no CUTLASS kernels)")
 
     if(OpenNN_WITH_FLASH_ATTENTION)
         add_subdirectory(core/cuda)
@@ -486,6 +488,9 @@ if(OPENNN_HAS_CUDA)
                             ${CMAKE_CURRENT_SOURCE_DIR}/core/cuda/cutlass_conv.cu
                             ${CMAKE_CURRENT_SOURCE_DIR}/core/cuda/cutlass_linear.cu
                      APPEND PROPERTY COMPILE_DEFINITIONS OPENNN_HAS_CUTLASS)
+        message(STATUS "OpenNN: CUTLASS kernels enabled (${OpenNN_CUTLASS_INCLUDE_DIR})")
+    else()
+        message(STATUS "OpenNN: CUTLASS kernels disabled (set OpenNN_CUTLASS_INCLUDE_DIR to enable them)")
     endif()
 
     set_property(

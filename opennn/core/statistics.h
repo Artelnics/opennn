@@ -24,6 +24,42 @@ struct Descriptives
 
 };
 
+// Running minimum, maximum and moments of the finite values added; NaN and +-inf are skipped.
+struct MomentAccumulator
+{
+    float minimum = POS_INFINITY;
+    float maximum = NEG_INFINITY;
+    double sum = 0.0;
+    double squared_sum = 0.0;
+    Index count = 0;
+
+    void add(float value) noexcept
+    {
+        if (!isfinite(value)) return;
+
+        minimum = min(minimum, value);
+        maximum = max(maximum, value);
+        sum += value;
+        squared_sum += double(value) * double(value);
+        ++count;
+    }
+
+    double variance() const noexcept
+    {
+        return count > 1
+            ? max(0.0, (squared_sum - sum * sum / double(count)) / double(count - 1))
+            : 0.0;
+    }
+
+    // A column without finite values describes as zeros, which scaling treats as constant.
+    Descriptives descriptives() const
+    {
+        if (count == 0) return Descriptives(0.0f, 0.0f, 0.0f, 0.0f);
+
+        return Descriptives(minimum, maximum, float(sum / double(count)), float(sqrt(variance())));
+    }
+};
+
 inline VectorR descriptives_field(const vector<Descriptives>& descriptives,
                                   float Descriptives::* member)
 {
@@ -54,8 +90,6 @@ struct BoxPlot
 
 struct Histogram
 {
-    Histogram(const Index = 0);
-
     VectorR minimums;
 
     VectorR maximums;
@@ -107,36 +141,25 @@ private:
         return selected_centers;
     }
 };
-float minimum(const MatrixR&);
 float minimum(const VectorR&);
-float minimum(const VectorR&, const vector<Index>&);
-float maximum(const MatrixR&);
 float maximum(const VectorR&);
-float maximum(const VectorR&, const vector<Index>&);
 float mean(const VectorR&);
-float mean(const MatrixR&, Index);
 VectorR mean(const MatrixR&);
 VectorR mean(const MatrixR&, const vector<Index>&, const vector<Index>&);
 float median(const VectorR&);
-float median(const MatrixR&, Index);
 VectorR median(const MatrixR&, const vector<Index>&, const vector<Index>&);
 float variance(const VectorR&);
-float variance(const VectorR&, const VectorI&);
 float standard_deviation(const VectorR&);
 VectorR quartiles(const VectorR&);
-VectorR quartiles(const VectorR&, const vector<Index>&);
 BoxPlot box_plot(const VectorR&);
 BoxPlot box_plot(const VectorR&, const vector<Index>&);
-Descriptives vector_descriptives(const VectorR&);
 vector<Descriptives> descriptives(const MatrixR&);
 vector<Descriptives> descriptives(const MatrixR&, const vector<Index>&, const vector<Index>&);
 Histogram histogram(const VectorR&, Index  = 10);
 Histogram histogram_centered(const VectorR&, float = 0.0f, Index  = 10);
-vector<Histogram> histograms(const MatrixR&, Index = 10);
 Index minimal_index(const VectorR&);
 Index maximal_index(const VectorR&);
 VectorI maximal_indices(const VectorR&, Index);
-VectorI maximal_indices(const MatrixR&);
 inline bool row_finite(const VectorR& values, Index i) { return isfinite(values(i)); }
 inline bool row_finite(const MatrixR& matrix, Index i) { return matrix.row(i).array().isFinite().all(); }
 
@@ -182,7 +205,7 @@ inline bool is_constant(const T& tensor)
                   [reference_value](float value) { return isnan(value) || abs(reference_value - value) <= numeric_limits<float>::min(); });
 }
 
-VectorI calculate_rank(const VectorR&, bool ascending = true);
+VectorI calculate_rank(const VectorR&);
 
 vector<Index> ranked_indices(const VectorR&);
 
@@ -193,7 +216,6 @@ vector<Index> extreme_indices(const MatrixR&);
 
 vector<VectorI> nearest_neighbors(const MatrixR&, Index);
 VectorR neighbor_distances(const MatrixR&, Index);
-VectorR local_outlier_factor(const MatrixR&, Index);
 
 void farthest_point_fill(const MatrixR& distances, vector<Index>& selection, Index quota);
 

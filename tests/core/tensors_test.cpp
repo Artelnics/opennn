@@ -759,10 +759,10 @@ TEST(Shape, ToStringRoundTrip)
     EXPECT_EQ(string_to_shape(shape_to_string(single)), single);
 }
 
-TEST(Shape, ToStringCustomSeparator)
+TEST(Shape, ToStringIsSpaceSeparated)
 {
-    EXPECT_EQ(shape_to_string(Shape{ 2, 3 }, "x"), "2x3x");
-    EXPECT_EQ(string_to_shape("2x3", "x"), (Shape{ 2, 3 }));
+    EXPECT_EQ(shape_to_string(Shape{ 2, 3 }), "2 3 ");
+    EXPECT_EQ(string_to_shape("2 3"), (Shape{ 2, 3 }));
 }
 
 TEST(Shape, ToStringEmptyThrows)

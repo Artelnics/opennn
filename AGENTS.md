@@ -192,6 +192,10 @@ prompt. OpenMP is required. Dependency versions/licences are in
   `OpenNN_MKL_ROOT`, `OpenNN_ONEDNN_ROOT`, `CMAKE_CUDA_COMPILER`,
   `CMAKE_CUDA_ARCHITECTURES`, `CUDNN_INCLUDE_DIR` and `CUDNN_LIBRARY`.
   CUDA/cuDNN runtime libraries must be on the runtime search path.
+- `OpenNN_CUTLASS_INCLUDE_DIR` points a CUDA build at a CUTLASS checkout's
+  `include` directory; benchmark builds set it. Left empty, the CUTLASS kernels
+  compile to stubs and cuBLASLt and cuDNN run every shape. They need compute
+  capability 8.0 or newer and decline the rest at run time.
 
 ### CUDA batch preparation
 

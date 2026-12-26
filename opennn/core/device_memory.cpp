@@ -23,13 +23,6 @@ void throw_if_auto(const Device device)
              "device backend expects a resolved device.");
 }
 
-#ifndef OPENNN_HAS_CUDA
-[[noreturn]] void throw_cuda_unavailable()
-{
-    throw runtime_error("CUDA support is not compiled in.");
-}
-#endif
-
 #ifdef OPENNN_HAS_CUDA
 static int device_poison_mode()
 {
@@ -71,7 +64,7 @@ void* allocate_cuda(Index byte_count)
     return device_pointer;
 #else
     (void)byte_count;
-    throw_cuda_unavailable();
+    throw_cuda_required("device::allocate");
 #endif
 }
 
@@ -369,6 +362,92 @@ void deallocate(Device device_type, void* pointer, Index byte_count) noexcept
 
     Eigen::aligned_allocator<uint8_t>{}.deallocate(static_cast<uint8_t*>(pointer),
                                                    static_cast<size_t>(byte_count));
+}
+
+void set_zero(void* data, Index byte_count, Device device_type)
+{
+    throw_if_auto(device_type);
+    throw_if(byte_count < 0, "device memset size cannot be negative.");
+
+    if (!data || byte_count == 0) return;
+
+    if (device_type == Device::CUDA)
+    {
+#ifdef OPENNN_HAS_CUDA
+        set_zero_async(data, byte_count);
+#else
+        throw_cuda_required("device::set_zero");
+#endif
+        return;
+    }
+
+    memset(data, 0, static_cast<size_t>(byte_count));
+}
+
+void set_zero_async(void* data, Index byte_count, DeviceStream stream)
+{
+    throw_if(byte_count < 0, "device async memset size cannot be negative.");
+
+    if (!data || byte_count == 0) return;
+
+#ifdef OPENNN_HAS_CUDA
+    CHECK_CUDA(cudaMemsetAsync(data, 0, static_cast<size_t>(byte_count),
+                              stream ? stream : get_compute_stream()));
+#else
+    (void)stream;
+    memset(data, 0, static_cast<size_t>(byte_count));
+#endif
+}
+
+void copy_async(void* destination,
+                const void* source,
+                Index byte_count,
+                CopyKind kind,
+                DeviceStream stream)
+{
+    throw_if(byte_count < 0, "device copy size cannot be negative.");
+
+    if (byte_count == 0 || !destination || !source) return;
+
+    if (kind == CopyKind::HostToHost)
+    {
+        memcpy(destination, source, static_cast<size_t>(byte_count));
+        return;
+    }
+
+#ifdef OPENNN_HAS_CUDA
+    cudaMemcpyKind cuda_kind = cudaMemcpyHostToHost;
+    switch (kind)
+    {
+        case CopyKind::HostToHost:     break;
+        case CopyKind::HostToDevice:   cuda_kind = cudaMemcpyHostToDevice;   break;
+        case CopyKind::DeviceToHost:   cuda_kind = cudaMemcpyDeviceToHost;   break;
+        case CopyKind::DeviceToDevice: cuda_kind = cudaMemcpyDeviceToDevice; break;
+        default: throw runtime_error("Invalid device copy kind.");
+    }
+
+    // The compute lanes are nonblocking CUDA streams. A synchronous copy on
+    // CUDA's default stream does not wait for their pending kernels and can
+    // return partially written gradients. Preserve the blocking default-copy
+    // contract, but order it on the active compute lane.
+    const DeviceStream copy_stream = stream ? stream : get_compute_stream();
+    CHECK_CUDA(cudaMemcpyAsync(destination, source, size_t(byte_count), cuda_kind, copy_stream));
+    if (!stream) CHECK_CUDA(cudaStreamSynchronize(copy_stream));
+
+#else
+    (void)stream;
+    throw_cuda_required("device::copy_async");
+#endif
+}
+
+CopyKind copy_kind(Device source_device, Device target_device)
+{
+    throw_if_auto(source_device);
+    throw_if_auto(target_device);
+
+    if (source_device == Device::CUDA)
+        return target_device == Device::CUDA ? CopyKind::DeviceToDevice : CopyKind::DeviceToHost;
+    return target_device == Device::CUDA ? CopyKind::HostToDevice : CopyKind::HostToHost;
 }
 
 void begin_cuda_shutdown() noexcept

@@ -21,13 +21,6 @@ void GraphExecDeleter::operator()(DeviceGraphExec exec) const noexcept
 #endif
 }
 
-#ifndef OPENNN_HAS_CUDA
-[[noreturn]] static void throw_cuda_unavailable()
-{
-    throw runtime_error("CUDA support is not compiled in.");
-}
-#endif
-
 static void* allocate_pinned_host(Index byte_count)
 {
     throw_if(byte_count < 0, "pinned host allocation size cannot be negative.");
@@ -293,10 +286,10 @@ void launch_graph(const GraphExecHandle& exec, DeviceStream stream)
 
 #else
 
-StreamCapture::StreamCapture(DeviceStream) { throw_cuda_unavailable(); }
+StreamCapture::StreamCapture(DeviceStream) { throw_cuda_required("device::StreamCapture"); }
 StreamCapture::~StreamCapture() noexcept {}
-void StreamCapture::end(GraphExecHandle&) { throw_cuda_unavailable(); }
-void launch_graph(const GraphExecHandle&, DeviceStream) { throw_cuda_unavailable(); }
+void StreamCapture::end(GraphExecHandle&) { throw_cuda_required("device::StreamCapture::end"); }
+void launch_graph(const GraphExecHandle&, DeviceStream) { throw_cuda_required("device::launch_graph"); }
 
 #endif
 

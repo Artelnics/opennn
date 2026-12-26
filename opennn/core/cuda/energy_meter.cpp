@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
+// Built for CUDA only: its one includer, cudnn_frontend_utilities.h, is CUDA-only.
+#ifdef OPENNN_HAS_CUDA
+
 #include "opennn/core/cuda/energy_meter.h"
 
-#ifdef OPENNN_HAS_CUDA
 #include <cuda_runtime.h>
 #include <nvml.h>
 #ifdef _WIN32
@@ -19,12 +21,9 @@
 #endif
 #include <chrono>
 #include <vector>
-#endif
 
 namespace opennn::device
 {
-
-#ifdef OPENNN_HAS_CUDA
 
 namespace
 {
@@ -142,12 +141,6 @@ double energy_meter_window_watts(const unsigned long long begin, int& samples) n
     return milliwatts / double(count) / 1000.0;
 }
 
-#else
-
-bool energy_meter_available() noexcept { return false; }
-unsigned long long energy_meter_begin() noexcept { return 0; }
-double energy_meter_window_watts(unsigned long long, int& samples) noexcept { samples = 0; return 0.0; }
+}
 
 #endif
-
-}

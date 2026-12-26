@@ -64,8 +64,8 @@ TEST(Evaluation, ActiveTrainingScalingKeepsInferenceInModelUnits)
     {
         Batch batch(3, &dataset, {Device::CPU, Type::FP32, 0});
         batch.fill({0, 1, 2}, features, mode);
-        EXPECT_FLOAT_EQ(batch.get_inputs().front().as_float()[2], 2);
-        EXPECT_FLOAT_EQ(batch.get_targets().as_float()[2], 2);
+        EXPECT_FLOAT_EQ(batch.get_inputs().front().as<float>()[2], 2);
+        EXPECT_FLOAT_EQ(batch.get_targets().as<float>()[2], 2);
     }
 }
 

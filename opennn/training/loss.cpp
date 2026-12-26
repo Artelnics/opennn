@@ -1596,7 +1596,7 @@ bool Loss::calculate_error_device_metrics(const Batch& batch,
     case NormalizedSquaredError:
         input.dispatch([&]<typename TIn>()
         {
-            scaled_diff_cuda_typed<TIn, float>(input.size(), input.as<TIn>(), target.as_float(),
+            scaled_diff_cuda_typed<TIn, float>(input.size(), input.as<TIn>(), target.as<float>(),
                                                1.0f, workspace);
         });
         if (error == MeanAbsoluteError)
@@ -1693,7 +1693,7 @@ bool Loss::back_propagate_device_metrics(const Batch& batch,
             {
                 mean_squared_error_metrics_gradient_cuda<TIn, TOut>(
                     input.size(), batch.get_batch_size(),
-                    input.as<TIn>(), target.as_float(),
+                    input.as<TIn>(), target.as<float>(),
                     input_delta.as<TOut>(), error_sum_device);
             });
         output_delta_ready = true;

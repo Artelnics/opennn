@@ -588,7 +588,7 @@ TEST(NetworkTest, PreScaledInputSkipsOnlyTheFirstDirectScaling)
         ForwardPropagation forward(1, &network, ForwardPropagationMode::Inference, {}, prepared);
         EXPECT_EQ(forward.get_execution_start_layer(), prepared ? 1 : 0);
         network.forward_propagate({TensorView(x.data(), {1, 1})}, forward, ForwardPropagationMode::Inference);
-        EXPECT_FLOAT_EQ(forward.get_outputs().as_float()[0], 2.0f);
+        EXPECT_FLOAT_EQ(forward.get_outputs().as<float>()[0], 2.0f);
     }
     EXPECT_FALSE(Scaling(Scaling::Direction::Inverse, {1}).skip_for_pre_scaled_input());
 }
@@ -605,7 +605,7 @@ TEST(NetworkTest, PreScaledInputFeedsTheSecondSlotOfAMerge)
     MatrixR prepared = MatrixR::Ones(1, 1);
     ForwardPropagation forward(1, &network, ForwardPropagationMode::Inference, {}, true);
     network.forward_propagate({TensorView(prepared.data(), {1, 1, 1})}, forward, ForwardPropagationMode::Inference);
-    EXPECT_FLOAT_EQ(forward.get_outputs().as_float()[0], 3.0f);
+    EXPECT_FLOAT_EQ(forward.get_outputs().as<float>()[0], 3.0f);
 }
 
 TEST(NetworkTest, PreScaledBoundaryLeavesTextInputPipelineActive)

@@ -18,21 +18,44 @@ static bool equal_ignoring_case(string_view left, string_view right) noexcept
                          });
 }
 
+// ASCII is classified by rule, not by the C locale, which knows no byte above 0x7F.
+// Beyond ASCII a letter belongs to its word, but the Latin-1 symbols and the General
+// Punctuation block (inverted marks, guillemets, curly quotes, dashes, special spaces)
+// split words as their ASCII counterparts do.
+static bool is_word_codepoint(uint32_t cp) noexcept
+{
+    if (cp < 0x80) return (cp >= '0' && cp <= '9') || ((cp | 0x20) >= 'a' && (cp | 0x20) <= 'z');
+    if (cp <= 0xA0 || cp == 0xAD) return false;
+    if (cp < 0xC0) return cp == 0xAA || cp == 0xB2 || cp == 0xB3 || cp == 0xB5 || cp == 0xB9
+                       || cp == 0xBA || (cp >= 0xBC && cp <= 0xBE);
+    if (cp >= 0x2000 && cp <= 0x206F) return cp == 0x200C || cp == 0x200D;
+    return true;
+}
+
+// Asked only of what is not a word character; anything else separates and is dropped.
+static bool is_punctuation_codepoint(uint32_t cp) noexcept
+{
+    if (cp < 0x80) return cp > 0x20 && cp < 0x7F;
+    if (cp < 0xC0) return cp > 0xA0 && cp != 0xAD;
+    return (cp >= 0x2010 && cp <= 0x2027) || (cp >= 0x2030 && cp <= 0x205E);
+}
+
 template <typename Emit>
 static void for_each_token(string_view document, Emit&& emit)
 {
     size_t i = 0;
     while (i < document.size())
     {
-        const unsigned char character = static_cast<unsigned char>(document[i]);
-        const size_t start = i++;
+        const size_t start = i;
+        const uint32_t codepoint = *next_utf8_codepoint(document, i);
 
-        if (isalnum(character))
+        if (is_word_codepoint(codepoint))
         {
-            while (i < document.size() && isalnum(static_cast<unsigned char>(document[i])))
-                ++i;
+            size_t next = i;
+            while (next < document.size() && is_word_codepoint(*next_utf8_codepoint(document, next)))
+                i = next;
         }
-        else if (!ispunct(character))
+        else if (!is_punctuation_codepoint(codepoint))
             continue;
 
         emit(document.substr(start, i - start));
@@ -113,25 +136,10 @@ float parse_float(string_view text, string_view context)
     return parse_number<float>(text, context);
 }
 
-int parse_int(string_view text, string_view context)
-{
-    return parse_number<int>(text, context, "integer");
-}
-
-long parse_long(string_view text, string_view context)
-{
-    return parse_number<long>(text, context, "integer");
-}
-
 vector<string> tokenize(const string& document)
 {
     vector<string> tokens;
-    for_each_token(document, [&](string_view token)
-    {
-        string& value = tokens.emplace_back(token);
-        for (char& character : value)
-            character = static_cast<char>(tolower(static_cast<unsigned char>(character)));
-    });
+    for_each_token(document, [&](string_view token) { tokens.push_back(ascii_lowercase(token)); });
 
     return tokens;
 }
@@ -244,6 +252,43 @@ string ascii_lowercase(string_view text)
     string result(text);
     ascii_lowercase_in_place(result);
     return result;
+}
+
+optional<uint32_t> next_utf8_codepoint(string_view text, size_t& position)
+{
+    if (position >= text.size()) return nullopt;
+
+    const size_t start = position;
+    const unsigned char lead = static_cast<unsigned char>(text[position]);
+    const size_t length = utf8_sequence_length(lead);
+
+    uint32_t codepoint = length == 1 ? lead : (lead & (0xFFu >> (length + 1)));
+
+    if (length == 1)
+    {
+        ++position;
+        return codepoint;
+    }
+
+    if (start + length > text.size())
+    {
+        ++position;
+        return lead;
+    }
+
+    for (size_t k = 1; k < length; ++k)
+    {
+        const unsigned char continuation = static_cast<unsigned char>(text[start + k]);
+        if (!is_utf8_continuation(continuation))
+        {
+            ++position;
+            return lead;
+        }
+        codepoint = (codepoint << 6) | (continuation & 0x3F);
+    }
+
+    position += length;
+    return codepoint;
 }
 
 void append_utf8(string& output, uint32_t codepoint)

@@ -95,7 +95,7 @@ ParameterSnapshot capture_parameter_snapshot(Network* network)
             if (views[v].empty() || (tie.source && v == tie.spec_index)) continue;
 
             blocks[v].shape = views[v].get_shape();
-            blocks[v].values.assign(views[v].as_float(), views[v].as_float() + views[v].size());
+            blocks[v].values.assign(views[v].as<float>(), views[v].as<float>() + views[v].size());
         }
     }
 
@@ -132,14 +132,14 @@ void seed_parameters_from_snapshot(Network* network,
 
             if (view.get_shape() == block.shape)
             {
-                ranges::copy(block.values, view.as_float());
+                ranges::copy(block.values, view.as<float>());
                 continue;
             }
 
             if (view.get_shape().get_rank() == 1 && block.shape.get_rank() == 1)
             {
                 const Index count = min(view.size(), Index(block.values.size()));
-                copy_n(block.values.begin(), count, view.as_float());
+                copy_n(block.values.begin(), count, view.as<float>());
                 continue;
             }
 

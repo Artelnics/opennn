@@ -42,11 +42,6 @@ public:
         return entry->first;
     }
 
-    Enum from_string(string_view name, Enum fallback) const
-    {
-        const auto entry = ranges::find(entries, name, &Entry::second);
-        return entry != entries.end() ? entry->first : fallback;
-    }
 
 private:
     vector<Entry> entries;

@@ -52,16 +52,6 @@ const vector<string> negative_words =
 
 constexpr size_t maximum_number_length = 64;
 
-template <typename T>
-static bool parse_point_decimal(const string_view text, T& value)
-{
-    const char* const first = text.data();
-    const char* const last  = first + text.size();
-    const auto [end, error] = from_chars(first, last, value);
-
-    return error == errc{} && end == last;
-}
-
 static bool has_digit_groups(const string_view integer_part, const char group_separator)
 {
     if (integer_part.empty()) return false;
@@ -106,7 +96,7 @@ static bool parse_real_value(string_view text, T& value, const NumberFormat& for
                                && text.find(format.decimal_separator) != string_view::npos;
 
     if (!has_groups && !has_foreign_mark)
-        return parse_point_decimal(text, value);
+        return try_parse_number(text, value);
 
     if (text.size() > maximum_number_length) return false;
 
@@ -143,7 +133,7 @@ static bool parse_real_value(string_view text, T& value, const NumberFormat& for
                          : character;
     }
 
-    return parse_point_decimal(string_view(buffer, length), value);
+    return try_parse_number(string_view(buffer, length), value);
 }
 
 bool parse_real(const string_view text, float& value, const NumberFormat& format)

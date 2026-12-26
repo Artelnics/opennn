@@ -11,105 +11,46 @@ namespace opennn::memory_debug
 namespace
 {
 
-struct Entry
+// Recorded bytes and number of records, by category, name and note.
+struct State
 {
-    string category;
-    string name;
-    string note;
-    Index bytes = 0;
-    Index count = 0;
+    atomic_bool active{env_flag_enabled("OPENNN_MEMORY_DEBUG")};
+    map<tuple<string, string, string>, pair<Index, Index>> entries;
+    mutex entries_mutex;
 };
 
-class State
-{
-public:
-    State()
-        : active(env_flag_enabled("OPENNN_MEMORY_DEBUG"))
-    {
-    }
+}
 
-    bool is_enabled() const noexcept { return active; }
-
-    void reset()
-    {
-        lock_guard lock(entries_mutex);
-        entries.clear();
-    }
-
-    void record(const string& category,
-                const string& name,
-                Index bytes,
-                const string& note)
-    {
-        if (!active || bytes <= 0) return;
-
-        lock_guard lock(entries_mutex);
-        const string key = category + "\t" + name + "\t" + note;
-        Entry& entry = entries[key];
-        if (entry.count == 0)
-        {
-            entry.category = category;
-            entry.name = name;
-            entry.note = note;
-        }
-
-        entry.bytes += bytes;
-        ++entry.count;
-    }
-
-    void print(ostream& os) const
-    {
-        if (!active) return;
-
-        vector<Entry> rows;
-        {
-            lock_guard lock(entries_mutex);
-            ranges::copy(entries | views::values, back_inserter(rows));
-        }
-
-        ranges::sort(rows, greater<>{}, &Entry::bytes);
-
-        const Index total = transform_reduce(rows.begin(), rows.end(), Index(0), plus<>{},
-                                             [](const Entry& row) { return row.bytes; });
-
-        os << "[MEMORY_DEBUG] rows=" << rows.size()
-           << " total_recorded_mib=" << fixed << setprecision(2)
-           << double(total) / (1024.0 * 1024.0) << "\n"
-           << "[MEMORY_DEBUG] category,name,count,MiB,note\n";
-
-        for (const Entry& row : rows)
-        {
-            os << "[MEMORY_DEBUG] "
-               << row.category << ","
-               << row.name << ","
-               << row.count << ","
-               << fixed << setprecision(2) << double(row.bytes) / (1024.0 * 1024.0) << ","
-               << row.note << "\n";
-        }
-    }
-
-private:
-    const bool active;
-    map<string, Entry> entries;
-    mutable mutex entries_mutex;
-};
-
-State& state()
+static State& state()
 {
     static State instance;
     return instance;
 }
 
+static void add(const string& category, const string& name, Index bytes, const string& note)
+{
+    State& debug = state();
+    const lock_guard lock(debug.entries_mutex);
+    auto& [total, count] = debug.entries[{category, name, note}];
+    total += bytes;
+    ++count;
 }
 
 bool enabled()
 {
-    return state().is_enabled();
+    return state().active.load(memory_order_relaxed);
+}
+
+void set_enabled(bool enabled)
+{
+    state().active.store(enabled, memory_order_relaxed);
 }
 
 void reset()
 {
-    state().reset();
+    State& debug = state();
+    const lock_guard lock(debug.entries_mutex);
+    debug.entries.clear();
 }
 
 void record(const string& category,
@@ -117,7 +58,7 @@ void record(const string& category,
             Index bytes,
             const string& note)
 {
-    state().record(category, name, bytes, note);
+    if (enabled() && bytes > 0) add(category, name, bytes, note);
 }
 
 void record_pool_lifetimes(const string& category_prefix,
@@ -126,18 +67,48 @@ void record_pool_lifetimes(const string& category_prefix,
 {
     if (!enabled()) return;
 
-    record(category_prefix + ".lifetime_meta", "timeline", Index(1), timeline_note);
+    add(category_prefix + ".lifetime_meta", "timeline", 0, timeline_note);
     for (size_t i = 0; i < lifetime_entries.size(); ++i)
-        record(category_prefix + ".lifetime_entry", format("{}", i),
-               lifetime_entries[i].bytes,
-               format("first={},last={}",
-                      lifetime_entries[i].first_step,
-                      lifetime_entries[i].last_step));
+        add(category_prefix + ".lifetime_entry", format("{}", i),
+            lifetime_entries[i].bytes,
+            format("first={},last={}",
+                   lifetime_entries[i].first_step,
+                   lifetime_entries[i].last_step));
 }
 
 void print(ostream& os)
 {
-    state().print(os);
+    if (!enabled()) return;
+
+    State& debug = state();
+
+    using Row = pair<tuple<string, string, string>, pair<Index, Index>>;
+    vector<Row> rows;
+    {
+        const lock_guard lock(debug.entries_mutex);
+        rows.assign(debug.entries.begin(), debug.entries.end());
+    }
+
+    ranges::sort(rows, greater<>{}, [](const Row& row) { return row.second.first; });
+
+    const Index total = transform_reduce(rows.begin(), rows.end(), Index(0), plus<>{},
+                                         [](const Row& row) { return row.second.first; });
+
+    os << "[MEMORY_DEBUG] rows=" << rows.size()
+       << " total_recorded_mib=" << fixed << setprecision(2)
+       << double(total) / (1024.0 * 1024.0) << "\n"
+       << "[MEMORY_DEBUG] category,name,count,MiB,note\n";
+
+    for (const auto& [key, value] : rows)
+    {
+        const auto& [category, name, note] = key;
+        os << "[MEMORY_DEBUG] "
+           << category << ","
+           << name << ","
+           << value.second << ","
+           << fixed << setprecision(2) << double(value.first) / (1024.0 * 1024.0) << ","
+           << note << "\n";
+    }
 }
 
 }

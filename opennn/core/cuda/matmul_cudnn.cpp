@@ -136,7 +136,7 @@ struct EpilogueFeatures
 
 optional<EpilogueFeatures> supported_problem(const Problem& problem)
 {
-    if(!enabled() || !house::frontend_enabled() || house::device_sm_version() < 800)
+    if(!enabled() || house::device_sm_version() < 800)
         return nullopt;
     if(!problem.beta_is_zero || problem.dtype_a != CUDA_R_16BF
        || problem.dtype_b != CUDA_R_16BF || problem.out_dtype != CUDA_R_16BF)

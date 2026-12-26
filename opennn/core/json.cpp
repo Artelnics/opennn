@@ -31,10 +31,7 @@ static bool parse_double_exact(std::string_view text, double& value)
     stream >> std::noskipws >> value;
     return stream.eof() && !stream.fail();
 #else
-    const char* const first = text.data();
-    const char* const last = first + text.size();
-    const auto [end, error] = std::from_chars(first, last, value);
-    return error == std::errc{} && end == last;
+    return try_parse_number(text, value);
 #endif
 }
 
@@ -165,7 +162,7 @@ long long Json::as_long() const
     {
         const std::string& string = std::get<std::string>(value);
         if (string.empty()) return 0LL;
-        return parse_number<long long>(string, "JSON", "integer");
+        return parse_number<long long>(string, "JSON");
     }
     case Null:
     case Array:

@@ -4,8 +4,9 @@
 #include "opennn/core/cuda/kernel_common.cuh"
 #include "opennn/network/operators/kernel_embedding.cuh"
 
+// INT8 weights carry one scale per row; the other weight types ignore weight_scales.
 template<typename TW, typename T>
-__global__ void embedding_forward_kernel(const int n, const float* __restrict__ inputs, const TW* __restrict__ weights, const float* __restrict__ positional_encoding, T* __restrict__ outputs, const int sequence_length, const int embedding_dimension, const int vocabulary_size, const bool scale_embedding)
+__global__ void embedding_forward_kernel(const int n, const float* __restrict__ inputs, const TW* __restrict__ weights, const float* __restrict__ weight_scales, const float* __restrict__ positional_encoding, T* __restrict__ outputs, const int sequence_length, const int embedding_dimension, const int vocabulary_size, const bool scale_embedding)
 {
     const float scale = scale_embedding ? sqrtf(static_cast<float>(embedding_dimension)) : 1.0f;
 
@@ -16,9 +17,14 @@ __global__ void embedding_forward_kernel(const int n, const float* __restrict__ 
         const int token_id = static_cast<int>(inputs[token_index]);
 
         const bool valid_token = token_id > 0 && token_id < vocabulary_size;
-        float val = valid_token
-            ? scale * static_cast<float>(weights[token_id * embedding_dimension + dim_index])
-            : 0.0f;
+        float val = 0.0f;
+
+        if (valid_token)
+        {
+            float row_scale = scale;
+            if constexpr (std::is_same_v<TW, int8_t>) row_scale *= weight_scales[token_id];
+            val = row_scale * static_cast<float>(weights[size_t(token_id) * embedding_dimension + dim_index]);
+        }
 
         if (positional_encoding != nullptr && valid_token)
         {
@@ -31,9 +37,9 @@ __global__ void embedding_forward_kernel(const int n, const float* __restrict__ 
 }
 
 template<typename TW, typename T>
-void embedding_forward_cuda(const Index n, const float* inputs, const TW* weights, const float* positional_encoding, T* outputs, const int sequence_length, const int embedding_dimension, const int vocabulary_size, const bool scale_embedding)
+void embedding_forward_cuda(const Index n, const float* inputs, const TW* weights, const float* weight_scales, const float* positional_encoding, T* outputs, const int sequence_length, const int embedding_dimension, const int vocabulary_size, const bool scale_embedding)
 {
-    launch_elementwise_strided(n, embedding_forward_kernel<TW, T>, inputs, weights, positional_encoding, outputs,
+    launch_elementwise_strided(n, embedding_forward_kernel<TW, T>, inputs, weights, weight_scales, positional_encoding, outputs,
                        sequence_length, embedding_dimension, vocabulary_size, scale_embedding);
 }
 
@@ -100,7 +106,9 @@ OPENNN_INSTANTIATE_FLOAT_BF16(INSTANTIATE)
 #undef INSTANTIATE
 
 #define INSTANTIATE(TIn, TOut) \
-    template void embedding_forward_cuda<TIn, TOut>(const Index, const float*, const TIn*, const float*, TOut*, const int, const int, const int, const bool);
+    template void embedding_forward_cuda<TIn, TOut>(const Index, const float*, const TIn*, const float*, const float*, TOut*, const int, const int, const int, const bool);
 
 OPENNN_INSTANTIATE_FLOAT_BF16_2(INSTANTIATE)
+INSTANTIATE(int8_t, float)
+INSTANTIATE(int8_t, __nv_bfloat16)
 #undef INSTANTIATE

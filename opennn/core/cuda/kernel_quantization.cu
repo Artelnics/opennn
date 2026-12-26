@@ -173,53 +173,5 @@ void w8_dequant_cuda(const Index rows, const Index row_length, const bool scale_
         checked_int(rows), checked_int(row_length), scale_by_row ? 1 : 0, scale_by_row ? 0 : 1, q, scales, out)));
 }
 
-template<typename T>
-__global__ void embedding_forward_w8_kernel(
-    const int n, const float* __restrict__ inputs, const int8_t* __restrict__ weights,
-    const float* __restrict__ weight_scales, const float* __restrict__ positional_encoding,
-    T* __restrict__ outputs, const int sequence_length, const int embedding_dimension,
-    const int vocabulary_size, const bool scale_embedding)
-{
-    const float scale = scale_embedding ? sqrtf(static_cast<float>(embedding_dimension)) : 1.0f;
-
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
-         i += Index(blockDim.x) * gridDim.x)
-    {
-        const int token_index = i / embedding_dimension;
-        const int dim_index = i % embedding_dimension;
-        const int token_id = static_cast<int>(inputs[token_index]);
-
-        const bool valid_token = token_id > 0 && token_id < vocabulary_size;
-        float val = valid_token
-            ? scale * weight_scales[token_id]
-                * float(weights[size_t(token_id) * embedding_dimension + dim_index])
-            : 0.0f;
-
-        if (positional_encoding != nullptr && valid_token)
-        {
-            const int seq_index = token_index % sequence_length;
-            val += positional_encoding[seq_index * embedding_dimension + dim_index];
-        }
-
-        outputs[i] = static_cast<T>(val);
-    }
-}
-
-template<typename T>
-void embedding_forward_w8_cuda(const Index n, const float* inputs, const int8_t* weights,
-                               const float* weight_scales, const float* positional_encoding,
-                               T* outputs, const int sequence_length,
-                               const int embedding_dimension, const int vocabulary_size,
-                               const bool scale_embedding)
-{
-    launch_elementwise_strided(n, embedding_forward_w8_kernel<T>, inputs, weights,
-                       weight_scales, positional_encoding, outputs,
-                       sequence_length, embedding_dimension, vocabulary_size, scale_embedding);
-}
-
 template void w8a16_linear_cuda<__nv_bfloat16>(const int, const int, const int, const bool, const __nv_bfloat16*, const int8_t*, const float*, const __nv_bfloat16*, __nv_bfloat16*);
 template void w8_dequant_cuda<__nv_bfloat16>(const Index, const Index, const bool, const int8_t*, const float*, __nv_bfloat16*);
-#define INSTANTIATE(T) \
-    template void embedding_forward_w8_cuda<T>(const Index, const float*, const int8_t*, const float*, const float*, T*, const int, const int, const int, const bool);
-OPENNN_INSTANTIATE_FLOAT_BF16(INSTANTIATE)
-#undef INSTANTIATE

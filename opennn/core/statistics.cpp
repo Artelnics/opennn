@@ -14,49 +14,18 @@
 namespace opennn
 {
 
-namespace
+template <typename GetValue>
+static MomentAccumulator accumulate_moments(Index size, GetValue&& value_at)
 {
-
-template <typename Sum>
-struct MaskedMoments
-{
-    float minimum = POS_INFINITY;
-    float maximum = NEG_INFINITY;
-    Sum sum = 0;
-    Sum squared_sum = 0;
-    Index count = 0;
-};
-
-template <typename Sum, typename Addend, typename GetValue>
-MaskedMoments<Sum> masked_moments(Index size,
-                                  GetValue&& value_at,
-                                  float minimum_start = POS_INFINITY,
-                                  float maximum_start = NEG_INFINITY)
-{
-    MaskedMoments<Sum> moments;
-    moments.minimum = minimum_start;
-    moments.maximum = maximum_start;
+    MomentAccumulator moments;
 
     for (Index i = 0; i < size; ++i)
-    {
-        const float value = value_at(i);
-
-        if (isnan(value)) continue;
-
-        if (value < moments.minimum) moments.minimum = value;
-        if (value > moments.maximum) moments.maximum = value;
-
-        const Addend addend = static_cast<Addend>(value);
-        moments.sum += addend;
-        moments.squared_sum += addend * addend;
-
-        ++moments.count;
-    }
+        moments.add(value_at(i));
 
     return moments;
 }
 
-Index clamped_bin(float value, float origin, float inv_length, Index bins_number)
+static Index clamped_bin(float value, float origin, float inv_length, Index bins_number)
 {
     const float estimate = (value - origin) * inv_length;
     // Clamp before converting: degenerate or subnormal bin widths can produce
@@ -67,7 +36,7 @@ Index clamped_bin(float value, float origin, float inv_length, Index bins_number
     return Index(estimate);
 }
 
-Index refined_bin(float value, float origin, float inv_length,
+static Index refined_bin(float value, float origin, float inv_length,
                   const VectorR& minimums, const VectorR& maximums)
 {
     const Index bins_number = minimums.size();
@@ -81,7 +50,7 @@ Index refined_bin(float value, float origin, float inv_length,
 }
 
 template <typename SkipValue>
-void fill_frequencies(const VectorR& data, float origin, float inv_length,
+static void fill_frequencies(const VectorR& data, float origin, float inv_length,
                       const VectorR& minimums, const VectorR& maximums,
                       VectorR& frequencies, SkipValue&& skip)
 {
@@ -93,22 +62,6 @@ void fill_frequencies(const VectorR& data, float origin, float inv_length,
 
         frequencies(refined_bin(value, origin, inv_length, minimums, maximums))++;
     }
-}
-
-Histogram assemble_histogram(const VectorR& centers,
-                             const VectorR& minimums,
-                             const VectorR& maximums,
-                             const VectorR& frequencies)
-{
-    Histogram histogram(centers.size());
-    histogram.centers = centers;
-    histogram.minimums = minimums;
-    histogram.maximums = maximums;
-    histogram.frequencies = frequencies;
-
-    return histogram;
-}
-
 }
 
 Descriptives::Descriptives(float new_minimum,
@@ -144,22 +97,6 @@ BoxPlot::BoxPlot(float new_minimum,
 {
 }
 
-Histogram::Histogram(const Index bins_number)
-{
-    centers.resize(bins_number);
-    frequencies.resize(bins_number);
-}
-
-float minimum(const MatrixR& matrix)
-{
-    return matrix.size() == 0 ? QUIET_NAN : matrix.minCoeff();
-}
-
-float maximum(const MatrixR& matrix)
-{
-    return matrix.size() == 0 ? QUIET_NAN : matrix.maxCoeff();
-}
-
 float minimum(const VectorR& vector)
 {
     return vector.size() == 0 ? QUIET_NAN : vector.minCoeff();
@@ -170,61 +107,16 @@ float maximum(const VectorR& vector)
     return vector.size() == 0 ? QUIET_NAN : vector.maxCoeff();
 }
 
-float minimum(const VectorR& data, const vector<Index>& indices)
-{
-    if (indices.empty()) return QUIET_NAN;
-
-    return masked_moments<float, float>(ssize(indices),
-                                        [&](Index i) { return data(indices[i]); },
-                                        MAX, -MAX).minimum;
-}
-
-float maximum(const VectorR& data, const vector<Index>& indices)
-{
-    if (indices.empty()) return QUIET_NAN;
-
-    return masked_moments<float, float>(ssize(indices),
-                                        [&](Index i) { return data(indices[i]); },
-                                        MAX, -MAX).maximum;
-}
-
 float mean(const VectorR& vector)
 {
-    const auto is_finite = vector.array().isFinite();
-    const Index count = is_finite.count();
+    const MomentAccumulator moments = accumulate_moments(vector.size(), [&](Index i) { return vector(i); });
 
-    if (count == 0) return QUIET_NAN;
-
-    return is_finite.select(vector.array(), 0.0f).sum() / static_cast<float>(count);
+    return moments.count > 0 ? float(moments.sum / double(moments.count)) : QUIET_NAN;
 }
 
 float variance(const VectorR& vector)
 {
-    const VectorR new_vector = filter_missing_values(vector);
-
-    const Index count = new_vector.size();
-
-    if (count <= 1) return 0.0f;
-
-    const auto new_vector_d = new_vector.cast<double>();
-    const double sum = new_vector_d.sum();
-    const double squared_sum = new_vector_d.squaredNorm();
-
-    return float(max(0.0, (squared_sum - (sum * sum) / count) / (count - 1)));
-}
-
-float variance(const VectorR& vector, const VectorI& indices)
-{
-    const auto moments = masked_moments<long double, double>(indices.size(),
-        [&](Index i) { return vector(indices(i)); });
-
-    const long double sum = moments.sum;
-    const long double squared_sum = moments.squared_sum;
-    const Index count = moments.count;
-
-    if (count <= 1) return 0.0f;
-
-    return float(max(0.0L, squared_sum/(count - 1) - (sum/count)*(sum/count)*count/(count-1)));
+    return float(accumulate_moments(vector.size(), [&](Index i) { return vector(i); }).variance());
 }
 
 float standard_deviation(const VectorR& vector)
@@ -286,11 +178,6 @@ VectorR quartiles(const VectorR& data)
     return quartiles;
 }
 
-VectorR quartiles(const VectorR& data, const vector<Index>& indices)
-{
-    return quartiles(VectorR(data(indices)));
-}
-
 BoxPlot box_plot(const VectorR& vector)
 {
     const VectorR valid = filter_missing_values(vector);
@@ -306,8 +193,7 @@ BoxPlot box_plot(const VectorR& data, const vector<Index>& indices)
     if (data.size() == 0 || indices.empty())
         return {};
 
-    const VectorR quartiles = opennn::quartiles(data, indices);
-    return {minimum(data, indices), quartiles(0), quartiles(1), quartiles(2), maximum(data, indices)};
+    return box_plot(VectorR(data(indices)));
 }
 
 Histogram histogram(const VectorR& new_vector, Index bins_number)
@@ -316,92 +202,58 @@ Histogram histogram(const VectorR& new_vector, Index bins_number)
 
     const Index size = new_vector.size();
 
-    if (size == 0) return Histogram(bins_number);
+    // Up to bins_number distinct values, each one is a bin with its exact count.
+    map<float, Index> counts;
+
+    for (Index i = 0; i < size && ssize(counts) <= bins_number; ++i)
+        if (!isnan(new_vector(i)))
+            ++counts[new_vector(i)];
+
+    if (counts.empty())
+        return Histogram{VectorR::Constant(bins_number, QUIET_NAN),
+                         VectorR::Constant(bins_number, QUIET_NAN),
+                         VectorR::Constant(bins_number, QUIET_NAN),
+                         VectorR::Zero(bins_number)};
+
+    if (ssize(counts) <= bins_number)
+    {
+        VectorR values(ssize(counts));
+        VectorR frequencies(ssize(counts));
+
+        Index j = 0;
+
+        for (const auto& [value, count] : counts)
+        {
+            values(j) = value;
+            frequencies(j++) = float(count);
+        }
+
+        return Histogram{values, values, values, std::move(frequencies)};
+    }
 
     VectorR minimums(bins_number);
     VectorR maximums(bins_number);
-
     VectorR centers(bins_number);
     VectorR frequencies = VectorR::Zero(bins_number);
 
-    const size_t unique_capacity = static_cast<size_t>(min(size, bins_number));
+    // Missing values are NaN: Eigen's default reductions returned NaN for them (#356).
+    const float min = new_vector.minCoeff<PropagateNumbers>();
+    const float max = new_vector.maxCoeff<PropagateNumbers>();
 
-    vector<float> unique_values;
-    unordered_set<float> unique_set;
-    unique_values.reserve(unique_capacity);
-    unique_set.reserve(unique_capacity);
+    const float length = (max - min) /float(bins_number);
+    const float inv_length = 1.0f / length;
 
-    for (Index i = 0; i < size; ++i)
+    for (Index i = 0; i < bins_number; ++i)
     {
-        const float value = new_vector(i);
-
-        if (isnan(value) || unique_set.contains(value)) continue;
-
-        unique_values.push_back(value);
-        unique_set.insert(value);
-
-        if (ssize(unique_values) > bins_number)
-            break;
+        minimums(i) = min + i * length;
+        maximums(i) = min + (i + 1) * length;
+        centers(i)  = min + (i + 0.5f) * length;
     }
 
-    const Index unique_values_number = ssize(unique_values);
-    if (unique_values_number == 0)
-    {
-        Histogram result(bins_number);
-        result.minimums = VectorR::Constant(bins_number, QUIET_NAN);
-        result.maximums = VectorR::Constant(bins_number, QUIET_NAN);
-        result.centers = VectorR::Constant(bins_number, QUIET_NAN);
-        result.frequencies = VectorR::Zero(bins_number);
-        return result;
-    }
-    if (unique_values_number <= bins_number)
-    {
-        ranges::sort(unique_values);
+    fill_frequencies(new_vector, min, inv_length, minimums, maximums, frequencies,
+                     [&](float value) { return isnan(value) || value < minimums(0); });
 
-        VectorR tensor_unique(unique_values.size());
-        ranges::copy(unique_values, tensor_unique.data());
-
-        centers = tensor_unique;
-        minimums = tensor_unique;
-        maximums = std::move(tensor_unique);
-
-        frequencies = VectorR::Zero(unique_values_number);
-
-        for (Index i = 0; i < size; ++i)
-        {
-            if (isnan(new_vector(i))) continue;
-
-            for (Index j = 0; j < unique_values_number; ++j)
-            {
-                if (abs(new_vector(i) - centers(j)) < EPSILON)
-                {
-                    frequencies(j)++;
-                    break;
-                }
-            }
-        }
-    }
-    else
-    {
-        // Missing values are NaN: Eigen's default reductions returned NaN for them (#356).
-        const float min = new_vector.minCoeff<PropagateNumbers>();
-        const float max = new_vector.maxCoeff<PropagateNumbers>();
-
-        const float length = (max - min) /float(bins_number);
-        const float inv_length = 1.0f / length;
-
-        for (Index i = 0; i < bins_number; ++i)
-        {
-            minimums(i) = min + i * length;
-            maximums(i) = min + (i + 1) * length;
-            centers(i)  = min + (i + 0.5f) * length;
-        }
-
-        fill_frequencies(new_vector, min, inv_length, minimums, maximums, frequencies,
-                         [&](float value) { return isnan(value) || value < minimums(0); });
-    }
-
-    return assemble_histogram(centers, minimums, maximums, frequencies);
+    return Histogram{std::move(minimums), std::move(maximums), std::move(centers), std::move(frequencies)};
 }
 
 Histogram histogram_centered(const VectorR& values, float center, Index bins_number)
@@ -427,44 +279,17 @@ Histogram histogram_centered(const VectorR& values, float center, Index bins_num
     fill_frequencies(values, first_edge, 1.0f / width, minimums, maximums, frequencies,
                      [](float value) { return isnan(value); });
 
-    return assemble_histogram(centers, minimums, maximums, frequencies);
-}
-
-vector<Histogram> histograms(const MatrixR& matrix, Index bins_number)
-{
-    const Index columns_number = matrix.cols();
-
-    vector<Histogram> histograms(columns_number);
-
-    for (Index i = 0; i < columns_number; ++i)
-        histograms[i] = histogram(VectorR(matrix.col(i)), bins_number);
-
-    return histograms;
-}
-
-Descriptives vector_descriptives(const VectorR& x)
-{
-    if (x.size() == 0)
-        return Descriptives();
-
-    const VectorR valid = filter_missing_values(x);
-
-    if (valid.size() == 0)
-        return Descriptives(0.0f, 0.0f, 0.0f, 0.0f);
-
-    return Descriptives(valid.minCoeff(), valid.maxCoeff(), valid.mean(), standard_deviation(valid));
+    return Histogram{minimums, maximums, centers, frequencies};
 }
 
 vector<Descriptives> descriptives(const MatrixR& matrix)
 {
-    const Index columns_number = matrix.cols();
+    vector<Index> rows(size_t(matrix.rows()));
+    vector<Index> columns(size_t(matrix.cols()));
+    iota(rows.begin(), rows.end(), 0);
+    iota(columns.begin(), columns.end(), 0);
 
-    vector<Descriptives> descriptives(columns_number);
-
-    for (Index i = 0; i < columns_number; ++i)
-        descriptives[i] = vector_descriptives(matrix.col(i));
-
-    return descriptives;
+    return descriptives(matrix, rows, columns);
 }
 
 vector<Descriptives> descriptives(const MatrixR& matrix,
@@ -481,27 +306,8 @@ vector<Descriptives> descriptives(const MatrixR& matrix,
     {
         const Index column_index = column_indices[j];
 
-        const auto moments = masked_moments<double, double>(row_indices_size,
-            [&](Index i) { return matrix(row_indices[i], column_index); });
-
-        const double count = double(moments.count);
-
-        const double mean = moments.count > 0 ? moments.sum / count : 0.0;
-
-        double standard_deviation = 0.0;
-
-        if (moments.count > 1)
-        {
-            const double variance =
-                (moments.squared_sum - moments.sum * moments.sum / count) / (count - 1.0);
-
-            standard_deviation = sqrt(max(0.0, variance));
-        }
-
-        descriptives_results[j].set(moments.count == 0 ? 0.0f : float(moments.minimum),
-                                    moments.count == 0 ? 0.0f : float(moments.maximum),
-                                    float(mean),
-                                    float(standard_deviation));
+        descriptives_results[j] = accumulate_moments(row_indices_size,
+            [&](Index i) { return matrix(row_indices[i], column_index); }).descriptives();
     }
 
     return descriptives_results;
@@ -509,11 +315,12 @@ vector<Descriptives> descriptives(const MatrixR& matrix,
 
 VectorR mean(const MatrixR& matrix)
 {
+    // Sums in double: a float sum stops growing at 2^24 and loses digits long before.
     const auto finite = matrix.array().isFinite();
-    const VectorR sums   = finite.select(matrix.array(), 0.0f).colwise().sum();
-    const VectorR counts = finite.cast<float>().colwise().sum();
+    const Eigen::VectorXd sums = finite.select(matrix.array().cast<double>(), 0.0).colwise().sum();
+    const Eigen::VectorXd counts = finite.cast<double>().colwise().sum();
 
-    return (counts.array() > 0.0f).select(sums.array() / counts.array(), QUIET_NAN);
+    return (counts.array() > 0.0).select(sums.array() / counts.array(), double(QUIET_NAN)).cast<float>();
 }
 
 VectorR mean(const MatrixR& matrix, const vector<Index>& row_indices, const vector<Index>& column_indices)
@@ -529,24 +336,13 @@ VectorR mean(const MatrixR& matrix, const vector<Index>& row_indices, const vect
     {
         const Index column_index = column_indices[j];
 
-        const auto moments = masked_moments<float, float>(row_indices_size,
+        const MomentAccumulator moments = accumulate_moments(row_indices_size,
             [&](Index i) { return matrix(row_indices[i], column_index); });
 
-        means(j) = (moments.count > 0) ? moments.sum / float(moments.count) : QUIET_NAN;
+        means(j) = moments.count > 0 ? float(moments.sum / double(moments.count)) : QUIET_NAN;
     }
 
     return means;
-}
-
-float mean(const MatrixR& matrix, Index column_index)
-{
-    if (matrix.size() == 0) return QUIET_NAN;
-    return mean(VectorR(matrix.col(column_index)));
-}
-
-float median(const MatrixR& matrix, Index column_index)
-{
-    return median(VectorR(matrix.col(column_index)));
 }
 
 VectorR median(const MatrixR& matrix,
@@ -595,14 +391,7 @@ VectorI maximal_indices(const VectorR& data, Index count)
     return Map<VectorI>(indices.data(), count);
 }
 
-VectorI maximal_indices(const MatrixR& matrix)
-{
-    VectorI result(2);
-    matrix.maxCoeff(&result(0), &result(1));
-    return result;
-}
-
-VectorI calculate_rank(const VectorR& vector, bool ascending)
+VectorI calculate_rank(const VectorR& vector)
 {
     const Index size = vector.size();
 
@@ -611,7 +400,7 @@ VectorI calculate_rank(const VectorR& vector, bool ascending)
 
     const auto key = [&](Index i)
     {
-        return isnan(vector[i]) ? (ascending ? POS_INFINITY : NEG_INFINITY) : vector[i];
+        return isnan(vector[i]) ? POS_INFINITY : vector[i];
     };
 
     sort_parallel_if_large(
@@ -621,7 +410,7 @@ VectorI calculate_rank(const VectorR& vector, bool ascending)
             const float left = key(i);
             const float right = key(j);
             if (left == right) return i < j;
-            return ascending ? left < right : left > right;
+            return left < right;
         });
 
     return rank;
@@ -677,62 +466,6 @@ VectorR neighbor_distances(const MatrixR& points, const Index neighbors_number)
         farthest_neighbor_distances(i) = distances(i, neighbors[i](neighbors[i].size() - 1));
 
     return farthest_neighbor_distances;
-}
-
-
-VectorR local_outlier_factor(const MatrixR& points, Index neighbors_number)
-{
-    const Index points_number = points.rows();
-
-    if (points_number <= 1 || neighbors_number <= 0)
-        return VectorR::Ones(points_number);
-
-    neighbors_number = min(neighbors_number, points_number - 1);
-
-    const MatrixR distances = calculate_distances(points);
-
-    vector<vector<Index>> neighbors(points_number);
-    VectorR neighbor_distance(points_number);
-
-    for (Index i = 0; i < points_number; i++)
-    {
-        VectorR row = distances.row(i).transpose();
-        row(i) = MAX;
-        const VectorI nearest = maximal_indices(-row, neighbors_number);
-        neighbor_distance(i) = row(nearest(neighbors_number - 1));
-
-        const float tie_tolerance = EPSILON * max(1.0f, abs(neighbor_distance(i)));
-        neighbors[i].reserve(static_cast<size_t>(neighbors_number));
-        for (Index j = 0; j < points_number; ++j)
-            if (j != i && distances(i, j) <= neighbor_distance(i) + tie_tolerance)
-                neighbors[i].push_back(j);
-    }
-
-    VectorR reachability_density(points_number);
-
-    for (Index i = 0; i < points_number; i++)
-    {
-        float reachability_sum = 0.0f;
-        for (const Index neighbor : neighbors[i])
-            reachability_sum += max(neighbor_distance(neighbor), distances(i, neighbor));
-        reachability_density(i) = reachability_sum > EPSILON
-            ? float(neighbors[i].size()) / reachability_sum
-            : MAX;
-    }
-
-    VectorR outlier_factor(points_number);
-
-    for (Index i = 0; i < points_number; i++)
-    {
-        float density_sum = 0.0f;
-        for (const Index neighbor : neighbors[i])
-            density_sum += reachability_density(neighbor);
-        outlier_factor(i) = reachability_density(i) > EPSILON
-            ? density_sum / (float(neighbors[i].size()) * reachability_density(i))
-            : 1.0f;
-    }
-
-    return outlier_factor;
 }
 
 

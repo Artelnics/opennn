@@ -188,23 +188,6 @@ static void launch_masked_softmax_rows(const int batch_size, const int heads_num
 }
 
 template<typename T>
-void attention_masked_softmax_cuda(const int batch_size, const int heads_number,
-                          const int query_sequence_length, const int source_sequence_length,
-                          const int embedding_dimension, const T* source_input,
-                          T* attention_weights, T* padding_mask, const bool use_causal_mask,
-                          const bool zero_padded_queries)
-{
-    launch_elementwise_strided(Index(batch_size) * source_sequence_length, padding_mask_kernel<T>,
-                       source_input, padding_mask, embedding_dimension);
-
-    launch_masked_softmax_rows<T>(batch_size, heads_number,
-                                  query_sequence_length, source_sequence_length,
-                                  attention_weights, padding_mask, use_causal_mask,
-                                  zero_padded_queries,
-                                  opennn::device::get_compute_stream());
-}
-
-template<typename T>
 __global__ void length_to_padding_mask_kernel(const int n, const int source_sequence_length,
                                               const int* __restrict__ lengths, T* __restrict__ padding_mask)
 {
@@ -217,15 +200,20 @@ __global__ void length_to_padding_mask_kernel(const int n, const int source_sequ
 }
 
 template<typename T>
-void attention_length_masked_softmax_cuda(const int batch_size, const int heads_number,
-                                const int query_sequence_length, const int source_sequence_length,
-                                const int* device_lengths, T* attention_weights, T* padding_mask,
-                                const bool use_causal_mask, const bool zero_padded_queries)
+void attention_masked_softmax_cuda(const int batch_size, const int heads_number,
+                                   const int query_sequence_length, const int source_sequence_length,
+                                   const int* lengths, const T* source_input, const int embedding_dimension,
+                                   T* attention_weights, T* padding_mask,
+                                   const bool use_causal_mask, const bool zero_padded_queries)
 {
-    if (batch_size == 0) return;
+    const Index mask_size = Index(batch_size) * source_sequence_length;
 
-    launch_elementwise_strided(Index(batch_size) * source_sequence_length, length_to_padding_mask_kernel<T>,
-                       source_sequence_length, device_lengths, padding_mask);
+    if (lengths)
+        launch_elementwise_strided(mask_size, length_to_padding_mask_kernel<T>,
+                                   source_sequence_length, lengths, padding_mask);
+    else
+        launch_elementwise_strided(mask_size, padding_mask_kernel<T>,
+                                   source_input, padding_mask, embedding_dimension);
 
     launch_masked_softmax_rows<T>(batch_size, heads_number,
                                   query_sequence_length, source_sequence_length,
@@ -377,7 +365,7 @@ __global__ void rope_apply_kernel(const int seq, const int model_dim, const int 
 
         if (d < rotary_dim)
         {
-            const int head_start = base_e - d;
+            const Index head_start = base_e - d;
             const float partner = (d < half)
                 ? -static_cast<float>(in[head_start + d + half])
                 :  static_cast<float>(in[head_start + d - half]);
@@ -879,8 +867,7 @@ void grouped_attention_cuda(const int batch, const int query_seq, const int key_
 #define INSTANTIATE(T) \
     template void split_heads_cuda<T>(const Index, const T*, T*, const int, const int, const int); \
     template void concatenate_heads_cuda<T>(const Index, const T*, T*, const int, const int, const int); \
-    template void attention_masked_softmax_cuda<T>(int, int, int, int, int, const T*, T*, T*, bool, bool); \
-    template void attention_length_masked_softmax_cuda<T>(int, int, int, int, const int*, T*, T*, bool, bool); \
+    template void attention_masked_softmax_cuda<T>(int, int, int, int, const int*, const T*, int, T*, T*, bool, bool); \
     template void attention_sequence_lengths_cuda<T>(int, int, int, int, const T*, int32_t*, int32_t*); \
     template void rope_forward_cuda<T>(const int, const int, const int, const int, const int, const int, const T*, T*, const float*, const float*); \
     template void qk_rope_cache_append_cuda<T>(const int, const int, const int, const float, const int*, const T*, const float*, const float*, const float*, const float*, T*, T*, T*); \

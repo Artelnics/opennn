@@ -12,6 +12,8 @@ using namespace opennn;
 
 TEST(MemoryDebugTest, ConcurrentRecordsAreAggregated)
 {
+    const bool previous = memory_debug::enabled();
+    memory_debug::set_enabled(true);
     memory_debug::reset();
 
     constexpr int threads_number = 4;
@@ -32,14 +34,15 @@ TEST(MemoryDebugTest, ConcurrentRecordsAreAggregated)
     ostringstream output;
     memory_debug::print(output);
 
-    if (!memory_debug::enabled())
-    {
-        EXPECT_TRUE(output.str().empty());
-        return;
-    }
-
     EXPECT_NE(output.str().find("[MEMORY_DEBUG] rows=1"), string::npos);
     EXPECT_NE(output.str().find("test,parallel,400,0.39,note"), string::npos);
 
     memory_debug::reset();
+    memory_debug::set_enabled(false);
+
+    ostringstream disabled_output;
+    memory_debug::print(disabled_output);
+    EXPECT_TRUE(disabled_output.str().empty());
+
+    memory_debug::set_enabled(previous);
 }

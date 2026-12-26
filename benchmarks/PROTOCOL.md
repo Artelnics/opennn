@@ -51,6 +51,13 @@ environment, named by `OPENNN_BENCH_TF_PYTHON`. Record whether its wheel ships
 native kernels for the GPU (`tf_native_kernels`): kernels it lacks are compiled
 from PTX by the driver at start-up, outside any timed window.
 
+The CNN driver turns on OpenNN's cuDNN convolution autotune for CUDA cells, as
+PyTorch's driver sets `torch.backends.cudnn.benchmark`; the library leaves it
+off unless a program calls `device::set_conv_autotune(true)`, because tuning
+costs time and transient memory on the first pass of each convolution shape.
+`OPENNN_CONV_AUTOTUNE=0` measures the heuristic plans instead, and the driver
+prints `conv_autotune=` so the artifact records which one ran.
+
 ## 2. Repository and results
 
 Benchmark source, small manifests and this protocol are versioned. Datasets,

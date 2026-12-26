@@ -380,7 +380,8 @@ void TextDataset::read_txt(const filesystem::path& path)
             columns_key += column.role == VariableRole::Target ? 't'
                          : column.role == VariableRole::Input ? 'i' : 'n';
     }
-    cache_path = parent / format("text_v6_{}_{}_{}_{}_{}_{}_{}_{}_{}_{}_{}.bin",
+    // v7: word tokens keep their non-ASCII letters, so older caches split them.
+    cache_path = parent / format("text_v7_{}_{}_{}_{}_{}_{}_{}_{}_{}_{}_{}.bin",
         task_names.to_string(options.task), layout_names.to_string(options.input_layout),
         options.sequence_length, options.maximum_vocabulary_size, options.minimum_token_frequency,
         get_separator_name(), has_header, has_sample_ids, columns_key,

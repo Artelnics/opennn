@@ -5,6 +5,7 @@
 #include "opennn/core/log.h"
 
 #include <array>
+#include <cstdio>
 #include <utility>
 
 #include "opennn/core/io_utilities.h"

@@ -17,6 +17,7 @@ __global__ void norm_forward_kernel(const int N, const int D, const T* __restric
     // sum is absent in inference: only the backward reads x + residual, so the
     // second pass recomputes it rather than reading a tensor nobody stored.
     T* s_row = (FuseResidual && sum) ? sum + row_base : nullptr;
+    const T* r_row = FuseResidual ? R + row_base : nullptr;
 
     float local_sum = 0.0f;
     float local_sum_sq = 0.0f;
@@ -25,7 +26,7 @@ __global__ void norm_forward_kernel(const int N, const int D, const T* __restric
         float x;
         if constexpr (FuseResidual)
         {
-            x = static_cast<float>(x_row[i]) + static_cast<float>(R[idx * D + i]);
+            x = static_cast<float>(x_row[i]) + static_cast<float>(r_row[i]);
             if (s_row) s_row[i] = static_cast<T>(x);
         }
         else
@@ -70,7 +71,7 @@ __global__ void norm_forward_kernel(const int N, const int D, const T* __restric
     {
         const float src = src_row
             ? static_cast<float>(src_row[i])
-            : static_cast<float>(x_row[i]) + static_cast<float>(R[idx * D + i]);
+            : static_cast<float>(x_row[i]) + static_cast<float>(r_row[i]);
 
         if constexpr (HasMean)
         {

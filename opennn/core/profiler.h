@@ -18,6 +18,7 @@
 
 #include "opennn/core/device_backend.h"
 #include "opennn/core/log.h"
+#include "opennn/core/string_utilities.h"
 
 namespace opennn::profiler
 {
@@ -199,7 +200,8 @@ namespace detail
 
 inline std::atomic_bool& enabled_flag()
 {
-    static std::atomic_bool enabled{std::getenv("OPENNN_PROFILE") != nullptr};
+    // Same reading as every other OPENNN_PROFILE check: OPENNN_PROFILE=0 leaves it off.
+    static std::atomic_bool enabled{env_flag_enabled("OPENNN_PROFILE")};
     return enabled;
 }
 

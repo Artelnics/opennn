@@ -25,7 +25,7 @@ class Backend
 {
 public:
     static Backend& instance();
-    ThreadPoolDevice* get_thread_pool_device();
+    int get_threads_number() const noexcept { return threads_number; }
     void set_threads_number(int);
 
 private:
@@ -41,8 +41,7 @@ private:
     static void register_cuda_cleanup();
     std::once_flag cuda_once;
 
-    unique_ptr<ThreadPool> thread_pool;
-    unique_ptr<ThreadPoolDevice> thread_pool_device;
+    int threads_number = 1;
     BlasLtHandle cublas_lt_handle = nullptr;
     DnnOpTensorDescriptor op_tensor_add_descriptor = nullptr;
     std::mutex lane_mutex;
@@ -324,8 +323,7 @@ void Backend::set_threads_number(int num_threads)
         if (num_threads <= 0) num_threads = 1;
     }
 
-    thread_pool = make_unique<ThreadPool>(num_threads);
-    thread_pool_device = make_unique<ThreadPoolDevice>(thread_pool.get(), num_threads);
+    threads_number = num_threads;
 
     Eigen::setNbThreads(num_threads);
     omp_set_num_threads(num_threads);
@@ -364,14 +362,9 @@ Backend& Backend::instance()
     return backend;
 }
 
-ThreadPoolDevice* Backend::get_thread_pool_device()
+int get_threads_number()
 {
-    return thread_pool_device.get();
-}
-
-ThreadPoolDevice& get_device()
-{
-    return *Backend::instance().get_thread_pool_device();
+    return Backend::instance().get_threads_number();
 }
 
 void set_threads_number(const int threads_number)

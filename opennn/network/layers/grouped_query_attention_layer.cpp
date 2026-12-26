@@ -45,10 +45,12 @@ static void grouped_attention_gpu(const TensorView&, const TensorView&, const Te
 // a benchmark could publish a number from the materialized fallback without
 // knowing. The counters cost nothing unless the profiler is on, and they count
 // launches, so a replayed CUDA graph adds nothing after its capture.
+#ifdef OPENNN_HAS_CUDA
 static void note_attention_backend(const char* key)
 {
     if (profiler::is_enabled()) profiler::stats().add(key, 0.0);
 }
+#endif
 static void qk_norm_gpu(const TensorView&, const TensorView&, TensorView&, Index, float);
 static void rope_forward_gpu(const TensorView&, const TensorView&, const TensorView&, TensorView&, Index, Index, Index);
 
@@ -622,7 +624,7 @@ void qk_rope_cache_append(const TensorView&, const TensorView&, const TensorView
                           const TensorView&, TensorView&, TensorView&, TensorView&,
                           Index, Index, Index, float, const int*)
 {
-    throw runtime_error("qk_rope_cache_append: CUDA support not compiled in.");
+    throw_cuda_required("qk_rope_cache_append");
 }
 
 OPENNN_CUDA_STUB(void, grouped_attention_gpu, (const TensorView&, const TensorView&, const TensorView&, TensorView&, Index, Index, Index, bool, float, Index, float*, const int*, GroupedQueryAttentionOperator::GraphCache*))

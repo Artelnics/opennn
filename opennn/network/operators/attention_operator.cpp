@@ -793,32 +793,19 @@ void AttentionOperator::apply_unfused(const TensorView& query,
     multiply(query, Transpose::No, key, Transpose::Yes, attention_weights, scaling_factor(), 0.0f);
 
 #ifdef OPENNN_HAS_CUDA
-    if (attention_weights.is_cuda() && explicit_lengths.device)
-    {
-        attention_weights.dispatch([&]<typename T>() {
-            attention_length_masked_softmax_cuda<T>(to_int(batch_size),
-                                          to_int(heads_number),
-                                          to_int(query_length),
-                                          to_int(source_length),
-                                          explicit_lengths.device,
-                                          attention_weights.as<T>(),
-                                          reinterpret_cast<T*>(scratch),
-                                          use_causal_mask,
-                                          zero_padded_queries);
-        });
-    }
-    else if (attention_weights.is_cuda())
+    if (attention_weights.is_cuda())
         attention_weights.dispatch([&]<typename T>() {
             attention_masked_softmax_cuda<T>(to_int(batch_size),
-                                    to_int(heads_number),
-                                    to_int(query_length),
-                                    to_int(source_length),
-                                    to_int(embedding_dimension),
-                                    source_input.as<T>(),
-                                    attention_weights.as<T>(),
-                                    reinterpret_cast<T*>(scratch),
-                                    use_causal_mask,
-                                    zero_padded_queries);
+                                             to_int(heads_number),
+                                             to_int(query_length),
+                                             to_int(source_length),
+                                             explicit_lengths.device,
+                                             explicit_lengths.device ? nullptr : source_input.as<T>(),
+                                             to_int(embedding_dimension),
+                                             attention_weights.as<T>(),
+                                             reinterpret_cast<T*>(scratch),
+                                             use_causal_mask,
+                                             zero_padded_queries);
         });
     else
 #endif

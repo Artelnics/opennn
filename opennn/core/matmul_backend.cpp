@@ -6,7 +6,6 @@
 #include "opennn/core/tensor_types.h"
 #include "opennn/core/string_utilities.h"
 #include "opennn/core/memory_debug.h"
-#include "opennn/core/cuda/kernel_cast.cuh"
 #include "opennn/core/cuda/matmul_cudnn.h"
 
 #include <cstdlib>
@@ -626,29 +625,6 @@ namespace
         if (type == CUDA_R_8I) return 1;
         if (type == CUDA_R_16F || type == CUDA_R_16BF) return 2;
         return 4;
-    }
-
-    void* thread_workspace(device::GraphWorkspaceKind kind, Index minimum_bytes)
-    {
-        if (device::active_lane() == 0)
-            if (const optional<void*> graph_workspace =
-                    device::graph_workspace_override(kind, minimum_bytes))
-                return *graph_workspace;
-
-        Buffer& buffer = thread_state().workspaces[static_cast<size_t>(device::active_lane())][static_cast<size_t>(kind)];
-        if (minimum_bytes > buffer.byte_size() && buffer.data())
-        {
-            throw_if(device::cuda_allocation_growth_forbidden(),
-                     "workspace growth forbidden (warmup incomplete).");
-            device::synchronize(device::get_compute_stream());
-        }
-        const Index before = buffer.byte_size();
-        void* pointer = buffer.ensure<uint8_t>(minimum_bytes);
-        if (buffer.byte_size() > before)
-            memory_debug::record(string("workspace.") + device::graph_workspace_labels[static_cast<size_t>(kind)],
-                                 device::graph_workspace_labels[static_cast<size_t>(kind)],
-                                 buffer.byte_size() - before, "high_water");
-        return pointer;
     }
 
     vector<int> cublas_algorithm_ids(
@@ -1609,9 +1585,27 @@ namespace
     }
 }
 
-void* ensure_workspace_bytes(device::GraphWorkspaceKind kind, Index bytes)
+void* ensure_workspace_bytes(device::GraphWorkspaceKind kind, Index minimum_bytes)
 {
-    return thread_workspace(kind, bytes);
+    if (device::active_lane() == 0)
+        if (const optional<void*> graph_workspace =
+                device::graph_workspace_override(kind, minimum_bytes))
+            return *graph_workspace;
+
+    Buffer& buffer = thread_state().workspaces[static_cast<size_t>(device::active_lane())][static_cast<size_t>(kind)];
+    if (minimum_bytes > buffer.byte_size() && buffer.data())
+    {
+        throw_if(device::cuda_allocation_growth_forbidden(),
+                 "workspace growth forbidden (warmup incomplete).");
+        device::synchronize(device::get_compute_stream());
+    }
+    const Index before = buffer.byte_size();
+    void* pointer = buffer.ensure<uint8_t>(minimum_bytes);
+    if (buffer.byte_size() > before)
+        memory_debug::record(string("workspace.") + device::graph_workspace_labels[static_cast<size_t>(kind)],
+                             device::graph_workspace_labels[static_cast<size_t>(kind)],
+                             buffer.byte_size() - before, "high_water");
+    return pointer;
 }
 
 void release_thread_workspaces()
@@ -1648,34 +1642,6 @@ optional<int> device::remembered_choice(const string& name)
 void device::remember_choice(const string& name, int choice)
 {
     write_plan_cache_file(remembered_choice_file(name), format("{}\n{}\n", name, choice));
-}
-
-const void* data_for_gemm_dtype(const TensorView& input, Type target_type)
-{
-    if (input.get_type() == target_type) return input.get_data();
-
-    if (input.is_fp32() && target_type == Type::BF16)
-    {
-        bfloat16* dst = ensure_workspace<bfloat16>(device::GraphWorkspaceKind::Bf16Input, input.size());
-        cast_fp32_to_bf16(input.size(), input.as<float>(), dst);
-        return dst;
-    }
-
-    if (input.is_bf16() && target_type == Type::FP32)
-    {
-        float* dst = ensure_bf16_to_fp32_workspace(input.size());
-        cast_bf16_to_fp32(input.size(), input.as<bfloat16>(), dst);
-        return dst;
-    }
-
-    throw runtime_error("data_for_gemm_dtype: unsupported type pair");
-}
-
-const void* bias_for_gemm_bf16(const TensorView& bias)
-{
-    bfloat16* dst = ensure_bf16_gradient_workspace(bias.size());
-    cast_fp32_to_bf16(bias.size(), bias.as<float>(), dst);
-    return dst;
 }
 
 static cublasLtEpilogue_t native_epilogue(const LinearEpilogue epilogue)
@@ -1895,38 +1861,7 @@ int device::fastest_variant(const function<void()>& run_baseline,
 namespace opennn
 {
 
-void* ensure_workspace_bytes(device::GraphWorkspaceKind, Index) OPENNN_CUDA_STUB_BODY(ensure_workspace_bytes)
-
-void release_thread_workspaces() OPENNN_CUDA_STUB_BODY(release_thread_workspaces)
-
 string device::lt_plan_cache_directory() noexcept { return {}; }
-
-const void* data_for_gemm_dtype(const TensorView&, Type) OPENNN_CUDA_STUB_BODY(data_for_gemm_dtype)
-
-const void* bias_for_gemm_bf16(const TensorView&) OPENNN_CUDA_STUB_BODY(bias_for_gemm_bf16)
-
-void run_lt_matmul_cached(int, int, int,
-                          BlasOperation,
-                          BlasOperation,
-                          LinearEpilogue,
-                          const void*, const void*, void*,
-                          const void*,
-                          DeviceDataType,
-                          DeviceDataType,
-                          DeviceDataType,
-                          const void*,
-                          const void*,
-                          float,
-                          float,
-                          int, int, int) OPENNN_CUDA_STUB_BODY(run_lt_matmul_cached)
-
-void gemm_strided_batched_cuda(cublasOperation_t, cublasOperation_t,
-                               int, int, int,
-                               const void*, cudaDataType_t, int, long long,
-                               const void*, cudaDataType_t, int, long long,
-                               void*, cudaDataType_t, int, long long,
-                               int,
-                               float, float) OPENNN_CUDA_STUB_BODY(gemm_strided_batched_cuda)
 
 bool gemm_strided_batched_bias_cuda(int, int, int,
                                     const void*, long long,

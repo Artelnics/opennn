@@ -552,6 +552,17 @@ TEST(ActivationsTest, SiluFromString)
     EXPECT_EQ(ActivationFunction::SiLU, ActivationOperator::from_string("SiLU"));
 }
 
+// SELU is not implemented: a file that names it must fail to load instead of
+// silently running ReLU, which the old alias did. The exact legacy aliases stay.
+TEST(ActivationsTest, LegacyNamesLoadOnlyWhenTheyAreExactAliases)
+{
+    EXPECT_EQ(ActivationFunction::Identity, ActivationOperator::from_string("Linear"));
+    EXPECT_EQ(ActivationFunction::Sigmoid, ActivationOperator::from_string("Logistic"));
+    EXPECT_EQ(ActivationFunction::Tanh, ActivationOperator::from_string("HyperbolicTangent"));
+    EXPECT_EQ(ActivationFunction::ReLU, ActivationOperator::from_string("RectifiedLinear"));
+    EXPECT_ANY_THROW(ActivationOperator::from_string("ScaledExponentialLinear"));
+}
+
 TEST(ActivationsTest, SiluActivationLayerForward)
 {
     const Index batch_size = 2;

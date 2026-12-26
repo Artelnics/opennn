@@ -333,14 +333,14 @@ TEST(SegmentationDataset, SavedScalingUsesUnitPixelsAndLeavesMasksBinary)
         const bool prepared = mode != FillMode::Inference && dataset.configure_training_inputs(true);
         ForwardPropagation forward(1, &network, ForwardPropagationMode::Inference, {}, prepared);
         network.forward_propagate(batch.get_inputs(), forward, ForwardPropagationMode::Inference);
-        const float* values = forward.get_outputs().as_float();
+        const float* values = forward.get_outputs().as<float>();
         EXPECT_FLOAT_EQ(values[0], (200.0f / 255 - 1) / 2);
         EXPECT_FLOAT_EQ(values[1], 100.0f / 255);
         EXPECT_FLOAT_EQ(values[2], log(50.0f / 255));
         const auto mask = batch.get_targets();
         EXPECT_EQ(mask.size(), 8);
         for (Index i = 0; i < mask.size(); ++i)
-            EXPECT_FLOAT_EQ(mask.as_float()[i], i % 4 < 2 ? 1.0f : 0.0f);
+            EXPECT_FLOAT_EQ(mask.as<float>()[i], i % 4 < 2 ? 1.0f : 0.0f);
     }
 }
 

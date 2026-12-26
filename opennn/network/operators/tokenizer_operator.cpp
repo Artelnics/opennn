@@ -344,43 +344,6 @@ vector<Index> WordLevelTokenizer::encode(string_view text) const
     return ids;
 }
 
-static optional<uint32_t> next_utf8_codepoint(string_view text, size_t& position)
-{
-    if (position >= text.size()) return nullopt;
-
-    const size_t start = position;
-    const unsigned char lead = static_cast<unsigned char>(text[position]);
-    const size_t length = utf8_sequence_length(lead);
-
-    uint32_t codepoint = length == 1 ? lead : (lead & (0xFFu >> (length + 1)));
-
-    if (length == 1)
-    {
-        ++position;
-        return codepoint;
-    }
-
-    if (start + length > text.size())
-    {
-        ++position;
-        return lead;
-    }
-
-    for (size_t k = 1; k < length; ++k)
-    {
-        const unsigned char continuation = static_cast<unsigned char>(text[start + k]);
-        if (!is_utf8_continuation(continuation))
-        {
-            ++position;
-            return lead;
-        }
-        codepoint = (codepoint << 6) | (continuation & 0x3F);
-    }
-
-    position += length;
-    return codepoint;
-}
-
 static vector<uint32_t> utf8_to_codepoints(string_view text)
 {
     vector<uint32_t> codepoints;
@@ -793,7 +756,7 @@ BytePairTokenizer BytePairTokenizer::qwen3(const filesystem::path& vocabulary_js
 
         const string_view line_view = line;
         const Index id = parse_number<Index>(
-            line_view.substr(0, tab), "Qwen3 special-token id", "integer");
+            line_view.substr(0, tab), "Qwen3 special-token id");
         const string token(line_view.substr(tab + 1));
         if (token.empty()) continue;
 

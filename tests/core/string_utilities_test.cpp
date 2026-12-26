@@ -161,6 +161,20 @@ TEST(StringUtilitiesTest, TokenizersShareBoundariesAndViewsRetainSourceCase)
     EXPECT_EQ(tokens[1], "ZD");
 }
 
+TEST(StringUtilitiesTest, TokenizersKeepNonAsciiLettersInsideWords)
+{
+    EXPECT_EQ(tokenize_views("a\xC3\xB1o ni\xC3\xB1o"), (vector<string_view>{"a\xC3\xB1o", "ni\xC3\xB1o"}));
+
+    // Inverted marks, guillemets, dashes, ellipses and no-break spaces split words like ASCII ones.
+    EXPECT_EQ(tokenize("\xC2\xBF" "C\xC3\xB3mo est\xC3\xA1s? \xC2\xAB" "Bien\xC2\xBB \xE2\x80\x94 gracias\xE2\x80\xA6"
+                       "\xC2\xA0" "adi\xC3\xB3s"),
+              (vector<string>{"\xC2\xBF", "c\xC3\xB3mo", "est\xC3\xA1s", "?", "\xC2\xAB", "bien", "\xC2\xBB",
+                              "\xE2\x80\x94", "gracias", "\xE2\x80\xA6", "adi\xC3\xB3s"}));
+
+    // Ordinal indicators stay with their number; a Latin-1 byte that is not UTF-8 stays in its word.
+    EXPECT_EQ(tokenize_views("1\xC2\xBA a\xF1o"), (vector<string_view>{"1\xC2\xBA", "a\xF1o"}));
+}
+
 TEST(StringUtilitiesTest, QuotedFieldsPreserveEmptyFieldsAndFirstFieldScratch)
 {
     const vector<pair<string, vector<string>>> cases{
@@ -301,23 +315,20 @@ TEST(StringUtilitiesTest, ParseFloat)
     EXPECT_THROW(parse_float("", "ctx"), runtime_error);
 }
 
-TEST(StringUtilitiesTest, ParseInt)
+TEST(StringUtilitiesTest, ParseInteger)
 {
-    EXPECT_EQ(parse_int("42", "ctx"), 42);
-    EXPECT_EQ(parse_int("-7", "ctx"), -7);
-    EXPECT_EQ(parse_int("0", "ctx"), 0);
+    EXPECT_EQ(parse_number<int>("42", "ctx"), 42);
+    EXPECT_EQ(parse_number<int>("-7", "ctx"), -7);
+    EXPECT_EQ(parse_number<Index>("1000000", "ctx"), Index(1000000));
 
-    EXPECT_THROW(parse_int("abc", "ctx"), runtime_error);
-    EXPECT_THROW(parse_int("", "ctx"), runtime_error);
-}
+    EXPECT_THROW(parse_number<int>("abc", "ctx"), runtime_error);
+    EXPECT_THROW(parse_number<int>("", "ctx"), runtime_error);
+    EXPECT_THROW(parse_number<int>("4.5", "ctx"), runtime_error);
 
-TEST(StringUtilitiesTest, ParseLong)
-{
-    EXPECT_EQ(parse_long("1000000", "ctx"), 1000000L);
-    EXPECT_EQ(parse_long("-123", "ctx"), -123L);
-
-    EXPECT_THROW(parse_long("xyz", "ctx"), runtime_error);
-    EXPECT_THROW(parse_long("", "ctx"), runtime_error);
+    int value = 0;
+    EXPECT_TRUE(try_parse_number("12", value));
+    EXPECT_EQ(value, 12);
+    EXPECT_FALSE(try_parse_number("12 ", value));
 }
 
 TEST(StringUtilitiesTest, GetFirstWord)

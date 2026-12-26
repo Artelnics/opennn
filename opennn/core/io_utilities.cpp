@@ -4,6 +4,7 @@
 #include "opennn/core/io_utilities.h"
 #include "opennn/core/string_utilities.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <utility>

@@ -438,11 +438,13 @@ DnnOpTensorDescriptor get_op_tensor_add_descriptor();
 namespace opennn
 {
 
-ThreadPoolDevice& get_device();
+// The size of the OpenMP team every parallel region uses; the first call sets the threading up.
+int get_threads_number();
 void set_threads_number(int);
 
 struct TensorView;
 
+#ifdef OPENNN_HAS_CUDA
 void* ensure_workspace_bytes(device::GraphWorkspaceKind, Index bytes);
 template<typename T>
 T* ensure_workspace(device::GraphWorkspaceKind kind, Index count)
@@ -456,10 +458,6 @@ inline void*     ensure_shared_scratch(size_t bytes)     { return ensure_workspa
 inline float*    ensure_flash_attention_workspace(Index n) { return ensure_workspace<float>(device::GraphWorkspaceKind::FlashAttention, n); }
 
 void release_thread_workspaces();
-
-const void* data_for_gemm_dtype(const TensorView&, Type);
-
-const void* bias_for_gemm_bf16(const TensorView&);
 
 // D = alpha * op(A) * op(B) + beta * C, with C the addend when one is given
 // and D itself otherwise -- the two scalars the wrapper used to hardcode as
@@ -491,6 +489,7 @@ void gemm_strided_batched_cuda(BlasOperation transa, BlasOperation transb,
                                void*, DeviceDataType Ctype, int, long long stride_c,
                                int,
                                float alpha = 1.0f, float beta = 0.0f);
+#endif
 
 // D_i = A_i * B + bias_i for i < batch_count, column-major without transposes:
 // products that read the same B, launched once. Strides count elements, and A,

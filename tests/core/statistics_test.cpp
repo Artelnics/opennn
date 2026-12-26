@@ -126,9 +126,18 @@ TEST(StatisticsTest, Mean)
 
     EXPECT_NEAR(mean(vector), type(1), EPSILON);
 
-    matrix.resize(0, 0);
+    EXPECT_TRUE(isnan(mean(VectorR())));
+}
 
-    EXPECT_EQ(isnan(mean(matrix,2)), true);
+TEST(StatisticsTest, MeansAccumulateInDouble)
+{
+    // A float sum of these three values gives 5592405.5.
+    MatrixR values(3, 1);
+    values << 16777216.0f, 1.0f, 1.0f;
+
+    EXPECT_EQ(mean(VectorR(values.col(0))), 5592406.0f);
+    EXPECT_EQ(mean(values)(0), 5592406.0f);
+    EXPECT_EQ(mean(values, {0, 1, 2}, {0})(0), 5592406.0f);
 }
 
 TEST(StatisticsTest, StandardDeviation)
@@ -222,16 +231,16 @@ TEST(StatisticsTest, Median)
               type(2),type(3),
               type(3),type(4);
 
-    EXPECT_NEAR(abs(opennn::median(matrix, 0)), type(2), EPSILON);
-    EXPECT_NEAR(abs(opennn::median(matrix, 1)), type(3), EPSILON);
+    EXPECT_NEAR(abs(opennn::median(VectorR(matrix.col(0)))), type(2), EPSILON);
+    EXPECT_NEAR(abs(opennn::median(VectorR(matrix.col(1)))), type(3), EPSILON);
 
     matrix.resize(3,2);
     matrix << type(1),type(NAN),
               type(NAN),type(NAN),
               type(3),type(3.5);
 
-    EXPECT_NEAR(abs(opennn::median(matrix, 0)), type(2), EPSILON);
-    EXPECT_NEAR(abs(opennn::median(matrix, 1)), type(3.5), EPSILON);
+    EXPECT_NEAR(abs(opennn::median(VectorR(matrix.col(0)))), type(2), EPSILON);
+    EXPECT_NEAR(abs(opennn::median(VectorR(matrix.col(1)))), type(3.5), EPSILON);
 
 }
 
@@ -393,20 +402,16 @@ TEST(StatisticsTest, Quartiles)
     
 }
 
-TEST(StatisticsTest, IndexedQuartilesPreserveNonfiniteAndRepeatedSelectionPolicy)
+TEST(StatisticsTest, IndexedBoxPlotIsThePlainBoxPlotOfTheSelection)
 {
     VectorR values(7);
     values << QUIET_NAN, POS_INFINITY, NEG_INFINITY, 8.0f, 2.0f, 4.0f, 6.0f;
     const vector<Index> indices{3, 0, 6, 1, 4, 2, 5, 4};
-    const VectorR selected = quartiles(values, indices);
-    ASSERT_EQ(selected.size(), 3);
-    EXPECT_EQ(selected(0), 2.0f);
-    EXPECT_EQ(selected(1), 4.0f);
-    EXPECT_EQ(selected(2), 7.0f);
 
+    // Non-finite values are skipped and repeated indices count twice: the selection is {8, 6, 2, 4, 2}.
     const BoxPlot indexed = box_plot(values, indices);
-    EXPECT_EQ(indexed.minimum, NEG_INFINITY);
-    EXPECT_EQ(indexed.maximum, POS_INFINITY);
+    EXPECT_EQ(indexed.minimum, 2.0f);
+    EXPECT_EQ(indexed.maximum, 8.0f);
     EXPECT_EQ(indexed.first_quartile, 2.0f);
     EXPECT_EQ(indexed.median, 4.0f);
     EXPECT_EQ(indexed.third_quartile, 7.0f);
@@ -418,12 +423,9 @@ TEST(StatisticsTest, IndexedQuartilesPreserveNonfiniteAndRepeatedSelectionPolicy
     EXPECT_EQ(plain.median, 5.0f);
     EXPECT_EQ(plain.third_quartile, 7.0f);
 
-    const vector<Index> missing_indices{0, 0};
-    EXPECT_TRUE(quartiles(values, missing_indices).array().isNaN().all());
-    EXPECT_TRUE(quartiles(values, {}).array().isNaN().all());
-    const BoxPlot missing = box_plot(values, missing_indices);
-    EXPECT_EQ(missing.minimum, MAX);
-    EXPECT_EQ(missing.maximum, -MAX);
+    const BoxPlot missing = box_plot(values, {0, 0});
+    EXPECT_TRUE(isnan(missing.minimum));
+    EXPECT_TRUE(isnan(missing.maximum));
     EXPECT_TRUE(isnan(missing.median));
     EXPECT_TRUE(isnan(box_plot(values, {}).minimum));
 }
@@ -435,10 +437,42 @@ TEST(StatisticsTest, ColumnMeanExcludesNonfiniteValuesAndRetainsEmptyGuard)
               POS_INFINITY, NEG_INFINITY,
               2.0f, QUIET_NAN,
               6.0f, QUIET_NAN;
-    EXPECT_EQ(mean(values, 0), 4.0f);
-    EXPECT_TRUE(isnan(mean(values, 1)));
-    EXPECT_TRUE(isnan(mean(MatrixR(0, 2), 0)));
-    EXPECT_TRUE(isnan(mean(MatrixR(2, 0), 0)));
+    const VectorR means = mean(values);
+    EXPECT_EQ(means(0), 4.0f);
+    EXPECT_TRUE(isnan(means(1)));
+    EXPECT_TRUE(mean(MatrixR(0, 2)).array().isNaN().all());
+    EXPECT_EQ(mean(MatrixR(2, 0)).size(), 0);
+}
+
+TEST(StatisticsTest, DescriptivesSkipNonfiniteValuesInEveryPath)
+{
+    MatrixR values(4, 2);
+    values << 1.0f, QUIET_NAN,
+              2.0f, POS_INFINITY,
+              POS_INFINITY, NEG_INFINITY,
+              QUIET_NAN, QUIET_NAN;
+
+    const vector<Descriptives> whole = descriptives(values);
+    const vector<Descriptives> indexed = descriptives(values, {0, 1, 2, 3}, {0, 1});
+
+    for (const vector<Descriptives>& result : {whole, indexed})
+    {
+        ASSERT_EQ(ssize(result), 2);
+        EXPECT_EQ(result[0].minimum, 1.0f);
+        EXPECT_EQ(result[0].maximum, 2.0f);
+        EXPECT_EQ(result[0].mean, 1.5f);
+        EXPECT_NEAR(result[0].standard_deviation, sqrt(0.5f), 1.0e-6f);
+
+        // A column without finite values describes as zeros.
+        EXPECT_EQ(result[1].minimum, 0.0f);
+        EXPECT_EQ(result[1].maximum, 0.0f);
+        EXPECT_EQ(result[1].mean, 0.0f);
+        EXPECT_EQ(result[1].standard_deviation, 0.0f);
+    }
+
+    const vector<Descriptives> empty = descriptives(MatrixR(0, 1));
+    ASSERT_EQ(ssize(empty), 1);
+    EXPECT_EQ(empty[0].mean, 0.0f);
 }
 
 TEST(StatisticsTest, Histogram)
@@ -476,6 +510,29 @@ TEST(StatisticsTest, Histogram)
     type sum_frec_2 = frequencies.sum();
 
     EXPECT_EQ(sum_frec_2, 20);
+}
+
+TEST(StatisticsTest, HistogramOfAnEmptyVectorHasEmptyBins)
+{
+    const Histogram result = histogram(VectorR(), 3);
+    ASSERT_EQ(result.frequencies.size(), 3);
+    ASSERT_EQ(result.centers.size(), 3);
+    EXPECT_EQ(result.frequencies.sum(), 0);
+    EXPECT_TRUE(result.centers.array().isNaN().all());
+}
+
+TEST(StatisticsTest, HistogramCountsDistinctTinyValuesExactly)
+{
+    VectorR values(4);
+    values << 1.0e-12f, 2.0e-12f, 2.0e-12f, 5.0e-12f;
+
+    const Histogram result = histogram(values, 10);
+
+    ASSERT_EQ(result.frequencies.size(), 3);
+    EXPECT_EQ(result.frequencies(0), 1);
+    EXPECT_EQ(result.frequencies(1), 2);
+    EXPECT_EQ(result.frequencies(2), 1);
+    EXPECT_EQ(result.centers(1), 2.0e-12f);
 }
 
 TEST(StatisticsTest, HistogramPreservesBinsForAllMissingData)
@@ -581,12 +638,10 @@ TEST(StatisticsTest, Histograms)
               type(2), type(2), type(2),
               type(3), type(3), type(3);
 
-    const vector<Histogram> result = histograms(matrix, 3);
-
-    ASSERT_EQ(ssize(result), 3);
-
-    for (const Histogram& column_histogram : result)
+    for (Index column = 0; column < matrix.cols(); ++column)
     {
+        const Histogram column_histogram = histogram(VectorR(matrix.col(column)), 3);
+
         ASSERT_EQ(column_histogram.frequencies.size(), 3);
         EXPECT_EQ(column_histogram.frequencies.sum(), 3);
         EXPECT_EQ(column_histogram.frequencies(0), 1);
@@ -641,23 +696,6 @@ TEST(StatisticsTest, MaximalIndices)
     EXPECT_EQ(maximal_indices(vector, 5)[1], 2);
     EXPECT_EQ(maximal_indices(vector, 5)[3], 4);
 
-}
-
-TEST(StatisticsTest, LocalOutlierFactorIncludesKDistanceTies)
-{
-    MatrixR points(4, 2);
-    points << type(0),  type(0),
-              type(1),  type(0),
-              type(0),  type(1),
-              type(-1), type(0);
-
-    const VectorR factors = local_outlier_factor(points, 2);
-
-    ASSERT_EQ(factors.size(), 4);
-    EXPECT_NEAR(factors(0), type(1.15044665), type(1.0e-5));
-    EXPECT_NEAR(factors(1), type(0.89972815), type(1.0e-5));
-    EXPECT_NEAR(factors(2), type(1.00558361), type(1.0e-5));
-    EXPECT_NEAR(factors(3), type(0.89972815), type(1.0e-5));
 }
 
 TEST(StatisticsTest, BoxPlot)

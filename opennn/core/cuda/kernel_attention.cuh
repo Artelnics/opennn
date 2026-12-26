@@ -14,17 +14,13 @@ void split_heads_cuda(const Index n, const T* in, T* out, const int S, const int
 template<typename T>
 void concatenate_heads_cuda(const Index n, const T* in, T* out, const int S, const int H, const int D);
 
+// The padding mask comes from the exported lengths if there are any, else from the source input.
 template<typename T>
 void attention_masked_softmax_cuda(const int batch_size, const int heads_number, const int query_sequence_length,
-                          const int source_sequence_length, const int embedding_dimension,
-                          const T* source_input, T* attention_weights, T* padding_mask,
-                          const bool use_causal_mask, const bool zero_padded_queries);
-
-template<typename T>
-void attention_length_masked_softmax_cuda(const int batch_size, const int heads_number, const int query_sequence_length,
-                                const int source_sequence_length, const int* device_lengths,
-                                T* attention_weights, T* padding_mask, const bool use_causal_mask,
-                                const bool zero_padded_queries);
+                                   const int source_sequence_length, const int* lengths,
+                                   const T* source_input, const int embedding_dimension,
+                                   T* attention_weights, T* padding_mask,
+                                   const bool use_causal_mask, const bool zero_padded_queries);
 
 template<typename T>
 void attention_sequence_lengths_cuda(const int batch_size,

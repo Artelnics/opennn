@@ -45,7 +45,8 @@ FlashAttention v2.8.3 (fetched; optional, OpenNN_WITH_FLASH_ATTENTION) - BSD-3-C
 
 CUTLASS (user-provided; optional, OpenNN_CUTLASS_INCLUDE_DIR) - BSD-3-Clause
   https://github.com/NVIDIA/cutlass
-  One narrow-contraction GEMM kernel; header-only, not redistributed.
+  Narrow-contraction GEMM, fp32 linear and folded-convolution kernels;
+  header-only, not redistributed.
 
 oneDNN 3.11 (system, or fetched with SHA-256 pinned; optional) - Apache-2.0
   https://github.com/uxlfoundation/oneDNN

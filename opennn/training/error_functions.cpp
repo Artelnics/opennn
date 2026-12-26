@@ -15,7 +15,7 @@ static float sum_squared_diff_cuda(const TensorView& input, const TensorView& ta
     const int total_size = to_int(input.size());
 
     input.dispatch([&]<typename TIn>() {
-        scaled_diff_cuda_typed<TIn, float>(input.size(), input.as<TIn>(), target.as_float(),
+        scaled_diff_cuda_typed<TIn, float>(input.size(), input.as<TIn>(), target.as<float>(),
                                            1.0f, workspace);
     });
 
@@ -31,7 +31,7 @@ static void scaled_diff_cuda(const TensorView& input, const TensorView& target, 
                                             [&]<typename TIn, typename TOut>() {
         scaled_diff_cuda_typed<TIn, TOut>(input.size(),
                                           input.as<TIn>(),
-                                          target.as_float(),
+                                          target.as<float>(),
                                           scale,
                                           output.as<TOut>());
     });
@@ -134,7 +134,7 @@ void mean_absolute_error(const TensorView& input,
     {
         input.dispatch([&]<typename TIn>()
         {
-            scaled_diff_cuda_typed<TIn, float>(input.size(), input.as<TIn>(), target.as_float(),
+            scaled_diff_cuda_typed<TIn, float>(input.size(), input.as<TIn>(), target.as<float>(),
                                                1.0f, workspace_device);
         });
         error = sum_abs_cuda(workspace_device, input.size()) / to_type(input.size());

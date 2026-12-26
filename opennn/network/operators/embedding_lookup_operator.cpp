@@ -29,7 +29,7 @@ static void embedding_lookup_forward_gpu(const TensorView& indices, const Tensor
         throw_if(weight_scale.empty(),
                  "embedding_lookup_forward: INT8 weights require a per-row scale vector.");
         output.dispatch([&]<typename T>() {
-            embedding_forward_w8_cuda<T>(
+            embedding_forward_cuda<int8_t, T>(
                 output.size(),
                 indices.as<float>(),
                 weights.as<int8_t>(),
@@ -48,6 +48,7 @@ static void embedding_lookup_forward_gpu(const TensorView& indices, const Tensor
                 output.size(),
                 indices.as<float>(),
                 weights.as<TW>(),
+                nullptr,
                 add_positional_encoding ? positional_encoding.as<float>() : nullptr,
                 output.as<T>(),
                 to_int(sequence_length), to_int(embedding_dimension), to_int(vocabulary_size),

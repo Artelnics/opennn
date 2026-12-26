@@ -88,6 +88,23 @@ namespace opennn
     string ascii_lowercase(string_view);
     void append_utf8(string&, uint32_t);
 
+    inline constexpr size_t utf8_sequence_length(unsigned char lead) noexcept
+    {
+        if ((lead & 0xE0) == 0xC0) return 2;
+        if ((lead & 0xF0) == 0xE0) return 3;
+        if ((lead & 0xF8) == 0xF0) return 4;
+        return 1;
+    }
+
+    inline constexpr bool is_utf8_continuation(unsigned char byte) noexcept
+    {
+        return (byte & 0xC0) == 0x80;
+    }
+
+    // The codepoint at position, which moves past it. A malformed or truncated sequence
+    // decodes as its first byte alone, read as Latin-1.
+    optional<uint32_t> next_utf8_codepoint(string_view, size_t& position);
+
     vector<string> tokenize(const string&);
 
     vector<string_view> tokenize_views(string_view);
@@ -98,16 +115,25 @@ namespace opennn
 
     string join_strings(span<const string>, string_view = " ");
 
+    // True when the whole of text is one number in the C locale's grammar.
     template <typename T>
-    T parse_number(string_view text, string_view context, string_view value_kind = "numeric")
+    bool try_parse_number(string_view text, T& value)
     {
-        T value{};
         const char* const first = text.data();
         const char* const last = first + text.size();
         const auto [end, error] = from_chars(first, last, value);
 
-        if (error != errc{} || end != last)
-            throw runtime_error(format("{}: invalid {} value \"{}\".", context, value_kind, text));
+        return error == errc{} && end == last;
+    }
+
+    template <typename T>
+    T parse_number(string_view text, string_view context)
+    {
+        T value{};
+
+        if (!try_parse_number(text, value))
+            throw runtime_error(format("{}: invalid {} value \"{}\".", context,
+                                       is_integral_v<T> ? "integer" : "numeric", text));
 
         return value;
     }
@@ -142,8 +168,6 @@ namespace opennn
     }
 
     float parse_float(string_view, string_view);
-    int   parse_int  (string_view, string_view);
-    long  parse_long (string_view, string_view);
 
     void replace(string&, const string&, const string&);
 

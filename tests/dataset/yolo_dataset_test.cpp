@@ -895,9 +895,9 @@ TEST(YoloDataset, SerializationRestoresTargetLayoutsWithoutExistingCaches)
 
         Batch batch(1, &restored, EffectiveConfig{});
         batch.fill({0}, restored.get_feature_selection(), FillMode::Training);
-        const float* targets = batch.get_targets().as_float();
+        const float* targets = batch.get_targets().as<float>();
         EXPECT_EQ(vector<float>(targets, targets + expected_targets.size()), expected_targets);
-        EXPECT_FLOAT_EQ(batch.get_inputs()[0].as_float()[0], 200.0f / 255.0f);
+        EXPECT_FLOAT_EQ(batch.get_inputs()[0].as<float>()[0], 200.0f / 255.0f);
 
         restored.set_v8_mode(false);
         EXPECT_EQ(restored.get_target_shape(), anchor_shape);

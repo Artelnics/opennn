@@ -109,7 +109,7 @@ protected:
 
     void SetUp() override
     {
-        previous_threads = get_device().numThreads();
+        previous_threads = get_threads_number();
     }
 
     void TearDown() override

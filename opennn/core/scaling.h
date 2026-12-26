@@ -39,31 +39,6 @@ namespace opennn
         virtual void set_feature_scaling(const FeatureScaling&) = 0;
     };
 
-    // Raw algebraic formulas for callers that already checked the data spread.
-    template<typename X>
-    auto scale_minimum_maximum_formula(const X& x, const Descriptives& d, float min_range, float max_range)
-    {
-        return scaling_detail::Factors::minmax<false>(d.minimum, d.maximum - d.minimum, min_range, max_range).apply(x);
-    }
-
-    template<typename X>
-    auto scale_mean_standard_deviation_formula(const X& x, const Descriptives& d)
-    {
-        return scaling_detail::Factors::standardize<false>(d.mean, d.standard_deviation).apply(x);
-    }
-
-    template<typename X>
-    auto unscale_minimum_maximum_formula(const X& x, const Descriptives& d, float min_range, float max_range)
-    {
-        return scaling_detail::Factors::minmax<true>(d.minimum, d.maximum - d.minimum, min_range, max_range).apply(x);
-    }
-
-    template<typename X>
-    auto unscale_mean_standard_deviation_formula(const X& x, const Descriptives& d)
-    {
-        return scaling_detail::Factors::standardize<true>(d.mean, d.standard_deviation).apply(x);
-    }
-
     inline void validate_scaling_range(float low, float high)
     {
         const float span = high - low;

@@ -30,5 +30,5 @@ TEST(EnumMapTest, OwnsEntries)
     EXPECT_EQ(map.get_entries().size(), 2);
     EXPECT_EQ(map.to_string(TestValue::First), "First");
     EXPECT_EQ(map.from_string("Second"), TestValue::Second);
-    EXPECT_EQ(map.from_string("Unknown", TestValue::First), TestValue::First);
+    EXPECT_THROW(map.from_string("Unknown"), runtime_error);
 }

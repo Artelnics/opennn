@@ -37,8 +37,8 @@ public:
         prepare_full_batch_training(context, "");
         return tuple{context.training_forward_propagation->get_execution_start_layer(),
                      context.validation_forward_propagation->get_execution_start_layer(),
-                     context.training_batch->get_inputs().front().as_float()[0],
-                     context.validation_batch->get_inputs().front().as_float()[0]};
+                     context.training_batch->get_inputs().front().as<float>()[0],
+                     context.validation_batch->get_inputs().front().as<float>()[0]};
     }
 };
 

@@ -13,7 +13,10 @@ struct MemoryPoolEntry;
 namespace opennn::memory_debug
 {
 
+// Off unless OPENNN_MEMORY_DEBUG is set; set_enabled overrides the variable.
 bool enabled();
+
+void set_enabled(bool);
 
 void reset();
 

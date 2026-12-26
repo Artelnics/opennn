@@ -6,7 +6,6 @@
 #include "opennn/core/opennn_types.h"
 #include "opennn/core/configuration.h"
 #include "opennn/core/device_backend.h"
-#include <cstdio>
 
 namespace opennn
 {
@@ -19,7 +18,6 @@ template<> struct TypeInfo<Type::FP32>
     static constexpr DnnDataType cudnn = CUDNN_DATA_FLOAT;
     static constexpr DeviceDataType cuda = CUDA_R_32F;
     static constexpr Index           bytes = Index(sizeof(float));
-    static constexpr const char*     name  = "FP32";
 };
 
 template<> struct TypeInfo<Type::BF16>
@@ -28,7 +26,6 @@ template<> struct TypeInfo<Type::BF16>
     static constexpr DnnDataType cudnn = CUDNN_DATA_BFLOAT16;
     static constexpr DeviceDataType cuda = CUDA_R_16BF;
     static constexpr Index           bytes = Index(sizeof(bfloat16));
-    static constexpr const char*     name  = "BF16";
 };
 
 template<> struct TypeInfo<Type::INT8>
@@ -37,7 +34,6 @@ template<> struct TypeInfo<Type::INT8>
     static constexpr DnnDataType cudnn = CUDNN_DATA_INT8;
     static constexpr DeviceDataType cuda = CUDA_R_8I;
     static constexpr Index           bytes = Index(sizeof(int8_t));
-    static constexpr const char*     name  = "INT8";
 };
 
 template<Type... Supported, typename F>
@@ -172,18 +168,6 @@ struct Shape
     static constexpr size_t MaxRank = 4;
 
     Shape() noexcept = default;
-
-    static Shape filled(size_t rank, Index value)
-    {
-        throw_if(rank > MaxRank, "Shape::filled: rank {} exceeds MaxRank={}.", rank, MaxRank);
-        throw_if(value < 0, "Shape::filled: dimensions cannot be negative.");
-
-        Shape shape;
-        shape.rank = rank;
-        fill_n(shape.dims, rank, value);
-
-        return shape;
-    }
 
     Shape(initializer_list<Index> list) : rank(list.size())
     {
@@ -571,11 +555,6 @@ struct TensorView
         return reinterpret_cast<T*>(data);
     }
 
-    float* as_float() const noexcept
-    {
-        return reinterpret_cast<float*>(data);
-    }
-
     DeviceDataType cuda_dtype() const { return to_cuda(type); }
 
     template<typename F>
@@ -686,19 +665,13 @@ struct TensorView
     CudnnDescriptor<DnnTensorDescriptor> get_descriptor() const;
 
 private:
-    void require_host_fp32(string_view accessor) const
-    {
-        if (device == Device::CPU && type == Type::FP32) return;
-
-        const char* dev_str = (device == Device::CUDA) ? "CUDA" : "CPU";
-        const char* typ_str = (type == Type::BF16) ? "BF16" : (type == Type::FP32 ? "FP32" : "other");
-        throw_if(true, "{} requires CPU FP32 storage. [device={} type={} rank={}]",
-                 accessor, dev_str, typ_str, int(shape.get_rank()));
-    }
-
     void require_host_fp32_data(string_view accessor) const
     {
-        require_host_fp32(accessor);
+        throw_if(device != Device::CPU || type != Type::FP32,
+                 "{} requires CPU FP32 storage. [device={} type={} rank={}]",
+                 accessor, device == Device::CUDA ? "CUDA" : "CPU",
+                 type == Type::BF16 ? "BF16" : (type == Type::FP32 ? "FP32" : "other"),
+                 int(shape.get_rank()));
         throw_if(shape.size() > 0 && !data, "{} requires non-null data.", accessor);
     }
 
@@ -724,8 +697,9 @@ inline TensorView& slot_or(vector<TensorView>& views,
 template<typename T, size_t N>
 using array = Eigen::array<T, N>;
 
-string shape_to_string(const Shape&, const string& = " ");
-Shape string_to_shape(const string&, const string& = " ");
+// Space-separated dimensions, the serialized form: "2 3 4 ".
+string shape_to_string(const Shape&);
+Shape string_to_shape(const string&);
 
 inline bool is_contiguous(const vector<Index>& indices)
 {

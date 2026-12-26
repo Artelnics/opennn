@@ -32,19 +32,6 @@ template<typename Rung> static atomic<Rung>& rung_setting() noexcept
 static thread_local GraphWorkspaceRequirements* active_graph_workspace_requirements = nullptr;
 static thread_local const GraphWorkspaceViews* active_graph_workspace_views = nullptr;
 
-static void throw_if_auto(Device device_type)
-{
-    throw_if(device_type == Device::Auto,
-             "device backend expects a resolved device.");
-}
-
-#ifndef OPENNN_HAS_CUDA
-[[noreturn]] static void throw_cuda_unavailable()
-{
-    throw runtime_error("CUDA support is not compiled in.");
-}
-#endif
-
 #ifdef OPENNN_HAS_CUDA
 bool cuda_matmul_plan_creation_forbidden() noexcept
 {
@@ -144,7 +131,7 @@ size_t available_memory()
     CHECK_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes));
     return free_bytes;
 #else
-    throw_cuda_unavailable();
+    throw_cuda_required("device::available_memory");
 #endif
 }
 
@@ -295,92 +282,6 @@ CudaAllocationGrowthGuard::~CudaAllocationGrowthGuard() noexcept
     if (guard_matmul_plans)
         cuda_matmul_plan_creation_forbidden_runtime.store(
             previous_matmul_plan_guard, memory_order_relaxed);
-}
-
-void set_zero(void* data, Index byte_count, Device device_type)
-{
-    throw_if_auto(device_type);
-    throw_if(byte_count < 0, "device memset size cannot be negative.");
-
-    if (!data || byte_count == 0) return;
-
-    if (device_type == Device::CUDA)
-    {
-#ifdef OPENNN_HAS_CUDA
-        set_zero_async(data, byte_count);
-#else
-        throw_cuda_unavailable();
-#endif
-        return;
-    }
-
-    memset(data, 0, static_cast<size_t>(byte_count));
-}
-
-void set_zero_async(void* data, Index byte_count, DeviceStream stream)
-{
-    throw_if(byte_count < 0, "device async memset size cannot be negative.");
-
-    if (!data || byte_count == 0) return;
-
-#ifdef OPENNN_HAS_CUDA
-    CHECK_CUDA(cudaMemsetAsync(data, 0, static_cast<size_t>(byte_count),
-                              stream ? stream : get_compute_stream()));
-#else
-    (void)stream;
-    memset(data, 0, static_cast<size_t>(byte_count));
-#endif
-}
-
-void copy_async(void* destination,
-                const void* source,
-                Index byte_count,
-                CopyKind kind,
-                DeviceStream stream)
-{
-    throw_if(byte_count < 0, "device copy size cannot be negative.");
-
-    if (byte_count == 0 || !destination || !source) return;
-
-    if (kind == CopyKind::HostToHost)
-    {
-        memcpy(destination, source, static_cast<size_t>(byte_count));
-        return;
-    }
-
-#ifdef OPENNN_HAS_CUDA
-    cudaMemcpyKind cuda_kind = cudaMemcpyHostToHost;
-    switch (kind)
-    {
-        case CopyKind::HostToHost:     break;
-        case CopyKind::HostToDevice:   cuda_kind = cudaMemcpyHostToDevice;   break;
-        case CopyKind::DeviceToHost:   cuda_kind = cudaMemcpyDeviceToHost;   break;
-        case CopyKind::DeviceToDevice: cuda_kind = cudaMemcpyDeviceToDevice; break;
-        default: throw runtime_error("Invalid device copy kind.");
-    }
-
-    // The compute lanes are nonblocking CUDA streams. A synchronous copy on
-    // CUDA's default stream does not wait for their pending kernels and can
-    // return partially written gradients. Preserve the blocking default-copy
-    // contract, but order it on the active compute lane.
-    const DeviceStream copy_stream = stream ? stream : get_compute_stream();
-    CHECK_CUDA(cudaMemcpyAsync(destination, source, size_t(byte_count), cuda_kind, copy_stream));
-    if (!stream) CHECK_CUDA(cudaStreamSynchronize(copy_stream));
-
-#else
-    (void)stream;
-    throw_cuda_unavailable();
-#endif
-}
-
-CopyKind copy_kind(Device source_device, Device target_device)
-{
-    throw_if_auto(source_device);
-    throw_if_auto(target_device);
-
-    if (source_device == Device::CUDA)
-        return target_device == Device::CUDA ? CopyKind::DeviceToDevice : CopyKind::DeviceToHost;
-    return target_device == Device::CUDA ? CopyKind::HostToDevice : CopyKind::HostToHost;
 }
 
 void synchronize(DeviceStream stream)

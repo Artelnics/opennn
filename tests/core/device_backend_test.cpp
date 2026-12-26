@@ -538,18 +538,16 @@ TEST(DeviceBackendTest, CublasModeGuardsRestoreIndependently)
 }
 #endif
 
-TEST(DeviceBackendTest, GetDeviceProvidesThreadPoolDevice)
+TEST(DeviceBackendTest, ThreadsNumberFollowsTheSetting)
 {
-    ThreadPoolDevice& thread_pool_device = get_device();
-    EXPECT_GT(thread_pool_device.numThreads(), 0);
-}
+    const int previous = get_threads_number();
+    EXPECT_GT(previous, 0);
 
-TEST(DeviceBackendTest, GetDeviceReturnsStableThreadPoolDevice)
-{
-    ThreadPoolDevice& first = get_device();
-    ThreadPoolDevice& second = get_device();
+    set_threads_number(3);
+    EXPECT_EQ(get_threads_number(), 3);
 
-    EXPECT_EQ(&first, &second);
+    set_threads_number(previous);
+    EXPECT_EQ(get_threads_number(), previous);
 }
 
 #ifdef OPENNN_HAS_CUDA
