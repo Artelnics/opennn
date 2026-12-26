@@ -39,16 +39,7 @@ TrainingArenaPlan::TrainingArenaPlan(const Index batch_size, Loss& loss,
                                      const bool include_gradient)
     : impl(make_unique<Impl>())
 {
-    BackPropagation planner;
-    planner.loss = &loss;
-    planner.batch_size = batch_size;
-    impl->backward = planner.build_delta_plan();
-
-    const Network& network = planner.require_network();
-    const Index step_offset = backward_step(network.get_layers_number(), 0)
-                            - network.get_last_trainable_layer_index();
-    impl->lifetimes = BackPropagation::to_pool_entries(
-        impl->backward.layout.entries, step_offset);
+    tie(impl->backward, impl->lifetimes) = BackPropagation::plan_deltas(loss, batch_size);
     impl->delta_entries = impl->lifetimes.size();
 
     if(include_gradient)
@@ -89,15 +80,9 @@ void TrainingArenaPlan::bind_offsets(const span<const Index> offsets)
 }
 
 
-BackPropagation::BackPropagation(const Index new_batch_size,
-                                 Loss& new_loss,
-                                 Buffer* external_arena,
-                                 span<const Index> arena_offsets,
-                                 Buffer* external_gradient,
-                                 span<const Index> gradient_arena_offsets)
+BackPropagation::BackPropagation(const Index new_batch_size, Loss& new_loss)
 {
-    set(new_batch_size, new_loss, external_arena, arena_offsets,
-        external_gradient, gradient_arena_offsets);
+    set(new_batch_size, new_loss);
 }
 
 Network* BackPropagation::get_network() const
@@ -115,12 +100,9 @@ const Network& BackPropagation::require_network() const
     return *network;
 }
 
-void BackPropagation::set(const Index new_batch_size, 
-                          Loss& new_loss,
-                          Buffer* external_arena,
-                          span<const Index> arena_offsets,
-                          Buffer* external_gradient,
-                          span<const Index> gradient_arena_offsets)
+// What both set overloads start with: the loss, the batch and the per-layer
+// state that does not depend on where the deltas live.
+void BackPropagation::bind_loss(const Index new_batch_size, Loss& new_loss)
 {
     batch_size = new_batch_size;
     loss = &new_loss;
@@ -138,22 +120,16 @@ void BackPropagation::set(const Index new_batch_size,
     output_delta_layer_index = network.get_last_trainable_layer_index();
 
     metrics.reset();
+}
 
-    setup_gradient(external_gradient, external_arena,
-                   gradient_arena_offsets);
+void BackPropagation::set(const Index new_batch_size, Loss& new_loss)
+{
+    bind_loss(new_batch_size, new_loss);
 
-    DeltaPlan plan = build_delta_plan();
+    setup_gradient(nullptr, nullptr, {});
 
-    if (external_arena && !arena_offsets.empty())
-    {
-        arena.resize_bytes(0, network.get_device());
-        bind_deltas(plan.layout, arena_offsets,
-                    external_arena->as<uint8_t>(),
-                    external_arena->get_device(),
-                    plan.backward_specs);
-    }
-    else
-        setup_arena(plan.backward_specs, plan.layout);
+    const DeltaPlan plan = build_delta_plan();
+    setup_arena(plan.backward_specs, plan.layout);
 
     plan_delta_addends();
 }
@@ -164,23 +140,14 @@ void BackPropagation::set(const Index new_batch_size,
                           Buffer* external_gradient,
                           const TrainingArenaPlan& arena_plan)
 {
-    batch_size = new_batch_size;
-    loss = &new_loss;
-
-    const Network& network = require_network();
     throw_if(!external_arena,
              "BackPropagation::set: a training arena plan requires storage.");
     throw_if(!arena_plan.impl->offsets_bound,
              "BackPropagation::set: training arena offsets are not bound.");
-    layer_scratch_storage.clear();
-    layer_scratch_storage.reserve(size_t(network.get_layers_number()));
-    for(Index i = 0; i < network.get_layers_number(); ++i)
-        layer_scratch_storage.emplace_back(network.get_device());
 
-    throw_if(network.get_training_type() == Type::INT8,
-             "INT8 is inference-only; training requires FP32 or BF16.");
-    output_delta_layer_index = network.get_last_trainable_layer_index();
-    metrics.reset();
+    bind_loss(new_batch_size, new_loss);
+
+    const Network& network = require_network();
     consumer_edges = network.get_consumer_edges();
 
     setup_gradient(external_gradient, external_arena,
@@ -570,7 +537,10 @@ vector<MemoryPoolEntry> BackPropagation::to_pool_entries(const vector<DeltaEntry
     return lifetime_entries;
 }
 
-vector<MemoryPoolEntry> BackPropagation::make_co_planned_lifetimes(
+// The delta plan of a training arena and its lifetimes, numbered after the
+// forward pass's steps. Planning needs only the network, the loss and the
+// batch, so a bare BackPropagation does it.
+pair<BackPropagation::DeltaPlan, vector<MemoryPoolEntry>> BackPropagation::plan_deltas(
     Loss& new_loss, const Index new_batch_size)
 {
     BackPropagation planner;
@@ -578,13 +548,19 @@ vector<MemoryPoolEntry> BackPropagation::make_co_planned_lifetimes(
     planner.batch_size = new_batch_size;
 
     const Network& network = planner.require_network();
-    const DeltaPlan plan = planner.build_delta_plan();
+    DeltaPlan plan = planner.build_delta_plan();
 
-    const Index backward_base = backward_step(network.get_layers_number(), 0);
-    const Index step_offset =
-        backward_base - network.get_last_trainable_layer_index();
+    const Index step_offset = backward_step(network.get_layers_number(), 0)
+                            - network.get_last_trainable_layer_index();
+    vector<MemoryPoolEntry> lifetimes = to_pool_entries(plan.layout.entries, step_offset);
 
-    return to_pool_entries(plan.layout.entries, step_offset);
+    return {std::move(plan), std::move(lifetimes)};
+}
+
+vector<MemoryPoolEntry> BackPropagation::make_co_planned_lifetimes(
+    Loss& new_loss, const Index new_batch_size)
+{
+    return plan_deltas(new_loss, new_batch_size).second;
 }
 
 vector<MemoryPoolEntry> BackPropagation::make_gradient_co_planned_lifetimes(
@@ -726,7 +702,10 @@ void BackPropagation::bind_deltas(const DeltaLayout& layout,
             layout.aliased_residual_delta_bytes,
             format("batch={}", batch_size));
 
-    for (Index layer_index = first_layer; layer_index < last_layer; ++layer_index)
+    // From the last layer down: a consumer always comes after its producer, so a
+    // passthrough consumer with several consumers of its own (a Flatten feeding
+    // two branches) has its output delta bound before its producer aliases it.
+    for (Index layer_index = last_layer - 1; layer_index >= first_layer; --layer_index)
     {
         const size_t index = size_t(layer_index);
         const auto& edges = consumer_edges[index];

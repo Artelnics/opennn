@@ -12,6 +12,7 @@
 #include "opennn/network/layers/dense_layer.h"
 #include "opennn/network/forward_propagation.h"
 #include "opennn/training/loss.h"
+#include "opennn/training/training_context.h"
 #include "opennn/network/network.h"
 #include "opennn/dataset/tabular_dataset.h"
 #include "opennn/core/tensor_types.h"
@@ -27,7 +28,7 @@ struct Model
     Network network;
     unique_ptr<Loss> loss;
 
-    // What Optimizer hands to ForwardPropagation: opaque lifetimes, no Loss.
+    // What a training context plans next to the forward slots.
     vector<MemoryPoolEntry> delta_lifetimes(Index batch) const
     {
         return BackPropagation::make_co_planned_lifetimes(*loss, batch);
@@ -85,23 +86,19 @@ Index count_delta_views_outside(const BackPropagation& back_propagation,
 
 }
 
-// Co-planning must engage when lifetimes are supplied and stay disengaged otherwise.
-TEST(JointArenaTest, CoPlanningEngagesOnlyWhenLifetimesAreSupplied)
+// Co-planning must engage in a training context and stay disengaged in a
+// BackPropagation built on its own.
+TEST(JointArenaTest, CoPlanningEngagesOnlyInATrainingContext)
 {
     const Index batch_size = 64;
     Model model(batch_size, 32, 4);
 
-    ForwardPropagation separate(batch_size, &model.network,
-                                ForwardPropagationMode::Training);
-    EXPECT_TRUE(separate.co_planned_offsets.empty());
+    BackPropagation separate(batch_size, *model.loss);
+    EXPECT_GT(separate.arena.byte_size(), 0);
 
-    const vector<MemoryPoolEntry> lifetimes = model.delta_lifetimes(batch_size);
-    ForwardPropagation joint(batch_size, &model.network,
-                             ForwardPropagationMode::Training, {}, false,
-                             lifetimes);
-
-    EXPECT_FALSE(lifetimes.empty());
-    EXPECT_EQ(joint.co_planned_offsets.size(), lifetimes.size());
+    ASSERT_FALSE(model.delta_lifetimes(batch_size).empty());
+    const TrainingContext joint(batch_size, *model.loss);
+    EXPECT_EQ(joint.backward.arena.byte_size(), 0);
 }
 
 // With the joint plan active BackPropagation must own no delta memory of its own,
@@ -111,36 +108,24 @@ TEST(JointArenaTest, BackPropagationBindsIntoTheForwardArena)
     const Index batch_size = 64;
     Model model(batch_size, 32, 4);
 
-    const vector<MemoryPoolEntry> lifetimes = model.delta_lifetimes(batch_size);
-    ForwardPropagation joint(batch_size, &model.network,
-                             ForwardPropagationMode::Training, {}, false,
-                             lifetimes);
-    ASSERT_FALSE(joint.co_planned_offsets.empty());
+    const TrainingContext joint(batch_size, *model.loss);
 
-    BackPropagation back_propagation(batch_size, *model.loss,
-                                     &joint.arena, joint.co_planned_offsets);
-
-    EXPECT_EQ(back_propagation.arena.byte_size(), 0)
+    EXPECT_EQ(joint.backward.arena.byte_size(), 0)
         << "joint planning is active, so BackPropagation must not allocate an arena";
 
-    ASSERT_GT(joint.arena.byte_size(), 0);
-    EXPECT_EQ(count_delta_views_outside(back_propagation, joint.arena), 0)
+    ASSERT_GT(joint.forward.arena.byte_size(), 0);
+    EXPECT_EQ(count_delta_views_outside(joint.backward, joint.forward.arena), 0)
         << "every delta view must point inside the forward arena";
 }
 
-// Without co-planned lifetimes, BackPropagation falls back to owning its own pool.
-// This is the other half of the branch in BackPropagation::set and must keep working.
+// Without the joint plan, BackPropagation owns its own pool. This is the other
+// half of BackPropagation's setup and must keep working.
 TEST(JointArenaTest, SeparatePoolIsUsedWithoutTheJointPlan)
 {
     const Index batch_size = 64;
     Model model(batch_size, 32, 4);
 
-    ForwardPropagation separate(batch_size, &model.network,
-                                ForwardPropagationMode::Training);
-    ASSERT_TRUE(separate.co_planned_offsets.empty());
-
-    BackPropagation back_propagation(batch_size, *model.loss,
-                                     &separate.arena, separate.co_planned_offsets);
+    BackPropagation back_propagation(batch_size, *model.loss);
 
     EXPECT_GT(back_propagation.arena.byte_size(), 0)
         << "without a joint plan BackPropagation owns its arena";
@@ -164,21 +149,15 @@ TEST(JointArenaTest, JointArenaOverheadStaysBounded)
 
     ForwardPropagation separate(batch_size, &model.network,
                                 ForwardPropagationMode::Training);
-    BackPropagation separate_back(batch_size, *model.loss,
-                                  &separate.arena, separate.co_planned_offsets);
+    BackPropagation separate_back(batch_size, *model.loss);
 
     const Index separate_bytes = separate.arena.byte_size() + separate_back.arena.byte_size();
 
-    const vector<MemoryPoolEntry> lifetimes = model.delta_lifetimes(batch_size);
-    ForwardPropagation joint(batch_size, &model.network,
-                             ForwardPropagationMode::Training, {}, false,
-                             lifetimes);
-    BackPropagation joint_back(batch_size, *model.loss,
-                               &joint.arena, joint.co_planned_offsets);
+    const TrainingContext joint(batch_size, *model.loss);
 
-    const Index joint_bytes = joint.arena.byte_size() + joint_back.arena.byte_size();
+    const Index joint_bytes = joint.forward.arena.byte_size() + joint.backward.arena.byte_size();
 
-    ASSERT_FALSE(joint.co_planned_offsets.empty());
+    ASSERT_EQ(joint.backward.arena.byte_size(), 0);
 
     const Index known_gap = batch_size * targets_number * Index(sizeof(float));
 

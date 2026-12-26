@@ -81,11 +81,55 @@ MatrixR TabularDataset::get_variable_data(Index variable_index, const vector<Ind
 
 bool TabularDataset::has_nan() const
 {
-    for (Index i = 0; i < data.rows(); ++i)
-        if (sample_roles[i] != SampleRole::None && has_nan_row(i))
-            return true;
+    if (storage_mode == StorageMode::BinaryFile) return false;
 
-    return false;
+    const vector<Index> columns = get_used_feature_indices();
+
+    return ranges::any_of(get_used_rows(), [&](Index row)
+    {
+        return ranges::any_of(columns, [&](Index column) { return isnan(data(row, column)); });
+    });
+}
+
+vector<Index> TabularDataset::get_used_rows() const
+{
+    if (!is_forecasting()) return get_used_sample_indices();
+
+    // A forecasting sample is a window start; its window reads every row up to its last target.
+    const Index rows_number = get_samples_number();
+    vector<Index> rows;
+    Index next = 0;
+
+    for (const Index sample : get_used_sample_indices())
+    {
+        const Index end = min(sample + past_time_steps + future_time_steps, rows_number);
+        for (Index row = max(sample, next); row < end; ++row) rows.push_back(row);
+        next = max(next, end);
+    }
+
+    return rows;
+}
+
+vector<Index> TabularDataset::count_missing_rows(const vector<Index>& columns) const
+{
+    const Index rows_number = get_samples_number();
+    const bool binary = storage_mode == StorageMode::BinaryFile;
+    vector<float> row(binary ? size_t(cache_columns_number) : 0);
+    vector<Index> missing_before(size_t(rows_number + 1), 0);
+
+    for (Index i = 0; i < rows_number; ++i)
+    {
+        if (binary)
+            cache_reader.read_at(span(row), uint64_t(i) * uint64_t(cache_columns_number) * sizeof(float));
+
+        const bool missing = ranges::any_of(columns, [&](Index column)
+        {
+            return isnan(binary ? row[size_t(column)] : data(i, column));
+        });
+        missing_before[size_t(i + 1)] = missing_before[size_t(i)] + Index(missing);
+    }
+
+    return missing_before;
 }
 
 VectorI TabularDataset::count_nans_per_variable() const
@@ -152,8 +196,6 @@ void TabularDataset::set_binary_cache_path(const filesystem::path& new_cache_pat
 void TabularDataset::clear_cache_derived_state()
 {
     cache_feature_descriptives.clear();
-    cache_transform_descriptives.clear();
-    cache_feature_transforms.clear();
     cache_feature_replacement.clear();
 }
 
@@ -289,26 +331,6 @@ void TabularDataset::fill_from_binary_cache(const vector<Index>& sample_indices,
             if (isnan(dst[j]))
                 dst[j] = column_replacement[j];
     }
-
-    if (cache_feature_transforms.empty()) return;
-
-    const Index batch_size = ssize(sample_indices);
-
-    for (Index j = 0; j < features_number; ++j)
-    {
-        const Index column = feature_indices[size_t(j)];
-        const ScalerMethod method = cache_feature_transforms[size_t(column)];
-
-        if (method == ScalerMethod::None) continue;
-
-        const Descriptives& desc = cache_transform_descriptives[size_t(column)];
-
-        for (Index i = 0; i < batch_size; ++i)
-        {
-            float& value = output[i * features_number + j];
-            value = scale_value(method, desc, value);
-        }
-    }
 }
 
 vector<Descriptives> TabularDataset::compute_descriptives_streaming(const vector<Index>& sample_indices) const
@@ -349,15 +371,6 @@ void TabularDataset::fill_features(const vector<Index>& sample_indices, const ve
     if (mode != FillMode::Inference) apply_training_scaling(feature_indices, output, ssize(sample_indices));
 }
 
-float TabularDataset::apply_training_scaling(Index feature_index, float value) const
-{
-    if (feature_index < 0
-        || size_t(feature_index) >= training_transforms.size())
-        return value;
-
-    return training_transforms[size_t(feature_index)].apply(value);
-}
-
 void TabularDataset::apply_training_scaling(const vector<Index>& feature_indices,
                                             float* output,
                                             Index samples_number) const
@@ -365,20 +378,57 @@ void TabularDataset::apply_training_scaling(const vector<Index>& feature_indices
     if (training_transforms.empty() || !output) return;
 
     const Index features_number = ssize(feature_indices);
-    for (Index j = 0; j < features_number; ++j)
+    const auto transform_of = [&](Index j) -> const TrainingTransform*
     {
         const Index feature_index = feature_indices[size_t(j)];
-        if (feature_index < 0
-            || size_t(feature_index) >= training_transforms.size())
-            continue;
+        return feature_index >= 0 && size_t(feature_index) < training_transforms.size()
+            ? &training_transforms[size_t(feature_index)] : nullptr;
+    };
 
-        const TrainingTransform& transform = training_transforms[size_t(feature_index)];
-        if (!transform.configured) continue;
+    // Affine columns go in chunks with their factors on the stack, so each row of a chunk is a
+    // contiguous, vectorized loop with the same operations as scale_value. Identity factors keep
+    // every bit, -0 included. One thread: this is a few microseconds per batch.
+    constexpr Index chunk = 64;
+
+    for (Index first = 0; first < features_number; first += chunk)
+    {
+        const Index width = min(chunk, features_number - first);
+        std::array<float, chunk> centers, divisors, multipliers, offsets;
+        bool affine = false;
+
+        for (Index j = 0; j < width; ++j)
+        {
+            const TrainingTransform* transform = transform_of(first + j);
+            const optional<scaling_detail::Factors> factors = transform ? transform->affine_factors() : nullopt;
+            const scaling_detail::Factors f = factors.value_or(scaling_detail::Factors{0.0f, 1.0f, 1.0f, -0.0f});
+            affine |= factors.has_value();
+            centers[size_t(j)] = f.center;
+            divisors[size_t(j)] = f.divisor;
+            multipliers[size_t(j)] = f.multiplier;
+            offsets[size_t(j)] = f.offset;
+        }
+
+        if (!affine) continue;
+
+        for (Index i = 0; i < samples_number; ++i)
+        {
+            float* const row = output + i * features_number + first;
+            for (Index j = 0; j < width; ++j)
+                row[j] = (row[j] - centers[size_t(j)]) / divisors[size_t(j)] * multipliers[size_t(j)] + offsets[size_t(j)];
+        }
+    }
+
+    // Logarithmic and constant columns keep the per-element transform.
+    for (Index j = 0; j < features_number; ++j)
+    {
+        const TrainingTransform* transform = transform_of(j);
+        if (!transform || !transform->configured || transform->scaler == ScalerMethod::None
+            || transform->affine_factors()) continue;
 
         for (Index i = 0; i < samples_number; ++i)
         {
             float& value = output[i * features_number + j];
-            value = transform.apply(value);
+            value = transform->apply(value);
         }
     }
 }
@@ -499,7 +549,7 @@ vector<string> TabularDataset::unuse_uncorrelated_variables(const float minimum_
 
         Variable& variable = variables[input_variable_index];
 
-        if (!has_significant_correlation && variable.role != VariableRole::None)
+        if (!has_significant_correlation && variable.role == VariableRole::Input)
         {
             variable.set_role("None");
             unused_variables.push_back(variable.name);
@@ -507,7 +557,7 @@ vector<string> TabularDataset::unuse_uncorrelated_variables(const float minimum_
     }
 
     resize_input_shape(get_features_number(VariableRole::Input));
-    set_shape(VariableRole::Target, { get_features_number(VariableRole::Target) });
+    resize_target_shape(get_features_number(VariableRole::Target));
 
     return unused_variables;
 }
@@ -551,14 +601,14 @@ vector<string> TabularDataset::unuse_least_correlated_variables(const Index inpu
     {
         Variable& variable = variables[input_variable_indices[ranking[rank].second]];
 
-        if (variable.role == VariableRole::None) continue;
+        if (variable.role != VariableRole::Input) continue;
 
         variable.set_role("None");
         unused_variables.push_back(variable.name);
     }
 
     resize_input_shape(get_features_number(VariableRole::Input));
-    set_shape(VariableRole::Target, { get_features_number(VariableRole::Target) });
+    resize_target_shape(get_features_number(VariableRole::Target));
 
     return unused_variables;
 }
@@ -600,8 +650,14 @@ vector<string> TabularDataset::unuse_collinear_variables(const float maximum_cor
     }
 
     // Greedy pass: in each strongly correlated pair, drop the more redundant input (the earlier on a tie).
+    // A pair with one input-target keeps it; only autoencoders, where every input is one, drop either.
 
     vector<bool> flagged(size_t(inputs_number), false);
+
+    const auto is_target = [&](Index input)
+    {
+        return variables[size_t(input_variable_indices[size_t(input)])].role == VariableRole::InputTarget;
+    };
 
     for (Index a = 0; a < inputs_number; ++a)
         for (Index b = a + 1; b < inputs_number; ++b)
@@ -615,9 +671,10 @@ vector<string> TabularDataset::unuse_collinear_variables(const float maximum_cor
             const Index count_a = strong_partners[size_t(a)];
             const Index count_b = strong_partners[size_t(b)];
 
-            const bool drop_a = count_a > count_b
-                || (count_a == count_b
-                    && mean_absolute_correlations[size_t(a)] >= mean_absolute_correlations[size_t(b)]);
+            const bool drop_a = is_target(a) != is_target(b) ? is_target(b)
+                : count_a > count_b
+                  || (count_a == count_b
+                      && mean_absolute_correlations[size_t(a)] >= mean_absolute_correlations[size_t(b)]);
 
             flagged[size_t(drop_a ? a : b)] = true;
         }
@@ -635,7 +692,7 @@ vector<string> TabularDataset::unuse_collinear_variables(const float maximum_cor
     }
 
     resize_input_shape(get_features_number(VariableRole::Input));
-    set_shape(VariableRole::Target, { get_features_number(VariableRole::Target) });
+    resize_target_shape(get_features_number(VariableRole::Target));
 
     return unused_variables;
 }
@@ -856,62 +913,37 @@ Tensor<Correlation, 2> TabularDataset::calculate_input_target_variable_correlati
 
     Tensor<Correlation, 2> correlations(input_variables_number, target_variables_number);
 
+    vector<MatrixR> targets(target_variables_number);
+
+    for (Index j = 0; j < target_variables_number; ++j)
+        targets[j] = get_variable_data(target_variable_indices[j], used_sample_indices);
+
     #pragma omp parallel for schedule(dynamic)
     for (Index i = 0; i < input_variables_number; ++i)
     {
-        const Index input_variable_index = input_variable_indices[i];
-        const MatrixR input_variable_data = get_variable_data(input_variable_index, used_sample_indices);
+        const MatrixR input_variable_data = get_variable_data(input_variable_indices[i], used_sample_indices);
 
         for (Index j = 0; j < target_variables_number; ++j)
-        {
-            const Index target_variable_index = target_variable_indices[j];
-            const MatrixR target_variable_data = get_variable_data(target_variable_index, used_sample_indices);
-            correlations(i, j) = correlation_function(input_variable_data, target_variable_data);
-        }
+            correlations(i, j) = correlation_function(input_variable_data, targets[j]);
     }
 
     return correlations;
 }
 
-Tensor<Correlation, 2> TabularDataset::calculate_input_variable_correlations(
-    Correlation (*correlation_function)(const MatrixR&, const MatrixR&),
-    Correlation::Method method,
-    const string& method_name) const
+Tensor<Correlation, 2> TabularDataset::calculate_input_variable_correlations(Correlation::Method method,
+                                                                             const string& method_name) const
 {
     if (display) logging::info() << "Calculating " << method_name << " inputs correlations..." << "\n";
 
     const vector<Index> input_variable_indices = get_variable_indices(VariableRole::Input);
     const vector<Index> used_sample_indices = get_used_sample_indices();
 
-    const Index input_variables_number = input_variable_indices.size();
+    vector<MatrixR> inputs(input_variable_indices.size());
 
-    Tensor<Correlation, 2> correlations(input_variables_number, input_variables_number);
+    for (size_t i = 0; i < inputs.size(); ++i)
+        inputs[i] = get_variable_data(input_variable_indices[i], used_sample_indices);
 
-    for (Index i = 0; i < input_variables_number; ++i)
-    {
-        if (display) logging::info() << "Correlation " << i + 1 << " of " << input_variables_number << "\n";
-
-        const MatrixR input_i = get_variable_data(input_variable_indices[i], used_sample_indices);
-
-        if (is_constant(input_i)) continue;
-
-        correlations(i, i).set_perfect();
-        correlations(i, i).method = method;
-
-        for (Index j = i + 1; j < input_variables_number; ++j)
-        {
-            const MatrixR input_j = get_variable_data(input_variable_indices[j], used_sample_indices);
-
-            correlations(i, j) = correlation_function(input_i, input_j);
-
-            if (correlations(i, j).coefficient > 1.0f - EPSILON)
-                correlations(i, j).coefficient = 1.0f;
-
-            correlations(j, i) = correlations(i, j);
-        }
-    }
-
-    return correlations;
+    return correlation_matrix(inputs, method);
 }
 
 FeatureScaling TabularDataset::calculate_used_feature_scaling(VariableRole role) const
@@ -923,71 +955,16 @@ FeatureScaling TabularDataset::calculate_used_feature_scaling(VariableRole role)
     return scaling;
 }
 
-void TabularDataset::apply_scaler(Index feature_index, ScalerMethod method,
-                                  const Descriptives& desc, bool unscale)
+vector<Descriptives> TabularDataset::fit_scaling_descriptives(const vector<Index>& features) const
 {
-    // The explicit tabular inverse historically leaves these columns untouched.
-    if (unscale && method == ScalerMethod::StandardDeviation && abs(desc.standard_deviation) < EPSILON)
-        return;
+    vector<Index> samples = get_sample_indices(SampleRole::Training);
+    if (samples.empty()) samples = get_used_sample_indices();
+    if (storage_mode != StorageMode::BinaryFile) return descriptives(data, samples, features);
 
-    auto column = data.col(feature_index).array();
-    transform_scaling_column(column, method, desc, -1.0f, 1.0f, unscale);
-}
-
-vector<Descriptives> TabularDataset::scale_data()
-{
-    invalidate_data();
-    const Index features_number = get_features_number();
-
-    const vector<Descriptives> feature_descriptives = calculate_feature_descriptives();
-    const vector<ScalerMethod> feature_scalers = get_feature_scaler_methods();
-
-    #pragma omp parallel for
-    for (Index i = 0; i < features_number; ++i)
-        apply_scaler(i, feature_scalers[size_t(i)], feature_descriptives[i], false);
-
-    return feature_descriptives;
-}
-
-vector<Descriptives> TabularDataset::fit_scaling_descriptives(const vector<Index>& features,
-                                                              vector<Descriptives>& binary_descriptives) const
-{
-    if (storage_mode != StorageMode::BinaryFile || binary_descriptives.empty())
-    {
-        vector<Index> samples = get_sample_indices(SampleRole::Training);
-        if (samples.empty()) samples = get_used_sample_indices();
-        if (storage_mode != StorageMode::BinaryFile) return descriptives(data, samples, features);
-        binary_descriptives = compute_descriptives_streaming(samples);
-    }
-
+    const vector<Descriptives> columns = compute_descriptives_streaming(samples);
     vector<Descriptives> result(features.size());
-    ranges::transform(features, result.begin(), [&](Index column) { return binary_descriptives[size_t(column)]; });
+    ranges::transform(features, result.begin(), [&](Index column) { return columns[size_t(column)]; });
     return result;
-}
-
-vector<Descriptives> TabularDataset::scale_features(const string& variable_role)
-{
-    invalidate_data();
-    const vector<Index> feature_indices = get_feature_indices(variable_role);
-    const vector<ScalerMethod> scalers = get_feature_scaler_methods(string_to_variable_role(variable_role));
-    const auto feature_descriptives = fit_scaling_descriptives(feature_indices, cache_transform_descriptives);
-
-    if (storage_mode == StorageMode::BinaryFile)
-    {
-        if (cache_feature_transforms.empty())
-            cache_feature_transforms.assign(size_t(cache_columns_number), ScalerMethod::None);
-
-        for (size_t i = 0; i < feature_indices.size(); ++i)
-            cache_feature_transforms[size_t(feature_indices[i])] = scalers[i];
-
-        return feature_descriptives;
-    }
-
-    #pragma omp parallel for
-    for (Index i = 0; i < Index(feature_indices.size()); ++i)
-        apply_scaler(feature_indices[i], scalers[i], feature_descriptives[i], false);
-
-    return feature_descriptives;
 }
 
 FeatureScaling TabularDataset::prepare_training_scaling(
@@ -1027,10 +1004,7 @@ FeatureScaling TabularDataset::prepare_training_scaling(
             feature_descriptives.push_back(requested.descriptives[i * stride]);
     }
     else
-    {
-        vector<Descriptives> binary_descriptives;
-        feature_descriptives = fit_scaling_descriptives(feature_indices, binary_descriptives);
-    }
+        feature_descriptives = fit_scaling_descriptives(feature_indices);
 
     const vector<ScalerMethod> feature_scalers = get_feature_scaler_methods(role);
 
@@ -1110,40 +1084,11 @@ void TabularDataset::enable_device_residency()
         return Dataset::enable_device_residency();
 
     MatrixR staged = data;
-    for (Index row = 0; row < staged.rows(); ++row)
-        for (Index column = 0; column < staged.cols(); ++column)
-            staged(row, column) = apply_training_scaling(column, staged(row, column));
+    vector<Index> columns(static_cast<size_t>(staged.cols()));
+    iota(columns.begin(), columns.end(), Index(0));
+    apply_training_scaling(columns, staged.data(), staged.rows());
 
     upload_device_matrix(staged);
-}
-
-void TabularDataset::unscale_features(const string& variable_role,
-                                            const vector<Descriptives>& feature_descriptives)
-{
-    invalidate_data();
-    const vector<Index> feature_indices = get_feature_indices(variable_role);
-    const vector<ScalerMethod> scalers =
-        get_feature_scaler_methods(string_to_variable_role(variable_role));
-
-    if (storage_mode == StorageMode::BinaryFile)
-    {
-        if (cache_feature_transforms.empty()) return;
-
-        for (const Index feature_index : feature_indices)
-            cache_feature_transforms[size_t(feature_index)] = ScalerMethod::None;
-
-        if (ranges::all_of(cache_feature_transforms, [](ScalerMethod method) { return method == ScalerMethod::None; }))
-        {
-            cache_feature_transforms.clear();
-            cache_transform_descriptives.clear();
-        }
-
-        return;
-    }
-
-    #pragma omp parallel for
-    for (Index i = 0; i < Index(feature_indices.size()); ++i)
-        apply_scaler(feature_indices[i], scalers[i], feature_descriptives[i], true);
 }
 
 void TabularDataset::set_data_random()
@@ -1419,25 +1364,12 @@ void TabularDataset::impute_missing_values_unuse()
 {
     const Index samples_number = get_samples_number();
     const Index window_span = is_forecasting() ? past_time_steps + future_time_steps : 1;
-    vector<Index> missing_prefix(size_t(samples_number + 1), 0);
-    vector<float> row(storage_mode == StorageMode::BinaryFile ? size_t(cache_columns_number) : 0);
-    for (Index i = 0; i < samples_number; ++i)
-    {
-        bool missing;
-        if (storage_mode == StorageMode::BinaryFile)
-        {
-            cache_reader.read_at(span(row), uint64_t(i) * uint64_t(cache_columns_number) * sizeof(float));
-            missing = ranges::any_of(row, [](float value) { return isnan(value); });
-        }
-        else
-            missing = has_nan_row(i);
-        missing_prefix[size_t(i + 1)] = missing_prefix[size_t(i)] + Index(missing);
-    }
+    const vector<Index> missing_before = count_missing_rows(get_used_feature_indices());
 
     vector<Index> unused_samples;
     for (Index i = 0; i < samples_number; ++i)
         if (window_span > samples_number - i
-            || missing_prefix[size_t(i + window_span)] != missing_prefix[size_t(i)])
+            || missing_before[size_t(i + window_span)] != missing_before[size_t(i)])
             unused_samples.push_back(i);
     if (!unused_samples.empty()) set_sample_roles(unused_samples, SampleRole::None);
 }
@@ -1445,10 +1377,19 @@ void TabularDataset::impute_missing_values_unuse()
 void TabularDataset::unuse_samples_with_missing_targets(const vector<Index>& sample_indices,
                                                         const vector<Index>& target_feature_indices)
 {
-    for (const Index current_variable : target_feature_indices)
-        for (const Index current_sample : sample_indices)
-            if (isnan(data(current_sample, current_variable)))
-                set_sample_role(current_sample, "None");
+    // A forecasting sample is a window start; its targets are the rows fill_targets reads.
+    const Index rows_number = get_samples_number();
+    const Index first = is_forecasting() ? past_time_steps + (multi_target ? 0 : future_time_steps - 1) : 0;
+    const Index end = is_forecasting() ? past_time_steps + future_time_steps : 1;
+    const vector<Index> missing_before = count_missing_rows(target_feature_indices);
+
+    vector<Index> unused_samples;
+    ranges::copy_if(sample_indices, back_inserter(unused_samples), [&](Index sample)
+    {
+        return missing_before[size_t(min(sample + end, rows_number))]
+            != missing_before[size_t(min(sample + first, rows_number))];
+    });
+    if (!unused_samples.empty()) set_sample_roles(unused_samples, SampleRole::None);
 }
 
 void TabularDataset::impute_missing_values_statistic(const MissingValuesMethod& method)
@@ -1456,40 +1397,44 @@ void TabularDataset::impute_missing_values_statistic(const MissingValuesMethod& 
     require_in_memory_data("TabularDataset::impute_missing_values_statistic");
     invalidate_data();
 
-    const vector<Index> used_sample_indices = get_used_sample_indices();
-    const vector<Index> used_feature_indices = get_used_feature_indices();
     const vector<Index> target_feature_indices = get_feature_indices(VariableRole::Target);
+    const vector<Index> input_feature_indices = get_feature_indices(VariableRole::Input);
 
-    if (used_sample_indices.empty() || used_feature_indices.empty())
+    // Forecasting drops the windows with a missing target first; the lags of the
+    // windows that remain, target columns included, are then imputed like inputs.
+    if (is_forecasting())
+        unuse_samples_with_missing_targets(get_used_sample_indices(), target_feature_indices);
+
+    const vector<Index> used_rows = get_used_rows();
+    const vector<Index> used_feature_indices = get_used_feature_indices();
+
+    if (used_rows.empty() || used_feature_indices.empty())
         return;
 
     VectorR replacements = (method == MissingValuesMethod::Mean)
-        ? mean(data, used_sample_indices, used_feature_indices)
-        : median(data, used_sample_indices, used_feature_indices);
+        ? mean(data, used_rows, used_feature_indices)
+        : median(data, used_rows, used_feature_indices);
 
     // A feature missing in every used sample has no statistic; never write NaN or inf into data.
     replacements = replacements.unaryExpr([](const float value) { return isfinite(value) ? value : 0.0f; });
 
-    const Index samples_number = used_sample_indices.size();
     const Index features_number = used_feature_indices.size();
 
     for (Index j = 0; j < features_number; ++j)
     {
         const Index current_variable = used_feature_indices[j];
 
-        if (ranges::find(target_feature_indices, current_variable) != target_feature_indices.end())
+        if (ranges::find(target_feature_indices, current_variable) != target_feature_indices.end()
+            && !(is_forecasting() && ranges::find(input_feature_indices, current_variable) != input_feature_indices.end()))
             continue;
 
-        for (Index i = 0; i < samples_number; ++i)
-        {
-            const Index current_sample = used_sample_indices[i];
-
-            if (isnan(data(current_sample, current_variable)))
-                data(current_sample, current_variable) = replacements(j);
-        }
+        for (const Index row : used_rows)
+            if (isnan(data(row, current_variable)))
+                data(row, current_variable) = replacements(j);
     }
 
-    unuse_samples_with_missing_targets(used_sample_indices, target_feature_indices);
+    if (!is_forecasting())
+        unuse_samples_with_missing_targets(used_rows, target_feature_indices);
 }
 
 void TabularDataset::reuse_input_incomplete_rows_binary()
@@ -1503,33 +1448,33 @@ void TabularDataset::reuse_input_incomplete_rows_binary()
     const Index samples_number = get_samples_number();
     const uint64_t columns_number = uint64_t(cache_columns_number);
 
-    // Only the span of cache columns that covers every target is read per row.
+    // A used row is read only over the span of cache columns that covers every target.
+    // An unused row is read whole: it comes back only if the import set it aside for a missing value.
     const Index first_target = target_columns.empty() ? 0 : ranges::min(target_columns);
     const Index last_target = target_columns.empty() ? -1 : ranges::max(target_columns);
     vector<float> target_cells(size_t(last_target - first_target + 1));
+    vector<float> row(static_cast<size_t>(columns_number));
 
     bool roles_changed = false;
 
     for (Index sample = 0; sample < samples_number; ++sample)
     {
-        bool target_complete = true;
-
-        if (!target_columns.empty())
-        {
-            const uint64_t offset =
-                (uint64_t(sample) * columns_number + uint64_t(first_target)) * sizeof(float);
-            cache_reader.read_at(span(target_cells), offset);
-
-            target_complete = ranges::none_of(target_columns, [&](const Index column)
-            {
-                return isnan(target_cells[size_t(column - first_target)]);
-            });
-        }
-
         SampleRole& role = sample_roles[size_t(sample)];
+        const bool unused = role == SampleRole::None;
+        const Index first_column = unused ? 0 : first_target;
+        const span<float> cells = unused ? span(row) : span(target_cells);
+
+        if (!cells.empty())
+            cache_reader.read_at(cells, (uint64_t(sample) * columns_number + uint64_t(first_column)) * sizeof(float));
+
+        const bool target_complete = ranges::none_of(target_columns, [&](const Index column)
+        {
+            return isnan(cells[size_t(column - first_column)]);
+        });
 
         const SampleRole new_role = !target_complete ? SampleRole::None
-                                  : role == SampleRole::None ? SampleRole::Training
+                                  : unused && ranges::any_of(row, [](float value) { return isnan(value); })
+                                  ? SampleRole::Training
                                   : role;
 
         if (new_role == role) continue;
@@ -1546,7 +1491,7 @@ void TabularDataset::impute_missing_values_interpolate()
 {
     require_in_memory_data("TabularDataset::impute_missing_values_interpolate");
     invalidate_data();
-    const vector<Index> samples = get_used_sample_indices();
+    const vector<Index> rows = get_used_rows();
     vector<Index> features = get_feature_indices(VariableRole::Input);
     if (is_forecasting())
     {
@@ -1555,45 +1500,42 @@ void TabularDataset::impute_missing_values_interpolate()
     }
 
     for (const Index feature : features)
-        for (Index i = 0; i < ssize(samples);)
+        for (Index i = 0; i < ssize(rows);)
         {
-            if (!isnan(data(samples[size_t(i)], feature)))
+            if (!isnan(data(rows[size_t(i)], feature)))
             {
                 ++i;
                 continue;
             }
             const Index first = i;
-            while (i < ssize(samples) && isnan(data(samples[size_t(i)], feature))) ++i;
-            const float left = first > 0 ? data(samples[size_t(first - 1)], feature) : QUIET_NAN;
-            const float right = i < ssize(samples) ? data(samples[size_t(i)], feature) : QUIET_NAN;
+            while (i < ssize(rows) && isnan(data(rows[size_t(i)], feature))) ++i;
+            const float left = first > 0 ? data(rows[size_t(first - 1)], feature) : QUIET_NAN;
+            const float right = i < ssize(rows) ? data(rows[size_t(i)], feature) : QUIET_NAN;
             for (Index gap = first; gap < i; ++gap)
             {
                 float value = isnan(left) ? right : left;
                 if (!isnan(left) && !isnan(right))
-                {
-                    const float fraction = is_forecasting()
-                        ? float(gap - first + 1) / float(i - first + 1)
-                        : float(samples[size_t(gap)] - samples[size_t(first - 1)])
-                            / float(samples[size_t(i)] - samples[size_t(first - 1)]);
-                    value = lerp(left, right, fraction);
-                }
-                data(samples[size_t(gap)], feature) = value;
+                    value = lerp(left, right, float(rows[size_t(gap)] - rows[size_t(first - 1)])
+                                              / float(rows[size_t(i)] - rows[size_t(first - 1)]));
+                data(rows[size_t(gap)], feature) = value;
             }
         }
 
-    if (!is_forecasting())
-        unuse_samples_with_missing_targets(samples, get_feature_indices(VariableRole::Target));
+    unuse_samples_with_missing_targets(get_used_sample_indices(), get_feature_indices(VariableRole::Target));
 }
 
 void TabularDataset::scrub_missing_values()
 {
 
+    // Cached inputs are imputed as they are read. Forecasting never brings back unused
+    // windows: split gaps and tails are None by design.
     if (storage_mode == StorageMode::BinaryFile)
     {
-
         using enum MissingValuesMethod;
         if (is_forecasting() && missing_values_method == Unuse)
             impute_missing_values_unuse();
+        else if (is_forecasting())
+            unuse_samples_with_missing_targets(get_used_sample_indices(), get_feature_indices(VariableRole::Target));
         else if (missing_values_method != Unuse)
             reuse_input_incomplete_rows_binary();
 
@@ -1759,6 +1701,13 @@ void TabularDataset::resize_input_shape(Index feature_count)
 {
     set_shape(VariableRole::Input, is_forecasting() ? Shape{past_time_steps, feature_count}
                                                    : Shape{feature_count});
+}
+
+void TabularDataset::resize_target_shape(Index feature_count)
+{
+    set_shape(VariableRole::Target, {is_forecasting() && multi_target
+        ? detail::checked_index_multiply(feature_count, future_time_steps, "Forecasting targets")
+        : feature_count});
 }
 
 Tensor3 TabularDataset::get_sequence_data(const string& sample_role, const string& feature_role) const
@@ -1929,17 +1878,14 @@ void TabularDataset::fill_batch(Batch& batch,
                      multi_target ? future_time_steps : 1, "Forecasting targets")}),
              "TabularDataset batch shape does not match the forecasting window.");
 
-    if (batch.input.type != Type::BF16
-        && (mode != FillMode::Inference || training_transforms.empty())
+    if ((mode != FillMode::Inference || training_transforms.empty())
         && can_device_gather(batch, features))
     {
+        // The windows fill_inputs and fill_targets read on the host.
         DeviceGather& gather = start_device_gather(batch, sample_indices, features);
-        gather.window_past = past_time_steps;
-        gather.window_future = future_time_steps;
-        gather.window_features = ssize(input_indices);
-        gather.window_target_cols = ssize(target_indices);
-        gather.window_multi_target = multi_target;
-        gather.window_matrix_rows = get_samples_number();
+        gather.input_window = {0, past_time_steps, false};
+        gather.target_window = {past_time_steps + (multi_target ? 0 : future_time_steps - 1),
+                                multi_target ? future_time_steps : 1, multi_target};
         return;
     }
 

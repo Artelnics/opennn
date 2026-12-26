@@ -48,19 +48,22 @@ struct BatchSlot
 
 struct DeviceGather
 {
+    // Each sample takes `steps` rows from its own row plus row_offset, step-major
+    // unless feature_major; rows past the end of the data are zero.
+    struct Window
+    {
+        Index row_offset = 0;
+        Index steps = 1;
+        bool feature_major = false;
+    };
+
     vector<int> row_indices;
     Index input_col_offset = 0;
     Index target_col_offset = 0;
 
-    Index window_past = 0;
-    Index window_future = 0;
-    Index window_features = 0;
-    Index window_target_cols = 0;
-    Index window_matrix_rows = 0;
-    bool window_multi_target = false;
+    Window input_window;
+    Window target_window;
 };
-
-bool bf16_host_input_cast_enabled() noexcept;
 
 struct PackedImageInput
 {
@@ -145,7 +148,6 @@ struct Batch
     void record_h2d_done(DeviceStream);
 
     device::PinnedBuffer input_host_bf16;
-    Buffer fp32_staging{Device::CUDA};
 
     device::CudaEvent h2d_done_event;
     bool h2d_done_recorded = false;

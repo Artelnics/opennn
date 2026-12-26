@@ -823,7 +823,6 @@ TEST_F(SGDTest, Determinism)
     SGD sgd_first(&loss_first);
     sgd_first.set_initial_learning_rate(0.05f);
     sgd_first.set_batch_size(16);
-    sgd_first.set_workers_number(1);
     sgd_first.set_maximum_epochs(50);
     sgd_first.set_display(false);
     const type error_first = sgd_first.train().get_training_error();
@@ -838,7 +837,6 @@ TEST_F(SGDTest, Determinism)
     SGD sgd_second(&loss_second);
     sgd_second.set_initial_learning_rate(0.05f);
     sgd_second.set_batch_size(16);
-    sgd_second.set_workers_number(1);
     sgd_second.set_maximum_epochs(50);
     sgd_second.set_display(false);
     const type error_second = sgd_second.train().get_training_error();
@@ -866,7 +864,6 @@ TEST_F(SGDTest, RepeatedTrainingResetsState)
     sgd.set_initial_decay(0.01f);
     sgd.set_momentum(0.9f);
     sgd.set_batch_size(16);
-    sgd.set_workers_number(1);
     sgd.set_maximum_epochs(20);
     sgd.set_display(false);
 
@@ -951,17 +948,22 @@ void expect_sample_weighted_epoch_metrics(Device device, Type dtype,
                                    << " resident=" << resident << " callbacks=" << callbacks);
     Configuration::instance().set(device, dtype);
 
-    // Seventeen complete batches exercise both graph pipelines and a single
-    // remaining slot. Distinct tail targets expose omitted or misweighted tails.
-    TabularDataset dataset(40, {1}, {1});
-    MatrixR data = MatrixR::Zero(40, 2);
-    for (Index i = 0; i < 40; ++i) data(i, 1) = float(1 + i % 5);
-    data(34, 1) = 9.0f;
-    data(39, 1) = 11.0f;
+    // Batches above 64 samples train two per graph launch, so five complete
+    // batches exercise both graph pipelines and a single remaining slot.
+    // Distinct tail targets expose omitted or misweighted tails.
+    constexpr Index batch_size = 65;
+    constexpr Index training_samples = 5 * batch_size + 1;
+    constexpr Index validation_samples = batch_size + 1;
+    constexpr Index samples = training_samples + validation_samples;
+    TabularDataset dataset(samples, {1}, {1});
+    MatrixR data = MatrixR::Zero(samples, 2);
+    for (Index i = 0; i < samples; ++i) data(i, 1) = float(1 + i % 5);
+    data(training_samples - 1, 1) = 9.0f;
+    data(samples - 1, 1) = 11.0f;
     dataset.set_data(data);
     dataset.set_variable_scalers("None");
     dataset.set_sample_roles(SampleRole::Training);
-    for (Index i = 35; i < 40; ++i) dataset.set_sample_role(i, SampleRole::Validation);
+    for (Index i = training_samples; i < samples; ++i) dataset.set_sample_role(i, SampleRole::Validation);
     if (resident) dataset.set_storage_mode(Dataset::StorageMode::GPUPersistantData);
 
     ApproximationNetwork network({1}, {}, {1});
@@ -970,7 +972,7 @@ void expect_sample_weighted_epoch_metrics(Device device, Type dtype,
     loss.set_error(Loss::Error::MeanSquaredError);
     SGD optimizer(&loss);
     optimizer.set_initial_learning_rate(0.0f);
-    optimizer.set_batch_size(2);
+    optimizer.set_batch_size(batch_size);
     optimizer.set_maximum_epochs(2);
     optimizer.set_display(false);
     optimizer.set_shuffle(false);
@@ -982,14 +984,16 @@ void expect_sample_weighted_epoch_metrics(Device device, Type dtype,
 
     const TrainingResult result = optimizer.train();
     ASSERT_EQ(result.get_epochs_number(), 2);
-    const float expected_training = 0.5f * data.col(1).head(35).squaredNorm() / 35.0f;
-    const float expected_validation = 0.5f * data.col(1).tail(5).squaredNorm() / 5.0f;
+    const float expected_training =
+        0.5f * data.col(1).head(training_samples).squaredNorm() / float(training_samples);
+    const float expected_validation =
+        0.5f * data.col(1).tail(validation_samples).squaredNorm() / float(validation_samples);
     for (Index epoch = 0; epoch < result.get_epochs_number(); ++epoch)
     {
         EXPECT_NEAR(result.training_error_history(epoch), expected_training, 2.0e-3f);
         EXPECT_NEAR(result.validation_error_history(epoch), expected_validation, 2.0e-3f);
     }
-    EXPECT_EQ(batch_callbacks, callbacks ? 36 : 0);
+    EXPECT_EQ(batch_callbacks, callbacks ? 2 * (5 + 1) : 0);
     EXPECT_FALSE(optimizer.get_cuda_graph_capture_failed());
     EXPECT_TRUE(dataset.get_data().isApprox(data, 0.0f));
     EXPECT_FALSE(dataset.is_device_resident());
@@ -1002,10 +1006,39 @@ TEST_F(SGDTest, RemainderMetricsAndCallbacksMatchAllSamplesCPU)
         expect_sample_weighted_epoch_metrics(Device::CPU, Type::FP32, false, false, callbacks);
 }
 
+// The host path skips a batch whose error is NaN. An epoch where every batch,
+// the tail included, is NaN reports NaN rather than 0, so it cannot stop with
+// LossGoal.
+TEST_F(SGDTest, DivergedEpochReportsNaNAndNoLossGoalCPU)
+{
+    TabularDataset dataset(9, {2}, {1});
+    dataset.set_data_random();
+    dataset.set_sample_roles(SampleRole::Training);
+
+    ApproximationNetwork network({2}, {3}, {1});
+    network.set_parameters(VectorR::Constant(network.get_parameters_buffer_size(), QUIET_NAN));
+
+    Loss loss(&network, &dataset);
+    loss.set_error(Loss::Error::MeanSquaredError);
+
+    SGD optimizer(&loss);
+    optimizer.set_batch_size(4);
+    optimizer.set_maximum_epochs(2);
+    optimizer.set_loss_goal(1.0e-3f);
+    optimizer.set_display(false);
+
+    const TrainingResult result = optimizer.train();
+
+    ASSERT_TRUE(result.stopping_condition.has_value());
+    EXPECT_EQ(*result.stopping_condition, StoppingCondition::MaximumEpochsNumber);
+    ASSERT_EQ(result.get_epochs_number(), 2);
+    for (Index epoch = 0; epoch < result.get_epochs_number(); ++epoch)
+        EXPECT_TRUE(isnan(result.training_error_history(epoch))) << "epoch " << epoch;
+}
+
 TEST_F(SGDTest, RemainderMetricsAndCallbacksMatchAllSamplesCUDA)
 {
     if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
-    const ScopedEnvironmentVariable graph_group_size("OPENNN_RNN_GRAPH_GROUP", "8");
     for (Type dtype : {Type::FP32, Type::BF16})
     {
         if (dtype == Type::BF16 && device::cuda_compute_capability() < 80) continue;

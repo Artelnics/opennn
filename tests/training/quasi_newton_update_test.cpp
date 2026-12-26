@@ -35,9 +35,9 @@ TEST(QuasiNewtonUpdate, MatchesProductFormAndSecantEquation)
             const float scale = std::pow(10.0f, float(trial % 5 - 2));
             step *= scale;
             gradient *= scale;
-            MatrixR updated(n, n);
+            MatrixR updated = previous;
             VectorR work(n);
-            ASSERT_TRUE(detail::bfgs_inverse_update(previous, step, gradient, updated, work));
+            ASSERT_TRUE(detail::bfgs_inverse_update(updated, step, gradient, work));
             const Eigen::MatrixXd expected = product_form(previous, step, gradient);
             EXPECT_LE((updated.cast<double>() - expected).norm(), 2.0e-5 * std::max(1.0, expected.norm()));
             EXPECT_LE((updated * gradient - step).norm(), 2.0e-4f * step.norm());
@@ -53,20 +53,19 @@ TEST(QuasiNewtonUpdate, RemainsStableAcrossRepeatedUpdates)
     std::normal_distribution<float> normal;
     VectorR diagonal(6);
     diagonal << 0.1f, 0.3f, 1.0f, 3.0f, 10.0f, 30.0f;
-    MatrixR previous = MatrixR::Identity(6, 6), updated(6, 6);
+    MatrixR inverse_hessian = MatrixR::Identity(6, 6);
     VectorR work(6);
     for (int iteration = 0; iteration < 60; ++iteration)
     {
         SCOPED_TRACE(iteration);
         const VectorR step = VectorR::NullaryExpr(6, [&] { return normal(generator); });
         const VectorR gradient = diagonal.array() * step.array();
-        const Eigen::MatrixXd expected = product_form(previous, step, gradient);
-        ASSERT_TRUE(detail::bfgs_inverse_update(previous, step, gradient, updated, work));
-        EXPECT_LE((updated.cast<double>() - expected).norm(), 5.0e-5 * expected.norm());
-        EXPECT_LE((updated * gradient - step).norm(), 2.0e-4f * step.norm());
-        Eigen::LLT<MatrixR> factorization(updated);
+        const Eigen::MatrixXd expected = product_form(inverse_hessian, step, gradient);
+        ASSERT_TRUE(detail::bfgs_inverse_update(inverse_hessian, step, gradient, work));
+        EXPECT_LE((inverse_hessian.cast<double>() - expected).norm(), 5.0e-5 * expected.norm());
+        EXPECT_LE((inverse_hessian * gradient - step).norm(), 2.0e-4f * step.norm());
+        Eigen::LLT<MatrixR> factorization(inverse_hessian);
         EXPECT_EQ(factorization.info(), Eigen::Success);
-        previous.swap(updated);
     }
 }
 
@@ -78,13 +77,13 @@ TEST(QuasiNewtonUpdate, KeepsPreviousMatrixWhenCurvatureIsTooSmall)
     for (float curvature : {-1.0f, 0.0f, EPSILON / 2, EPSILON})
     {
         gradient << curvature, 1.0f;
-        MatrixR updated = MatrixR::Constant(2, 2, 99.0f);
-        EXPECT_FALSE(detail::bfgs_inverse_update(previous, step, gradient, updated, work));
+        MatrixR updated = previous;
+        EXPECT_FALSE(detail::bfgs_inverse_update(updated, step, gradient, work));
         EXPECT_TRUE((updated.array() == previous.array()).all());
     }
     gradient << 2 * EPSILON, 1.0f;
-    MatrixR updated(2, 2);
-    EXPECT_TRUE(detail::bfgs_inverse_update(previous, step, gradient, updated, work));
+    MatrixR updated = previous;
+    EXPECT_TRUE(detail::bfgs_inverse_update(updated, step, gradient, work));
     EXPECT_TRUE(updated.allFinite());
 }
 
@@ -95,20 +94,23 @@ TEST(QuasiNewtonUpdate, KeepsPreviousMatrixWhenHessianCurvatureIsUnusable)
     for (float diagonal : {-1.0f, 0.0f, EPSILON / 4})
     {
         const MatrixR previous = diagonal * MatrixR::Identity(2, 2);
-        MatrixR updated(2, 2);
-        EXPECT_FALSE(detail::bfgs_inverse_update(previous, step, gradient, updated, work));
+        MatrixR updated = previous;
+        EXPECT_FALSE(detail::bfgs_inverse_update(updated, step, gradient, work));
         EXPECT_TRUE((updated.array() == previous.array()).all());
     }
 }
 
-TEST(QuasiNewtonUpdate, RejectsNonfiniteInputsAndRestoresOverflowingOutput)
+TEST(QuasiNewtonUpdate, RejectsNonfiniteInputsAndOverflowingUpdates)
 {
-    const MatrixR previous = MatrixR::Identity(2, 2);
+    // Not the identity, so an update that reset the matrix would show.
+    MatrixR previous(2, 2);
+    previous << 2.0f, 0.5f,
+                0.5f, 1.0f;
     for (int scenario = 0; scenario < 4; ++scenario)
     {
         SCOPED_TRACE(scenario);
         VectorR step = VectorR::Ones(2), gradient = step, work(2);
-        MatrixR updated(2, 2);
+        MatrixR updated = previous;
         if (scenario == 0) step(0) = std::numeric_limits<float>::quiet_NaN();
         if (scenario == 1) gradient(0) = std::numeric_limits<float>::infinity();
         if (scenario == 2) gradient.setConstant(std::numeric_limits<float>::max());
@@ -117,7 +119,7 @@ TEST(QuasiNewtonUpdate, RejectsNonfiniteInputsAndRestoresOverflowingOutput)
             step << 1.0e30f, 1.0f;
             gradient << 0.0f, 1.0f;
         }
-        EXPECT_FALSE(detail::bfgs_inverse_update(previous, step, gradient, updated, work));
+        EXPECT_FALSE(detail::bfgs_inverse_update(updated, step, gradient, work));
         EXPECT_TRUE((updated.array() == previous.array()).all());
     }
 }

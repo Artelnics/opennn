@@ -255,7 +255,10 @@ public:
 
     void set_input_shape(const Shape&);
 
+    // Drops the layers, the variables and the parameter and state storage.
     void clear();
+    // Takes src's layers, variables, parameter and state storage and compiled
+    // configuration, so it runs without another compile(); src is left empty.
     void steal_from(Network& src);
 
     Index get_layers_number() const noexcept { return ssize(layers); }
@@ -317,7 +320,13 @@ public:
     void link_states(Device);
     MatrixR calculate_outputs(const vector<TensorView>&);
 
+    // The overloads that take outputs reuse its storage when its shape already
+    // matches; it must not alias the inputs.
     void calculate_outputs(const vector<TensorView>&, MatrixR& outputs);
+
+    // Runs on a ForwardPropagation the caller keeps, built for this batch size,
+    // so repeated calls reuse its arena.
+    void calculate_outputs(const vector<TensorView>&, ForwardPropagation&, MatrixR& outputs);
 
     TensorView calculate_outputs_resident(const vector<TensorView>&,
                                           ForwardPropagation&,
@@ -463,11 +472,6 @@ private:
     void compile(EffectiveConfig, bool allocate_parameter_master = true);
 
     void read_parameters_bf16_inference_binary(const filesystem::path&, Index parameters_number);
-
-    MatrixR calculate_outputs_device(const vector<TensorView>&, ForwardPropagation&);
-
-    void calculate_outputs_device(const vector<TensorView>&, ForwardPropagation&,
-                                  MatrixR& outputs);
 
     void initialize_parameters(void (Operator::*)());
 

@@ -315,8 +315,6 @@ vector<string> ModelExpression::split_expression_lines(const string& expression)
     {
         if (trim_view(line_view).empty())
             continue;
-        if (line_view.find('{') != string_view::npos)
-            break;
 
         string line(line_view);
         if (line.back() != ';')
@@ -325,6 +323,32 @@ vector<string> ModelExpression::split_expression_lines(const string& expression)
     }
 
     return lines;
+}
+
+// Every layer writer emits an activation as a call, and sanitized identifiers
+// cannot contain '(', so a variable named after an activation is no call.
+static bool calls_softmax(string_view expression)
+{
+    return expression.find("Softmax(") != string_view::npos;
+}
+
+// The exporters chain each layer into the next, so they accept only a sequential
+// network made of the layer types they know how to write.
+static void check_exportable(const Network& network, span<const LayerType> supported, string_view where)
+{
+    const auto& layers = network.get_layers();
+    const vector<string> layer_labels = network.get_layer_labels();
+
+    for (size_t stage = 0; stage < layers.size(); ++stage)
+    {
+        const LayerType layer_type = layers[stage]->get_type();
+        const auto& sources = network.get_source_layers()[stage];
+        throw_if(sources.size() != 1 || sources.front() != Index(stage) - 1,
+                 "ModelExpression: layer '{}' does not follow the previous layer.", layer_labels[stage]);
+        throw_if(ranges::find(supported, layer_type) == supported.end(),
+                 "ModelExpression: layer '{}' ({}) is not supported {}.",
+                 layer_labels[stage], layer_type_map().to_string(layer_type), where);
+    }
 }
 
 ModelExpression::ExportNames ModelExpression::collect_names() const
@@ -340,19 +364,29 @@ ModelExpression::ExportNames ModelExpression::collect_names() const
     names.fixed_inputs = fix_names(names.inputs, "input_");
     names.fixed_outputs = fix_names(names.outputs, "output_");
 
+    // An auto-associative network names its outputs after its inputs. Declaring a
+    // local twice does not compile, an output field would share the input's page
+    // id, and assigning over an input clobbers a value a later line still reads,
+    // so those outputs get identifiers of their own. names.outputs keeps the
+    // network's names as labels.
+    const unordered_set<string> input_identifiers(names.fixed_inputs.begin(), names.fixed_inputs.end());
+    unordered_set<string> taken = input_identifiers;
+    taken.insert(names.fixed_outputs.begin(), names.fixed_outputs.end());
+    for (string& output : names.fixed_outputs)
+    {
+        if (!input_identifiers.contains(output)) continue;
+        string renamed = output + "_output";
+        while (!taken.insert(renamed).second) renamed += '_';
+        output = std::move(renamed);
+    }
+
     return names;
 }
 
 void ModelExpression::check_parameters_are_finite() const
 {
-    if (network->get_parameters_device() != Device::CPU)
-        return;
-
-    const ConstVectorMap parameters = network->get_parameters_map();
-
-    for (Index i = 0; i < parameters.size(); ++i)
-        throw_if(!isfinite(parameters(i)),
-                 "ModelExpression: network parameters contain NaN or Inf; cannot export a valid model.");
+    throw_if(!network->get_parameters_map().allFinite(),
+             "ModelExpression: network parameters contain NaN or Inf; cannot export a valid model.");
 }
 
 string ModelExpression::build_expression() const
@@ -363,10 +397,15 @@ string ModelExpression::build_expression() const
 string ModelExpression::build_expression(const vector<string>& input_names,
                                          const vector<string>& output_names) const
 {
-    const Network::HostAccess host_parameters(
-        *const_cast<Network*>(network));
+    // Batch normalization folds its running statistics, which are states, into
+    // the convolution weights, so both buffers have to be on the host.
+    const Network::HostAccess host_parameters(*const_cast<Network*>(network));
+    const auto host_states = Network::HostAccess::for_states(*const_cast<Network*>(network));
 
-    const vector<string> layer_labels = network->get_layer_labels();
+    static constexpr array<LayerType, 9> supported{LayerType::Scaling, LayerType::Dense, LayerType::Convolutional,
+                                                   LayerType::Pooling, LayerType::Flatten, LayerType::Recurrent,
+                                                   LayerType::LSTM, LayerType::Unscaling, LayerType::Clamping};
+    check_exportable(*network, supported, "for export");
 
     check_parameters_are_finite();
 
@@ -409,18 +448,8 @@ string ModelExpression::build_expression(const vector<string>& input_names,
     ostringstream buffer;
     for (size_t stage = 0; stage < layers.size(); ++stage)
     {
-        const LayerType layer_type = layers[stage]->get_type();
-        const auto& sources = network->get_source_layers()[stage];
-        throw_if(sources.size() != 1 || sources.front() != Index(stage) - 1,
-                 "ModelExpression: layer '{}' does not follow the previous layer.", layer_labels[stage]);
-        throw_if(!is_one_of(layer_type, LayerType::Scaling, LayerType::Dense, LayerType::Convolutional,
-                            LayerType::Pooling, LayerType::Flatten, LayerType::Recurrent, LayerType::LSTM,
-                            LayerType::Unscaling, LayerType::Clamping),
-                 "ModelExpression: layer '{}' ({}) is not supported for export.",
-                        layer_labels[stage], layer_type_map().to_string(layer_type));
-
         const string layer_expression = layers[stage]->write_expression(bindings[stage], bindings[stage + 1]);
-        throw_if(stage + 1 < layers.size() && layer_expression.find("Softmax") != string::npos,
+        throw_if(stage + 1 < layers.size() && calls_softmax(layer_expression),
                  "ModelExpression: Softmax in a hidden layer is not supported for export.");
         // Flatten and disabled clamping pass the values through in their existing order.
         if (layer_expression.empty())
@@ -430,38 +459,6 @@ string ModelExpression::build_expression(const vector<string>& input_names,
     }
 
     return buffer.str();
-}
-
-vector<string> ModelExpression::prepare_body_lines(const string& expression)
-{
-    vector<string> lines = split_expression_lines(expression);
-    rename_spaced_var_definitions(lines);
-    return lines;
-}
-
-void ModelExpression::rename_spaced_var_definitions(vector<string>& lines)
-{
-    for (size_t i = 0; i < lines.size(); ++i)
-    {
-        const size_t equal_pos = lines[i].find('=');
-        if (equal_pos == string::npos) continue;
-
-        const string var_def = lines[i].substr(0, equal_pos);
-
-        const size_t first = var_def.find_first_not_of(" \t");
-        if (first == string::npos) continue;
-
-        const size_t last = var_def.find_last_not_of(" \t");
-        const string clean_var = var_def.substr(first, (last - first + 1));
-
-        if (clean_var.find(' ') == string::npos) continue;
-
-        string fixed_var = clean_var;
-        ranges::replace(fixed_var, ' ', '_');
-
-        for (size_t j = 0; j < lines.size(); ++j)
-            replace(lines[j], clean_var, fixed_var);
-    }
 }
 
 const EnumMap<ActivationFunction>& embedded_activation_map()
@@ -624,13 +621,13 @@ string ModelExpression::get_expression_c() const
     // Layer writers receive the unique identifiers from the outset: renaming the
     // expression afterwards cannot tell apart two inputs that share a name.
     const string expression = build_expression(names.fixed_inputs, names.fixed_outputs);
-    const vector<string> lines = prepare_body_lines(expression);
-    const bool has_softmax = expression.find("Softmax") != string::npos;
+    const vector<string> lines = split_expression_lines(expression);
+    const bool has_softmax = calls_softmax(expression);
 
     ostringstream buffer;
     emit_c_prelude(buffer, names);
     emit_activations(buffer, expression, &ActivationBodies::c, {"Identity"});
-    emit_c_calculate_outputs(buffer, expression, lines, has_softmax, names);
+    emit_c_calculate_outputs(buffer, lines, has_softmax, names);
     emit_c_main(buffer, names);
     return buffer.str();
 }
@@ -668,18 +665,15 @@ void ModelExpression::emit_activations(ostringstream& buffer,
 }
 
 void ModelExpression::emit_c_calculate_outputs(ostringstream& buffer,
-                                               const string& expression,
                                                const vector<string>& lines,
                                                bool has_softmax,
                                                const ExportNames& names) const
 {
-    const vector<string>& input_names = names.inputs;
-    const vector<string>& output_names = names.outputs;
     const vector<string>& fixed_input_names = names.fixed_inputs;
     const vector<string>& fixed_output_names = names.fixed_outputs;
 
-    const Index inputs_number = input_names.size();
-    const Index outputs_number = output_names.size();
+    const Index inputs_number = ssize(names.inputs);
+    const Index outputs_number = ssize(names.outputs);
 
     buffer << "float* calculate_outputs(const float* inputs)\n{\n";
 
@@ -691,14 +685,6 @@ void ModelExpression::emit_c_calculate_outputs(ostringstream& buffer,
     const LanguageSyntax syntax = language_syntax(ProgrammingLanguage::C, outputs_number);
 
     emit_body_lines(buffer, lines, syntax, nullptr);
-
-    const vector<string> fixed_outputs = fix_output_names(expression, output_names, ProgrammingLanguage::C);
-    if (!fixed_outputs.empty())
-    {
-        buffer << "\n";
-        for (const string& l : fixed_outputs)
-            buffer << "\t" << l << "\n";
-    }
 
     buffer << "\n\tstatic float out[" << outputs_number << "];\n\n";
 
@@ -857,8 +843,8 @@ constexpr const char* nn_clamp_source =
 
 string ModelExpression::get_expression_c_embedded() const
 {
-    const Network::HostAccess host_parameters(
-        *const_cast<Network*>(network));
+    const Network::HostAccess host_parameters(*const_cast<Network*>(network));
+    const auto host_states = Network::HostAccess::for_states(*const_cast<Network*>(network));
 
     const ExportNames names = collect_names();
 
@@ -871,6 +857,10 @@ string ModelExpression::get_expression_c_embedded() const
 
         throw_if(layers_number == 0,
                  "ModelExpression: the network is empty.");
+
+        static constexpr array<LayerType, 6> supported{LayerType::Scaling, LayerType::Unscaling, LayerType::Dense,
+                                                       LayerType::Clamping, LayerType::Recurrent, LayerType::LSTM};
+        check_exportable(*network, supported, "in embedded export");
 
         check_parameters_are_finite();
 
@@ -1040,6 +1030,10 @@ string ModelExpression::get_expression_c_embedded() const
                 throw_if(
                     dense->get_batch_normalization(),
                     "ModelExpression: batch normalization is not supported in the exported model.");
+
+                throw_if(
+                    dense->get_gated(),
+                    "ModelExpression: gated (SwiGLU) mode is not supported in the exported model.");
 
                 const vector<TensorView>& parameter_views =
                     dense->get_parameter_views();
@@ -1356,14 +1350,6 @@ string ModelExpression::get_expression_c_embedded() const
                         ? time_steps * hidden
                         : hidden);
             }
-            else
-            {
-                throw runtime_error(
-                    format(
-                        "ModelExpression: layer '{}' ({}) is not supported in embedded export.",
-                        layer_labels[i],
-                        layer_type_map().to_string(layer_type)));
-            }
         }
 
         throw_if(
@@ -1537,7 +1523,7 @@ string ModelExpression::get_expression_php() const
             php_expression += expression[cursor++];
     }
 
-    const bool has_softmax = expression.find("Softmax") != string::npos;
+    const bool has_softmax = calls_softmax(expression);
 
     ostringstream buffer;
     emit_php_prelude(buffer, names);
@@ -1592,6 +1578,20 @@ void ModelExpression::emit_php_body(ostringstream& buffer, const vector<string>&
     }
 }
 
+static string php_string_literal(string_view text)
+{
+    string out;
+    out.reserve(text.size());
+
+    for (const char character : text)
+    {
+        if (character == '\\' || character == '\'') out += '\\';
+        out += character;
+    }
+
+    return out;
+}
+
 void ModelExpression::emit_php_response(ostringstream& buffer, const ExportNames& names) const
 {
     const vector<string>& output_names = names.outputs;
@@ -1600,7 +1600,7 @@ void ModelExpression::emit_php_response(ostringstream& buffer, const ExportNames
     buffer << "\n$response = ['status' => 200,  'status_message' => 'ok'";
 
     for (size_t i = 0; i < output_names.size(); ++i)
-        buffer << ", '" << output_names[i] << "' => $" << fixed_output_names[i];
+        buffer << ", '" << php_string_literal(output_names[i]) << "' => $" << fixed_output_names[i];
 
     buffer << "];\n\n"
               "$json_response_pretty = json_encode($response, JSON_PRETTY_PRINT);\n"
@@ -1614,17 +1614,11 @@ string ModelExpression::get_expression_javascript() const
 {
     const ExportNames names = collect_names();
 
-    const vector<string>& output_names = names.outputs;
-    const vector<string>& fixes_output_names = names.fixed_outputs;
+    const string expression = build_expression(names.fixed_inputs, names.fixed_outputs);
+    const vector<string> lines = split_expression_lines(expression);
 
-    string expression = build_expression(names.fixed_inputs, fixes_output_names);
-    replace(expression, "[", "_");
-    replace(expression, "]", "_");
-
-    const vector<string> lines = prepare_body_lines(expression);
-
-    const bool has_softmax = expression.find("Softmax") != string::npos;
-    const bool use_category_select = output_names.size() > 5;
+    const bool has_softmax = calls_softmax(expression);
+    const bool use_category_select = names.outputs.size() > 5;
 
     ostringstream buffer;
     emit_js_prelude(buffer, names);
@@ -1743,8 +1737,8 @@ void ModelExpression::emit_js_inputs_html(ostringstream& buffer, const ExportNam
 
 void ModelExpression::emit_js_outputs_html(ostringstream& buffer, bool use_category_select, const ExportNames& names) const
 {
-    const vector<string> output_names = network->get_output_feature_names();
-    const vector<string> fixes_output_names = fix_names(output_names, "output_");
+    const vector<string>& output_names = names.outputs;
+    const vector<string>& fixes_output_names = names.fixed_outputs;
 
     const Index outputs_number = output_names.size();
 
@@ -1860,10 +1854,6 @@ void ModelExpression::emit_js_runtime(ostringstream& buffer,
             return line;
         });
 
-    const vector<string> fixed_outputs = fix_output_names(expression, fixes_output_names, ProgrammingLanguage::JavaScript);
-    for (const string& l : fixed_outputs)
-        buffer << l << "\n";
-
     buffer << "\tvar out = [];\n";
     for (Index i = 0; i < outputs_number; ++i)
         buffer << "\tout.push(" << fixes_output_names[i] << ");\n";
@@ -1882,25 +1872,16 @@ void ModelExpression::emit_js_runtime(ostringstream& buffer,
 
 string ModelExpression::get_expression_csharp() const
 {
-    ExportNames names = collect_names();
-
-    // An auto-associative network names its outputs after its inputs. C# rejects
-    // declaring a local twice, and assigning over an input could clobber a value a
-    // later line still reads, so those outputs get names of their own. Main still
-    // labels them with the network's names.
-    const unordered_set<string> input_identifiers(names.fixed_inputs.begin(), names.fixed_inputs.end());
-    for (size_t i = 0; i < names.outputs.size(); ++i)
-        if (input_identifiers.contains(names.fixed_outputs[i]))
-            names.outputs[i] = names.fixed_outputs[i] = names.fixed_outputs[i] + "_output";
+    const ExportNames names = collect_names();
 
     const string expression = build_expression(names.fixed_inputs, names.fixed_outputs);
-    const vector<string> lines = prepare_body_lines(expression);
-    const bool has_softmax = expression.find("Softmax") != string::npos;
+    const vector<string> lines = split_expression_lines(expression);
+    const bool has_softmax = calls_softmax(expression);
 
     ostringstream buffer;
     emit_csharp_prelude(buffer, names);
     emit_activations(buffer, expression, &ActivationBodies::csharp, {"Identity"});
-    emit_csharp_calculate_outputs(buffer, expression, lines, has_softmax, names);
+    emit_csharp_calculate_outputs(buffer, lines, has_softmax, names);
     emit_csharp_main(buffer, names);
     buffer << "}\n";
     return buffer.str();
@@ -1920,7 +1901,6 @@ void ModelExpression::emit_csharp_prelude(ostringstream& buffer, const ExportNam
 }
 
 void ModelExpression::emit_csharp_calculate_outputs(ostringstream& buffer,
-                                                    const string& expression,
                                                     const vector<string>& lines,
                                                     bool has_softmax,
                                                     const ExportNames& names) const
@@ -1967,14 +1947,6 @@ void ModelExpression::emit_csharp_calculate_outputs(ostringstream& buffer,
             return line;
         });
 
-    const vector<string> fixed_outputs = fix_output_names(expression, names.outputs, ProgrammingLanguage::CSharp);
-    if (!fixed_outputs.empty())
-    {
-        buffer << "\n";
-        for (const string& l : fixed_outputs)
-            buffer << "\t\t" << l << "\n";
-    }
-
     buffer << "\n\t\tdouble[] outputs = new double[" << outputs_number << "];\n\n";
 
     for (Index i = 0; i < outputs_number; ++i)
@@ -1989,28 +1961,25 @@ void ModelExpression::emit_csharp_calculate_outputs(ostringstream& buffer,
 void ModelExpression::emit_csharp_main(ostringstream& buffer, const ExportNames& names) const
 {
     const vector<string>& input_names = names.inputs;
-    const vector<string> output_names = network->get_output_feature_names();
+    const vector<string>& output_names = names.outputs;
 
     const Index inputs_number = input_names.size();
-    const Index outputs_number = names.outputs.size();
+    const Index outputs_number = output_names.size();
 
     buffer << "#if !OPENNN_EXPORT_NO_MAIN\n"
               "\tpublic static void Main()\n\t{\n"
               "\t\tdouble[] inputs = new double[" << inputs_number << "];\n\n"
               "\t\t// Please enter your values here:\n";
 
-    // Unnamed variables fall back to the identifier the body uses for them.
-    const auto label = [](const string& name, const string& fixed) { return name.empty() ? fixed : name; };
-
     for (Index i = 0; i < inputs_number; ++i)
-        buffer << "\t\tinputs[" << i << "] = 0.0; // " << label(input_names[i], names.fixed_inputs[i]) << "\n";
+        buffer << "\t\tinputs[" << i << "] = 0.0; // " << input_names[i] << "\n";
 
     buffer << "\n\t\tdouble[] outputs = CalculateOutputs(inputs);\n\n"
               "\t\tConsole.WriteLine(\"These are your outputs:\");\n";
 
     for (Index i = 0; i < outputs_number; ++i)
         buffer << "\t\tConsole.WriteLine(\"{0}: {1}\", \""
-               << c_string_literal(label(i < ssize(output_names) ? output_names[i] : string(), names.fixed_outputs[i]))
+               << c_string_literal(output_names[i])
                << "\", outputs[" << i << "]);\n";
 
     buffer << "\t}\n"
@@ -2023,19 +1992,16 @@ string ModelExpression::get_expression_python() const
 
     const string expression = build_expression(names.fixed_inputs, names.fixed_outputs);
 
-    const vector<string> lines = prepare_body_lines(expression);
-    const bool has_softmax = expression.find("Softmax") != string::npos;
+    const vector<string> lines = split_expression_lines(expression);
+    const bool has_softmax = calls_softmax(expression);
 
     ostringstream buffer;
     emit_python_prelude(buffer, names);
     emit_python_class_header(buffer, names);
     emit_activations(buffer, expression, &ActivationBodies::python, {"Identity"});
-    emit_python_calculate_outputs(buffer, expression, lines, has_softmax, names);
+    emit_python_calculate_outputs(buffer, lines, has_softmax, names);
     emit_python_batch_and_main(buffer, names);
-
-    string out = buffer.str();
-    replace(out, ";", "");
-    return out;
+    return buffer.str();
 }
 
 void ModelExpression::emit_python_prelude(ostringstream& buffer, const ExportNames& names) const
@@ -2053,8 +2019,7 @@ void ModelExpression::emit_python_class_header(ostringstream& buffer, const Expo
     const vector<string> input_names = get_flat_input_names();
 
     buffer << "import math\n"
-              "import numpy as np\n"
-              "import pandas as pd\n\n"
+              "import numpy as np\n\n"
               "class Network:\n\n";
 
     string inputs_list_str;
@@ -2070,13 +2035,11 @@ void ModelExpression::emit_python_class_header(ostringstream& buffer, const Expo
 }
 
 void ModelExpression::emit_python_calculate_outputs(ostringstream& buffer,
-                                                    const string& expression,
                                                     const vector<string>& lines,
                                                     bool has_softmax,
                                                     const ExportNames& names) const
 {
     const vector<string>& fixed_input_names = names.fixed_inputs;
-    const vector<string>& output_names = names.outputs;
     const vector<string>& fixed_output_names = names.fixed_outputs;
 
     buffer << "\tdef calculate_outputs(self, inputs):\n";
@@ -2104,11 +2067,6 @@ void ModelExpression::emit_python_calculate_outputs(ostringstream& buffer,
             replace(processed_line, ";", "");
             return processed_line;
         });
-
-    const vector<string> output_fixups =
-        fix_output_names(expression, output_names, ProgrammingLanguage::Python);
-    for (const string& l : output_fixups)
-        buffer << "\t\t" << l << "\n";
 
     string return_list = "[";
     for (size_t i = 0; i < fixed_output_names.size(); ++i)
@@ -2228,85 +2186,6 @@ string ModelExpression::replace_reserved_keywords(const string& input)
 
     while (reserved_words.contains(out))
         out += "_";
-
-    return out;
-}
-
-vector<string> ModelExpression::fix_output_names(const string& str,
-                                                           const vector<string>& outputs,
-                                                           const ProgrammingLanguage& programming_language)
-{
-    vector<string> out;
-    vector<string> tokens;
-
-    const size_t num_outputs = outputs.size();
-    tokens.reserve(num_outputs);
-
-    for (string_view token_view : get_token_views(str, '\n'))
-    {
-        if (trim_view(token_view).empty())
-            continue;
-
-        if (token_view.find('{') != string_view::npos)
-            break;
-
-        if (token_view.find('=') != string_view::npos)
-            tokens.emplace_back(token_view);
-    }
-
-    vector<string> final_vars;
-    for (const string& t : tokens)
-    {
-        const string lhs = get_first_word(t);
-        if (const auto it = ranges::find(final_vars, lhs); it != final_vars.end())
-            final_vars.erase(it);
-        final_vars.push_back(lhs);
-    }
-
-    if (final_vars.size() < num_outputs)
-        return {};
-
-    const vector<string> fixed_outputs = fix_names(outputs, "output_");
-    out.reserve(num_outputs);
-
-    const char* lhs_prefix = "";
-    const char* rhs_prefix = "";
-    const char* suffix = "";
-
-    using enum ProgrammingLanguage;
-    switch (programming_language)
-    {
-    case C:
-    case CEmbedded:
-        lhs_prefix = "double ";
-        suffix = ";";
-        break;
-    case JavaScript:
-        lhs_prefix = "\tvar ";
-        suffix = ";";
-        break;
-    case Python:
-        break;
-    case PHP:
-        lhs_prefix = "$";
-        rhs_prefix = "$";
-        suffix = ";";
-        break;
-    case CSharp:
-        lhs_prefix = "double ";
-        suffix = ";";
-        break;
-    }
-
-    const size_t base = final_vars.size() - num_outputs;
-    for (size_t i = 0; i < num_outputs; ++i)
-    {
-        const string& intermediate_var_name = final_vars[base + i];
-        const string& final_output_name = fixed_outputs[i];
-
-        if (final_output_name != intermediate_var_name)
-            out.push_back(string(lhs_prefix) + final_output_name + " = " + rhs_prefix + intermediate_var_name + suffix);
-    }
 
     return out;
 }

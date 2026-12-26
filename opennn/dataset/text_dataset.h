@@ -146,8 +146,8 @@ private:
     const TrainingVocabulary& get_training_vocabulary(VariableRole) const;
     void write_configuration(Json&) const;
     void read_configuration(const Json*);
-    bool load_cache(const filesystem::path&);
-    void save_cache(const filesystem::path&) const;
+    bool load_cache(const filesystem::path&, const string& source);
+    void save_cache(const filesystem::path&, const string& source) const;
 
     Options options;
     unique_ptr<TokenizerOperator> tokenizer;

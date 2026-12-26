@@ -74,9 +74,10 @@ public:
 
     void fill_batch(Batch&, const vector<Index>&, const FeatureSelection&, FillMode) const override;
 
+    // Augmented training batches take fill_augmented_batch first; validation never augments.
     bool supports_byte_inputs() const override
     {
-        return storage_mode == StorageMode::BinaryFile && !augmentation_policy.enabled
+        return storage_mode == StorageMode::BinaryFile
             && input_shape.get_rank() == 3 && get_channels_number() >= 1 && get_channels_number() <= 4;
     }
 
@@ -87,7 +88,6 @@ public:
 private:
 
     vector<ImageAffineTransform> sample_augmentation_transforms(const AugmentedSamples&) const;
-    void apply_augmentation_transforms(span<float>, span<const ImageAffineTransform>) const;
     void fill_augmented_batch(Batch&, const vector<Index>&, const FeatureSelection&) const;
     void write_image_cache(const vector<filesystem::path>&, const string& trailer) const;
 

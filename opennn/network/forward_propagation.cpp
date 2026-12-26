@@ -17,8 +17,14 @@
 #include "opennn/network/layers/grouped_query_attention_layer.h"
 #endif
 
+#include <atomic>
+
 namespace opennn
 {
+
+// Training forward passes that own their arena and are alive now. While there
+// is one, it alone sets the automatic convolution workspace cap.
+static atomic<int> conv_workspace_cap_holders{0};
 
 bool ForwardPropagation::reserve_kv_cache(const Index required, const Index preserved_tokens)
 {
@@ -630,32 +636,49 @@ static void record_forward_pool_metrics(
 ForwardPropagation::ForwardPropagation(const Index new_batch_size,
                                        Network* new_network,
                                        const ForwardPropagationMode new_mode,
-                                       const InferenceShapePolicy new_shape_policy,
-                                       const bool new_inputs_pre_scaled,
-                                       const span<const MemoryPoolEntry> co_planned_lifetimes,
-                                       const bool exhaustive_training_plan)
+                                       InferenceShapePolicy new_shape_policy,
+                                       const bool new_inputs_pre_scaled)
 {
     set(new_batch_size, new_network, nullptr, new_mode,
-        new_shape_policy, new_inputs_pre_scaled, co_planned_lifetimes,
-        exhaustive_training_plan);
+        std::move(new_shape_policy), new_inputs_pre_scaled);
 }
 
 ForwardPropagation::~ForwardPropagation()
 {
     PROFILE_SCOPE_HOST("fp:dtor");
+    if(sets_conv_workspace_cap)
+        conv_workspace_cap_holders.fetch_sub(1, memory_order_relaxed);
+}
+
+// Without an explicit cap, cuDNN plans every convolution under one process-wide
+// workspace cap: the largest layer of the propagation that set it. Convolution
+// graphs are planned lazily, at their first pass, so "last propagation built"
+// used to win: the validation pass the optimizer builds right after the
+// training one, often for fewer samples, shrank the cap the training
+// convolutions were then planned under. The training pass that owns its arena
+// now holds the cap while it lives; inference passes set it only when no such
+// training pass is alive.
+void ForwardPropagation::update_conv_workspace_cap(const Index largest_layer_bytes)
+{
+    const bool holds = is_training(mode) && arena.owns_memory();
+
+    if(holds != sets_conv_workspace_cap)
+        conv_workspace_cap_holders.fetch_add(holds ? 1 : -1, memory_order_relaxed);
+    sets_conv_workspace_cap = holds;
+
+    if(holds || conv_workspace_cap_holders.load(memory_order_relaxed) == 0)
+        device::set_conv_workspace_auto_limit_bytes(largest_layer_bytes);
 }
 
 void ForwardPropagation::set(const Index new_batch_size,
                              Network* new_network,
                              Buffer* external_storage,
-                             const bool new_inputs_pre_scaled,
-                             TrainingArenaPlan& plan)
+                             const ForwardPropagationMode new_mode,
+                             InferenceShapePolicy new_shape_policy,
+                             const bool new_inputs_pre_scaled)
 {
-    set(new_batch_size, new_network, external_storage,
-        ForwardPropagationMode::Training, InferenceShapePolicy{},
-        new_inputs_pre_scaled, plan.co_planned_lifetimes(),
-        plan.uses_joint_gradient());
-    plan.bind_offsets(co_planned_offsets);
+    set(new_batch_size, new_network, external_storage, new_mode,
+        std::move(new_shape_policy), new_inputs_pre_scaled, nullptr);
 }
 
 void ForwardPropagation::stage_position(DeviceStream stream)
@@ -713,8 +736,7 @@ void ForwardPropagation::set(
     const ForwardPropagationMode new_mode,
     const InferenceShapePolicy new_shape_policy,
     const bool new_inputs_pre_scaled,
-    const span<const MemoryPoolEntry> co_planned_lifetimes,
-    const bool exhaustive_training_plan)
+    TrainingArenaPlan* const plan)
 {
     throw_if(!new_network,
              "neural network is not set.");
@@ -740,7 +762,6 @@ void ForwardPropagation::set(
     PROFILE_SCOPE_HOST("fp:set");
 
     reset_cuda_graph();
-    co_planned_offsets.clear();
 
     batch_size = new_batch_size;
     network = new_network;
@@ -854,11 +875,15 @@ void ForwardPropagation::set(
     {
         PooledForwardSlots pooled = collect_forward_slots(
             layers, forward_specs, recomputable_slots, mode, output_release_steps);
+        vector<Index> co_planned_offsets;
         plan_training_forward_pool(
-            pool, move(pooled), forward_specs, recomputable_slots,
-            co_planned_lifetimes, exhaustive_training_plan,
+            pool, std::move(pooled), forward_specs, recomputable_slots,
+            plan ? plan->co_planned_lifetimes() : span<const MemoryPoolEntry>{},
+            plan && plan->uses_joint_gradient(),
             early_release_outputs, early_release_logical_bytes,
             batch_size, co_planned_offsets);
+        if(plan)
+            plan->bind_offsets(co_planned_offsets);
         pool.transient_bytes = place_unplanned_transient_slots(
             pool, layers, forward_specs, recomputable_slots, mode);
     }
@@ -920,7 +945,7 @@ void ForwardPropagation::set(
         recomputable_slots, [](const size_t slot) { return slot != SIZE_MAX; });
     record_forward_pool_metrics(pool, mode, batch_size, recomputed_layers);
 
-    device::set_conv_workspace_auto_limit_bytes(bind_slots(
+    update_conv_workspace_cap(bind_slots(
         forward_specs, pool.slot_offsets, pool.transient_slot_offsets));
 
     capacity_inputs = inputs;

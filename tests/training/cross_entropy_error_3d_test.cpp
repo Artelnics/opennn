@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
 #include "tests/common/pch.h"
+#include "opennn/core/device_backend.h"
 #include "opennn/core/tensor_types.h"
 #include "opennn/training/error_functions.h"
 #include "opennn/training/loss.h"
@@ -233,3 +234,69 @@ TEST(CrossEntropyError3DTest, AllPaddingGivesZeroLossAndGradient)
         for (Index v = 0; v < vocabulary_size; ++v)
             EXPECT_NEAR(gradients(0, s, v), type(0), 1.0e-6);
 }
+
+#ifdef OPENNN_HAS_CUDA
+
+// The GPU sums the loss, the active tokens and the correct ones with one warp per token,
+// straight into three floats; on a realistic vocabulary it must give the CPU's numbers.
+TEST(CrossEntropyError3DTest, CudaForwardMatchesCpuOnALargeVocabulary)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+
+    const Index batch = 2;
+    const Index sequence_length = 16;
+    const Index vocabulary_size = 32000;
+    const Index tokens = batch * sequence_length;
+
+    Tensor3 logits(batch, sequence_length, vocabulary_size);
+    for (Index k = 0; k < logits.size(); ++k)
+    {
+        const uint32_t hash = uint32_t(k) * 2654435761u;
+        logits.data()[k] = 8.0f * float(hash >> 8) / float(1u << 24) - 4.0f;
+    }
+
+    // Every fifth token is padding; every third of the others puts its target on top.
+    VectorR targets(tokens);
+    for (Index token = 0; token < tokens; ++token)
+    {
+        const Index target = token % 5 == 4 ? 0 : 1 + (token * 977) % (vocabulary_size - 1);
+        targets(token) = type(target);
+        if (target > 0 && token % 3 == 0)
+            logits.data()[token * vocabulary_size + target] = 10.0f;
+    }
+
+    float cpu_error = 0;
+    Index cpu_active_tokens = 0;
+    Index cpu_correct_tokens = 0;
+    cross_entropy_3d(TensorView(logits.data(), {batch, sequence_length, vocabulary_size}),
+                     TensorView(targets.data(), {batch, sequence_length}),
+                     cpu_error, cpu_active_tokens, cpu_correct_tokens);
+
+    const Index logits_bytes = logits.size() * Index(sizeof(float));
+    const Index targets_bytes = tokens * Index(sizeof(float));
+    Buffer logits_device(Device::CUDA);
+    Buffer targets_device(Device::CUDA);
+    Buffer reduction_device(Device::CUDA);
+    logits_device.resize_bytes(logits_bytes, Device::CUDA);
+    targets_device.resize_bytes(targets_bytes, Device::CUDA);
+    reduction_device.resize_bytes(3 * Index(sizeof(float)), Device::CUDA);
+
+    const auto stream = device::get_compute_stream();
+    device::copy_async(logits_device.data(), logits.data(), logits_bytes, device::CopyKind::HostToDevice, stream);
+    device::copy_async(targets_device.data(), targets.data(), targets_bytes, device::CopyKind::HostToDevice, stream);
+
+    float cuda_error = 0;
+    Index cuda_active_tokens = 0;
+    Index cuda_correct_tokens = 0;
+    cross_entropy_3d(TensorView(logits_device.data(), {batch, sequence_length, vocabulary_size}, Type::FP32, Device::CUDA),
+                     TensorView(targets_device.data(), {batch, sequence_length}, Type::FP32, Device::CUDA),
+                     cuda_error, cuda_active_tokens, cuda_correct_tokens, reduction_device.as<float>());
+
+    EXPECT_EQ(cpu_active_tokens, 26);
+    EXPECT_EQ(cuda_active_tokens, cpu_active_tokens);
+    EXPECT_EQ(cuda_correct_tokens, cpu_correct_tokens);
+    EXPECT_GT(cpu_correct_tokens, 0);
+    EXPECT_NEAR(cuda_error, cpu_error, 1.0e-5f * std::abs(cpu_error));
+}
+
+#endif

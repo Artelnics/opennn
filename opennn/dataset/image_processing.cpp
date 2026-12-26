@@ -467,12 +467,17 @@ void decode_jpeg_pixels(const vector<uint8_t>& buffer,
 
     header_read = true;
 
-    cinfo.out_color_space = (cinfo.num_components == 1) ? JCS_GRAYSCALE : JCS_RGB;
+    // libjpeg decodes CMYK and YCCK only to CMYK. Adobe files store it inverted, which Photoshop, PIL
+    // and torchvision turn into RGB as C * K / 255.
+    const bool cmyk = cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK;
+    cinfo.out_color_space = cmyk ? JCS_CMYK : cinfo.num_components == 1 ? JCS_GRAYSCALE : JCS_RGB;
     jpeg_start_decompress(&cinfo);
+
+    const Index channels = cmyk ? 3 : Index(cinfo.output_components);
 
     try
     {
-        image.resize(Index(cinfo.output_height), Index(cinfo.output_width), Index(cinfo.output_components));
+        image.resize(Index(cinfo.output_height), Index(cinfo.output_width), channels);
     }
     catch (...)
     {
@@ -498,9 +503,20 @@ void decode_jpeg_pixels(const vector<uint8_t>& buffer,
     {
         const Index y = cinfo.output_scanline;
         jpeg_read_scanlines(&cinfo, row, 1);
-        float* dst_row = dst + y * row_bytes;
-        Map<Array<float, Dynamic, 1>>(dst_row, Index(row_bytes)) =
-            Map<const Array<uint8_t, Dynamic, 1>>(row[0], Index(row_bytes)).cast<float>();
+        float* dst_row = dst + y * Index(cinfo.output_width) * channels;
+
+        if (!cmyk)
+            Map<Array<float, Dynamic, 1>>(dst_row, Index(row_bytes)) =
+                Map<const Array<uint8_t, Dynamic, 1>>(row[0], Index(row_bytes)).cast<float>();
+        else
+            for (JDIMENSION x = 0; x < cinfo.output_width; ++x)
+            {
+                const JSAMPLE* const ink = row[0] + 4 * size_t(x);
+                for (int c = 0; c < 3; ++c)
+                    dst_row[3 * x + c] = float(cinfo.saw_Adobe_marker
+                        ? (ink[c] * ink[3] + 127) / 255
+                        : ((255 - ink[c]) * (255 - ink[3]) + 127) / 255);
+            }
     }
 
     jpeg_finish_decompress(&cinfo);
@@ -678,143 +694,99 @@ Tensor3 resize_image(const Tensor3& input_image,
     return output_image;
 }
 
-void reflect_image_horizontal(TensorMap3& image)
+template<typename Pixel>
+void transform_image(const Pixel* input, float* output, Index height, Index width, Index channels,
+                     const ImageAffineTransform& transform)
 {
-    const Index height = image.dimension(0);
-    const Index width = image.dimension(1);
-    const Index channels = image.dimension(2);
-
-    for (Index y = 0; y < height; ++y)
-        for (Index x = 0; x < width / 2; ++x)
-            for (Index c = 0; c < channels; ++c)
-                swap(image(y, x, c), image(y, width - 1 - x, c));
-}
-
-void reflect_image_vertical(TensorMap3& image)
-{
-    const Index height = image.dimension(0);
-    const Index width = image.dimension(1);
-    const Index channels = image.dimension(2);
     const Index row_size = width * channels;
 
-    float* data = image.data();
-
-    for (Index y = 0; y < height / 2; ++y)
-        swap_ranges(data + y * row_size,
-                    data + (y + 1) * row_size,
-                    data + (height - 1 - y) * row_size);
-}
-
-void rotate_image(const TensorMap3& input, TensorMap3& output, float angle_degree)
-{
-    const Index height = input.dimension(0);
-    const Index width = input.dimension(1);
-    const Index channels = input.dimension(2);
-    const Index pixels = height * width * channels;
-
-    assert(height == output.dimension(0));
-    assert(width == output.dimension(1));
-    assert(channels == output.dimension(2));
-
-    if (angle_degree == 0.0f)
+    // Without rotation every output row copies one source row, mirrored or not.
+    if (transform.sine == 0.0f && transform.cosine == 1.0f)
     {
-        if (input.data() != output.data())
-            copy_n(input.data(), pixels, output.data());
+        const Index first = clamp(transform.shift_x, Index(0), width);
+        const Index last = clamp(width + transform.shift_x, Index(0), width);
+
+        for (Index y = 0; y < height; ++y)
+        {
+            float* const row = output + y * row_size;
+            const Index source_y = y - transform.shift_y;
+
+            if (source_y < 0 || source_y >= height)
+            {
+                fill_n(row, row_size, 0.0f);
+                continue;
+            }
+
+            const Pixel* const source = input + (transform.flip_y ? height - 1 - source_y : source_y) * row_size;
+            fill_n(row, first * channels, 0.0f);
+            fill_n(row + last * channels, (width - last) * channels, 0.0f);
+
+            if (!transform.flip_x)
+                for (Index i = first * channels; i < last * channels; ++i)
+                    row[i] = float(source[i - transform.shift_x * channels]);
+            else
+                for (Index x = first; x < last; ++x)
+                    for (Index c = 0; c < channels; ++c)
+                        row[x * channels + c] = float(source[(width - 1 - x + transform.shift_x) * channels + c]);
+        }
         return;
     }
 
-    if (input.data() == output.data())
-    {
-        Tensor3 copy(height, width, channels);
-        copy_n(input.data(), pixels, copy.data());
-        TensorMap3 copy_map(copy.data(), height, width, channels);
-        return rotate_image(copy_map, output, angle_degree);
-    }
-
+    // Pixel centres rotate about the image centre, so quarter turns are exact permutations. Each product
+    // is rounded on its own, as in the CUDA kernel, so a fused multiply-add on the host cannot move a
+    // pixel across a sampling boundary.
     const float center_x = float(width) / 2.0f;
     const float center_y = float(height) / 2.0f;
+    vector<float> cosine_x(static_cast<size_t>(width)), sine_x(static_cast<size_t>(width));
+    vector<float> cosine_y(static_cast<size_t>(height)), sine_y(static_cast<size_t>(height));
 
-    const float angle_rad = -angle_degree * numbers::pi_v<float> / 180.0f;
-    const float cos_angle = cos(angle_rad);
-    const float sin_angle = sin(angle_rad);
+    for (Index x = 0; x < width; ++x)
+    {
+        const float u = float(x) + 0.5f - center_x;
+        cosine_x[size_t(x)] = transform.cosine * u;
+        sine_x[size_t(x)] = transform.sine * u;
+    }
 
     for (Index y = 0; y < height; ++y)
     {
+        const float v = float(y) + 0.5f - center_y;
+        cosine_y[size_t(y)] = transform.cosine * v;
+        sine_y[size_t(y)] = transform.sine * v;
+    }
+
+    for (Index y = 0; y < height; ++y)
+    {
+        const Index shifted_y = y - transform.shift_y;
+
         for (Index x = 0; x < width; ++x)
         {
-            const float src_x = cos_angle * (float(x) - center_x)
-                              - sin_angle * (float(y) - center_y)
-                              + center_x;
-            const float src_y = sin_angle * (float(x) - center_x)
-                              + cos_angle * (float(y) - center_y)
-                              + center_y;
+            float* const pixel = output + y * row_size + x * channels;
+            const Index shifted_x = x - transform.shift_x;
 
-            if (src_x >= 0.0f && src_x < float(width)
-            && src_y >= 0.0f && src_y < float(height))
-                for (Index c = 0; c < channels; ++c)
-                    output(y, x, c) = input(int(src_y), int(src_x), c);
-            else
-                for (Index c = 0; c < channels; ++c)
-                    output(y, x, c) = 0.0f;
+            if (shifted_x >= 0 && shifted_x < width && shifted_y >= 0 && shifted_y < height)
+            {
+                const float source_x = cosine_x[size_t(shifted_x)] - sine_y[size_t(shifted_y)] + center_x;
+                const float source_y = sine_x[size_t(shifted_x)] + cosine_y[size_t(shifted_y)] + center_y;
+
+                if (source_x >= 0.0f && source_x < float(width) && source_y >= 0.0f && source_y < float(height))
+                {
+                    const Index column = transform.flip_x ? width - 1 - Index(source_x) : Index(source_x);
+                    const Index row = transform.flip_y ? height - 1 - Index(source_y) : Index(source_y);
+                    const Pixel* const source = input + row * row_size + column * channels;
+
+                    for (Index c = 0; c < channels; ++c)
+                        pixel[c] = float(source[c]);
+
+                    continue;
+                }
+            }
+
+            fill_n(pixel, channels, 0.0f);
         }
     }
 }
 
-static void shift_and_zero(float* data, bool forward,
-                           Index move_size, Index fill_size, Index total_size)
-{
-    if (forward)
-    {
-        memmove(data + fill_size, data, size_t(move_size) * sizeof(float));
-        fill(data, data + fill_size, 0.0f);
-    }
-    else
-    {
-        memmove(data, data + fill_size, size_t(move_size) * sizeof(float));
-        fill(data + move_size, data + total_size, 0.0f);
-    }
-}
-
-void translate_image_x(TensorMap3& image, Index shift)
-{
-    if (shift == 0) return;
-
-    const Index height = image.dimension(0);
-    const Index width = image.dimension(1);
-    const Index channels = image.dimension(2);
-    const Index row_size = width * channels;
-    float* data = image.data();
-
-    if (abs(shift) >= width)
-        return fill(data, data + height * row_size, 0.0f);
-
-    const Index move_columns = width - abs(shift);
-    const Index move_size = move_columns * channels;
-    const Index fill_size = abs(shift) * channels;
-
-    for (Index y = 0; y < height; ++y)
-        shift_and_zero(data + y * row_size, shift > 0, move_size, fill_size, row_size);
-}
-
-void translate_image_y(TensorMap3& image, Index shift)
-{
-    if (shift == 0) return;
-
-    const Index height = image.dimension(0);
-    const Index width = image.dimension(1);
-    const Index channels = image.dimension(2);
-    const Index row_size = width * channels;
-    const Index pixels = height * row_size;
-    float* data = image.data();
-
-    if (abs(shift) >= height)
-        return fill(data, data + pixels, 0.0f);
-
-    const Index move_rows = height - abs(shift);
-    const Index move_size = move_rows * row_size;
-    const Index fill_size = abs(shift) * row_size;
-
-    shift_and_zero(data, shift > 0, move_size, fill_size, pixels);
-}
+template void transform_image(const uint8_t*, float*, Index, Index, Index, const ImageAffineTransform&);
+template void transform_image(const float*, float*, Index, Index, Index, const ImageAffineTransform&);
 
 }

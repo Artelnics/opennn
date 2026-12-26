@@ -175,17 +175,16 @@ vector<Index> TokenizerOperator::frame_sequence(span<const Index> encoded,
 {
     if (sequence_length <= 0) return {};
 
+    // Truncation keeps the end token, as BERT pre-training and Hugging Face do.
+    const Index framing_tokens = Index(start_id >= 0) + Index(end_id >= 0);
+    const Index content = clamp(sequence_length - framing_tokens, Index(0), Index(encoded.size()));
+
     vector<Index> ids;
-    const size_t framing_tokens = size_t(start_id >= 0) + size_t(end_id >= 0);
-    ids.reserve(min(size_t(sequence_length), encoded.size() + framing_tokens));
+    ids.reserve(size_t(min(sequence_length, content + framing_tokens)));
 
     if (start_id >= 0) ids.push_back(start_id);
 
-    for (const Index id : encoded)
-    {
-        if (ssize(ids) >= sequence_length) break;
-        ids.push_back(id);
-    }
+    ids.insert(ids.end(), encoded.begin(), encoded.begin() + content);
 
     if (end_id >= 0 && ssize(ids) < sequence_length)
         ids.push_back(end_id);

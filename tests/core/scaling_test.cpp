@@ -14,6 +14,49 @@
 
 using namespace opennn;
 
+namespace
+{
+
+// Scales every input column the way training batches do, fitted on all the samples.
+MatrixR scale_like_training(TabularDataset& dataset, const string& scaler, FeatureScaling* fitted = nullptr)
+{
+    dataset.set_variable_scalers(scaler);
+    dataset.set_sample_roles("Training");
+
+    const Index inputs_number = dataset.get_features_number(VariableRole::Input);
+    const FeatureScaling scaling = dataset.prepare_training_scaling(VariableRole::Input, FeatureScaling{}, inputs_number);
+    if (fitted) *fitted = scaling;
+
+    MatrixR batch(dataset.get_samples_number(), inputs_number);
+    dataset.fill_inputs(dataset.get_sample_indices("Training"), dataset.get_feature_indices(VariableRole::Input),
+                        batch.data(), FillMode::Training);
+    return batch;
+}
+
+// Undoes a scaling with the inverse that Unscaling layers use.
+MatrixR unscale(MatrixR batch, const FeatureScaling& scaling)
+{
+    for (Index j = 0; j < batch.cols(); ++j)
+    {
+        auto column = batch.col(j).array();
+        transform_scaling_column(column, scaling.scalers[size_t(j)], scaling.descriptives[size_t(j)],
+                                 scaling.min_range, scaling.max_range, true);
+    }
+    return batch;
+}
+
+// Scales with the per-batch training transform and undoes it again.
+MatrixR round_trip(const MatrixR& matrix, const string& scaler)
+{
+    TabularDataset dataset(matrix.rows(), { matrix.cols() }, { 0 });
+    dataset.set_data(matrix);
+    FeatureScaling fitted;
+    const MatrixR scaled = scale_like_training(dataset, scaler, &fitted);
+    return unscale(scaled, fitted);
+}
+
+}
+
 TEST(ScalingTest, ScaleDataMeanStandardDeviation)
 {
     const Index samples_number = random_integer(10, 19);
@@ -22,16 +65,12 @@ TEST(ScalingTest, ScaleDataMeanStandardDeviation)
     data.setRandom();
 
     TabularDataset dataset(samples_number, { 1 }, { 0 });
-
     dataset.set_data(data);
-    dataset.set_variable_scalers("MeanStandardDeviation");
 
-    dataset.scale_data();
-   
-    vector<Descriptives> matrix_descriptives = dataset.calculate_feature_descriptives();
+    const vector<Descriptives> scaled = descriptives(scale_like_training(dataset, "MeanStandardDeviation"));
 
-    EXPECT_NEAR(matrix_descriptives[0].mean, type(0), EPSILON);
-    EXPECT_NEAR(matrix_descriptives[0].standard_deviation, type(1), EPSILON);
+    EXPECT_NEAR(scaled[0].mean, type(0), EPSILON);
+    EXPECT_NEAR(scaled[0].standard_deviation, type(1), EPSILON);
 }
 
 TEST(ScalingTest, ScaleDataMinimumMaximum)
@@ -42,37 +81,28 @@ TEST(ScalingTest, ScaleDataMinimumMaximum)
     matrix.setRandom();
 
     TabularDataset dataset(samples_number, { 1 }, { 0 });
-
     dataset.set_data(matrix);
-    dataset.set_variable_scalers("MinimumMaximum");
 
-    dataset.scale_data();
+    const vector<Descriptives> scaled = descriptives(scale_like_training(dataset, "MinimumMaximum"));
 
-    vector<Descriptives> matrix_descriptives = dataset.calculate_feature_descriptives();
-
-    EXPECT_NEAR(matrix_descriptives[0].minimum, type(-1.0), EPSILON);
-    EXPECT_NEAR(matrix_descriptives[0].maximum, type(1.0), EPSILON);
+    EXPECT_NEAR(scaled[0].minimum, type(-1.0), EPSILON);
+    EXPECT_NEAR(scaled[0].maximum, type(1.0), EPSILON);
 }
 
 TEST(ScalingTest, ScaleDataNoScaling2d)
-{   
+{
     const Index samples_number = random_integer(1, 10);
 
     MatrixR matrix(samples_number, samples_number);
     matrix.setRandom();
-    
-    MatrixR scaled_matrix;
 
     TabularDataset dataset(samples_number, { samples_number }, { 0 });
-
     dataset.set_data(matrix);
-    dataset.set_variable_scalers("None");
 
-    dataset.scale_data();
+    const MatrixR scaled_matrix = scale_like_training(dataset, "None");
 
-    scaled_matrix = dataset.get_data();
-    
-    EXPECT_LT((matrix - scaled_matrix).array().abs().maxCoeff(), EPSILON);
+    EXPECT_TRUE(scaled_matrix == matrix);
+    EXPECT_TRUE(dataset.get_data() == matrix);
 }
 
 TEST(ScalingTest, ScaleDataStandardDeviation)
@@ -83,14 +113,11 @@ TEST(ScalingTest, ScaleDataStandardDeviation)
     matrix.setRandom();
 
     TabularDataset dataset(samples_number, { 1 }, { 0 });
-
     dataset.set_data(matrix);
-    dataset.set_variable_scalers("StandardDeviation");
-    dataset.scale_data();
 
-    vector<Descriptives> matrix_descriptives = dataset.calculate_feature_descriptives();
+    const vector<Descriptives> scaled = descriptives(scale_like_training(dataset, "StandardDeviation"));
 
-    EXPECT_NEAR(abs(matrix_descriptives[0].standard_deviation), type(1), EPSILON);
+    EXPECT_NEAR(abs(scaled[0].standard_deviation), type(1), EPSILON);
 }
 
 TEST(ScalingTest, ScaleDataLogarithmic)
@@ -98,27 +125,15 @@ TEST(ScalingTest, ScaleDataLogarithmic)
     const Index samples_number = random_integer(10, 19);
 
     MatrixR matrix(samples_number, 1);
-    MatrixR scaled_matrix;
-    MatrixR solution_matrix;
-
     matrix.setRandom();
-
     matrix.array() = matrix.array().abs() + 1.0f;
 
     TabularDataset dataset(samples_number, { 1 }, { 0 });
-
     dataset.set_data(matrix);
-    dataset.set_variable_scalers("Logarithm");
-    dataset.scale_data();
 
-    scaled_matrix = dataset.get_data();
+    const MatrixR scaled_matrix = scale_like_training(dataset, "Logarithm");
 
-    solution_matrix.resize(matrix.rows(),1);
-
-    for(Index i = 0; i < matrix.size(); i++)
-        solution_matrix(i) = std::log(matrix(i));
-
-    EXPECT_LT((scaled_matrix - solution_matrix).array().abs().maxCoeff(), type(1e-4));
+    EXPECT_LT((scaled_matrix.array() - matrix.array().log()).abs().maxCoeff(), type(1e-4));
 }
 
 TEST(ScalingTest, UnscaleDataMeanStandardDeviation)
@@ -126,28 +141,12 @@ TEST(ScalingTest, UnscaleDataMeanStandardDeviation)
     const Index samples_number = random_integer(1, 10);
 
     MatrixR matrix(samples_number, samples_number);
-    MatrixR unscaled_matrix;
-
     matrix.setRandom();
 
-    TabularDataset dataset(samples_number, { samples_number }, { 0 });
-
-    dataset.set_data(matrix);
-    dataset.set_variable_scalers("MeanStandardDeviation");
-
-    vector<Descriptives> matrix_descriptives = dataset.calculate_feature_descriptives();
-
-    dataset.scale_data();
-
-    dataset.unscale_features("Input",matrix_descriptives);
-
-    unscaled_matrix = dataset.get_data();
+    const MatrixR unscaled_matrix = round_trip(matrix, "MeanStandardDeviation");
 
     // A scale/unscale round trip is a subtract, a divide, a multiply and an add:
-    // the residue is a few ULP of the data magnitude, not zero. Asserting it
-    // strictly below one EPSILON put the test exactly on the boundary, so it
-    // passed alone and failed inside the suite, where the summation order of the
-    // descriptives differs.
+    // the residue is a few ULP of the data magnitude, not zero.
     EXPECT_LT((matrix - unscaled_matrix).array().abs().maxCoeff(),
               8.0f * EPSILON * max(1.0f, matrix.array().abs().maxCoeff()));
 }
@@ -157,21 +156,9 @@ TEST(ScalingTest, UnscaleDataMinimumMaximum)
     const Index samples_number = random_integer(1, 10);
 
     MatrixR matrix(samples_number, samples_number);
-    MatrixR unscaled_matrix;
-
     matrix.setRandom();
-    
-    TabularDataset dataset(samples_number, { samples_number }, { 0 });
 
-    dataset.set_data(matrix);
-    dataset.set_variable_scalers("MinimumMaximum");
-
-    vector<Descriptives> matrix_descriptives = dataset.calculate_feature_descriptives();
-
-    dataset.scale_data();
-    dataset.unscale_features("Input", matrix_descriptives);
-
-    unscaled_matrix = dataset.get_data();
+    const MatrixR unscaled_matrix = round_trip(matrix, "MinimumMaximum");
 
     // Same few-ULP round-trip residue as the MeanStandardDeviation case above.
     EXPECT_LT((matrix - unscaled_matrix).array().abs().maxCoeff(),
@@ -183,23 +170,9 @@ TEST(ScalingTest, UnscaleDataNoScaling2d)
     const Index samples_number = random_integer(1, 10);
 
     MatrixR matrix(samples_number, samples_number);
-    MatrixR unscaled_matrix;
-
     matrix.setRandom();
 
-    TabularDataset dataset(samples_number, { samples_number }, { 0 });
-
-    dataset.set_data(matrix);
-    dataset.set_variable_scalers("None");
-
-    vector<Descriptives> matrix_descriptives = dataset.calculate_feature_descriptives();
-
-    dataset.scale_data();
-    dataset.unscale_features("Input", matrix_descriptives);
-
-    unscaled_matrix = dataset.get_data();
-
-    EXPECT_LT((matrix - unscaled_matrix).array().abs().maxCoeff(), EPSILON);
+    EXPECT_TRUE(round_trip(matrix, "None") == matrix);
 }
 
 TEST(ScalingTest, UnscaleDataStandardDeviation)
@@ -207,20 +180,9 @@ TEST(ScalingTest, UnscaleDataStandardDeviation)
     const Index samples_number = random_integer(2, 11);
 
     MatrixR matrix(samples_number, samples_number);
-    MatrixR unscaled_matrix;
-
     matrix.setRandom();
 
-    TabularDataset dataset(samples_number, { samples_number }, { 0 });
-    dataset.set_data(matrix);
-    dataset.set_variable_scalers("StandardDeviation");
-
-    vector<Descriptives> matrix_descriptives = dataset.calculate_feature_descriptives();
-
-    dataset.scale_data();
-    dataset.unscale_features("Input", matrix_descriptives);
-
-    unscaled_matrix = dataset.get_data();
+    const MatrixR unscaled_matrix = round_trip(matrix, "StandardDeviation");
 
     EXPECT_LT((matrix - unscaled_matrix).array().abs().maxCoeff(), type(1e-4));
 }
@@ -230,23 +192,10 @@ TEST(ScalingTest, UnscaleDataLogarithmic)
     const Index samples_number = random_integer(1, 10);
 
     MatrixR matrix(samples_number, samples_number);
-    MatrixR unscaled_matrix;
-
     matrix.setRandom();
-
     matrix.array() = matrix.array().abs() + 1.0f;
 
-    TabularDataset dataset(samples_number, { samples_number }, { 0 });
-
-    dataset.set_data(matrix);
-    dataset.set_variable_scalers("Logarithm");
-
-    vector<Descriptives> matrix_descriptives = dataset.calculate_feature_descriptives();
-
-    dataset.scale_data();
-    dataset.unscale_features("Input", matrix_descriptives);
-
-    unscaled_matrix = dataset.get_data();
+    const MatrixR unscaled_matrix = round_trip(matrix, "Logarithm");
 
     EXPECT_LT((matrix - unscaled_matrix).array().abs().maxCoeff(), type(1e-4));
 }
@@ -258,11 +207,8 @@ TEST(ScalingTest, ScaleLogarithmicClampsNonPositiveValues)
 
     TabularDataset dataset(3, { 1 }, { 0 });
     dataset.set_data(matrix);
-    dataset.set_variable_scalers("Logarithm");
 
-    dataset.scale_data();
-
-    const MatrixR scaled = dataset.get_data();
+    const MatrixR scaled = scale_like_training(dataset, "Logarithm");
 
     EXPECT_NEAR(scaled(0, 0), std::log(EPSILON), 1e-5f);
     EXPECT_NEAR(scaled(1, 0), std::log(EPSILON), 1e-5f);
@@ -271,21 +217,20 @@ TEST(ScalingTest, ScaleLogarithmicClampsNonPositiveValues)
     EXPECT_TRUE(scaled.array().isFinite().all());
 }
 
-TEST(ScalingTest, UnscaleStandardDeviationZeroDeviationIsNoOp)
+TEST(ScalingTest, ConstantStandardDeviationColumnScalesToZeroAndUnscalesToItsMean)
 {
     MatrixR matrix(3, 1);
     matrix << type(1), type(1), type(1);
 
     TabularDataset dataset(3, { 1 }, { 0 });
     dataset.set_data(matrix);
-    dataset.set_variable_scalers("StandardDeviation");
 
-    vector<Descriptives> descriptives = dataset.calculate_feature_descriptives();
-    ASSERT_NEAR(descriptives[0].standard_deviation, type(0), 1e-6);
+    FeatureScaling fitted;
+    const MatrixR scaled = scale_like_training(dataset, "StandardDeviation", &fitted);
+    ASSERT_NEAR(fitted.descriptives[0].standard_deviation, type(0), 1e-6);
+    EXPECT_TRUE(scaled.isZero(0.0f));
 
-    dataset.unscale_features("Input", descriptives);
-
-    const MatrixR unscaled = dataset.get_data();
+    const MatrixR unscaled = unscale(scaled, fitted);
 
     EXPECT_NEAR(unscaled(0, 0), type(1), 1e-6);
     EXPECT_NEAR(unscaled(1, 0), type(1), 1e-6);
@@ -294,21 +239,18 @@ TEST(ScalingTest, UnscaleStandardDeviationZeroDeviationIsNoOp)
     EXPECT_TRUE(unscaled.array().isFinite().all());
 }
 
-
-TEST(ScalingTest, TabularInverseOnlyKeepsStandardDeviationValuesBelowEpsilon)
+TEST(ScalingTest, StandardDeviationInverseMatchesTheExportedCoefficientsAroundEpsilon)
 {
-    MatrixR values = MatrixR::Constant(1, 3, 8388608.0f);
-    TabularDataset dataset(1, {3}, {0});
-    dataset.set_data(values);
-    dataset.set_variable_scalers("StandardDeviation");
+    const MatrixR values = MatrixR::Constant(1, 3, 8388608.0f);
     const float above = nextafter(EPSILON, 1.0f);
     const vector<Descriptives> stats = {{0, 0, 7, nextafter(EPSILON, 0.0f)}, {0, 0, 7, EPSILON}, {0, 0, 7, above}};
-    dataset.unscale_features("Input", stats);
-    EXPECT_FLOAT_EQ(dataset.get_data()(0, 0), values(0, 0));
-    EXPECT_FLOAT_EQ(dataset.get_data()(0, 1), 7.0f);
-    EXPECT_FLOAT_EQ(dataset.get_data()(0, 2), values(0, 2) * above);
+    const FeatureScaling config{stats, vector<ScalerMethod>(3, ScalerMethod::StandardDeviation)};
 
-    FeatureScaling config{stats, vector<ScalerMethod>(3, ScalerMethod::StandardDeviation)};
+    const MatrixR unscaled = unscale(values, config);
+    EXPECT_FLOAT_EQ(unscaled(0, 0), 7.0f);
+    EXPECT_FLOAT_EQ(unscaled(0, 1), 7.0f);
+    EXPECT_FLOAT_EQ(unscaled(0, 2), values(0, 2) * above);
+
     const auto [slopes, offsets, mask] = config.export_coefficients(true);
     EXPECT_EQ(slopes, (vector<float>{0, 0, above}));
     EXPECT_EQ(offsets, (vector<float>{7, 7, 0}));

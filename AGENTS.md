@@ -206,9 +206,8 @@ when barrier latency matters; set these before starting the process.
 
 CUDA defaults to two batch workers (`OPENNN_BATCH_WORKERS`), one OpenMP thread
 per fill (`OPENNN_BATCH_THREADS`, capped by the caller's limit),
-`max(workers + 1, 3)` pinned host buffers and three eager device buffers.
-Configure these independently with `set_workers_number`, `set_batch_pool_size`
-and `set_device_batch_pool_size`; CUDA Graphs use their own pipeline. Preserve
+`max(workers + 1, 3)` pinned host buffers and three eager device buffers
+(`set_device_batch_pool_size`); CUDA Graphs use their own pipeline. Preserve
 buffer/event lifetimes, thread-setting restoration and memory-budget accounting.
 More buffering consumes memory and cannot fix sustained slow preparation.
 CUDA image training transforms pixels and scales them on GPU, using kernels in
@@ -285,8 +284,8 @@ but has no GPU. Shared-code changes require both backends. When overriding `-B`,
 use that directory for subsequent build/CTest commands rather than the presets.
 
 Use Python 3.12 and the dependencies in `tools/test-requirements.txt` and
-`tools/code-quality-requirements.txt`. Export tests need NumPy, pandas,
-onnxruntime and Node; missing runtimes are skips. Use `python -B` to avoid caches.
+`tools/code-quality-requirements.txt`. Export tests need NumPy, onnxruntime
+and Node; missing runtimes are skips. Use `python -B` to avoid caches.
 The Linux Clang `verify-sanitizers` preset runs ASan/UBSan; JSON fuzzing is under
 `tools/fuzz/`. Coverage floors and static analysis are defined by
 `tools/check_coverage.py` and [.github/workflows/ci.yml](.github/workflows/ci.yml).

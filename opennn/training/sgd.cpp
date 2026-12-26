@@ -170,14 +170,17 @@ void SGD::from_JSON(const Json& document)
 {
     const Json* root_element = get_json_root(document, "SGD");
 
-    set_batch_size(read_json_index(root_element, "BatchSize"));
+    set_batch_size(read_json_index(root_element, "BatchSize", batch_size));
 
     set_initial_learning_rate(read_json_float(root_element, "InitialLearningRate", initial_learning_rate));
     set_initial_decay(read_json_float(root_element, "InitialDecay", initial_decay));
     set_nesterov(read_json_bool(root_element, "Nesterov", nesterov));
 
-    set_momentum(read_json_float(root_element, "Momentum",
-                                 read_json_bool(root_element, "ApplyMomentum") ? 0.9f : 0.0f));
+    // Files that predate the Momentum key carry only the ApplyMomentum flag.
+    const float legacy_momentum = root_element->has("ApplyMomentum")
+        ? (read_json_bool(root_element, "ApplyMomentum") ? 0.9f : 0.0f)
+        : momentum;
+    set_momentum(read_json_float(root_element, "Momentum", legacy_momentum));
 
     read_common_json(root_element);
 }

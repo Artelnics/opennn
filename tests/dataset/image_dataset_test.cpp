@@ -217,7 +217,8 @@ TEST(ImageDataset, PackedCudaBatchesMatchHostScaling)
                     staged.wait_h2d_complete();
                     host.fill(indices, features, mode);
                     staged.fill(indices, features, mode);
-                    EXPECT_EQ(staged.packed_image_input.has_value(), !augmentation && !resident && mode == FillMode::Training);
+                    EXPECT_EQ(staged.packed_image_input.has_value(),
+                              !resident && (mode == FillMode::Validation || (mode == FillMode::Training && !augmentation)));
                     EXPECT_EQ(staged.device_gather.has_value(), resident && mode != FillMode::Inference);
                     EXPECT_EQ(staged.image_transform.has_value(), augmentation && mode == FillMode::Training);
                     staged.upload_to_device_batch_async(destination, device::get_transfer_stream());
@@ -680,12 +681,62 @@ TEST(ImageDataset, AugmentationPolicyValidationIsAtomicAndAppliesToJson)
                     EXPECT_EQ(augmentation_json(dataset), original);
                 }
         }
+    // A rejected document leaves storage, shape and policy as they were.
+    const Dataset::StorageMode storage = dataset.get_storage_mode();
+    const Shape shape = dataset.get_input_shape();
     for (const char* field : {"RandomRotationMinimum", "RandomHorizontalTranslationMinimum",
                              "RandomVerticalTranslationMinimum"})
     {
         Json document = Json::parse(original);
-        document["Dataset"]["DataSource"].set(field, 1.0f);
+        Json& source = document["Dataset"]["DataSource"];
+        source.set(field, 1.0f);
+        source.set("Height", Index(7));
+        source.set("StorageMode", storage == Dataset::StorageMode::Matrix ? "BinaryFile" : "Matrix");
         EXPECT_THROW(dataset.from_JSON(document), runtime_error);
+        EXPECT_EQ(dataset.get_storage_mode(), storage);
+        EXPECT_EQ(dataset.get_input_shape(), shape);
+        EXPECT_EQ(augmentation_json(dataset), original);
+    }
+}
+
+TEST(ImageDataset, JsonFromAChangedFolderKeepsTheRescannedSamples)
+{
+    ImageFixture fixture(4, 3, 2);
+    ImageDataset dataset(fixture.root);
+    dataset.set_display(false);
+    dataset.set_sample_roles({"Training", "Validation", "Testing", "Training"});
+    Json document;
+    dataset.to_JSON(document);
+
+    ImageDataset unchanged;
+    unchanged.set_display(false);
+    unchanged.from_JSON(document);
+    EXPECT_EQ(unchanged.get_sample_roles(), dataset.get_sample_roles());
+
+    // The saved roles no longer fit the folder: the load keeps the rescan and its split.
+    const filesystem::path cats = fixture.root / "cats";
+    for (const Index samples : {Index(5), Index(3)})
+    {
+        if (samples == 5)
+            write_bmp_24(cats / "a_2.bmp", 4, 3, 200, 10, 10);
+        else
+            for (const char* image : {"a_0.bmp", "a_2.bmp"})
+                filesystem::remove(cats / image);
+        for (auto storage : {"BinaryFile", "Matrix"})
+        {
+            SCOPED_TRACE(string(storage) + " " + to_string(samples));
+            document["Dataset"]["DataSource"].set("StorageMode", storage);
+            ImageDataset restored;
+            restored.set_display(false);
+            EXPECT_NO_THROW(restored.from_JSON(document));
+            ASSERT_EQ(restored.get_samples_number(), samples);
+            EXPECT_EQ(ssize(restored.get_sample_roles()), samples);
+            const auto features = restored.get_feature_selection();
+            vector<Index> all(static_cast<size_t>(samples));
+            iota(all.begin(), all.end(), Index(0));
+            Batch batch(samples, &restored, {Device::CPU, Type::FP32, 0});
+            EXPECT_NO_THROW(batch.fill(all, features, FillMode::Inference));
+        }
     }
 }
 
@@ -851,30 +902,117 @@ TEST(ImageDataset, AugmentationReplaysAcrossWorkersBatchesAndEpochs)
     }
 }
 
+TEST(ImageDataset, AugmentationQuarterTurnsPermutePixels)
+{
+    ImageFixture fixture(5, 5, 1);
+    ImageDataset dataset(fixture.root);
+    const Index side = 5;
+    const Index channels = dataset.get_input_shape()[2];
+    vector<float> original(size_t(side * side * channels));
+    iota(original.begin(), original.end(), 1.0f);
+    const auto pixel = [&](const vector<float>& image, Index y, Index x, Index c)
+    {
+        return image[size_t((y * side + x) * channels + c)];
+    };
+
+    // Degrees, and where output (y, x) reads from.
+    const vector<pair<float, function<pair<Index, Index>(Index, Index)>>> turns{
+        {90.0f, [&](Index y, Index x) { return pair{side - 1 - x, y}; }},
+        {180.0f, [&](Index y, Index x) { return pair{side - 1 - y, side - 1 - x}; }},
+        {-90.0f, [&](Index y, Index x) { return pair{x, side - 1 - y}; }}};
+
+    for (const auto& [degrees, source] : turns)
+    {
+        ImageAugmentationPolicy policy;
+        policy.enabled = true;
+        policy.rotation_minimum = policy.rotation_maximum = degrees;
+        dataset.set_augmentation_policy(policy);
+        vector<float> input = original;
+        dataset.augment_inputs(input, 1);
+        for (Index y = 0; y < side; ++y)
+            for (Index x = 0; x < side; ++x)
+                for (Index c = 0; c < channels; ++c)
+                {
+                    const auto [source_y, source_x] = source(y, x);
+                    EXPECT_EQ(pixel(input, y, x, c), pixel(original, source_y, source_x, c))
+                        << degrees << " degrees, y " << y << ", x " << x << ", c " << c;
+                }
+    }
+}
+
 TEST(ImageDataset, CudaAugmentationMatchesHostGeometryAndScaling)
 {
     if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
-    ImageFixture fixture(17, 13, 2);
-    for (const auto& entry : filesystem::recursive_directory_iterator(fixture.root))
-        if (entry.path().extension() == ".bmp") add_image_pattern(entry.path());
+    // Free angles with mirrors and shifts on a non-square image; fixed quarter turns, which move
+    // pixel centres onto pixel centres, on a square one, where the device must match exactly.
+    for (const auto& [width, height, minimum, maximum] : {tuple{17, 13, -35.0f, 35.0f}, tuple{9, 9, 90.0f, 90.0f},
+                                                         tuple{9, 9, 180.0f, 180.0f}, tuple{9, 9, -90.0f, -90.0f}})
+    {
+        ImageFixture fixture(width, height, 2);
+        for (const auto& entry : filesystem::recursive_directory_iterator(fixture.root))
+            if (entry.path().extension() == ".bmp") add_image_pattern(entry.path());
+        for (auto storage : {Dataset::StorageMode::BinaryFile, Dataset::StorageMode::Matrix})
+        {
+            SCOPED_TRACE(to_string(minimum) + " to " + to_string(maximum) + " degrees");
+            ImageDataset dataset;
+            dataset.set_display(false);
+            dataset.set_storage_mode(storage);
+            dataset.set_data_path(fixture.root);
+            dataset.read_images();
+            dataset.set_sample_roles(SampleRole::Training);
+            dataset.set_sample_role(0, SampleRole::Validation);
+            ImageAugmentationPolicy policy;
+            policy.enabled = true;
+            policy.rotation_minimum = minimum;
+            policy.rotation_maximum = maximum;
+            if (minimum != maximum)
+            {
+                policy.reflection_axis_x = policy.reflection_axis_y = true;
+                policy.horizontal_translation_minimum = policy.vertical_translation_minimum = -3.0f;
+                policy.horizontal_translation_maximum = policy.vertical_translation_maximum = 3.0f;
+            }
+            dataset.set_augmentation_policy(policy);
+            expect_cuda_augmentation(dataset, minimum == maximum ? 0.0f : 1e-6f);
+        }
+    }
+}
+
+// More images than one decode chunk: the cache must hold every image at its own offset.
+TEST(ImageDataset, ChunkedDecodingMatchesAcrossStorageModes)
+{
+    const filesystem::path root = filesystem::temp_directory_path() / "opennn_image_dataset_chunk_test";
+    filesystem::remove_all(root);
+    ScopeExit cleanup([&] { error_code ec; filesystem::remove_all(root, ec); });
+    filesystem::create_directories(root / "cats");
+    filesystem::create_directories(root / "dogs");
+    constexpr int images_per_class = 140;
+    for (int i = 0; i < images_per_class; ++i)
+    {
+        write_bmp_24(root / "cats" / ("a_" + to_string(1000 + i) + ".bmp"), 3, 2,
+                     uint8_t(i), uint8_t(255 - i), uint8_t(7 * i));
+        write_bmp_24(root / "dogs" / ("b_" + to_string(1000 + i) + ".bmp"), 3, 2,
+                     uint8_t(3 * i), uint8_t(i), 128);
+    }
+
+    vector<vector<float>> inputs;
     for (auto storage : {Dataset::StorageMode::BinaryFile, Dataset::StorageMode::Matrix})
     {
         ImageDataset dataset;
         dataset.set_display(false);
         dataset.set_storage_mode(storage);
-        dataset.set_data_path(fixture.root);
+        dataset.set_data_path(root);
         dataset.read_images();
-        dataset.set_sample_roles(SampleRole::Training);
-        dataset.set_sample_role(0, SampleRole::Validation);
-        ImageAugmentationPolicy policy;
-        policy.enabled = policy.reflection_axis_x = policy.reflection_axis_y = true;
-        policy.rotation_minimum = -35.0f;
-        policy.rotation_maximum = 35.0f;
-        policy.horizontal_translation_minimum = policy.vertical_translation_minimum = -3.0f;
-        policy.horizontal_translation_maximum = policy.vertical_translation_maximum = 3.0f;
-        dataset.set_augmentation_policy(policy);
-        expect_cuda_augmentation(dataset, 1e-6f);
+        ASSERT_EQ(dataset.get_samples_number(), 2 * images_per_class);
+        vector<Index> samples(size_t(dataset.get_samples_number()));
+        iota(samples.begin(), samples.end(), Index(0));
+        vector<float>& input = inputs.emplace_back(samples.size() * size_t(dataset.get_input_shape().size()));
+        dataset.fill_inputs(samples, dataset.get_feature_indices(VariableRole::Input), input.data(), FillMode::Inference);
     }
+    EXPECT_EQ(inputs[0], inputs[1]);
+    set<vector<float>> distinct;
+    for (size_t i = 0; i < inputs[0].size(); i += 3 * 2 * 3)
+        distinct.insert(vector<float>(inputs[0].begin() + i, inputs[0].begin() + i + 3));
+    EXPECT_EQ(ssize(distinct), 2 * images_per_class);
 }
 
 TEST(ImageDataset, ConstructFromPathSingleClassThrows)

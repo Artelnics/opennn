@@ -45,8 +45,15 @@ static float parse_float_or_nan(string_view token, const NumberFormat& number_fo
     // not a value a model can be fitted on, and the statistics skip it anyway.
     // Letting it through left a field that was neither usable nor counted as
     // missing; as a quiet NaN it is both counted and imputed like any other gap.
-    return parse_real(token, value, number_format) && isfinite(value)
-         ? value
+    if (parse_real(token, value, number_format))
+        return isfinite(value) ? value : QUIET_NAN;
+
+    // A float refuses what it cannot hold: "1e-50", a p-value of a large study,
+    // was imputed with the column mean. Read as a double it becomes zero or a
+    // subnormal; a number too large for a float stays missing.
+    double wide;
+    return parse_real(token, wide, number_format) && isfinite(float(wide))
+         ? float(wide)
          : QUIET_NAN;
 }
 
@@ -74,9 +81,9 @@ static void parse_datetime_token(float* row, Index feature_index,
         return;
     }
 
-    const time_t timestamp = date_to_timestamp(token, 0, date_format);
-    throw_if(timestamp == -1, "Date format is unsupported or date is prior to 1970.");
-    row[feature_index] = timestamp;
+    const optional<time_t> timestamp = parse_timestamp(token, 0, date_format);
+    throw_if(!timestamp, "Date format is unsupported: {}.", token);
+    row[feature_index] = float(*timestamp);
 }
 
 static void parse_categorical_token(float* row, const vector<Index>& feature_indices,
@@ -94,17 +101,20 @@ static void parse_categorical_token(float* row, const vector<Index>& feature_ind
     }
 }
 
+// The category decides, in the order order_binary_categories gave it. The word
+// lists only code a token that is neither category, such as a "yes" in rows
+// appended later.
 static void parse_binary_token(float* row, Index feature_index,
                         string_view token, string_view missing_label,
                         const vector<string>& categories,
                         const NumberFormat& number_format)
 {
     row[feature_index] =
-        contains(positive_words, token) ? 1.0f :
-        contains(negative_words, token) ? 0.0f :
         is_missing_token(token, missing_label) ? QUIET_NAN :
         !categories.empty() && token == categories[0] ? 0.0f :
         categories.size() > 1 && token == categories[1] ? 1.0f :
+        contains(positive_words, token) ? 1.0f :
+        contains(negative_words, token) ? 0.0f :
         parse_float_or_nan(token, number_format);
 }
 
@@ -167,20 +177,21 @@ public:
                   Index& missing,
                   string_view missing_label,
                   const NumberFormat& number_format,
-                  DateFormat date_format,
+                  const vector<DateFormat>& date_formats,
                   char separator,
                   bool has_quotes,
                   bool has_sample_ids,
                   bool binary_storage,
-                  Index required_tokens,
+                  Index file_columns,
                   Index feature_columns)
         : lines(lines), variables(variables), token_indices(token_indices),
           feature_indices(feature_indices), category_maps(category_maps),
           sample_ids(sample_ids), sample_roles(sample_roles),
           variables_missing(variables_missing), rows_missing(rows_missing), missing(missing),
-          missing_label(missing_label), number_format(number_format), date_format(date_format),
+          missing_label(missing_label), number_format(number_format), date_formats(date_formats),
           separator(separator), has_quotes(has_quotes), has_sample_ids(has_sample_ids),
-          binary_storage(binary_storage), required_tokens(required_tokens),
+          binary_storage(binary_storage), file_columns(file_columns),
+          required_tokens(token_indices.empty() ? 0 : ranges::max(token_indices) + 1),
           feature_columns(feature_columns), numeric_values(variables.size()),
           bad_row_index(ssize(lines)), parse_error_index(ssize(lines))
     {
@@ -208,7 +219,7 @@ public:
                 float* row = destination
                            + size_t(row_index - base) * size_t(feature_columns);
 
-                if(ssize(tokens) < required_tokens)
+                if(ssize(tokens) < required_tokens || has_extra_fields(tokens))
                 {
 #pragma omp critical
                     record_bad_row(row_index, ssize(tokens));
@@ -264,7 +275,7 @@ public:
             throw runtime_error(
                 format("Line {} of the data file has {} columns; {} were expected.",
                        bad_row_index + first_data_line, bad_row_columns,
-                       required_tokens));
+                       file_columns));
 
         if(parse_error_index < ssize(lines))
             throw runtime_error(format("Line {} of the data file: {}",
@@ -310,7 +321,7 @@ private:
                     parse_numeric_token(row, features[0], token, missing_label, number_format);
                     break;
                 case VariableType::DateTime:
-                    parse_datetime_token(row, features[0], token, missing_label, date_format);
+                    parse_datetime_token(row, features[0], token, missing_label, date_formats[i]);
                     break;
                 case VariableType::Categorical:
                     parse_categorical_token(row, features, token, missing_label, category_maps[i]);
@@ -373,6 +384,16 @@ private:
         }
     }
 
+    // A row with more fields than the file has columns had a separator inside a
+    // field: its values have moved one column on. Excel ends rows with
+    // separators, so only an extra field with text in it counts.
+    bool has_extra_fields(const vector<string_view>& tokens) const
+    {
+        return ssize(tokens) > file_columns
+            && any_of(tokens.begin() + file_columns, tokens.end(),
+                      [](const string_view token) { return !trim_view(token).empty(); });
+    }
+
     void record_bad_row(Index row, Index columns)
     {
         if(row >= bad_row_index) return;
@@ -399,11 +420,12 @@ private:
     Index& missing;
     string_view missing_label;
     const NumberFormat& number_format;
-    DateFormat date_format;
+    const vector<DateFormat>& date_formats;
     char separator;
     bool has_quotes;
     bool has_sample_ids;
     bool binary_storage;
+    Index file_columns;
     Index required_tokens;
     Index feature_columns;
     vector<NumericColumnValues> numeric_values;
@@ -413,47 +435,45 @@ private:
     string parse_error_message;
 };
 
-static DateFormat infer_dataset_date_format(const vector<Variable>& variables,
-                                     const vector<string_view>& sample_lines,
-                                     char file_separator,
-                                     bool has_sample_ids,
-                                     const string& missing_values_label,
-                                     bool has_quotes)
+// The day and month order of each DateTime variable, in the file's column
+// columns[i]: the first of its values that settles it, a field above 12 or a
+// year written first. A column whose every date reads both ways stays Auto.
+// Each column has its own, so an ISO column beside a day-first one no longer
+// makes the other unreadable.
+static vector<DateFormat> detect_date_formats(const vector<string_view>& lines,
+                                              const vector<Variable>& variables,
+                                              const vector<Index>& columns,
+                                              const char separator,
+                                              const bool has_quotes,
+                                              const string& missing_label)
 {
-    const bool any_datetime = ranges::any_of(variables,
-        [](const Variable& v) { return v.type == VariableType::DateTime; });
+    vector<DateFormat> formats(variables.size(), Auto);
+    vector<size_t> undecided;
 
-    if (!any_datetime)
-        return Auto;
-
-    const size_t id_offset = has_sample_ids ? 1 : 0;
+    for (size_t i = 0; i < variables.size(); ++i)
+        if (variables[i].type == VariableType::DateTime)
+            undecided.push_back(i);
 
     string scratch;
-    vector<string_view> row;
-    for (const string_view line : sample_lines)
+    vector<string_view> tokens;
+
+    for (size_t line = 0; line < lines.size() && !undecided.empty(); ++line)
     {
-        get_token_views_maybe_quoted(line, file_separator, has_quotes, scratch, row);
+        get_token_views_maybe_quoted(lines[line], separator, has_quotes, scratch, tokens);
 
-        for (size_t col_index = 0; col_index < variables.size(); ++col_index)
+        erase_if(undecided, [&](const size_t i)
         {
-            if (variables[col_index].type != VariableType::DateTime)
-                continue;
+            const size_t column = size_t(columns[i]);
 
-            const size_t token_index = col_index + id_offset;
-            if (token_index >= row.size())
-                continue;
+            if (column >= tokens.size() || is_missing_token(tokens[column], missing_label))
+                return false;
 
-            const string_view token = row[token_index];
-
-            if (is_missing_token(token, missing_values_label))
-                continue;
-
-            const DateFormat detected = detect_date_format(token);
-            if (detected != Auto) return detected;
-        }
+            formats[i] = detect_date_format(tokens[column]);
+            return formats[i] != Auto;
+        });
     }
 
-    return Auto;
+    return formats;
 }
 
 static NumberFormat detect_number_format(const vector<string_view>& lines,
@@ -495,10 +515,7 @@ void TabularDataset::read_csv()
     const string separator_string = get_separator_string();
     const char file_separator = separator_string.empty() ? ',' : separator_string[0];
 
-    CsvFile parsed = CsvFile::load(data_path, [this](const string_view line)
-    {
-        check_separators(line);
-    });
+    CsvFile parsed = CsvFile::load(data_path);
 
     const bool has_quotes = parsed.has_quotes;
     vector<string_view>& lines = parsed.lines;
@@ -507,12 +524,13 @@ void TabularDataset::read_csv()
              "File {} is empty or contains no valid data rows.",
              data_path.string());
 
+    check_separators(lines, data_path);
+
     read_data_file_preview(lines, file_separator, has_quotes);
 
-    const DateFormat date_format =
-        configure_csv_columns(lines, file_separator, has_quotes);
+    configure_csv_columns(lines, file_separator, has_quotes);
 
-    load_csv_data(lines, file_separator, has_quotes, date_format);
+    load_csv_data(lines, file_separator, has_quotes);
     if (is_forecasting()) configure_forecasting(past_time_steps, future_time_steps, multi_target);
 }
 
@@ -522,14 +540,17 @@ static bool parsed_from_csv(const Variable& variable)
 }
 
 // Column of each variable, found by header name: the columns left out at
-// import have no variable. Removes the header line.
+// import have no variable. Gives the file's own count of columns and removes
+// the header line.
 static vector<Index> csv_variable_columns(vector<string_view>& lines, const vector<Variable>& variables,
                                           const bool has_header, const Index id_offset,
-                                          const char separator, const bool has_quotes)
+                                          const char separator, const bool has_quotes,
+                                          Index& file_columns)
 {
     string scratch;
     const vector<string_view> first = get_token_views_maybe_quoted(lines[0], separator, has_quotes, scratch);
     vector<Index> columns(variables.size());
+    file_columns = ssize(first);
 
     if (!has_header)
     {
@@ -549,34 +570,6 @@ static vector<Index> csv_variable_columns(vector<string_view>& lines, const vect
 
     lines.erase(lines.begin());
     return columns;
-}
-
-// The date format is not stored with the model: the first date in the file decides it.
-static DateFormat csv_date_format(const vector<string_view>& lines, const vector<Variable>& variables,
-                                  const vector<Index>& columns, const char separator, const bool has_quotes,
-                                  const string& missing_label)
-{
-    if (ranges::none_of(variables, [](const Variable& v) { return v.type == VariableType::DateTime; }))
-        return Auto;
-
-    string scratch;
-    vector<string_view> tokens;
-
-    for (const string_view line : lines)
-    {
-        get_token_views_maybe_quoted(line, separator, has_quotes, scratch, tokens);
-
-        for (size_t i = 0; i < variables.size(); ++i)
-        {
-            const size_t column = size_t(columns[i]);
-
-            if (variables[i].type == VariableType::DateTime && column < tokens.size()
-                && !is_missing_token(tokens[column], missing_label))
-                return detect_date_format(tokens[column]);
-        }
-    }
-
-    return Auto;
 }
 
 // A value missing on either side, imputed or cleaned since the import, is not compared.
@@ -656,23 +649,32 @@ Index TabularDataset::append_csv(const filesystem::path& path, const Index verif
     const string separator_string = get_separator_string();
     const char separator = separator_string.empty() ? ',' : separator_string[0];
 
-    CsvFile parsed = CsvFile::load(path, [this](const string_view line) { check_separators(line); });
+    CsvFile parsed = CsvFile::load(path);
     vector<string_view>& lines = parsed.lines;
 
     throw_if(lines.empty(), "File {} is empty or contains no valid data rows.", path.string());
 
-    const vector<Index> columns =
-        csv_variable_columns(lines, variables, has_header, has_sample_ids ? 1 : 0, separator, parsed.has_quotes);
+    check_separators(lines, path);
+
+    Index file_columns = 0;
+    const vector<Index> columns = csv_variable_columns(lines, variables, has_header, has_sample_ids ? 1 : 0,
+                                                       separator, parsed.has_quotes, file_columns);
     const Index rows_number = ssize(lines);
 
     throw_if(rows_number < verified_rows,
              "The data file has fewer rows than the {} samples already loaded.", verified_rows);
 
-    // The parser keeps references to these.
+    // The parser keeps references to these. Numbers and dates are read the way
+    // the import read them: detected again on the new file, an ambiguous first
+    // date flipped the order and the rows already loaded no longer matched.
     const vector<vector<Index>> feature_indices = get_feature_indices();
     const CategoryMaps category_maps = make_category_maps(variables);
-    const NumberFormat file_number_format =
-        number_format_automatic ? detect_number_format(lines, separator, parsed.has_quotes) : number_format;
+    const NumberFormat file_number_format = number_format_automatic && number_format.is_default()
+        ? detect_number_format(lines, separator, parsed.has_quotes)
+        : number_format;
+    const vector<DateFormat> file_date_formats = date_formats.size() == variables.size()
+        ? date_formats
+        : detect_date_formats(lines, variables, columns, separator, parsed.has_quotes, missing_values_label);
     vector<string> file_ids(has_sample_ids ? size_t(rows_number) : 0);
     vector<SampleRole> file_roles(size_t(rows_number), SampleRole::Training);
     VectorI file_variables_missing = VectorI::Zero(ssize(variables));
@@ -681,9 +683,8 @@ Index TabularDataset::append_csv(const filesystem::path& path, const Index verif
 
     CsvDataParser parser(lines, variables, columns, feature_indices, category_maps, file_ids, file_roles,
                          file_variables_missing, file_rows_missing, file_missing,
-                         missing_values_label, file_number_format,
-                         csv_date_format(lines, variables, columns, separator, parsed.has_quotes, missing_values_label),
-                         separator, parsed.has_quotes, has_sample_ids, false, ranges::max(columns) + 1, data.cols());
+                         missing_values_label, file_number_format, file_date_formats,
+                         separator, parsed.has_quotes, has_sample_ids, false, file_columns, data.cols());
 
     verify_csv_rows(parser, verified_rows, file_ids, *this);
 
@@ -728,9 +729,79 @@ Index TabularDataset::append_csv(const filesystem::path& path, const Index verif
     return new_rows;
 }
 
-DateFormat TabularDataset::configure_csv_columns(vector<string_view>& lines,
-                                                  const char file_separator,
-                                                  const bool has_quotes)
+// The first column holds sample ids when its values are all different and are
+// neither numbers nor dates. The cheap tests go first: a unique index or
+// timestamp, the usual first column of a large log, filled a set as long as the
+// file -- about a gigabyte for ten million rows -- before being turned down.
+static bool first_column_holds_ids(const vector<string_view>& lines, const char separator,
+                                   const bool has_quotes, const string& missing_label,
+                                   const NumberFormat& number_format)
+{
+    string scratch;
+    const auto first_token = [&](const string_view line)
+    {
+        return first_token_maybe_quoted(line, separator, has_quotes, scratch);
+    };
+
+    constexpr Index maximum_date_checks = 20;
+    Index date_checks = 0;
+    bool dates = true;
+
+    for (const string_view line : lines)
+    {
+        if (date_checks == maximum_date_checks) break;
+
+        const string_view token = first_token(line);
+        if (is_missing_token(token, missing_label)) continue;
+
+        dates = is_date_time_string(token);
+        if (!dates) break;
+
+        ++date_checks;
+    }
+
+    if (dates && date_checks > 0) return false;
+
+    // A repeated value near the top settles most columns without reading on.
+    constexpr size_t leading_rows = 4096;
+    const size_t rows = lines.size();
+    unordered_set<string> seen;
+
+    for (size_t row = 0; row < min(rows, leading_rows); ++row)
+        if (!seen.emplace(first_token(lines[row])).second)
+            return false;
+
+    atomic<bool> numeric{true};
+
+#pragma omp parallel
+    {
+        string thread_scratch;
+
+#pragma omp for schedule(static)
+        for (Index row = 0; row < Index(rows); ++row)
+        {
+            if (!numeric.load(memory_order_relaxed)) continue;
+
+            const string_view token = first_token_maybe_quoted(lines[size_t(row)], separator,
+                                                               has_quotes, thread_scratch);
+
+            if (!is_missing_token(token, missing_label) && !is_numeric_string(token, number_format))
+                numeric.store(false, memory_order_relaxed);
+        }
+    }
+
+    if (numeric.load()) return false;
+
+    for (size_t row = leading_rows; row < rows; ++row)
+        if (!seen.emplace(first_token(lines[row])).second)
+            return false;
+
+    return true;
+}
+
+void TabularDataset::configure_csv_columns(vector<string_view>& lines,
+                                           const char file_separator,
+                                           const bool has_quotes)
 {
     string header_scratch;
 
@@ -757,8 +828,6 @@ DateFormat TabularDataset::configure_csv_columns(vector<string_view>& lines,
     throw_if(lines.empty(),
              "Data file only contains a header.");
 
-    const Index samples_number = ssize(lines);
-
     if(number_format_automatic)
         number_format = detect_number_format(lines, file_separator, has_quotes);
 
@@ -773,56 +842,8 @@ DateFormat TabularDataset::configure_csv_columns(vector<string_view>& lines,
     }
 
     if(!has_sample_ids)
-    {
-        unordered_set<string> unique_elements;
-        string id_scratch;
-
-        bool possible_id = true;
-        bool is_numeric_column = true;
-        bool is_date_column = true;
-
-        Index date_check_count = 0;
-        constexpr Index max_date_checks = 20;
-
-        for(const string_view line : lines)
-        {
-            const string_view token =
-                first_token_maybe_quoted(
-                    line,
-                    file_separator,
-                    has_quotes,
-                    id_scratch);
-
-            if(!unique_elements.emplace(token).second)
-            {
-                possible_id = false;
-                break;
-            }
-
-            if(is_numeric_column
-               && !is_missing_token(token, missing_values_label)
-               && !is_numeric_string(token, number_format))
-                is_numeric_column = false;
-
-            if(is_date_column
-               && date_check_count < max_date_checks
-               && !is_missing_token(token, missing_values_label))
-            {
-                if(!is_date_time_string(token))
-                    is_date_column = false;
-
-                ++date_check_count;
-            }
-        }
-
-        if(is_date_column && date_check_count > 0)
-            possible_id = false;
-
-        has_sample_ids =
-            possible_id
-            && !is_numeric_column
-            && unique_elements.size() == size_t(samples_number);
-    }
+        has_sample_ids = first_column_holds_ids(lines, file_separator, has_quotes,
+                                                missing_values_label, number_format);
 
     const Index columns_number = ssize(header_tokens);
     const Index id_offset = has_sample_ids ? 1 : 0;
@@ -846,13 +867,15 @@ DateFormat TabularDataset::configure_csv_columns(vector<string_view>& lines,
     else
         set_default_variable_names();
 
-    const DateFormat date_format =
-        infer_column_types(lines, file_separator, has_quotes);
+    infer_column_types(lines, file_separator, has_quotes);
 
     for(Variable& variable : variables)
     {
         if(variable.is_categorical() && variable.get_categories_number() == 2)
+        {
             variable.type = VariableType::Binary;
+            order_binary_categories(variable.categories);
+        }
     }
 
     for(Variable& variable : variables)
@@ -871,17 +894,15 @@ DateFormat TabularDataset::configure_csv_columns(vector<string_view>& lines,
         variable.role = previous->role;
         variable.scaler = previous->scaler;
     }
-
-    return date_format;
 }
 
 void TabularDataset::load_csv_data(const vector<string_view>& lines,
                                    const char file_separator,
-                                   const bool has_quotes,
-                                   const DateFormat date_format)
+                                   const bool has_quotes)
 {
     const Index samples_number = ssize(lines);
     const Index id_offset = has_sample_ids ? 1 : 0;
+    const Index file_columns = ssize(variables) + id_offset;
     vector<Index> variable_token_indices(variables.size());
     iota(variable_token_indices.begin(), variable_token_indices.end(), id_offset);
 
@@ -896,7 +917,9 @@ void TabularDataset::load_csv_data(const vector<string_view>& lines,
     throw_if(variables.empty(),
              "Data file contains no variables (all columns are identifiers).");
     const Index variables_number = ssize(variables);
-    const Index required_tokens = variable_token_indices.back() + 1;
+
+    date_formats = detect_date_formats(lines, variables, variable_token_indices,
+                                       file_separator, has_quotes, missing_values_label);
 
     sample_roles.assign(size_t(samples_number), SampleRole::Training);
     if(has_sample_ids) sample_ids.assign(size_t(samples_number), {});
@@ -928,8 +951,8 @@ void TabularDataset::load_csv_data(const vector<string_view>& lines,
                          category_maps, sample_ids, sample_roles,
                          variables_missing_values_number, rows_missing_values_number,
                          missing_values_number, missing_values_label, number_format,
-                         date_format, file_separator, has_quotes, has_sample_ids,
-                         binary_storage, required_tokens, feature_columns);
+                         date_formats, file_separator, has_quotes, has_sample_ids,
+                         binary_storage, file_columns, feature_columns);
 
     if(binary_storage)
     {
@@ -957,7 +980,7 @@ void TabularDataset::load_csv_data(const vector<string_view>& lines,
     split_samples_random();
     if(binary_storage) refresh_cache_statistics();
 }
-DateFormat TabularDataset::infer_column_types(
+void TabularDataset::infer_column_types(
     const vector<string_view>& sample_lines,
     const char file_separator,
     const bool has_quotes)
@@ -965,7 +988,7 @@ DateFormat TabularDataset::infer_column_types(
     const Index variables_number = ssize(variables);
     const size_t total_rows = sample_lines.size();
 
-    if(total_rows == 0) return Auto;
+    if(total_rows == 0) return;
 
     constexpr size_t max_rows_to_check = 100;
 
@@ -1054,20 +1077,13 @@ DateFormat TabularDataset::infer_column_types(
         }
     }
 
-    const DateFormat date_format = infer_dataset_date_format(variables,
-                                                             sample_lines,
-                                                             file_separator,
-                                                             has_sample_ids,
-                                                             missing_values_label,
-                                                             has_quotes);
-
     if(ranges::none_of(
            variables,
            [](const Variable& variable)
            {
                return variable.is_categorical();
            }))
-        return date_format;
+        return;
 
     vector<unordered_set<string>>
         unique_categories(static_cast<size_t>(variables_number));
@@ -1151,8 +1167,6 @@ DateFormat TabularDataset::infer_column_types(
 
         ranges::sort(variable.categories);
     }
-
-    return date_format;
 }
 
 }

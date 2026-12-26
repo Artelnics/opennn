@@ -25,6 +25,10 @@
     #include <cerrno>
 #endif
 
+#if defined(__APPLE__)
+    #include <mach/mach.h>
+#endif
+
 namespace opennn
 {
 
@@ -165,30 +169,6 @@ vector<filesystem::path> list_directories(const filesystem::path& directory,
                         predicate);
 }
 
-bool is_file_current(const filesystem::path& file,
-                     const vector<filesystem::path>& sources,
-                     const uintmax_t expected_size)
-{
-    error_code error;
-
-    if (!filesystem::exists(file, error) || error) return false;
-
-    if (expected_size > 0
-     && (filesystem::file_size(file, error) != expected_size || error))
-        return false;
-
-    const auto file_time = filesystem::last_write_time(file, error);
-    if (error) return false;
-
-    for (const filesystem::path& source : sources)
-    {
-        const auto source_time = filesystem::last_write_time(source, error);
-        if (error || file_time < source_time) return false;
-    }
-
-    return true;
-}
-
 static string disk_size_text(const uintmax_t bytes)
 {
     if (bytes < 1024) return format("{} bytes", bytes);
@@ -217,6 +197,73 @@ void throw_if_not_enough_disk_space(const filesystem::path& directory,
     throw_if(space.available < required_bytes,
              "Not enough disk space for {} in {}: it needs {} and only {} are free.",
              purpose, directory.string(), disk_size_text(required_bytes), disk_size_text(space.available));
+}
+
+size_t available_host_memory()
+{
+#if defined(__APPLE__)
+
+    // VM counters are in the kernel's page unit, so the page size must come
+    // from the same host port (it differs from sysconf under Rosetta 2).
+
+    const mach_port_t host = mach_host_self();
+
+    vm_size_t page_size = 0;
+    const kern_return_t page_size_status = host_page_size(host, &page_size);
+
+    vm_statistics64_data_t vm_statistics{};
+    mach_msg_type_number_t statistics_count = HOST_VM_INFO64_COUNT;
+    const kern_return_t statistics_status =
+        host_statistics64(host, HOST_VM_INFO64,
+                          reinterpret_cast<host_info64_t>(&vm_statistics),
+                          &statistics_count);
+
+    mach_port_deallocate(mach_task_self(), host);
+
+    throw_if(page_size_status != KERN_SUCCESS
+             || statistics_status != KERN_SUCCESS
+             || page_size == 0,
+             "available_host_memory: could not query available RAM from Mach.");
+
+    return (size_t(vm_statistics.free_count) + size_t(vm_statistics.inactive_count))
+         * size_t(page_size);
+
+#elif defined(__linux__) || defined(__unix__)
+
+    // _SC_AVPHYS_PAGES is MemFree, which leaves out the page cache: right after
+    // reading a large dataset it is a small part of what a batch can take.
+    if (ifstream meminfo("/proc/meminfo"); meminfo)
+        for (string key; meminfo >> key;)
+        {
+            size_t kibibytes = 0;
+            if (key == "MemAvailable:" && meminfo >> kibibytes) return kibibytes * 1024;
+            meminfo.ignore(numeric_limits<streamsize>::max(), '\n');
+        }
+
+    const long pages = sysconf(_SC_AVPHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGE_SIZE);
+
+    throw_if(pages <= 0 || page_size <= 0,
+             "available_host_memory: sysconf failed to query available RAM.");
+
+    return size_t(pages) * size_t(page_size);
+
+#elif defined(_WIN32)
+
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+
+    throw_if(!GlobalMemoryStatusEx(&status),
+             "available_host_memory: GlobalMemoryStatusEx failed.");
+
+    return size_t(status.ullAvailPhys);
+
+#else
+
+    throw runtime_error(
+        "available_host_memory: no portable API to query available RAM on this platform.");
+
+#endif
 }
 
 FileReader::FileReader(FileReader&& other) noexcept { *this = std::move(other); }

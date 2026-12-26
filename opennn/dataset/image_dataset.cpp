@@ -62,9 +62,9 @@ static ImageAffineTransform draw_image_transform(RandomStream& random, const Ima
     transform.flip_y = policy.reflection_axis_y && random.uniform() < 0.5f;
     if (policy.rotation_minimum != 0.0f || policy.rotation_maximum != 0.0f)
     {
-        transform.angle = remainder(sample_augmentation_value(random, policy.rotation_minimum,
-                                                               policy.rotation_maximum), 360.0f);
-        const float radians = -transform.angle * numbers::pi_v<float> / 180.0f;
+        const float angle = remainder(sample_augmentation_value(random, policy.rotation_minimum,
+                                                                policy.rotation_maximum), 360.0f);
+        const float radians = -angle * numbers::pi_v<float> / 180.0f;
         transform.cosine = cos(radians);
         transform.sine = sin(radians);
     }
@@ -133,6 +133,48 @@ static string image_cache_signature(const filesystem::path& root, const Shape& s
                   filesystem::file_size(path), filesystem::last_write_time(path).time_since_epoch().count());
     }
     return signature;
+}
+
+static constexpr Index image_decode_chunk = 256;
+
+// Decodes images on every thread, one chunk at a time, so the progress bar moves and the
+// buffers that finish_chunk writes in order stay small. The first error stops the load.
+template<typename Decode, typename FinishChunk>
+static void decode_images_in_chunks(Index count, Index scratch_size, bool display,
+                                    Decode decode, FinishChunk finish_chunk)
+{
+    string error;
+
+    for (Index begin = 0; begin < count; begin += image_decode_chunk)
+    {
+        const Index end = min(count, begin + image_decode_chunk);
+
+        #pragma omp parallel
+        {
+            vector<float> scratch(static_cast<size_t>(scratch_size));
+
+            #pragma omp for schedule(dynamic)
+            for (Index i = begin; i < end; ++i)
+            {
+                try
+                {
+                    decode(i, scratch.data());
+                }
+                catch (const exception& e)
+                {
+                    #pragma omp critical
+                    { if (error.empty()) error = e.what(); }
+                }
+            }
+        }
+
+        throw_if(!error.empty(), error);
+
+        finish_chunk(begin, end);
+
+        if (display)
+            display_progress_bar(end, count);
+    }
 }
 
 ImageDataset::ImageDataset(const filesystem::path& new_data_path)
@@ -285,11 +327,31 @@ void ImageDataset::augment_inputs(const span<float> input_data, Index batch_size
 {
     if (!augmentation_policy.enabled || batch_size <= 0) return;
 
+    const Index pixels = Index(pixel_number);
+
+    throw_if(ssize(input_data) < batch_size * pixels,
+             "ImageDataset::augment_inputs: buffer holds {} values but {} samples x {} pixels = {} are required.",
+             ssize(input_data), batch_size, pixels, batch_size * pixels);
+
     // Without sample identities, each image takes the first copy of its position.
     AugmentedSamples samples{vector<Index>(size_t(batch_size)), vector<Index>(size_t(batch_size), 1)};
     iota(samples.sources.begin(), samples.sources.end(), Index(0));
+    const vector<ImageAffineTransform> transforms = sample_augmentation_transforms(samples);
 
-    apply_augmentation_transforms(input_data, sample_augmentation_transforms(samples));
+    #pragma omp parallel
+    {
+        vector<float> image(static_cast<size_t>(pixels));
+
+        #pragma omp for schedule(static)
+        for (Index i = 0; i < batch_size; ++i)
+        {
+            if (transforms[size_t(i)] == ImageAffineTransform{}) continue;
+
+            float* const sample = input_data.data() + i * pixels;
+            copy_n(sample, pixels, image.data());
+            transform_image(image.data(), sample, input_shape[0], input_shape[1], input_shape[2], transforms[size_t(i)]);
+        }
+    }
 }
 
 vector<ImageAffineTransform> ImageDataset::sample_augmentation_transforms(const AugmentedSamples& samples) const
@@ -304,66 +366,28 @@ vector<ImageAffineTransform> ImageDataset::sample_augmentation_transforms(const 
     return transforms;
 }
 
-void ImageDataset::apply_augmentation_transforms(span<float> input_data,
-                                                 span<const ImageAffineTransform> transforms) const
-{
-    const Index batch_size = ssize(transforms);
-
-    const Index height = input_shape[0];
-    const Index width = input_shape[1];
-    const Index channels = input_shape[2];
-    const Index pixels = height * width * channels;
-
-    throw_if(ssize(input_data) < batch_size * pixels,
-             "ImageDataset::augment_inputs: buffer holds {} values but {} samples x {} pixels = {} are required.",
-             ssize(input_data), batch_size, pixels, batch_size * pixels);
-
-    float* const input_values = input_data.data();
-
-    const bool use_rotation = augmentation_policy.rotation_minimum != 0.0f
-                           || augmentation_policy.rotation_maximum != 0.0f;
-    const auto augment_sample = [&](Index i, Tensor3& scratch_storage)
-    {
-        const ImageAffineTransform& transform = transforms[size_t(i)];
-        if (transform == ImageAffineTransform{}) return;
-
-        float* sample = input_values + i * pixels;
-        TensorMap3 image(sample, height, width, channels);
-
-        if (transform.flip_x)
-            reflect_image_horizontal(image);
-
-        if (transform.flip_y)
-            reflect_image_vertical(image);
-
-        if (use_rotation)
-        {
-            copy_n(sample, pixels, scratch_storage.data());
-            const TensorMap3 scratch(scratch_storage.data(), height, width, channels);
-            rotate_image(scratch, image, transform.angle);
-        }
-
-        translate_image_x(image, transform.shift_x);
-        translate_image_y(image, transform.shift_y);
-    };
-
-    #pragma omp parallel
-    {
-        Tensor3 scratch_storage;
-        if (use_rotation)
-            scratch_storage.resize(height, width, channels);
-
-        #pragma omp for schedule(static)
-        for (Index i = 0; i < batch_size; ++i)
-            augment_sample(i, scratch_storage);
-    }
-}
-
 void ImageDataset::from_JSON(const Json& data_set_document)
 {
     const Json* const image_dataset_element = get_json_root(data_set_document, "Dataset");
 
     const Json* const data_source_element = require_json_field(image_dataset_element, "DataSource");
+
+    // The policy is validated before anything else changes, so a rejected
+    // document leaves storage, shape and residency as they were.
+    ImageAugmentationPolicy parsed_policy;
+    parsed_policy.reflection_axis_x = read_json_bool(data_source_element, "RandomReflectionAxisX");
+    parsed_policy.reflection_axis_y = read_json_bool(data_source_element, "RandomReflectionAxisY");
+    parsed_policy.rotation_minimum = read_json_float(data_source_element, "RandomRotationMinimum");
+    parsed_policy.rotation_maximum = read_json_float(data_source_element, "RandomRotationMaximum");
+    parsed_policy.horizontal_translation_minimum = read_json_float(data_source_element, "RandomHorizontalTranslationMinimum");
+    parsed_policy.horizontal_translation_maximum = read_json_float(data_source_element, "RandomHorizontalTranslationMaximum");
+    parsed_policy.vertical_translation_minimum = read_json_float(data_source_element, "RandomVerticalTranslationMinimum");
+    parsed_policy.vertical_translation_maximum = read_json_float(data_source_element, "RandomVerticalTranslationMaximum");
+    parsed_policy.factor = read_json_index(data_source_element, "AugmentationFactor", 1);
+    parsed_policy.enabled = data_source_element->has("RandomAugmentation")
+                          ? read_json_bool(data_source_element, "RandomAugmentation")
+                          : has_configured_augmentation(parsed_policy);
+    set_augmentation_policy(parsed_policy);
 
     set_data_path(read_json_string(data_source_element, "Path"));
 
@@ -385,21 +409,6 @@ void ImageDataset::from_JSON(const Json& data_set_document)
     set_storage_mode(data_source_element->has("StorageMode")
                    ? read_json_string(data_source_element, "StorageMode")
                    : "BinaryFile");
-
-    ImageAugmentationPolicy parsed_policy;
-    parsed_policy.reflection_axis_x = read_json_bool(data_source_element, "RandomReflectionAxisX");
-    parsed_policy.reflection_axis_y = read_json_bool(data_source_element, "RandomReflectionAxisY");
-    parsed_policy.rotation_minimum = read_json_float(data_source_element, "RandomRotationMinimum");
-    parsed_policy.rotation_maximum = read_json_float(data_source_element, "RandomRotationMaximum");
-    parsed_policy.horizontal_translation_minimum = read_json_float(data_source_element, "RandomHorizontalTranslationMinimum");
-    parsed_policy.horizontal_translation_maximum = read_json_float(data_source_element, "RandomHorizontalTranslationMaximum");
-    parsed_policy.vertical_translation_minimum = read_json_float(data_source_element, "RandomVerticalTranslationMinimum");
-    parsed_policy.vertical_translation_maximum = read_json_float(data_source_element, "RandomVerticalTranslationMaximum");
-    parsed_policy.factor = read_json_index(data_source_element, "AugmentationFactor", 1);
-    parsed_policy.enabled = data_source_element->has("RandomAugmentation")
-                          ? read_json_bool(data_source_element, "RandomAugmentation")
-                          : has_configured_augmentation(parsed_policy);
-    set_augmentation_policy(parsed_policy);
 
     const auto restore_without_samples = [this, image_dataset_element]()
     {
@@ -435,7 +444,8 @@ void ImageDataset::from_JSON(const Json& data_set_document)
 
     read_images();
 
-    read_json_blocks(image_dataset_element);
+    if (saved_samples_match_source(image_dataset_element, "ImageDataset"))
+        read_json_blocks(image_dataset_element);
 }
 
 VectorI ImageDataset::calculate_target_distribution() const
@@ -575,13 +585,9 @@ void ImageDataset::read_images()
     {
         data.resize(samples_number, pixels_number);
 
-        for (Index i = 0; i < samples_number; ++i)
-        {
-            load_image(paths[i], &data(i, 0), height, width, channels);
-
-            if (display && (i % 1000 == 0 || i + 1 == samples_number))
-                display_progress_bar(i + 1, samples_number);
-        }
+        decode_images_in_chunks(samples_number, 0, display,
+                                [&](Index i, float*) { load_image(paths[i], &data(i, 0), height, width, channels); },
+                                [](Index, Index) {});
 
         load_kind = "loaded into memory";
     }
@@ -649,22 +655,17 @@ void ImageDataset::write_image_cache(const vector<filesystem::path>& paths, cons
 
     FileWriter writer(cache_path);
 
-    vector<float> tmp(static_cast<size_t>(pixels_number));
-    vector<uint8_t> pixels(static_cast<size_t>(pixels_number));
+    vector<uint8_t> pixels(static_cast<size_t>(min(samples_number, image_decode_chunk) * pixels_number));
 
-    for (Index i = 0; i < samples_number; ++i)
-    {
-        load_image(paths[i], tmp.data(), height, width, channels);
+    decode_images_in_chunks(samples_number, pixels_number, display,
+        [&](Index i, float* image)
+        {
+            load_image(paths[i], image, height, width, channels);
 
-        Map<Array<uint8_t, Dynamic, 1>>(pixels.data(), pixels_number) =
-            (Map<const Array<float, Dynamic, 1>>(tmp.data(), pixels_number)
-                .max(0.0f).min(255.0f) + 0.5f).cast<uint8_t>();
-
-        writer.write(span(pixels));
-
-        if (display && (i % 1000 == 0 || i + 1 == samples_number))
-            display_progress_bar(i + 1, samples_number);
-    }
+            Map<Array<uint8_t, Dynamic, 1>>(pixels.data() + (i % image_decode_chunk) * pixels_number, pixels_number) =
+                (Map<const Array<float, Dynamic, 1>>(image, pixels_number).max(0.0f).min(255.0f) + 0.5f).cast<uint8_t>();
+        },
+        [&](Index begin, Index end) { writer.write(span(pixels.data(), size_t((end - begin) * pixels_number))); });
 
     writer.write(span(trailer));
 
@@ -726,7 +727,7 @@ void ImageDataset::fill_batch(Batch& batch,
     if (batch.uses_cuda() && mode == FillMode::Training && augmentation_policy.enabled)
         return fill_augmented_batch(batch, sample_indices, features);
     if (!batch.pack_image_input || !batch.uses_cuda() || !supports_byte_inputs()
-        || mode != FillMode::Training)
+        || mode == FillMode::Inference || is_device_resident())
         return Dataset::fill_batch(batch, sample_indices, features, mode);
 
     throw_if(ssize(sample_indices) != batch.batch_size,
@@ -795,9 +796,29 @@ void ImageDataset::fill_inputs(const vector<Index>& sample_indices,
     };
 
     const bool scale_in_fill = !apply_augmentation && storage_mode != StorageMode::Matrix;
+    const vector<ImageAffineTransform> transforms = apply_augmentation
+        ? sample_augmentation_transforms(samples)
+        : vector<ImageAffineTransform>();
 
-    if (storage_mode == StorageMode::Matrix)
+    // An augmented copy is gathered from its source pixels in one pass.
+    const auto place_sample = [&](const auto* source, Index i)
+    {
+        float* const destination = input_data + i * pixels_per_image;
+
+        if (apply_augmentation && transforms[size_t(i)] != ImageAffineTransform{})
+            transform_image(source, destination, input_shape[0], input_shape[1], channels, transforms[size_t(i)]);
+        else
+            copy_n(source, pixels_per_image, destination);
+    };
+
+    if (storage_mode == StorageMode::Matrix && !apply_augmentation)
         fill_tensor_data(data, samples.sources, input_indices, input_span, column_contiguity);
+    else if (storage_mode == StorageMode::Matrix)
+    {
+        #pragma omp parallel for schedule(static)
+        for (Index i = 0; i < batch_size; ++i)
+            place_sample(&data(samples.sources[size_t(i)], 0), i);
+    }
     else
     {
         string omp_error;
@@ -820,13 +841,10 @@ void ImageDataset::fill_inputs(const vector<Index>& sample_indices,
                     const uint64_t off = uint64_t(sample_index) * pixel_number;
                     cache_reader.read_at(span(buffer), off);
 
-                    float* dst = input_data + i * pixels_per_image;
-                    Map<Array<float, Dynamic, 1>>(dst, pixels_per_image) =
-                        Map<const Array<uint8_t, Dynamic, 1>>(
-                            buffer.data(), pixels_per_image).cast<float>();
+                    place_sample(buffer.data(), i);
 
                     if (scale_in_fill)
-                        scale_sample(dst);
+                        scale_sample(input_data + i * pixels_per_image);
                 }
                 catch (const exception& e)
                 {
@@ -839,9 +857,6 @@ void ImageDataset::fill_inputs(const vector<Index>& sample_indices,
         throw_if(!omp_error.empty(),
                  omp_error);
     }
-
-    if (apply_augmentation)
-        apply_augmentation_transforms(input_span, sample_augmentation_transforms(samples));
 
     if (!scale_in_fill)
     {

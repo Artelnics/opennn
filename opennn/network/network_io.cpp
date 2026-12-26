@@ -215,11 +215,23 @@ uint64_t hash_shape(uint64_t hash, const Shape& shape)
     return hash;
 }
 
+// The layout fingerprint of every saved .bin hashes each layer's type name. A
+// layer type that is renamed keeps its old name here, next to its JSON alias in
+// the layer registry, so the parameter and state files saved before stay valid.
+constexpr array<pair<LayerType, string_view>, 0> layout_name_overrides{};
+
+string_view layout_name(const Layer& layer)
+{
+    const auto renamed = ranges::find(layout_name_overrides, layer.get_type(),
+                                      &pair<LayerType, string_view>::first);
+    return renamed == layout_name_overrides.end() ? string_view(layer.get_name()) : renamed->second;
+}
+
 uint64_t hash_layer_layout(uint64_t hash, const Layer& layer,
                            span<const Index> sources,
                            const vector<TensorSpec>& specs)
 {
-    hash = hash_string(hash, layer.get_name());
+    hash = hash_string(hash, layout_name(layer));
     hash = hash_shape(hash, layer.get_input_shape());
     hash = hash_shape(hash, layer.get_output_shape());
 

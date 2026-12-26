@@ -6,11 +6,12 @@
 
 #include <array>
 #include <cctype>
+#include <chrono>
 
 namespace opennn
 {
 
-CsvFile CsvFile::load(const filesystem::path& path, const function<void(string_view)>& validate)
+CsvFile CsvFile::load(const filesystem::path& path)
 {
     throw_if(path.empty(), "Data path is empty.\n");
 
@@ -36,8 +37,6 @@ CsvFile CsvFile::load(const filesystem::path& path, const function<void(string_v
         if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
         if (trim_view(line).empty()) continue;
 
-        if (validate) validate(line);
-
         result.lines.push_back(line);
     }
 
@@ -49,6 +48,17 @@ const vector<string> positive_words =
 
 const vector<string> negative_words =
     {"0", "no", "negative", "-", "false", "bad", "not", "No"};
+
+// The second category of a binary variable is the one coded 1. Byte order put
+// "good" before "poor" and "Yes" before "no", and coding by the word lists then
+// gave both values the same code; a positive word goes second, a negative one
+// first. Pairs the lists say nothing of, such as {"Female", "Male"}, keep it.
+void order_binary_categories(vector<string>& categories)
+{
+    if (categories.size() == 2
+        && (contains(positive_words, categories[0]) || contains(negative_words, categories[1])))
+        swap(categories[0], categories[1]);
+}
 
 constexpr size_t maximum_number_length = 64;
 
@@ -85,6 +95,15 @@ template <typename T>
 static bool parse_real_value(string_view text, T& value, const NumberFormat& format)
 {
     text = trim_view(text);
+
+    // Read as written: "12.5%" is 12.5, and "+1.5", which from_chars refuses,
+    // is 1.5.
+    if (text.ends_with('%'))
+        text = trim_view(text.substr(0, text.size() - 1));
+
+    if (text.size() > 1 && text.front() == '+'
+        && (isdigit(static_cast<unsigned char>(text[1])) || text[1] == '.'))
+        text.remove_prefix(1);
 
     if (text.empty()) return false;
 
@@ -148,17 +167,14 @@ bool parse_real(const string_view text, double& value, const NumberFormat& forma
 
 bool is_numeric_string(const string_view text, const NumberFormat& format)
 {
-    string_view number = trim_view(text);
-
-    if (number.ends_with('%'))
-        number.remove_suffix(1);
-
     double value = 0.0;
-    return parse_real(number, value, format);
+    return parse_real(text, value, format);
 }
 
-void vote_number_format(const string_view text, NumberFormatVotes& votes)
+void vote_number_format(string_view text, NumberFormatVotes& votes)
 {
+    if (text.ends_with('%')) text.remove_suffix(1);
+
     if (text.empty() || text.size() > maximum_number_length) return;
 
     size_t digits = 0;
@@ -200,6 +216,12 @@ void vote_number_format(const string_view text, NumberFormatVotes& votes)
         return leading >= 1 && leading <= 3;
     };
 
+    // Several marks of one kind group thousands only when the groups say so: a
+    // dotted date such as "15.03.2024" is no number, and voting for it read the
+    // three decimals of the file's numbers as thousands.
+    const string_view digits_and_marks =
+        text.front() == '+' || text.front() == '-' ? text.substr(1) : text;
+
     if (commas > 0 && points > 0)
     {
         if (last_comma > last_point && commas == 1)
@@ -208,9 +230,13 @@ void vote_number_format(const string_view text, NumberFormatVotes& votes)
             ++votes.point_decimal, ++votes.comma_group;
     }
     else if (commas > 1)
-        ++votes.comma_group;
+    {
+        if (has_digit_groups(digits_and_marks, ',')) ++votes.comma_group;
+    }
     else if (points > 1)
-        ++votes.point_group;
+    {
+        if (has_digit_groups(digits_and_marks, '.')) ++votes.point_group;
+    }
     else if (commas == 1)
     {
         if(could_be_a_group(last_comma)) ++votes.comma_ambiguous;
@@ -325,7 +351,13 @@ static optional<ParsedDateTime> parse_date_time(string_view text)
     if (parsed.meridiem != Meridiem::None)
         text.remove_suffix(3);
 
-    const size_t space = text.find(' ');
+    // ISO 8601: "2020-01-15T13:45:30Z". The zone mark is read as the file's own
+    // time, as every other value is.
+    if (text.size() > 1 && text.back() == 'Z'
+        && isdigit(static_cast<unsigned char>(text[text.size() - 2])))
+        text.remove_suffix(1);
+
+    const size_t space = text.find_first_of(" T");
     if (space == string_view::npos)
     {
         if (text.find(':') != string_view::npos)
@@ -361,7 +393,13 @@ bool is_date_time_string(string_view text)
     const optional<ParsedDateTime> parsed = parse_date_time(text);
     if (!parsed) return false;
 
-    return parsed->date_count != 2 || parsed->year_index == 0;
+    // The shapes parse_timestamp reads, and only those: a time of day, a date
+    // whose four-digit year comes first, or a full date whose year comes last.
+    // "15/01/20" and "1.2.3" have no year to anchor them and stay text; typed
+    // as dates, every row of the file failed to load.
+    return parsed->date_count == 0
+        || parsed->year_index == 0
+        || (parsed->date_count == 3 && parsed->year_index == 2);
 }
 
 DateFormat detect_date_format(string_view text)
@@ -374,30 +412,90 @@ DateFormat detect_date_format(string_view text)
     return Auto;
 }
 
-time_t date_to_timestamp(string_view text, Index gmt, DateFormat format)
+// Seconds of a calendar date and time counted as if it were UTC. Fields out of
+// range carry over, as mktime carries them.
+static long long civil_seconds(const tm& time)
+{
+    const chrono::year_month year_and_month =
+        chrono::year_month{chrono::year{time.tm_year + 1900}, chrono::January}
+        + chrono::months{time.tm_mon};
+
+    const chrono::sys_days date =
+        chrono::sys_days{year_and_month / 1} + chrono::days{time.tm_mday - 1};
+
+    return date.time_since_epoch().count() * 86400LL
+         + time.tm_hour * 3600LL + time.tm_min * 60LL + time.tm_sec;
+}
+
+// The zone's offset from UTC, as it stood in the winter of 1970.
+static long long zone_offset()
+{
+    static const long long offset = []
+    {
+        tm day{};
+        day.tm_year = 70;
+        day.tm_mday = 2;
+        day.tm_isdst = -1;
+
+        const long long civil = civil_seconds(day);
+        const time_t local = mktime(&day);
+
+        return local == -1 ? 0LL : civil - local;
+    }();
+
+    return offset;
+}
+
+// mktime, with its failure told apart from the one instant it returns -1 for.
+// MSVC's mktime refuses every date before 1970, which glibc reads: such a date,
+// a birth date for instance, is counted on the calendar less the zone's offset.
+static optional<time_t> local_timestamp(tm time)
+{
+    const tm requested = time;
+    const time_t result = mktime(&time);
+
+    if (result != -1) return result;
+
+    tm next_second = requested;
+    ++next_second.tm_sec;
+    if (mktime(&next_second) == 0) return result;
+
+    if (requested.tm_year >= 70) return nullopt;
+
+    return time_t(civil_seconds(requested) - zone_offset());
+}
+
+optional<time_t> parse_timestamp(string_view text, Index gmt, DateFormat format)
 {
     const optional<ParsedDateTime> parsed = parse_date_time(text);
-    if (!parsed) return -1;
-    if (parsed->date_count == 0 && format != Auto) return -1;
+    if (!parsed) return nullopt;
 
-    tm time_components{.tm_isdst = -1};   // mktime finds whether summer time applies
+    tm time_components{};
+    time_components.tm_isdst = -1;   // mktime finds whether summer time applies
 
-    if (parsed->date_count > 0 && parsed->year_index == 0)
+    if (parsed->date_count == 0)
     {
-        if (format != Auto && format != Ymd) return -1;
+        // A time of day alone falls on 2 January 1970: a day every time zone
+        // can count from the epoch, which 1 January is not east of Greenwich,
+        // and near enough to it that a float keeps the seconds.
+        time_components.tm_year = 70;
+        time_components.tm_mday = 2;
+    }
+    else if (parsed->year_index == 0)
+    {
+        // A year written first is followed by the month whatever the column's
+        // format, which only orders the day and month of dates written year last.
         time_components.tm_year = parsed->date[0] - 1900;
         time_components.tm_mon = parsed->date[1] - 1;
         time_components.tm_mday = parsed->date_count == 3 ? parsed->date[2] : 1;
     }
-    else if (parsed->date_count > 0)
+    else
     {
-        if (parsed->date_count != 3
-            || format == Ymd
-            || parsed->year_index != int(parsed->date_count - 1))
-            return -1;
+        if (parsed->date_count != 3 || parsed->year_index != 2)
+            return nullopt;
 
         const bool month_first = format == Mdy
-            || (format == Auto && parsed->date[0] <= 12 && parsed->date[1] > 12);
+            || (format != Dmy && parsed->date[0] <= 12 && parsed->date[1] > 12);
         time_components.tm_mday = month_first ? parsed->date[1] : parsed->date[0];
         time_components.tm_mon = (month_first ? parsed->date[0] : parsed->date[1]) - 1;
         time_components.tm_year = parsed->date[2] - 1900;
@@ -414,7 +512,12 @@ time_t date_to_timestamp(string_view text, Index gmt, DateFormat format)
         time_components.tm_sec = parsed->time_count >= 3 ? parsed->time[2] : 0;
     }
 
-    return mktime(&time_components);
+    return local_timestamp(time_components);
+}
+
+time_t date_to_timestamp(string_view text, Index gmt, DateFormat format)
+{
+    return parse_timestamp(text, gmt, format).value_or(-1);
 }
 
 }

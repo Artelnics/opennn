@@ -130,6 +130,54 @@ TEST(StoppingConditionTest, MinimumLossDecreaseNeedsAPreviousEpoch)
     expect_stopped(quasi_newton.train(), StoppingCondition::MinimumLossDecrease, 2);
 }
 
+TEST(StoppingConditionTest, ZeroValidationFailureLimitMeansNoLimit)
+{
+    for (const bool with_validation : {false, true})
+    {
+        SCOPED_TRACE(with_validation ? "with validation" : "without validation");
+
+        Problem adam_problem(26);
+        Problem newton_problem(26);
+        if (with_validation)
+            for (Index i = 12; i < 16; ++i)
+            {
+                adam_problem.dataset.set_sample_role(i, SampleRole::Validation);
+                newton_problem.dataset.set_sample_role(i, SampleRole::Validation);
+            }
+
+        Adam adam(&adam_problem.loss);
+        adam.set_display(false);
+        adam.set_maximum_validation_failures(0);
+        adam.set_maximum_epochs(3);
+        expect_stopped(adam.train(), StoppingCondition::MaximumEpochsNumber, 3);
+
+        QuasiNewton quasi_newton(&newton_problem.loss);
+        quasi_newton.set_display(false);
+        quasi_newton.set_minimum_loss_decrease(-numeric_limits<float>::max());
+        quasi_newton.set_maximum_validation_failures(0);
+        quasi_newton.set_maximum_epochs(3);
+        expect_stopped(quasi_newton.train(), StoppingCondition::MaximumEpochsNumber, 3);
+    }
+}
+
+TEST(StoppingConditionTest, ValidationFailureLimitNeedsValidationSamples)
+{
+    Problem adam_problem(27);
+    Adam adam(&adam_problem.loss);
+    adam.set_display(false);
+    adam.set_maximum_validation_failures(1);
+    adam.set_maximum_epochs(3);
+    expect_stopped(adam.train(), StoppingCondition::MaximumEpochsNumber, 3);
+
+    Problem newton_problem(27);
+    QuasiNewton quasi_newton(&newton_problem.loss);
+    quasi_newton.set_display(false);
+    quasi_newton.set_minimum_loss_decrease(-numeric_limits<float>::max());
+    quasi_newton.set_maximum_validation_failures(1);
+    quasi_newton.set_maximum_epochs(3);
+    expect_stopped(quasi_newton.train(), StoppingCondition::MaximumEpochsNumber, 3);
+}
+
 TEST(StoppingConditionTest, LabelsStayStableForReports)
 {
     TrainingResult result;

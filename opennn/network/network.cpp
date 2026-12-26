@@ -594,30 +594,43 @@ void Network::set_input_shape(const Shape& new_input_shape)
 
 void Network::clear()
 {
-    layers.clear();
-
-    source_layers.clear();
-
-    input_variables.clear();
-
-    output_variables.clear();
-
-    linked_gradient_base   = nullptr;
-}
-
-void Network::steal_from(Network& src)
-{
     mark_parameters_changed();
 
+    layers.clear();
+    source_layers.clear();
+    input_variables.clear();
+    output_variables.clear();
+
+    parameter_store = detail::ParameterStore{};
+    states = Buffer();
+
+    linked_gradient_base = nullptr;
+}
+
+// Buffer moves swap, so the moved parameter and state storage keeps its
+// addresses and the stolen layers' views into it stay valid.
+void Network::steal_from(Network& src)
+{
+    if (&src == this) return;
+
     clear();
+
     task             = src.task;
     layers           = std::move(src.layers);
     source_layers    = std::move(src.source_layers);
     input_variables  = std::move(src.input_variables);
     output_variables = std::move(src.output_variables);
-    linked_gradient_base       = nullptr;
-    src.linked_gradient_base   = nullptr;
-    link_parameters();
+    parameter_store  = std::move(src.parameter_store);
+    states           = std::move(src.states);
+    config           = src.config;
+    precision        = src.precision;
+    training_activation_recomputation = src.training_activation_recomputation;
+    stale_configuration_warned = false;
+
+    // A cache built from either network's parameters must not match the new version.
+    parameters_version = max(parameters_version, src.parameters_version) + 1;
+
+    src.clear();
 }
 
 Shape Network::get_input_shape() const
@@ -721,8 +734,8 @@ void Network::set_parameters(const VectorR& new_parameters)
     throw_if(new_parameters.size() == 0,
              "Network::set_parameters: refusing to apply an empty parameter vector.");
 
-    const Index expected_size = get_parameters_buffer_size();
-    throw_if(expected_size > 0 && new_parameters.size() != expected_size,
+    const Index expected_size = get_aligned_size(get_parameter_specs());
+    throw_if(new_parameters.size() != expected_size,
              "Network::set_parameters: size mismatch (got {}, expected {}). Make sure the network is compiled with the same architecture as the one that produced this snapshot.", new_parameters.size(), expected_size);
 
     parameter_store.fp32_inference.resize_bytes(0, Device::CUDA);
@@ -865,48 +878,59 @@ Tensor3 Network::calculate_outputs(const Tensor3& inputs_1, const Tensor3& input
 
 MatrixR Network::calculate_outputs(const vector<TensorView>& input_views)
 {
-    if (layers.empty() || input_views.empty()) return {};
+    MatrixR outputs;
+    calculate_outputs(input_views, outputs);
+    return outputs;
+}
 
-    warn_if_stale_configuration();
+void Network::calculate_outputs(const vector<TensorView>& input_views,
+                                      MatrixR& outputs)
+{
+    if (layers.empty() || input_views.empty())
+    {
+        outputs.resize(0, 0);
+        return;
+    }
 
     const Index batch_size = input_views[0].get_shape()[0];
 
-    if (is_gpu())
+    // A large host batch runs in tiles of about 1 GiB of activations.
+    Index tile_rows_max = batch_size;
+
+    if (!is_gpu())
+    {
+        constexpr Index tile_budget_bytes = Index(1024) * 1024 * 1024;
+
+        const Index row_bytes = max(Index(1), get_aligned_bytes(get_forward_specs(1)));
+        const Index budget_rows = clamp((tile_budget_bytes / row_bytes) & ~Index(15),
+                                        Index(16), Index(65536));
+
+        const bool tileable = batch_size > budget_rows
+            && ranges::all_of(input_views,
+                [batch_size](const TensorView& view)
+                {
+                    return view.get_shape().get_rank() >= 2
+                        && view.get_shape()[0] == batch_size
+                        && view.is_fp32()
+                        && !view.is_cuda();
+                });
+
+        if (tileable) tile_rows_max = budget_rows;
+    }
+
+    if (tile_rows_max == batch_size)
     {
         ForwardPropagation forward_propagation(batch_size, this,
                                                ForwardPropagationMode::Inference);
-        return calculate_outputs_device(input_views, forward_propagation);
+        calculate_outputs(input_views, forward_propagation, outputs);
+        return;
     }
 
-    constexpr Index tile_budget_bytes = Index(1024) * 1024 * 1024;
-
-    const Index row_bytes = max(Index(1), get_aligned_bytes(get_forward_specs(1)));
-    const Index tile_rows_max = clamp((tile_budget_bytes / row_bytes) & ~Index(15),
-                                      Index(16), Index(65536));
-
-    const bool tileable = batch_size > tile_rows_max
-        && ranges::all_of(input_views,
-            [batch_size](const TensorView& view)
-            {
-                return view.get_shape().get_rank() >= 2
-                    && view.get_shape()[0] == batch_size
-                    && view.is_fp32()
-                    && !view.is_cuda();
-            });
-
-    if (!tileable)
-    {
-        ForwardPropagation forward_propagation(batch_size, this,
-                                               ForwardPropagationMode::Inference);
-        forward_propagate(input_views, forward_propagation, ForwardPropagationMode::Inference);
-        return forward_propagation.get_outputs().as_matrix();
-    }
+    warn_if_stale_configuration();
 
     ForwardPropagation tile_propagation(tile_rows_max, this,
                                         ForwardPropagationMode::Inference);
     unique_ptr<ForwardPropagation> tail_propagation;
-
-    MatrixR outputs;
 
     for (Index start = 0; start < batch_size; start += tile_rows_max)
     {
@@ -935,39 +959,44 @@ MatrixR Network::calculate_outputs(const vector<TensorView>& input_views)
 
         const TensorView tile_outputs = propagation->get_outputs();
         const Index output_columns = tile_outputs.size() / rows;
-        if (outputs.size() == 0)
+        if (start == 0 && (outputs.rows() != batch_size || outputs.cols() != output_columns))
             outputs.resize(batch_size, output_columns);
 
         memcpy(outputs.data() + start * output_columns, tile_outputs.get_data(),
                size_t(rows) * size_t(output_columns) * sizeof(float));
     }
-
-    return outputs;
 }
 
 void Network::calculate_outputs(const vector<TensorView>& input_views,
+                                      ForwardPropagation& forward_propagation,
                                       MatrixR& outputs)
 {
-    if (layers.empty() || input_views.empty())
-    {
-        outputs.resize(0, 0);
-        return;
-    }
+    throw_if(input_views.empty(), "Network::calculate_outputs: no inputs.");
 
     warn_if_stale_configuration();
 
-    if (!is_gpu())
+    forward_propagate(input_views, forward_propagation, ForwardPropagationMode::Inference);
+
+    const TensorView output_view = forward_propagation.get_outputs();
+
+#ifdef OPENNN_HAS_CUDA
+    if (output_view.is_cuda())
     {
-        outputs = calculate_outputs(input_views);
+        const Index batch_size = input_views[0].get_shape()[0];
+        const Index output_columns = output_view.size() / batch_size;
+
+        if (outputs.rows() != batch_size || outputs.cols() != output_columns)
+            outputs.resize(batch_size, output_columns);
+
+        copy_device_to_host_float(output_view.get_data(), output_view.get_type(),
+                                  output_view.size(), outputs.data(),
+                                  device::get_compute_stream(),
+                                  forward_propagation.host_bf16_output_scratch);
         return;
     }
+#endif
 
-    const Index batch_size = input_views[0].get_shape()[0];
-
-    ForwardPropagation forward_propagation(batch_size, this,
-                                           ForwardPropagationMode::Inference);
-
-    calculate_outputs_device(input_views, forward_propagation, outputs);
+    outputs = output_view.as_matrix();
 }
 
 MatrixR Network::calculate_outputs(const MatrixR& inputs)
@@ -1809,34 +1838,6 @@ void Network::copy_states_host()
     link_states(Device::CPU);
 }
 
-void Network::calculate_outputs_device(const vector<TensorView>& input_views_cpu,
-                                             ForwardPropagation& forward_propagation,
-                                             MatrixR& outputs)
-{
-    forward_propagate(input_views_cpu, forward_propagation, ForwardPropagationMode::Inference);
-
-    const TensorView out_view = forward_propagation.get_outputs();
-
-    const Index batch_size = input_views_cpu[0].get_shape()[0];
-    const Index out_cols = out_view.size() / batch_size;
-
-    if (Index(outputs.rows()) != batch_size || Index(outputs.cols()) != out_cols)
-        outputs.resize(batch_size, out_cols);
-
-    DeviceStream stream = device::get_compute_stream();
-    copy_device_to_host_float(out_view.get_data(), out_view.get_type(), out_view.size(),
-                              outputs.data(), stream,
-                              forward_propagation.host_bf16_output_scratch);
-}
-
-MatrixR Network::calculate_outputs_device(const vector<TensorView>& input_views_cpu,
-                                                ForwardPropagation& forward_propagation)
-{
-    MatrixR result;
-    calculate_outputs_device(input_views_cpu, forward_propagation, result);
-    return result;
-}
-
 static bool same_input_pointers(const vector<TensorView>& inputs,
                                 const vector<const void*>& captured)
 {
@@ -2004,13 +2005,6 @@ void Network::copy_states_host()
 {
     link_states(Device::CPU);
 }
-
-MatrixR Network::calculate_outputs_device(const vector<TensorView>&,
-                                                ForwardPropagation&) OPENNN_CUDA_STUB_BODY(Network::calculate_outputs_device)
-
-void Network::calculate_outputs_device(const vector<TensorView>&,
-                                             ForwardPropagation&,
-                                             MatrixR&) OPENNN_CUDA_STUB_BODY(Network::calculate_outputs_device)
 
 TensorView Network::calculate_outputs_resident(const vector<TensorView>&,
                                                      ForwardPropagation&,

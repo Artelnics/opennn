@@ -847,6 +847,33 @@ TEST(TextDatasetClassification, JsonRejectsChangedClassMappings)
     remove_language_file(path);
 }
 
+TEST(TextDatasetClassification, JsonFromAChangedCorpusKeepsTheRescannedSamples)
+{
+    const string name = "opennn_text_changed_samples.txt";
+    const string corpus = "same\ta\nsame\ta\nsame\ta\nsame\tb\nsame\tb\nsame\tc\n";
+    const string path = temp_language_file(name, corpus);
+    TextDataset original;
+    original.set_storage_mode(Dataset::StorageMode::Matrix);
+    original.read_txt(path);
+    original.set_sample_roles("Training");
+    original.set_sample_role(5, SampleRole::Testing);
+    Json document;
+    original.to_JSON(document);
+
+    TextDataset unchanged;
+    unchanged.from_JSON(document);
+    EXPECT_EQ(unchanged.get_sample_roles(), original.get_sample_roles());
+
+    // Same tokens and labels, one more sample: the saved roles no longer fit the corpus.
+    temp_language_file(name, corpus + "same\ta\n");
+    TextDataset restored;
+    EXPECT_NO_THROW(restored.from_JSON(document));
+    ASSERT_EQ(restored.get_samples_number(), 7);
+    EXPECT_EQ(ssize(restored.get_sample_roles()), 7);
+    EXPECT_EQ(restored.get_data().rows(), 7);
+    remove_language_file(path);
+}
+
 namespace
 {
     const string multi_column_content =
@@ -1424,4 +1451,150 @@ TEST(TextDatasetSequenceToSequence, WordsOutsideTrainingAreReadAsUnknown)
     EXPECT_EQ(fill(VariableRole::Decoder)[2], float(target_tokenizer->get_unk_id()));
     EXPECT_EQ(fill(VariableRole::Target)[0], float(target_tokenizer->token_to_id("bonjour")));
     EXPECT_EQ(fill(VariableRole::Target)[1], float(target_tokenizer->get_unk_id()));
+}
+
+TEST(TextDatasetMasked, BinaryLabelsKeepBothClassesAndTheirNames)
+{
+    // '1'/'2' is the Yelp and Amazon polarity convention; 'good'/'poor' used to give one
+    // class for every row and '+'/'-' the right targets under swapped names.
+    const string vocab_path = write_lines("opennn_bert_binary_vocab.txt", bert_vocabulary);
+    const vector<pair<string, string>> pairs = {{"1", "2"}, {"good", "poor"}, {"+", "-"}, {"positive", "negative"}};
+    for (size_t p = 0; p < pairs.size(); ++p)
+    {
+        const auto& [first, second] = pairs[p];
+        SCOPED_TRACE(first + "/" + second);
+        const string text_path = write_lines(format("opennn_bert_binary_text_{}.txt", p),
+            {"good movie\t" + first, "bad film\t" + second, "great movie\t" + first, "terrible film\t" + second});
+        TextDataset dataset(TextDataset::Options{.input_layout = TextDataset::InputLayout::TokensAndMask, .sequence_length = 6});
+        load_wordpiece_corpus(dataset, text_path, vocab_path);
+        const vector<string>& labels = dataset.get_vocabulary(VariableRole::Target);
+        ASSERT_EQ(labels.size(), 2);
+        if (first == "positive")
+            EXPECT_EQ(labels, (vector<string>{"negative", "positive"}));
+        const Index target = dataset.get_feature_indices(VariableRole::Target).front();
+        const MatrixR& data = dataset.get_data();
+        EXPECT_NE(data(0, target), data(1, target));
+        for (Index sample = 0; sample < 4; ++sample)
+            EXPECT_EQ(labels[size_t(data(sample, target))], sample % 2 == 0 ? first : second);
+        error_code error;
+        filesystem::remove(text_path, error);
+        filesystem::remove_all(text_path + ".cache", error);
+    }
+    error_code error;
+    filesystem::remove(vocab_path, error);
+}
+
+TEST(TextDatasetClassification, RareClassesAreNotPrunedLikeWords)
+{
+    const string path = temp_language_file("opennn_text_rare_class.txt",
+        "good phone\tpositive\ngood screen\tpositive\ngood battery\tpositive\n"
+        "bad phone\tnegative\nbad screen\tnegative\nbad battery\tnegative\n"
+        "plain phone\tneutral\n");
+    const ScopeExit cleanup([&] { remove_language_file(path); });
+    TextDataset dataset(TextDataset::Options{.maximum_vocabulary_size = 5, .minimum_token_frequency = 3});
+    dataset.set_storage_mode(Dataset::StorageMode::Matrix);
+    ASSERT_NO_THROW(dataset.read_txt(path));
+    EXPECT_EQ(dataset.get_vocabulary(VariableRole::Target),
+              (vector<string>{"negative", "positive", "neutral"}));
+    const vector<Index> targets = dataset.get_feature_indices(VariableRole::Target);
+    ASSERT_EQ(targets.size(), 3);
+    EXPECT_EQ(dataset.get_data()(6, targets[2]), 1.0f);
+    EXPECT_EQ(dataset.get_data()(6, targets[0]) + dataset.get_data()(6, targets[1]), 0.0f);
+}
+
+TEST(TextDatasetClassification, CacheBelongsToItsSourceFile)
+{
+    const filesystem::path root = filesystem::temp_directory_path() / "opennn_text_cache_source";
+    error_code error;
+    filesystem::remove_all(root, error);
+    filesystem::create_directories(root / "a");
+    filesystem::create_directories(root / "b");
+    const ScopeExit cleanup([&] { error_code ignored; filesystem::remove_all(root, ignored); });
+    const auto write = [](const filesystem::path& path, const string& content)
+    {
+        ofstream file(path, ios::binary);
+        file << content;
+    };
+    const auto read_labels = [&](const filesystem::path& path)
+    {
+        TextDataset dataset;
+        dataset.set_cache_directory(root / "cache");
+        dataset.read_txt(path);
+        return dataset.get_vocabulary(VariableRole::Target);
+    };
+
+    // Two projects reading files of the same name share one cache folder.
+    write(root / "a" / "corpus.txt", "alpha beta\tcat\nalpha gamma\tdog\nalpha delta\tdog\n");
+    write(root / "b" / "corpus.txt", "omega beta\tred\nomega gamma\tblue\nomega delta\tblue\n");
+    EXPECT_EQ(read_labels(root / "a" / "corpus.txt"), (vector<string>{"dog", "cat"}));
+    EXPECT_EQ(read_labels(root / "b" / "corpus.txt"), (vector<string>{"blue", "red"}));
+
+    // A replaced source whose timestamp is older than the cache (mv, cp -p, unzip).
+    const filesystem::path source = root / "a" / "corpus.txt";
+    const auto old_time = filesystem::last_write_time(source);
+    write(source, "alpha beta\tsun\nalpha gamma\tsun\nalpha delta\tmoon\n");
+    filesystem::last_write_time(source, old_time - chrono::hours(1));
+    EXPECT_EQ(read_labels(source), (vector<string>{"sun", "moon"}));
+}
+
+TEST(TextDatasetClassification, StorageSwitchesAfterReadingKeepWorking)
+{
+    const string path = temp_language_file("opennn_text_storage_switches.txt", sentiment_content);
+    const ScopeExit cleanup([&] { remove_language_file(path); });
+    const auto tokens = [](const TextDataset& dataset)
+    {
+        const vector<Index> features = dataset.get_feature_indices(VariableRole::Input);
+        vector<float> values(3 * features.size());
+        dataset.fill_inputs({0, 1, 3}, features, values.data(), FillMode::Inference);
+        return values;
+    };
+
+    TextDataset matrix;
+    matrix.set_storage_mode(Dataset::StorageMode::Matrix);
+    matrix.read_txt(path);
+    matrix.set_sample_roles("Training");
+    const vector<float> expected = tokens(matrix);
+
+    // Set before reading, the records stay in memory so the dataset can become resident.
+    TextDataset resident;
+    resident.set_storage_mode(Dataset::StorageMode::GPUPersistantData);
+    resident.read_txt(path);
+    resident.set_sample_roles("Training");
+    EXPECT_GT(resident.get_data().size(), 0);
+    EXPECT_EQ(tokens(resident), expected);
+
+    // A Matrix read has no cache: GPUPersistantData keeps its rows, BinaryFile is refused.
+    matrix.set_storage_mode(Dataset::StorageMode::GPUPersistantData);
+    EXPECT_EQ(tokens(matrix), expected);
+    EXPECT_THROW(matrix.set_storage_mode(Dataset::StorageMode::BinaryFile), runtime_error);
+    EXPECT_EQ(tokens(matrix), expected);
+
+    if (device::has_cuda_device())
+    {
+        const ScopeExit reset_configuration([] { Configuration::instance().set(Device::CPU, Type::FP32); });
+        Configuration::instance().set(Device::CUDA, Type::FP32);
+        resident.enable_device_residency();
+        EXPECT_TRUE(resident.is_device_resident());
+    }
+}
+
+TEST(TextDataset, TruncatedInputsKeepTheirEndToken)
+{
+    const string vocab_path = write_lines("opennn_bert_truncation_vocab.txt", bert_vocabulary);
+    const string text_path = write_lines("opennn_bert_truncation_text.txt",
+        {"good movie great film\tpositive", "bad film\tnegative"});
+    TextDataset masked(TextDataset::Options{.input_layout = TextDataset::InputLayout::TokensAndMask, .sequence_length = 4});
+    load_wordpiece_corpus(masked, text_path, vocab_path);
+    EXPECT_EQ(data_row(masked, 0), (vector<float>{2, 4, 5, 3}));
+    for (Index i = 0; i < 4; ++i)
+        EXPECT_EQ(masked.get_data()(0, 4 + i), 1.0f);
+    clean_up(vocab_path, text_path, 4);
+
+    const string path = temp_language_file("opennn_text_truncation.txt", "alpha beta gamma\tGood\nbeta\tBad\n");
+    const ScopeExit cleanup([&] { remove_language_file(path); });
+    TextDataset tokens(TextDataset::Options{.sequence_length = 3});
+    tokens.set_storage_mode(Dataset::StorageMode::Matrix);
+    tokens.read_txt(path);
+    const TokenizerOperator* tokenizer = tokens.get_tokenizer();
+    EXPECT_EQ(data_row(tokens, 0), (vector<float>{2.0f, float(tokenizer->token_to_id("alpha")), 3.0f}));
 }

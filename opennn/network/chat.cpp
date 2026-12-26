@@ -1195,6 +1195,8 @@ struct ChatSession::Impl
 
     void run_draft_decode(Index past)
     {
+        if (draft->prefill.reserve_kv_cache(past + 1, past))
+            draft->decode.reset_cuda_graph();
         draft->decode.past_length = past;
         draft->network->calculate_outputs_resident(
             draft->decode_inputs, draft->decode, false);
@@ -1205,7 +1207,7 @@ struct ChatSession::Impl
 #ifdef OPENNN_HAS_CUDA
         if (gpu)
         {
-            if (!draft && prefill.reserve_kv_cache(past + 1, past))
+            if (prefill.reserve_kv_cache(past + 1, past))
                 decode.reset_cuda_graph();
             decode.past_length = past;
             network->calculate_outputs_resident(
@@ -1277,8 +1279,9 @@ void ChatSession::attach_draft_model(Network& draft_network, Index draft_tokens)
 #endif
     throw_if(!impl->gpu,
              "ChatSession::attach_draft_model: speculative decoding requires the GPU session.");
-    throw_if(draft_tokens < 1,
-             "ChatSession::attach_draft_model: draft_tokens must be at least 1.");
+    throw_if(draft_tokens < 1 || draft_tokens >= impl->context_length,
+             "ChatSession::attach_draft_model: draft_tokens must be at least 1 and "
+             "smaller than the {}-token context.", impl->context_length);
     throw_if(draft_network.get_output_shape().empty()
              || draft_network.get_output_shape().back() != impl->vocabulary,
              "ChatSession::attach_draft_model: draft vocabulary does not match the main network.");
@@ -1296,7 +1299,14 @@ void ChatSession::attach_draft_model(Network& draft_network, Index draft_tokens)
         impl->initialize_execution();
         impl->warm_up();
     }
-    if (impl->prefill.reserve_kv_cache(impl->context_length, ssize(impl->cached_tokens)))
+    // The verification warm-up below writes the main KV cache, so it runs past
+    // the cached prefix; a prefix too long to leave it room is shortened, and
+    // the next turn prefills the dropped tokens again.
+    const Index verify_capacity = draft_tokens + 1;
+    const Index warm_past = min(ssize(impl->cached_tokens),
+                                impl->context_length - verify_capacity);
+    impl->cached_tokens.resize(size_t(warm_past));
+    if (impl->prefill.reserve_kv_cache(warm_past + verify_capacity, warm_past))
         impl->decode.reset_cuda_graph();
     auto draft = make_unique<Impl::SpeculativeDraft>();
     draft->network = &draft_network;
@@ -1321,7 +1331,6 @@ void ChatSession::attach_draft_model(Network& draft_network, Index draft_tokens)
     draft->decode.set_active_sequence_length(1);
     draft->decode.set_cuda_graph(true);
 
-    const Index verify_capacity = draft_tokens + 1;
     draft->target_verify.set(
         1, impl->network, nullptr, ForwardPropagationMode::Inference,
         {.sequence_capacity = verify_capacity,
@@ -1346,8 +1355,11 @@ void ChatSession::attach_draft_model(Network& draft_network, Index draft_tokens)
 
     impl->draft = std::move(draft);
 
+    // Reserve before the first draft prefill: an empty cache would otherwise be
+    // allocated at the full context, and a reservation never shrinks it.
     const Index warmup_tokens =
         impl->draft->prefill.get_sequence_capacity();
+    impl->draft->prefill.reserve_kv_cache(warmup_tokens, 0);
     fill_n(impl->token_window.begin(), size_t(warmup_tokens), 0.0f);
     impl->run_prefill(impl->draft->prefill, impl->draft->prefill_inputs,
                       *impl->draft->network, warmup_tokens, 0);
@@ -1356,7 +1368,7 @@ void ChatSession::attach_draft_model(Network& draft_network, Index draft_tokens)
     impl->run_draft_decode(0);
     fill_n(impl->token_window.begin(), size_t(verify_capacity), 0.0f);
     for (Index width = 2; width <= verify_capacity; ++width)
-        impl->run_target_verify(width, 0);
+        impl->run_target_verify(width, warm_past);
     device::synchronize(device::get_compute_stream());
 #endif
 }
@@ -1618,12 +1630,15 @@ ChatResponse ChatSession::send(
         && sampling.temperature == 0.0f
         && sampling.repetition_penalty == 1.0f;
 
-    if (impl->gpu && !impl->draft)
+    if (impl->gpu)
     {
         const Index reserve = min(impl->context_length,
                                  ssize(prompt) + min(maximum_tokens, Index(256)));
         if (impl->prefill.reserve_kv_cache(reserve, past))
             impl->decode.reset_cuda_graph();
+        // The draft prefills the whole prompt from position 0 below.
+        if (speculative && impl->draft->prefill.reserve_kv_cache(reserve, 0))
+            impl->draft->decode.reset_cuda_graph();
     }
 
     using Clock = chrono::steady_clock;
@@ -1746,6 +1761,8 @@ ChatResponse ChatSession::send(
             impl->token_window[0] = float(next);
             for (Index j = 0; j < propose; ++j)
                 impl->token_window[size_t(1 + j)] = float(proposals[size_t(j)]);
+            if (impl->prefill.reserve_kv_cache(cache_length + propose + 1, cache_length))
+                impl->decode.reset_cuda_graph();
             ForwardPropagation& verification =
                 impl->run_target_verify(propose + 1, cache_length);
 

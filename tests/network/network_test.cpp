@@ -16,6 +16,11 @@
 #include "opennn/network/layers/recurrent_layer.h"
 #include "opennn/network/layers/scaling_layer.h"
 #include "opennn/network/layers/tokenizer_layer.h"
+#include "opennn/network/layers/clamping_layer.h"
+#include "opennn/network/layers/concatenation_layer.h"
+#include "opennn/network/layers/flatten_layer.h"
+#include "opennn/network/layers/normalization_layer_3d.h"
+#include "opennn/network/forward_propagation.h"
 #include "opennn/dataset/dataset.h"
 #include "tests/common/test_helpers.h"
 
@@ -1572,4 +1577,289 @@ TEST(NetworkTest, TrainableRangeFollowsFreezingAfterItHasBeenQueried)
     network.get_layer(Index(0))->set_is_trainable(true);
     EXPECT_EQ(network.get_first_trainable_layer_index(), 0)
         << "unfreezing the first layer left the trainable range where it was";
+}
+
+// A small model whose outputs depend on its parameters and its batch-norm states.
+static void build_small_batch_norm_model(Network& network)
+{
+    network.add_layer(make_unique<opennn::Dense>(Shape{3}, Shape{5}, "Tanh", BatchNormalization::Yes));
+    network.add_layer(make_unique<opennn::Dense>(Shape{5}, Shape{2}, "Identity"));
+    network.compile();
+    network.set_parameters(VectorR::LinSpaced(network.get_parameters_buffer_size(), -0.4f, 0.6f));
+    network.set_states(VectorR::LinSpaced(network.get_states_buffer_size(), 0.5f, 1.5f));
+}
+
+static MatrixR small_model_inputs()
+{
+    MatrixR inputs(3, 3);
+    inputs << -1.0f,  0.5f,  2.0f,
+               1.5f, -0.25f, 0.75f,
+               0.1f,  0.2f, -0.3f;
+    return inputs;
+}
+
+static void expect_steal_from_takes_the_compiled_model(Device device)
+{
+    Configuration::instance().set(device, Type::FP32);
+    const ScopeExit restore_configuration([]
+    {
+        Configuration::instance().set(Device::CPU, Type::FP32);
+    });
+
+    Network source;
+    build_small_batch_norm_model(source);
+    const MatrixR inputs = small_model_inputs();
+    const MatrixR expected = source.calculate_outputs(inputs);
+    const Index parameters_size = source.get_parameters_buffer_size();
+    const Index states_size = source.get_states_buffer_size();
+    ASSERT_GT(states_size, 0);
+
+    // The target held a smaller compiled model, whose storage must not survive.
+    Network target;
+    target.add_layer(make_unique<opennn::Dense>(Shape{3}, Shape{1}, "Identity"));
+    target.compile();
+    ASSERT_LT(target.get_parameters_buffer_size(), parameters_size);
+    const uint64_t version = target.get_parameters_version();
+
+    target.steal_from(source);
+
+    EXPECT_EQ(target.get_parameters_buffer_size(), parameters_size);
+    EXPECT_EQ(target.get_states_buffer_size(), states_size);
+    EXPECT_EQ(target.get_device(), device);
+    EXPECT_GT(target.get_parameters_version(), version);
+    EXPECT_TRUE(target.calculate_outputs(inputs).isApprox(expected, 1.0e-5f));
+
+    EXPECT_TRUE(source.is_empty());
+    EXPECT_EQ(source.get_parameters_buffer_size(), 0);
+    EXPECT_EQ(source.get_states_buffer_size(), 0);
+
+    const filesystem::path path = filesystem::temp_directory_path()
+                                / "opennn_steal_from_test.json";
+    filesystem::path binary_path = path;
+    binary_path.replace_extension(".bin");
+
+    target.save(path);
+    Network restored(path);
+    EXPECT_TRUE(restored.calculate_outputs(inputs).isApprox(expected, 1.0e-5f));
+
+    error_code error;
+    filesystem::remove(path, error);
+    filesystem::remove(binary_path, error);
+}
+
+TEST(NetworkTest, StealFromTakesTheCompiledParametersAndStates)
+{
+    expect_steal_from_takes_the_compiled_model(Device::CPU);
+}
+
+#ifdef OPENNN_HAS_CUDA
+TEST(NetworkTest, StealFromTakesTheCompiledParametersAndStatesOnCuda)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+    expect_steal_from_takes_the_compiled_model(Device::CUDA);
+}
+#endif
+
+// Neural Designer recompiles and reinitializes right after steal_from; that
+// sequence must keep working now that steal_from takes the storage too.
+TEST(NetworkTest, StealFromFollowedByCompileAndInitializeStillWorks)
+{
+    Configuration::instance().set(Device::CPU, Type::FP32);
+
+    Network source;
+    build_small_batch_norm_model(source);
+
+    Network target;
+    target.steal_from(source);
+    target.compile();
+    target.set_parameters_glorot();
+
+    EXPECT_EQ(target.get_parameters_buffer_size(), get_aligned_size(target.get_parameter_specs()));
+    EXPECT_EQ(target.get_states_buffer_size(), target.get_states_size());
+    EXPECT_TRUE(target.calculate_outputs(small_model_inputs()).allFinite());
+}
+
+TEST(NetworkTest, ClearReleasesParameterAndStateStorage)
+{
+    Configuration::instance().set(Device::CPU, Type::FP32);
+
+    Network network;
+    build_small_batch_norm_model(network);
+    ASSERT_GT(network.get_parameters_buffer_size(), 0);
+    ASSERT_GT(network.get_states_buffer_size(), 0);
+
+    network.clear();
+
+    EXPECT_TRUE(network.is_empty());
+    EXPECT_EQ(network.get_parameters_buffer_size(), 0);
+    EXPECT_EQ(network.get_states_buffer_size(), 0);
+}
+
+// Before compile() the parameter buffer is empty, so the size check must come
+// from the layers: a short vector would leave their views past its end.
+TEST(NetworkTest, SetParametersChecksTheSizeBeforeCompile)
+{
+    Network network;
+    network.add_layer(make_unique<opennn::Dense>(Shape{4}, Shape{2}, "Identity"));
+    const Index required = get_aligned_size(network.get_parameter_specs());
+
+    EXPECT_THROW(network.set_parameters(VectorR::Ones(3)), runtime_error);
+    EXPECT_EQ(network.get_parameters_buffer_size(), 0);
+
+    network.set_parameters(VectorR::Ones(required));
+    EXPECT_EQ(network.get_parameters_buffer_size(), required);
+}
+
+TEST(NetworkTest, CalculateOutputsIntoStorageReusesIt)
+{
+    Configuration::instance().set(Device::CPU, Type::FP32);
+
+    Network network;
+    build_small_batch_norm_model(network);
+    const MatrixR inputs = small_model_inputs();
+    const MatrixR expected = network.calculate_outputs(inputs);
+
+    MatrixR outputs;
+    network.calculate_outputs(inputs, outputs);
+    const float* storage = outputs.data();
+    network.calculate_outputs(inputs, outputs);
+
+    EXPECT_EQ(outputs.data(), storage);
+    EXPECT_TRUE(outputs.isApprox(expected, 1.0e-6f));
+}
+
+static void expect_kept_forward_propagation_matches(Device device)
+{
+    Configuration::instance().set(device, Type::FP32);
+    const ScopeExit restore_configuration([]
+    {
+        Configuration::instance().set(Device::CPU, Type::FP32);
+    });
+
+    Network network;
+    build_small_batch_norm_model(network);
+    const MatrixR inputs = small_model_inputs();
+    const MatrixR expected = network.calculate_outputs(inputs);
+
+    ForwardPropagation forward_propagation(inputs.rows(), &network,
+                                           ForwardPropagationMode::Inference);
+    const vector<TensorView> views = {TensorView(const_cast<float*>(inputs.data()),
+                                                 {inputs.rows(), inputs.cols()}, Type::FP32)};
+
+    MatrixR outputs;
+    network.calculate_outputs(views, forward_propagation, outputs);
+    const float* storage = outputs.data();
+    network.calculate_outputs(views, forward_propagation, outputs);
+
+    EXPECT_EQ(outputs.data(), storage);
+    EXPECT_TRUE(outputs.isApprox(expected, 1.0e-5f));
+}
+
+TEST(NetworkTest, CalculateOutputsOnAKeptForwardPropagationMatches)
+{
+    expect_kept_forward_propagation_matches(Device::CPU);
+}
+
+#ifdef OPENNN_HAS_CUDA
+TEST(NetworkTest, CalculateOutputsOnAKeptForwardPropagationMatchesOnCuda)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+    expect_kept_forward_propagation_matches(Device::CUDA);
+}
+#endif
+
+TEST(NetworkTest, TiledHostInferenceMatchesOnePass)
+{
+    Configuration::instance().set(Device::CPU, Type::FP32);
+
+    Network network;
+    network.add_layer(make_unique<opennn::Dense>(Shape{4}, Shape{3}, "Tanh"));
+    network.compile();
+    network.set_parameters(VectorR::LinSpaced(network.get_parameters_buffer_size(), -0.5f, 0.5f));
+
+    // More rows than the largest host tile (65536), so the batch runs in two tiles.
+    const Index rows = 70000;
+    MatrixR inputs(rows, 4);
+    for (Index i = 0; i < inputs.size(); ++i)
+        inputs.data()[i] = float(i % 97) / 97.0f - 0.5f;
+
+    MatrixR tiled;
+    network.calculate_outputs(inputs, tiled);
+    const float* storage = tiled.data();
+    network.calculate_outputs(inputs, tiled);
+    EXPECT_EQ(tiled.data(), storage);
+
+    ForwardPropagation one_pass(rows, &network, ForwardPropagationMode::Inference);
+    MatrixR expected;
+    network.calculate_outputs(vector<TensorView>{TensorView(inputs.data(), {rows, 4}, Type::FP32)},
+                              one_pass, expected);
+
+    ASSERT_EQ(tiled.rows(), rows);
+    ASSERT_EQ(tiled.cols(), 3);
+    EXPECT_TRUE(tiled.isApprox(expected, 1.0e-6f));
+}
+
+static uint64_t saved_layout(const filesystem::path& path)
+{
+    const vector<char> bytes = read_snapshot_bytes(path);
+    throw_if(bytes.size() < 48, "Snapshot {} is shorter than its header.", path.string());
+
+    uint64_t layout = 0;
+    for (size_t i = 0; i < 8; ++i)
+        layout |= uint64_t(static_cast<unsigned char>(bytes[40 + i])) << (8 * i);
+    return layout;
+}
+
+static void expect_saved_layouts(Network& network, const string& name,
+                                 uint64_t parameter_layout, uint64_t state_layout)
+{
+    SCOPED_TRACE(name);
+    network.compile();
+
+    const filesystem::path directory = filesystem::temp_directory_path();
+    const filesystem::path parameter_path = directory / ("opennn_layout_" + name + "_parameters.bin");
+    const filesystem::path state_path = directory / ("opennn_layout_" + name + "_states.bin");
+
+    network.save_parameters_binary(parameter_path);
+    network.save_states_binary(state_path);
+
+    EXPECT_EQ(saved_layout(parameter_path), parameter_layout);
+    EXPECT_EQ(saved_layout(state_path), state_layout);
+
+    error_code error;
+    filesystem::remove(parameter_path, error);
+    filesystem::remove(state_path, error);
+}
+
+// Loading checks the layout fingerprint each .bin carries, so these values are
+// part of the file format: if one changes, the parameter and state files that
+// released versions saved no longer load. A renamed layer type keeps its old
+// name in layout_name_overrides (network_io.cpp). The networks include the
+// types renamed before (Clamping, Concatenation, Normalization3d).
+TEST(NetworkTest, SnapshotLayoutFingerprintsArePinned)
+{
+    Configuration::instance().set(Device::CPU, Type::FP32);
+
+    Network tabular;
+    tabular.add_layer(make_unique<Scaling>(Shape{3}));
+    tabular.add_layer(make_unique<opennn::Dense>(Shape{3}, Shape{4}, "Tanh"));
+    tabular.add_layer(make_unique<opennn::Dense>(Shape{4}, Shape{2}, "Identity"));
+    tabular.add_layer(make_unique<Scaling>(Scaling::Direction::Inverse, Shape{2}));
+    tabular.add_layer(make_unique<Clamping>(Shape{2}));
+    expect_saved_layouts(tabular, "tabular", 0xFDD4267F686264FFULL, 0x9DE1E27C2A70EBE0ULL);
+
+    Network vision;
+    vision.add_layer(make_unique<Convolutional>(Shape{4, 4, 1}, Shape{3, 3, 1, 2}, "ReLU",
+                                                Shape{1, 1}, "Same", BatchNormalization::Yes));
+    vision.add_layer(make_unique<Convolutional>(Shape{4, 4, 2}, Shape{1, 1, 2, 3}, "Identity",
+                                                Shape{1, 1}, "Same"));
+    vision.add_layer(make_unique<Concatenation>(Shape{4, 4, 2}, vector<Index>{2, 3}),
+                     vector<Index>{0, 1});
+    vision.add_layer(make_unique<Flatten>(Shape{4, 4, 5}));
+    vision.add_layer(make_unique<opennn::Dense>(Shape{80}, Shape{2}, "Identity"));
+    expect_saved_layouts(vision, "vision", 0xAB61D3BE41084AADULL, 0x93CB7036FCC7DCA6ULL);
+
+    Network sequence;
+    sequence.add_layer(make_unique<Normalization3d>(Shape{4, 3}));
+    expect_saved_layouts(sequence, "sequence", 0x23894393A8FD2B96ULL, 0x5A186877A22EE0E2ULL);
 }

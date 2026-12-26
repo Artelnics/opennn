@@ -217,64 +217,6 @@ void weighted_squared_error_gradient_cuda(const Index n, T* deltas, const float*
 }
 
 template<typename T>
-__global__ void cross_entropy_3d_multiple_forward_kernel(const int total_tokens,
-                                                         const int vocab_size,
-                                                         const T* __restrict__ outputs,
-                                                         const float* __restrict__ targets,
-                                                         float* __restrict__ errors,
-                                                         float* __restrict__ valid_mask,
-                                                         float* __restrict__ correct_mask)
-{
-    for (Index idx = Index(blockIdx.x) * blockDim.x + threadIdx.x; idx < total_tokens; idx += Index(blockDim.x) * gridDim.x)
-    {
-        const int target_class = static_cast<int>(targets[idx]);
-        const bool valid = target_class > 0 && target_class < vocab_size;
-
-        // Logits in, so the loss is logsumexp(row) - row[target]. One pass finds the max
-        // (which the accuracy count needs anyway), a second sums the exponentials.
-        float error = 0.0f;
-        float best_match = 0.0f;
-
-        if (valid)
-        {
-            const T* row = outputs + idx * vocab_size;
-
-            float best_value = static_cast<float>(row[0]);
-            int best_index = 0;
-            for (int k = 1; k < vocab_size; ++k)
-            {
-                const float value = static_cast<float>(row[k]);
-                if (value > best_value) { best_value = value; best_index = k; }
-            }
-
-            float sum_exp = 0.0f;
-            for (int k = 0; k < vocab_size; ++k)
-                sum_exp += __expf(static_cast<float>(row[k]) - best_value);
-
-            error = logf(sum_exp) + best_value - static_cast<float>(row[target_class]);
-            best_match = (best_index == target_class) ? 1.0f : 0.0f;
-        }
-
-        errors[idx] = error;
-        if (valid_mask) valid_mask[idx] = valid ? 1.0f : 0.0f;
-        if (correct_mask) correct_mask[idx] = best_match;
-    }
-}
-
-template<typename T>
-void cross_entropy_3d_multiple_forward_cuda(const Index n,
-                                            const int vocab_size,
-                                            const T* outputs,
-                                            const float* targets,
-                                            float* errors,
-                                            float* valid_mask,
-                                            float* correct_mask)
-{
-    launch_elementwise(n, cross_entropy_3d_multiple_forward_kernel<T>,
-                       vocab_size, outputs, targets, errors, valid_mask, correct_mask);
-}
-
-template<typename T>
 __global__ void cross_entropy_3d_metrics_kernel(const int total_tokens, const int vocab_size,
                                                 const T* __restrict__ outputs,
                                                 const float* __restrict__ targets,
@@ -538,192 +480,13 @@ void l1_gradient_cuda(const Index n, T* deltas, const T* parameters, const float
                             l1_gradient_kernel<T>, deltas, parameters, weight);
 }
 
-static constexpr float YOLO_EPSILON       = 1e-7f;
-static constexpr float YOLO_CORNER_EPS    = 1e-6f;
-static constexpr float YOLO_GRAD_CLIP     = 10.0f;
-
-static constexpr float YOLO_INV_PI2       = 4.0f / (3.14159265f * 3.14159265f);
-
-struct CiouTerms
+// Slots are [sample][row][column][box]; the sample drops out through the modulo.
+__device__ __forceinline__ void yolo_slot_cell(const Index slot, const int boxes_per_cell, const int grid_size,
+                                               float& column, float& row)
 {
-    float pl, pr, pt, pb;
-    float gl, gr, gt_, gb;
-    float iw_raw, ih_raw;
-    float iw, ih, inter;
-    float uni, iou;
-    float ew, eh, enc, giou;
-    float dx, dy, rho2, c2;
-    float v_diff, v, alpha;
-};
-
-__device__ __forceinline__ CiouTerms ciou_terms(const float* pred, const float* gt)
-{
-    const float pred_x = pred[0], pred_y = pred[1], pred_w = pred[2], pred_h = pred[3];
-    const float gt_x   = gt[0],   gt_y   = gt[1],   gt_w   = gt[2],   gt_h   = gt[3];
-
-    CiouTerms t;
-
-    // Edges from center and size; y grows downward, so top is the smaller value.
-    t.pl  = pred_x - 0.5f * pred_w;
-    t.pr  = pred_x + 0.5f * pred_w;
-    t.pt  = pred_y - 0.5f * pred_h;
-    t.pb  = pred_y + 0.5f * pred_h;
-    t.gl  = gt_x - 0.5f * gt_w;
-    t.gr  = gt_x + 0.5f * gt_w;
-    t.gt_ = gt_y - 0.5f * gt_h;
-    t.gb  = gt_y + 0.5f * gt_h;
-
-    // Signed overlap (negative when disjoint), its clamp, and the enclosing box.
-    t.iw_raw = fminf(t.pr, t.gr) - fmaxf(t.pl, t.gl);
-    t.ih_raw = fminf(t.pb, t.gb) - fmaxf(t.pt, t.gt_);
-    t.iw = fmaxf(t.iw_raw, 0.0f);
-    t.ih = fmaxf(t.ih_raw, 0.0f);
-    t.ew = fmaxf(t.pr, t.gr) - fminf(t.pl, t.gl);
-    t.eh = fmaxf(t.pb, t.gb) - fminf(t.pt, t.gt_);
-
-    t.inter = t.iw * t.ih;
-    t.enc   = t.ew * t.eh;
-    t.uni   = pred_w * pred_h + gt_w * gt_h - t.inter;
-
-    t.iou  = t.uni > 0.0f ? t.inter / t.uni : 0.0f;
-    t.giou = t.enc > 0.0f ? t.iou - (t.enc - t.uni) / t.enc : t.iou;
-
-    // Normalized center distance.
-    t.dx   = pred_x - gt_x;
-    t.dy   = pred_y - gt_y;
-    t.rho2 = t.dx * t.dx + t.dy * t.dy;
-    t.c2   = t.ew * t.ew + t.eh * t.eh + YOLO_EPSILON;
-
-    // Aspect-ratio consistency; atan2f(w, h) stays defined for h = 0.
-    t.v_diff = atan2f(gt_w, gt_h) - atan2f(pred_w, pred_h);
-    t.v      = YOLO_INV_PI2 * t.v_diff * t.v_diff;
-    t.alpha  = t.uni > 0.0f ? t.v / (1.0f - t.iou + t.v + YOLO_EPSILON) : 0.0f;
-
-    return t;
-}
-
-__device__ __forceinline__ float yolo_ciou_forward(const float* pred, const float* gt, float* out_iou)
-{
-    const CiouTerms t = ciou_terms(pred, gt);
-
-    *out_iou = t.iou;
-
-    // CIoU penalties on top of the GIoU base term.
-    return t.giou - t.rho2 / t.c2 - t.alpha * t.v;
-}
-
-__device__ __forceinline__ float corner_max_grad(float a, float b)
-{
-    // Strict comparisons: the closed tie band and NaN inputs fall through to 1/2.
-    if (a > b + YOLO_CORNER_EPS) return 1.0f;
-    if (a < b - YOLO_CORNER_EPS) return 0.0f;
-    return 0.5f;
-}
-
-__device__ __forceinline__ float corner_min_grad(float a, float b)
-{
-    // Complement by construction; exact because the max subgradient is 0, 1/2 or 1.
-    return 1.0f - corner_max_grad(a, b);
-}
-
-__device__ __forceinline__ void yolo_ciou_grad(
-    const float* pred, const float* gt,
-    float* out_iou, float* out_giou,
-    float& cx_grad, float& cy_grad, float& w_grad, float& h_grad)
-{
-    const CiouTerms t = ciou_terms(pred, gt);
-
-    *out_iou = t.iou;
-    *out_giou = t.giou;
-
-    const float width  = pred[2];
-    const float height = pred[3];
-
-    const float left_max   = corner_max_grad(t.pl, t.gl);
-    const float left_min   = corner_min_grad(t.pl, t.gl);
-    const float right_max  = corner_max_grad(t.pr, t.gr);
-    const float right_min  = corner_min_grad(t.pr, t.gr);
-    const float top_max    = corner_max_grad(t.pt, t.gt_);
-    const float top_min    = corner_min_grad(t.pt, t.gt_);
-    const float bottom_max = corner_max_grad(t.pb, t.gb);
-    const float bottom_min = corner_min_grad(t.pb, t.gb);
-
-    // The intersection follows the edges only while the boxes overlap on both axes.
-    const float overlapping = (t.iw_raw > 0.0f && t.ih_raw > 0.0f) ? 1.0f : 0.0f;
-
-    // d(1 - GIoU)/d(edge) from the edge derivatives of the intersection, the predicted
-    // area and the enclosure. The union moves with the area minus the intersection.
-    const auto edge_gradient = [&t](const float d_inter, const float d_area, const float d_enc)
-    {
-        const float d_union = d_area - d_inter;
-        const float d_iou = t.uni > 0.0f
-            ? (d_inter * t.uni - t.inter * d_union) / (t.uni * t.uni)
-            : 0.0f;
-        const float d_penalty = t.enc > 0.0f
-            ? (t.uni * d_enc - t.enc * d_union) / (t.enc * t.enc)
-            : 0.0f;
-        return d_penalty - d_iou;
-    };
-
-    const float left_gradient   = edge_gradient(-overlapping * left_max * t.ih,   -height, -left_min * t.eh);
-    const float right_gradient  = edge_gradient( overlapping * right_min * t.ih,   height,  right_max * t.eh);
-    const float top_gradient    = edge_gradient(-overlapping * top_max * t.iw,    -width,  -top_min * t.ew);
-    const float bottom_gradient = edge_gradient( overlapping * bottom_min * t.iw,  width,   bottom_max * t.ew);
-
-    // Edges to center and size: left = cx - w/2, right = cx + w/2, likewise in y.
-    float x_total = left_gradient + right_gradient;
-    float y_total = top_gradient + bottom_gradient;
-    float w_total = 0.5f * (right_gradient - left_gradient);
-    float h_total = 0.5f * (bottom_gradient - top_gradient);
-
-    // Distance penalty rho^2 / c^2, where c^2 depends on the box through the enclosure.
-    const float dew_dcx = right_max - left_min;
-    const float dew_dw  = 0.5f * (right_max + left_min);
-    const float deh_dcy = bottom_max - top_min;
-    const float deh_dh  = 0.5f * (bottom_max + top_min);
-    const float inv_c2_squared = 1.0f / (t.c2 * t.c2);
-
-    x_total += (2.0f * t.dx * t.c2 - t.rho2 * 2.0f * t.ew * dew_dcx) * inv_c2_squared;
-    y_total += (2.0f * t.dy * t.c2 - t.rho2 * 2.0f * t.eh * deh_dcy) * inv_c2_squared;
-    w_total -= t.rho2 * 2.0f * t.ew * dew_dw * inv_c2_squared;
-    h_total -= t.rho2 * 2.0f * t.eh * deh_dh * inv_c2_squared;
-
-    // Aspect penalty alpha * v, with alpha held constant as in the CIoU paper.
-    const float diagonal_squared = width * width + height * height + YOLO_EPSILON;
-    const float aspect_factor = t.alpha * YOLO_INV_PI2 * 2.0f * t.v_diff / diagonal_squared;
-
-    w_total -= aspect_factor * height;
-    h_total += aspect_factor * width;
-
-    cx_grad = x_total;
-    cy_grad = y_total;
-    w_grad  = w_total;
-    h_grad  = h_total;
-}
-
-__device__ __forceinline__ float yolo_decode_cell_boxes(const int i, const int boxes_per_cell, const int grid_size,
-                                                        const float* pred_raw, const float* gt_raw,
-                                                        float* pred, float* gt)
-{
-    // Slots are [sample][row][column][box]; the sample drops out through the modulo.
-    const int cell   = i / boxes_per_cell;
-    const int column = cell % grid_size;
-    const int row    = (cell / grid_size) % grid_size;
-
-    const float cells = static_cast<float>(grid_size);
-
-    const auto decode = [&](const float* raw, float* box)
-    {
-        box[0] = (raw[0] + static_cast<float>(column)) / cells;
-        box[1] = (raw[1] + static_cast<float>(row)) / cells;
-        box[2] = raw[2];
-        box[3] = raw[3];
-    };
-
-    decode(pred_raw, pred);
-    decode(gt_raw, gt);
-
-    return 1.0f / cells;
+    const int cell = int(slot) / boxes_per_cell;
+    column = static_cast<float>(cell % grid_size);
+    row    = static_cast<float>((cell / grid_size) % grid_size);
 }
 
 __global__ void yolo_loss_forward_kernel(
@@ -736,11 +499,7 @@ __global__ void yolo_loss_forward_kernel(
     const int sigmoid_classes,
     const int grid_size,
     const int boxes_per_cell,
-    const float lambda_giou,
-    const float lambda_noobj,
-    const float lambda_class,
-    const float focal_gamma,
-    const float obj_focal_gamma)
+    const opennn::YoloLambdas lambdas)
 {
     float thread_loss = 0.0f;
 
@@ -754,42 +513,17 @@ __global__ void yolo_loss_forward_kernel(
 
         if (tau >= 0.5f)
         {
-            float pred[4], gt[4];
-            yolo_decode_cell_boxes(int(i), boxes_per_cell, grid_size, out, tgt, pred, gt);
+            float column, row;
+            yolo_slot_cell(i, boxes_per_cell, grid_size, column, row);
 
-            float iou;
-            const float similarity = yolo_ciou_forward(pred, gt, &iou);
+            const opennn::YoloObjectLoss loss = opennn::yolo_object_slot_loss(
+                out, tgt, column, row, static_cast<float>(grid_size),
+                classes_number, sigmoid_classes != 0, lambdas.focal_gamma);
 
-            const float objectness = out[4];
-            const float objectness_loss = -(tau * logf(objectness + YOLO_EPSILON)
-                                          + (1.0f - tau) * logf(1.0f - objectness + YOLO_EPSILON));
-
-            float class_loss = 0.0f;
-
-            for (int c = 0; c < classes_number; ++c)
-            {
-                const float probability = out[5 + c];
-                const float label = tgt[5 + c];
-
-                if (sigmoid_classes != 0)
-                {
-                    const float correct_probability = label > 0.5f ? probability : 1.0f - probability;
-                    const float focal = __powf(1.0f - correct_probability, focal_gamma);
-                    class_loss += focal * -(label * logf(probability + YOLO_EPSILON)
-                                          + (1.0f - label) * logf(1.0f - probability + YOLO_EPSILON));
-                }
-                else if (label > 0.0f)
-                    class_loss -= logf(probability + YOLO_EPSILON);
-            }
-
-            thread_loss += lambda_giou * (1.0f - similarity) + objectness_loss + lambda_class * class_loss;
+            thread_loss += lambdas.giou * loss.box + loss.objectness + lambdas.cls * loss.classes;
         }
         else if (tau > -0.5f)
-        {
-            const float objectness = out[4];
-            const float weight = obj_focal_gamma > 0.0f ? __powf(objectness, obj_focal_gamma) : 1.0f;
-            thread_loss -= lambda_noobj * weight * logf(1.0f - objectness + YOLO_EPSILON);
-        }
+            thread_loss -= opennn::yolo_background_log_likelihood(out[4], lambdas.obj_focal_gamma, lambdas.noobj);
     }
 
     // blockDim.x is uniform across the block, so either every thread reaches the
@@ -815,15 +549,8 @@ __global__ void yolo_loss_gradient_kernel(
     const float inv_batch,
     const int grid_size,
     const int boxes_per_cell,
-    const float lambda_giou,
-    const float lambda_noobj,
-    const float lambda_class,
-    const float focal_gamma,
-    const float obj_focal_gamma)
+    const opennn::YoloLambdas lambdas)
 {
-    // Clamp to [-clip, clip]; fminf maps a NaN to +clip before the lower bound applies.
-    const auto clip = [](const float z) { return fmaxf(fminf(z, YOLO_GRAD_CLIP), -YOLO_GRAD_CLIP); };
-
     for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < n_boxes; i += Index(blockDim.x) * gridDim.x)
     {
         const float* out = output + i * values_per_box;
@@ -835,58 +562,15 @@ __global__ void yolo_loss_gradient_kernel(
 
         if (tau >= 0.5f)
         {
-            float pred[4], gt[4];
-            const float center_scale = yolo_decode_cell_boxes(int(i), boxes_per_cell, grid_size, out, tgt, pred, gt);
+            float column, row;
+            yolo_slot_cell(i, boxes_per_cell, grid_size, column, row);
 
-            float iou, giou, cx_grad, cy_grad, w_grad, h_grad;
-            yolo_ciou_grad(pred, gt, &iou, &giou, cx_grad, cy_grad, w_grad, h_grad);
-
-            const float box_scale = lambda_giou * inv_batch;
-
-            slot_delta[0] = box_scale * center_scale * clip(cx_grad);
-            slot_delta[1] = box_scale * center_scale * clip(cy_grad);
-            slot_delta[2] = box_scale * clip(w_grad);
-            slot_delta[3] = box_scale * clip(h_grad);
-
-            // The 1/(p(1-p)+eps) factors cancel the sigmoid derivative applied by the Detection layer.
-            const float objectness = out[4];
-            slot_delta[4] = (objectness - tau) / (objectness * (1.0f - objectness) + YOLO_EPSILON) * inv_batch;
-
-            for (int c = 0; c < classes_number; ++c)
-            {
-                const float probability = out[5 + c];
-                const float label = tgt[5 + c];
-
-                if (sigmoid_classes != 0)
-                {
-                    // Focal factor held constant.
-                    const float correct_probability = label > 0.5f ? probability : 1.0f - probability;
-                    const float focal = __powf(1.0f - correct_probability, focal_gamma);
-                    slot_delta[5 + c] = lambda_class * focal * (probability - label)
-                                      / (probability * (1.0f - probability) + YOLO_EPSILON) * inv_batch;
-                }
-                else if (label > 0.0f)
-                    slot_delta[5 + c] = -lambda_class * label / (probability + YOLO_EPSILON) * inv_batch;
-            }
+            opennn::yolo_object_slot_gradient(out, tgt, column, row, static_cast<float>(grid_size),
+                                              classes_number, sigmoid_classes != 0, inv_batch, lambdas,
+                                              slot_delta);
         }
         else if (tau > -0.5f)
-        {
-            const float objectness = out[4];
-            float objectness_gradient;
-
-            if (obj_focal_gamma == 0.0f)
-                objectness_gradient = lambda_noobj * objectness / (objectness * (1.0f - objectness) + YOLO_EPSILON);
-            else
-            {
-                // d/do of -o^gamma * ln(1 - o), both arguments floored at eps.
-                const float complement = fmaxf(1.0f - objectness, YOLO_EPSILON);
-                const float floored = fmaxf(objectness, YOLO_EPSILON);
-                objectness_gradient = lambda_noobj * __powf(floored, obj_focal_gamma - 1.0f)
-                                    * (-obj_focal_gamma * logf(complement) + objectness / complement);
-            }
-
-            slot_delta[4] = objectness_gradient * inv_batch;
-        }
+            slot_delta[4] = opennn::yolo_background_slot_gradient(out[4], inv_batch, lambdas);
     }
 }
 
@@ -918,20 +602,17 @@ void yolo_assemble_head_target_cuda(const float* target_flat, float* head_target
 
 void yolo_error_cuda(const float* output, const float* target, float* error_accumulator,
                      int batch, int grid, int boxes_per_cell, int values_per_box,
-                     int classes_number, int sigmoid_classes,
-                     float lambda_giou, float lambda_noobj, float lambda_class,
-                     float focal_gamma, float obj_focal_gamma)
+                     int classes_number, int sigmoid_classes, const opennn::YoloLambdas& lambdas)
 {
     launch_elementwise(Index(batch) * grid * grid * boxes_per_cell, yolo_loss_forward_kernel,
                        output, target, error_accumulator, values_per_box, classes_number, sigmoid_classes,
-                       grid, boxes_per_cell, lambda_giou, lambda_noobj, lambda_class, focal_gamma, obj_focal_gamma);
+                       grid, boxes_per_cell, lambdas);
 }
 
 void yolo_gradient_cuda(const float* output, const float* target, float* delta,
                         int batch, int grid, int boxes_per_cell, int values_per_box,
                         int classes_number, int sigmoid_classes, float inv_batch,
-                        float lambda_giou, float lambda_noobj, float lambda_class,
-                        float focal_gamma, float obj_focal_gamma)
+                        const opennn::YoloLambdas& lambdas)
 {
     const Index n_boxes = Index(batch) * grid * grid * boxes_per_cell;
     if (n_boxes <= 0) return;
@@ -942,7 +623,7 @@ void yolo_gradient_cuda(const float* output, const float* target, float* delta,
 
     launch_elementwise(n_boxes, yolo_loss_gradient_kernel,
                        output, target, delta, values_per_box, classes_number, sigmoid_classes, inv_batch,
-                       grid, boxes_per_cell, lambda_giou, lambda_noobj, lambda_class, focal_gamma, obj_focal_gamma);
+                       grid, boxes_per_cell, lambdas);
 }
 
 #define INSTANTIATE(T) \
@@ -954,7 +635,6 @@ void yolo_gradient_cuda(const float* output, const float* target, float* delta,
     template void weighted_cross_entropy_gradient_cuda<T>(const Index, T*, const float*, const T*, const float*, const int, const float); \
     template void weighted_squared_error_cuda<T>(const Index, float*, const float*, const T*, const float, const float); \
     template void weighted_squared_error_gradient_cuda<T>(const Index, T*, const float*, const T*, const float, const float, const float); \
-    template void cross_entropy_3d_multiple_forward_cuda<T>(const Index, const int, const T*, const float*, float*, float*, float*); \
     template void cross_entropy_3d_metrics_cuda<T>(const Index, const int, const T*, const float*, float*); \
     template void cross_entropy_3d_multiple_backward_cuda<T>(const Index, const int, const T*, const float*, T*, const float, const float*); \
     template void minkowski_error_cuda<T>(const Index, float*, const float*, const T*, const float); \

@@ -100,7 +100,6 @@ public:
     const filesystem::path& get_image_path(Index i) const { return image_filenames[size_t(i)]; }
     const filesystem::path& get_images_directory() const { return images_directory; }
     const filesystem::path& get_labels_directory() const { return labels_directory; }
-    const Shape& get_input_shape() const { return cache_input_shape; }
 
     float get_display_confidence_threshold() const noexcept { return display_confidence_threshold; }
     void  set_display_confidence_threshold(float t) { display_confidence_threshold = t; }
@@ -183,12 +182,9 @@ private:
     filesystem::path images_directory;
     filesystem::path labels_directory;
     filesystem::path image_cache_path;
-    filesystem::path target_cache_path;
     filesystem::path boxes_cache_path;
 
     mutable FileReader image_cache_reader;
-    mutable FileReader target_cache_reader;
-    mutable FileReader boxes_cache_reader;
 
     Index samples_number = 0;
     Index grid_size = 13;
@@ -198,12 +194,10 @@ private:
     Index target_record_floats = 0;
 
     Shape cache_input_shape;
-    Index cache_grid_size = 0;
     Index cache_image_record_bytes = 0;
-    Index cache_target_record_floats = 0;
-    uint64_t target_data_offset = 0;
-    uint64_t boxes_data_offset = 0;
+    // Boxes of sample i are cached_boxes[boxes_offsets[i], boxes_offsets[i + 1]).
     vector<uint64_t> boxes_offsets;
+    vector<Box> cached_boxes;
     Index max_boxes_per_image = 0;
 
     AugmentationPolicy augmentation_policy{};
@@ -220,16 +214,14 @@ private:
     bool v8_mode = false;
 
     void open_or_build_cache(const vector<array<float, 2>>&);
-    bool try_open_cache(const vector<array<float, 2>>&);
-    bool try_rebuild_target_from_boxes(const vector<array<float, 2>>&);
-    void build_cache(const vector<array<float, 2>>&);
+    bool try_open_cache();
+    void build_cache();
     void setup_metadata(Index);
     void update_target_layout();
     void load_cache_to_ram();
     void read_image_record(Index, uint8_t*) const;
 
     vector<uint8_t> images_ram;
-    vector<float> targets_ram;
 };
 
 }

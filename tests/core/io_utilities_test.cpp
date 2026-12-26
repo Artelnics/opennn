@@ -313,24 +313,14 @@ TEST(IoUtilitiesTest, ReadInt32BatchSupportsConcurrentMixedWidths)
     reader.close();
 }
 
-TEST(IoUtilitiesTest, ReadTextFileAndValidateCurrentCache)
+TEST(IoUtilitiesTest, ReadTextFileReturnsTheWholeFile)
 {
     opennn_test::TempDir dir("opennn_io_");
     const auto source = dir.path / "source.txt";
-    const auto cache = dir.path / "cache.bin";
 
     write_text_file(source, "source");
-    write_text_file(cache, "cache");
-
-    const auto cache_time = filesystem::last_write_time(cache);
-    filesystem::last_write_time(source, cache_time - chrono::seconds(1));
 
     EXPECT_EQ(read_text_file(source), "source");
-    EXPECT_TRUE(is_file_current(cache, {source}, 5));
-    EXPECT_FALSE(is_file_current(cache, {source}, 6));
-
-    filesystem::last_write_time(source, cache_time + chrono::seconds(1));
-    EXPECT_FALSE(is_file_current(cache, {source}, 5));
 }
 
 TEST(IoUtilitiesTest, ConcurrentWritersPublishOnlyCompleteFilesWhileReadersStayOpen)

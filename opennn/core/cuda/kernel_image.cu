@@ -70,11 +70,11 @@ __global__ void affine_kernel(const Input* input, Output* output, const ImageTra
         float value = 0.0f;
         if (x >= 0 && x < batch.width && y >= 0 && y < batch.height)
         {
+            // Pixel centres, as transform_image on the host.
             const float cx = float(batch.width) / 2.0f, cy = float(batch.height) / 2.0f;
-            const float sx = __fadd_rn(__fsub_rn(__fmul_rn(transform.cosine, float(x) - cx),
-                                                __fmul_rn(transform.sine, float(y) - cy)), cx);
-            const float sy = __fadd_rn(__fadd_rn(__fmul_rn(transform.sine, float(x) - cx),
-                                                __fmul_rn(transform.cosine, float(y) - cy)), cy);
+            const float u = float(x) + 0.5f - cx, v = float(y) + 0.5f - cy;
+            const float sx = __fadd_rn(__fsub_rn(__fmul_rn(transform.cosine, u), __fmul_rn(transform.sine, v)), cx);
+            const float sy = __fadd_rn(__fadd_rn(__fmul_rn(transform.sine, u), __fmul_rn(transform.cosine, v)), cy);
             if (sx >= 0.0f && sx < float(batch.width) && sy >= 0.0f && sy < float(batch.height))
             {
                 x = transform.flip_x ? batch.width - 1 - Index(sx) : Index(sx);

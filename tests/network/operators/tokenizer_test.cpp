@@ -147,8 +147,12 @@ TEST(WordLevelTokenizer, EncodeSequenceAddsConfiguredFraming)
     tokenizer.set_vocabulary({"[PAD]", "[UNK]", "[START]", "[END]", "hello"});
 
     EXPECT_EQ(tokenizer.encode_sequence("hello", 4), (vector<Index>{2, 4, 3}));
+    // Truncation keeps the end token, for datasets and inference alike.
     EXPECT_EQ(tokenizer.encode_sequence(vector<string>{"hello", "hello"}, 2),
-              (vector<Index>{2, 4}));
+              (vector<Index>{2, 3}));
+    EXPECT_EQ(tokenizer.encode_sequence(vector<string>{"hello", "hello"}, 3),
+              (vector<Index>{2, 4, 3}));
+    EXPECT_EQ(tokenizer.encode_sequence("hello hello", 3), (vector<Index>{2, 4, 3}));
 }
 
 TEST(WordLevelTokenizer, LayerJsonRoundTripPreservesCustomFramingAndVocabularyBuilding)
@@ -270,8 +274,11 @@ TEST(WordPieceTokenizer, EncodeSequenceUsesClsAndSepWhenAvailable)
 
     EXPECT_EQ(tokenizer.encode_sequence("playing", 6),
               (vector<Index>{2, 4, 5, 3}));
+    // Truncated BERT inputs end with [SEP], as Hugging Face's truncation does.
     EXPECT_EQ(tokenizer.encode_sequence("playing", 3),
-              (vector<Index>{2, 4, 5}));
+              (vector<Index>{2, 4, 3}));
+    EXPECT_EQ(tokenizer.encode_sequence(vector<string>{"play", "##ing"}, 3),
+              (vector<Index>{2, 4, 3}));
 }
 
 TEST(WordPieceTokenizer, SetVocabularyResolvesUnkId)

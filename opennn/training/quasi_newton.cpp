@@ -22,16 +22,6 @@ QuasiNewton::QuasiNewton(Loss* new_loss)
     maximum_time = 3600.0f;
 }
 
-void QuasiNewton::calculate_inverse_hessian(OptimizerData& optimization_data) const
-{
-    detail::bfgs_inverse_update(
-        optimization_data.views[OldInverseHessian].as_matrix(),
-        optimization_data.views[ParameterDifferences].as_vector(),
-        optimization_data.views[GradientDifference].as_vector(),
-        optimization_data.views[InverseHessian].as_matrix(),
-        optimization_data.views[BfgsWork].as_vector());
-}
-
 void QuasiNewton::update_full_batch_parameters(const Batch& batch,
                                                      ForwardPropagation& forward_propagation,
                                                      BackPropagation& back_propagation,
@@ -60,7 +50,10 @@ void QuasiNewton::update_full_batch_parameters(const Batch& batch,
     if (parameter_differences.isZero() || gradient_difference.isZero())
         inverse_hessian.setIdentity();
     else
-        calculate_inverse_hessian(optimization_data);
+        detail::bfgs_inverse_update(inverse_hessian,
+                                    parameter_differences,
+                                    gradient_difference,
+                                    optimization_data.views[BfgsWork].as_vector());
 
     training_direction.noalias() = -(inverse_hessian.selfadjointView<Lower>() * gradient);
 
@@ -90,7 +83,6 @@ void QuasiNewton::update_full_batch_parameters(const Batch& batch,
     if (line_search.learning_rate == 0.0f && !is_gradient_direction)
     {
         inverse_hessian.setIdentity();
-        optimization_data.views[OldInverseHessian].as_matrix().setIdentity();
         search_direction(true);
     }
 
@@ -104,7 +96,6 @@ void QuasiNewton::update_full_batch_parameters(const Batch& batch,
     parameters += parameter_updates;
 
     old_gradient = gradient;
-    swap(optimization_data.views[InverseHessian], optimization_data.views[OldInverseHessian]);
 
     if (line_search.learning_rate > 0.0f)
         line_search.old_learning_rate = line_search.learning_rate;
@@ -134,9 +125,8 @@ TrainingResult QuasiNewton::train()
 
     hooks.setup_state = [&]
     {
-        vector<Shape> slot_shapes(OldInverseHessian + 1, Shape{parameters_number});
-        for (DataSlot slot : {InverseHessian, OldInverseHessian})
-            slot_shapes[slot] = Shape{parameters_number, parameters_number};
+        vector<Shape> slot_shapes(InverseHessian + 1, Shape{parameters_number});
+        slot_shapes[InverseHessian] = Shape{parameters_number, parameters_number};
         optimization_data.set(slot_shapes);
 
         line_search.reset(parameters_number);
@@ -144,7 +134,6 @@ TrainingResult QuasiNewton::train()
         optimization_data.views[OldParameters].as_vector() = network->get_parameters_map();
 
         optimization_data.views[InverseHessian].as_matrix().setIdentity();
-        optimization_data.views[OldInverseHessian].as_matrix().setIdentity();
     };
 
     hooks.train_step = [&]() -> FullBatchStep
@@ -199,7 +188,7 @@ void QuasiNewton::from_JSON(const Json& document)
 {
     const Json* root_element = get_json_root(document, "QuasiNewton");
 
-    set_minimum_loss_decrease(read_json_float(root_element, "MinimumLossDecrease"));
+    set_minimum_loss_decrease(read_json_float(root_element, "MinimumLossDecrease", minimum_loss_decrease));
     read_common_json(root_element);
 }
 

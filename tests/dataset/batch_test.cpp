@@ -246,7 +246,10 @@ TEST(BatchTest, TrainingScalingRefreshesCudaBatchesWithoutLosingInputTransform)
     EXPECT_EQ(read_cuda_dataset_batch(dataset),
               (std::array<float, 4>{-1.0f, 1.0f, 0.0f, 1.0f}));
 
-    dataset.scale_features("Input");
+    // Editing the data drops the training transforms along with the resident copy.
+    MatrixR edited(2, 2);
+    edited << -1.0f, 10.0f, 1.0f, 20.0f;
+    dataset.set_data(edited);
     EXPECT_FALSE(dataset.is_device_resident());
     dataset.enable_device_residency();
     EXPECT_EQ(read_cuda_dataset_batch(dataset),

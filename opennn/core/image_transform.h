@@ -32,7 +32,6 @@ struct ImageCropTransform
 
 struct ImageAffineTransform
 {
-    float angle = 0.0f;
     float cosine = 1.0f;
     float sine = 0.0f;
     Index shift_x = 0;

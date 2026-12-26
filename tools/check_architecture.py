@@ -39,7 +39,6 @@ EXCEPTIONS = {
     ("dataset/correlations.cpp", "network"),
     ("dataset/correlations.cpp", "training"),
     ("dataset/text_dataset.h", "network"),
-    ("dataset/yolo_dataset.cpp", "network"),
     ("network/back_propagation.cpp", "training"),
     ("network/chat.cpp", "models"),
 }

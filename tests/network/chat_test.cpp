@@ -12,6 +12,7 @@
 #include "opennn/core/random_utilities.h"
 #include "opennn/models/models.h"
 #include "opennn/network/operators/tokenizer_operator.h"
+#include "tests/network/llm_test_helpers.h"
 #ifdef OPENNN_HAS_CUDA
 #include "opennn/core/device_backend.h"
 #endif
@@ -139,6 +140,33 @@ void make_tiny_decoder(Network& network,
 }
 
 #ifdef OPENNN_HAS_CUDA
+// Each message is <|im_start|> followed by its characters, and the prompt ends
+// with one more <|im_start|>; no stop sequences, so replies run to their limit.
+ChatTemplate make_text_template()
+{
+    const auto render = [](const vector<ChatMessage>& messages, ReasoningMode, const TokenizerOperator& tokenizer)
+    {
+        vector<Index> ids;
+        for (const ChatMessage& message : messages)
+        {
+            ids.push_back(Index(2));
+            ranges::copy(tokenizer.encode(message.content), back_inserter(ids));
+        }
+        ids.push_back(Index(2));
+        return ids;
+    };
+    const auto parser = [](ReasoningMode, const TokenizerOperator&) { return GenerationParserSpec{}; };
+    return {render, parser, {.temperature = 0.0f}};
+}
+
+Index kv_cache_bytes(const ChatSession& session)
+{
+    Index bytes = 0;
+    const auto& storage = session.get_decode_propagation().layer_session_state_storage;
+    if (storage) for (const Buffer& buffer : *storage) bytes += buffer.byte_size();
+    return bytes;
+}
+
 void prepare_constant_decoder(Network& network,
                               Index sequence_length,
                               Index vocabulary_size,
@@ -975,5 +1003,70 @@ TEST(ChatSessionTest, SpeculativeDraftRejectsInvalidConfiguration)
     const ChatResponse response =
         session.send("valid", greedy_options(3));
     EXPECT_EQ(response.content, string(3, 'A'));
+}
+
+// Attaching a draft warms the verification pass up on the target's KV cache.
+// It must not overwrite the conversation the next turn reuses.
+TEST(ChatSessionTest, DraftAttachedMidConversationKeepsTheCachedPrefix)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP();
+    Configuration::instance().set(Device::CUDA, Type::BF16);
+    set_seed(42);
+    const TemplateTokenizer tokenizer;
+    Qwen3 network(256, tokenizer.get_vocabulary_size() - 1, 32, 1, 4, 2, 8, 64);
+    Qwen3 draft(256, tokenizer.get_vocabulary_size() - 1, 32, 1, 4, 2, 8, 64);
+    for (Qwen3* model : {&network, &draft})
+    {
+        model->set_parameters_random();
+        model->upload_parameters_bf16_inference();
+    }
+    ChatSession used(network, tokenizer, make_text_template(), 42);
+    ChatSession reference(network, tokenizer, make_text_template(), 42);
+
+    // A repetition penalty keeps both turns off the speculative path, so both
+    // sessions run the same kernels and only the KV cache can tell them apart.
+    ChatOptions options = greedy_options(6);
+    options.sampling->repetition_penalty = 1.1f;
+
+    expect_same_response(reference.send("first turn", options), used.send("first turn", options));
+    used.attach_draft_model(draft, 3);
+    const ChatResponse expected = reference.send("second", options);
+    const ChatResponse actual = used.send("second", options);
+    expect_same_response(expected, actual);
+    EXPECT_LT(actual.prefill_tokens, actual.prompt_tokens);
+    EXPECT_EQ(opennn_test::logits_row(used.get_decode_propagation(), 0),
+              opennn_test::logits_row(reference.get_decode_propagation(), 0));
+}
+
+// Speculative decoding grows the target and draft KV caches as the plain path
+// does, instead of committing the whole context when the draft is attached.
+TEST(ChatSessionTest, SpeculativeSessionGrowsKvCachesOnDemand)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP();
+    Configuration::instance().set(Device::CUDA, Type::BF16);
+    set_seed(42);
+    const TemplateTokenizer tokenizer;
+    Qwen3 network(2304, tokenizer.get_vocabulary_size() - 1, 32, 1, 4, 2, 8, 64);
+    Qwen3 draft(2304, tokenizer.get_vocabulary_size() - 1, 32, 1, 4, 2, 8, 64);
+    for (Qwen3* model : {&network, &draft})
+    {
+        model->set_parameters_random();
+        model->upload_parameters_bf16_inference();
+    }
+    ChatSession session(network, tokenizer, make_text_template(), 42);
+
+    // One layer with 2 KV heads of 8: a token's keys and values take 2 * 16 bf16.
+    const Index token_bytes = 2 * 16 * Index(sizeof(uint16_t));
+    session.attach_draft_model(draft, 3);
+    EXPECT_EQ(kv_cache_bytes(session), 1024 * token_bytes);
+
+    // 760 prompt tokens plus 256 fit the first 1024-token bucket, so the send
+    // does not grow it; 300 tokens cross it inside the speculative loop, where
+    // the draft would throw if its cache were not grown too.
+    const ChatResponse response = session.send(string(758, 'a'), greedy_options(300));
+    EXPECT_EQ(response.prompt_tokens, 760);
+    EXPECT_EQ(response.generated_tokens, 300);
+    EXPECT_EQ(response.finish_reason, FinishReason::MaximumTokens);
+    EXPECT_EQ(kv_cache_bytes(session), 2048 * token_bytes);
 }
 #endif

@@ -43,14 +43,13 @@ Correlation correlation(const MatrixR&, const MatrixR&);
 Correlation correlation_spearman(const MatrixR&, const MatrixR&);
 Correlation linear_correlation_spearman(const VectorR&, const VectorR&);
 
+// Symmetric matrix of the correlations between every pair of variables (one
+// matrix of columns each), with `correlation` or `correlation_spearman`. The
+// diagonal is perfect except for constant variables, whose row stays empty.
+Tensor<Correlation, 2> correlation_matrix(const vector<MatrixR>&, Correlation::Method);
+
 VectorR calculate_spearman_ranks(const VectorR&);
 
-Correlation logistic_correlation_spearman(const VectorR&, const VectorR&);
-
-float r_correlation_to_z_correlation(const float);
-float z_correlation_to_r_correlation(const float);
-
-pair<float, float> confidence_interval_z_correlation(const float, Index);
 VectorR autocorrelations(const VectorR&, Index  = 10);
 
 VectorR cross_correlations(const VectorR&, const VectorR&, Index);

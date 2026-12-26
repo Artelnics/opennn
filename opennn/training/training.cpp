@@ -62,6 +62,9 @@ void Training::set_optimization_algorithm(const string& new_optimization_algorit
     optimizer = create_optimizer(new_optimization_algorithm);
 
     optimizer->set(loss.get());
+
+    if (network)
+        optimizer->configure_for_task(network->get_task());
 }
 
 void Training::set_default()
@@ -78,7 +81,9 @@ void Training::set_default()
             loss_name = network->get_outputs_number() == 1
                       ? "WeightedSquaredError"
                       : "CrossEntropy";
-            optimizer_name = "QuasiNewton";
+            // Quasi-Newton trains on the host only.
+            if (!network->is_gpu())
+                optimizer_name = "QuasiNewton";
             break;
 
         case NetworkTask::ImageClassification:
@@ -100,7 +105,6 @@ void Training::set_default()
 
     set_loss(loss_name);
     set_optimization_algorithm(optimizer_name);
-    optimizer->configure_for_task(network->get_task());
 }
 
 TrainingResult Training::train()

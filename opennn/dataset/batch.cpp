@@ -6,19 +6,11 @@
 #include "opennn/dataset/dataset.h"
 #include "opennn/core/device_backend.h"
 #include "opennn/core/memory_debug.h"
-#include "opennn/core/cuda/kernel_cast.cuh"
 #include "opennn/core/cuda/kernel_image.cuh"
 #include "opennn/dataset/kernel_gather.cuh"
 
 namespace opennn
 {
-
-bool bf16_host_input_cast_enabled() noexcept
-{
-    static const bool enabled = env_flag_enabled("OPENNN_BF16_HOST_INPUT_CAST", true);
-
-    return enabled;
-}
 
 Batch::Batch(const Index new_batch_size,
              const Dataset* new_dataset,
@@ -156,15 +148,10 @@ void Batch::set(const Index new_batch_size,
     {
         input_host_bf16.resize_bytes(0);
 
-        fp32_staging.resize_bytes(0, Device::CUDA);
         gather_indices_device.resize_bytes(0, Device::CUDA);
 
         return;
     }
-
-    const bool host_bf16_input_cast =
-        input.type == Type::BF16
-        && bf16_host_input_cast_enabled();
 
     if (storage != BatchStorage::HostOnly)
         if (const auto transform = dataset->get_gpu_image_transform(batch_size))
@@ -176,7 +163,7 @@ void Batch::set(const Index new_batch_size,
 
     // The uploading batch converts on the host, never its device destination.
     const bool host_bf16_staging =
-        host_bf16_input_cast
+        input.type == Type::BF16
         && storage != BatchStorage::DeviceOnly;
 
     const Index input_host_values = input.shape.size();
@@ -196,24 +183,6 @@ void Batch::set(const Index new_batch_size,
     }
     else if (!host_bf16_staging && input_host_bf16)
         input_host_bf16.resize_bytes(0);
-
-    const bool needs_fp32_staging =
-        input.type == Type::BF16
-        && !host_bf16_input_cast
-        && storage != BatchStorage::HostOnly
-        && !dataset->is_device_resident();
-
-    const Index fp32_staging_bytes = needs_fp32_staging
-        ? input.shape.size() * Index(sizeof(float))
-        : Index(0);
-
-    fp32_staging.resize_bytes(fp32_staging_bytes, Device::CUDA);
-
-    memory_debug::record(
-        "batch.device",
-        "Batch::fp32_staging",
-        fp32_staging_bytes,
-        format("samples={}", batch_size));
 
     const bool may_use_device_gather =
         dataset->is_device_resident();
@@ -384,28 +353,19 @@ void Batch::upload_to_device_batch_async(Batch& destination, DeviceStream stream
                            device::CopyKind::HostToDevice, stream);
 
         const int* idx = gather_indices_device.as<int>();
+        const Index matrix_rows = dataset->get_samples_number();
 
-        if (gather.window_past > 0)
+        const auto gather_section = [&](const DeviceGather::Window& window, Index values_per_sample,
+                                        Index col_offset, BatchSlot& section)
         {
-            const WindowLayout window{current_batch_size, gather.window_past,
-                                      matrix_cols, gather.window_matrix_rows};
+            gather_window_cuda(matrix, matrix_rows, matrix_cols, idx, current_batch_size,
+                               values_per_sample / window.steps, col_offset, window.row_offset,
+                               window.steps, window.feature_major, section.buffer.data(),
+                               section.type == Type::BF16, stream);
+        };
 
-            gather_window_inputs_cuda(matrix, idx, destination.input.buffer.as<float>(), window,
-                                      gather.window_features, gather.input_col_offset, stream);
-            gather_window_targets_cuda(matrix, idx, destination.target.buffer.as<float>(), window,
-                                       gather.window_future, gather.window_target_cols,
-                                       gather.window_multi_target, gather.target_col_offset, stream);
-            return record_h2d_done(stream);
-        }
-
-        gather_rows_cuda(matrix, idx, destination.input.buffer.data(),
-                         destination.input.type == Type::BF16,
-                         current_batch_size, input_values_per_sample,
-                         matrix_cols, gather.input_col_offset, stream);
-
-        gather_rows_cuda(matrix, idx, destination.target.buffer.data(), false,
-                         current_batch_size, target_values_per_sample,
-                         matrix_cols, gather.target_col_offset, stream);
+        gather_section(gather.input_window, input_values_per_sample, gather.input_col_offset, destination.input);
+        gather_section(gather.target_window, target_values_per_sample, gather.target_col_offset, destination.target);
 
         return record_h2d_done(stream);
     }
@@ -419,39 +379,17 @@ void Batch::upload_to_device_batch_async(Batch& destination, DeviceStream stream
     }
     else if (destination.input.type == Type::BF16)
     {
-        if (input_host_bf16)
-        {
-            float_2_bfloat16_host(input_values_count,
-                                  input.host.as<float>(),
-                                  input_host_bf16.as<uint16_t>());
+        throw_if(!input_host_bf16,
+                 "Batch::upload_to_device_batch_async: a BF16 destination needs a BF16 source batch.");
 
-            device::copy_async(destination.input.buffer.as<bfloat16>(),
-                               input_host_bf16.data(),
-                               input_values_count * Index(sizeof(uint16_t)),
-                               device::CopyKind::HostToDevice, stream);
-        }
-        else
-        {
-            const Index staging_bytes = input_values_count * Index(sizeof(float));
-            if (destination.fp32_staging.byte_size() < staging_bytes)
-            {
-                const Index before = destination.fp32_staging.byte_size();
-                destination.fp32_staging.resize_bytes(staging_bytes, Device::CUDA);
-                memory_debug::record("batch.device", "Batch::fp32_staging",
-                                     destination.fp32_staging.byte_size() - before,
-                                     format("samples={}", current_batch_size));
-            }
-            
-            device::copy_async(destination.fp32_staging.as<float>(),
-                               input.host.data(),
-                               input_values_count * Index(sizeof(float)),
-                               device::CopyKind::HostToDevice, stream);
+        float_2_bfloat16_host(input_values_count,
+                              input.host.as<float>(),
+                              input_host_bf16.as<uint16_t>());
 
-            cast_fp32_to_bf16(input_values_count,
-                              destination.fp32_staging.as<float>(),
-                              destination.input.buffer.as<bfloat16>(),
-                              stream);
-        }
+        device::copy_async(destination.input.buffer.as<bfloat16>(),
+                           input_host_bf16.data(),
+                           input_values_count * Index(sizeof(uint16_t)),
+                           device::CopyKind::HostToDevice, stream);
     }
     else
     {

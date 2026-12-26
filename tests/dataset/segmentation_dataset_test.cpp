@@ -19,9 +19,10 @@ namespace
 
 // A single-channel 8-bit BMP with a grayscale palette -- the form a binary mask
 // actually takes, and the only one SegmentationDataset accepts. The left half
-// of every row is foreground, so a nearest-neighbour resample to a 2x2 grid
+// of every row is `foreground`, so a nearest-neighbour resample to a 2x2 grid
 // must keep that split rather than blur it.
-void write_mask_bmp(const filesystem::path& path, int width, int height)
+void write_mask_bmp(const filesystem::path& path, int width, int height,
+                    std::uint8_t foreground = 255, std::uint8_t background = 0)
 {
     constexpr int bytes_per_pixel = 1;
     constexpr std::uint32_t header_size = 54;
@@ -78,7 +79,7 @@ void write_mask_bmp(const filesystem::path& path, int width, int height)
     for (int y = 0; y < height; ++y)
     {
         for (int x = 0; x < width; ++x)
-            bytes.push_back(x < width / 2 ? 255 : 0);
+            bytes.push_back(x < width / 2 ? foreground : background);
         for (int pad = width * bytes_per_pixel; pad < row_stride; ++pad)
             bytes.push_back(0);
     }
@@ -169,7 +170,7 @@ TEST(SegmentationDataset, RequestedShapeResizesImages)
     EXPECT_EQ(dataset.get_target_shape(), (Shape{4, 4, 1}));
 }
 
-TEST(SegmentationDataset, FillInputsNormalizesToUnitRange)
+TEST(SegmentationDataset, FillInputsDeliversRawPixels)
 {
     SegmentationFixture fixture(2, 2, 1);
 
@@ -179,16 +180,13 @@ TEST(SegmentationDataset, FillInputsNormalizesToUnitRange)
     dataset.fill_inputs({ 0 }, dataset.get_feature_indices("Input"),
                         inputs.data(), FillMode::Training);
 
-    for (const float value : inputs)
+    // Raw 0-255 pixels, as ImageDataset delivers them; the fixture writes (200, 100, 50).
+    for (size_t i = 0; i < inputs.size(); i += 3)
     {
-        EXPECT_GE(value, 0.0f);
-        EXPECT_LE(value, 1.0f);
+        EXPECT_EQ(inputs[i], 200.0f);
+        EXPECT_EQ(inputs[i + 1], 100.0f);
+        EXPECT_EQ(inputs[i + 2], 50.0f);
     }
-
-    // The fixture writes (200, 100, 50).
-    EXPECT_FLOAT_EQ(inputs[0], 200.0f / 255.0f);
-    EXPECT_FLOAT_EQ(inputs[1], 100.0f / 255.0f);
-    EXPECT_FLOAT_EQ(inputs[2],  50.0f / 255.0f);
 }
 
 TEST(SegmentationDataset, FillTargetsIsBinaryMask)
@@ -248,6 +246,33 @@ TEST(SegmentationDataset, SplitRolesCoverEverySample)
         EXPECT_EQ(std::find(training.begin(), training.end(), index), training.end());
 }
 
+TEST(SegmentationDataset, ZeroOneMasksMatchZero255Masks)
+{
+    SegmentationFixture fixture(4, 4, 2);
+
+    for (int i = 0; i < 2; ++i)
+        write_mask_bmp(fixture.masks() / ("sample_" + to_string(i) + ".bmp"), 4, 4, 1, 0);
+
+    SegmentationDataset dataset(fixture.images(), fixture.masks());
+
+    vector<float> masks(size_t(2 * 16), -1.0f);
+    dataset.fill_targets({ 0, 1 }, dataset.get_feature_indices("Target"), masks.data(), FillMode::Training);
+
+    for (size_t i = 0; i < masks.size(); ++i)
+        EXPECT_EQ(masks[i], i % 4 < 2 ? 1.0f : 0.0f) << "pixel " << i;
+}
+
+TEST(SegmentationDataset, LabelMapMasksAreRejected)
+{
+    // Oxford Pet style trimaps hold labels such as 1 and 2, not a 0/255 or 0/1 mask.
+    SegmentationFixture fixture(4, 4, 2);
+
+    for (int i = 0; i < 2; ++i)
+        write_mask_bmp(fixture.masks() / ("sample_" + to_string(i) + ".bmp"), 4, 4, 1, 2);
+
+    EXPECT_ANY_THROW({ SegmentationDataset dataset(fixture.images(), fixture.masks()); });
+}
+
 TEST(SegmentationDataset, MissingMaskThrows)
 {
     SegmentationFixture fixture(2, 2, 2);
@@ -260,15 +285,15 @@ TEST(SegmentationDataset, MissingMaskThrows)
 
 TEST(SegmentationDataset, PrepareTrainingScalingComputesRealStats)
 {
-    // Two solid-colour RGB images with known pixel values so we can compute
+    // Two solid-colour RGB images with known raw pixel values so we can compute
     // expected per-channel mean and std analytically.
     //
-    // Sample 0: R=100, G=150, B=200  →  [100/255, 150/255, 200/255]
-    // Sample 1: R= 50, G= 75, B=100  →  [ 50/255,  75/255, 100/255]
+    // Sample 0: R=100, G=150, B=200
+    // Sample 1: R= 50, G= 75, B=100
     //
     // All pixels in each sample are uniform, so for C images of size HxW:
-    //   mean_c = (v0_c + v1_c) / (2 * 255)
-    //   std_c  = |v0_c - v1_c| / (2 * 255)          (population std)
+    //   mean_c = (v0_c + v1_c) / 2
+    //   std_c  = |v0_c - v1_c| / 2          (population std)
 
     SegmentationFixture fixture(4, 4, 0);  // 0 samples — we add manually below
     filesystem::create_directories(fixture.images());
@@ -295,22 +320,24 @@ TEST(SegmentationDataset, PrepareTrainingScalingComputesRealStats)
     EXPECT_EQ(defaults.scalers, vector<ScalerMethod>(3, ScalerMethod::None));
     EXPECT_FLOAT_EQ(defaults.descriptives[0].mean, fs.descriptives[0].mean);
 
-    constexpr float tol = 1e-4f;
+    constexpr float tol = 1e-3f;
 
-    // channel 0 (R): values 100/255 and 50/255
-    EXPECT_NEAR(fs.descriptives[0].mean,               150.f / (2.f * 255.f), tol);
-    EXPECT_NEAR(fs.descriptives[0].standard_deviation,  50.f / (2.f * 255.f), tol);
+    // channel 0 (R): values 100 and 50
+    EXPECT_NEAR(fs.descriptives[0].mean,               75.0f, tol);
+    EXPECT_NEAR(fs.descriptives[0].standard_deviation, 25.0f, tol);
+    EXPECT_FLOAT_EQ(fs.descriptives[0].minimum,        50.0f);
+    EXPECT_FLOAT_EQ(fs.descriptives[0].maximum,       100.0f);
 
-    // channel 1 (G): 150/255 and 75/255
-    EXPECT_NEAR(fs.descriptives[1].mean,               225.f / (2.f * 255.f), tol);
-    EXPECT_NEAR(fs.descriptives[1].standard_deviation,  75.f / (2.f * 255.f), tol);
+    // channel 1 (G): 150 and 75
+    EXPECT_NEAR(fs.descriptives[1].mean,               112.5f, tol);
+    EXPECT_NEAR(fs.descriptives[1].standard_deviation,  37.5f, tol);
 
-    // channel 2 (B): 200/255 and 100/255
-    EXPECT_NEAR(fs.descriptives[2].mean,               300.f / (2.f * 255.f), tol);
-    EXPECT_NEAR(fs.descriptives[2].standard_deviation, 100.f / (2.f * 255.f), tol);
+    // channel 2 (B): 200 and 100
+    EXPECT_NEAR(fs.descriptives[2].mean,               150.0f, tol);
+    EXPECT_NEAR(fs.descriptives[2].standard_deviation,  50.0f, tol);
 }
 
-TEST(SegmentationDataset, SavedScalingUsesUnitPixelsAndLeavesMasksBinary)
+TEST(SegmentationDataset, SavedScalingSeesRawPixelsAndLeavesMasksBinary)
 {
     SegmentationFixture fixture(4, 2, 1);
     SegmentationDataset dataset(fixture.images(), fixture.masks(), Shape{2, 4, 3});
@@ -319,7 +346,7 @@ TEST(SegmentationDataset, SavedScalingUsesUnitPixelsAndLeavesMasksBinary)
     saved.keep_descriptives = true;
     const auto effective = dataset.prepare_training_scaling(VariableRole::Input, saved, 3);
     EXPECT_FLOAT_EQ(effective.descriptives[0].mean, 1);
-    EXPECT_EQ(effective.scalers[1], ScalerMethod::None);
+    EXPECT_EQ(effective.scalers[1], ScalerMethod::ImageMinMax);
     Network network;
     auto layer = make_unique<Scaling>(dataset.get_input_shape());
     layer->set_feature_scaling(effective);
@@ -334,9 +361,9 @@ TEST(SegmentationDataset, SavedScalingUsesUnitPixelsAndLeavesMasksBinary)
         ForwardPropagation forward(1, &network, ForwardPropagationMode::Inference, {}, prepared);
         network.forward_propagate(batch.get_inputs(), forward, ForwardPropagationMode::Inference);
         const float* values = forward.get_outputs().as<float>();
-        EXPECT_FLOAT_EQ(values[0], (200.0f / 255 - 1) / 2);
+        EXPECT_FLOAT_EQ(values[0], (200.0f - 1) / 2);
         EXPECT_FLOAT_EQ(values[1], 100.0f / 255);
-        EXPECT_FLOAT_EQ(values[2], log(50.0f / 255));
+        EXPECT_FLOAT_EQ(values[2], log(50.0f));
         const auto mask = batch.get_targets();
         EXPECT_EQ(mask.size(), 8);
         for (Index i = 0; i < mask.size(); ++i)
@@ -361,4 +388,30 @@ TEST(SegmentationDataset, JsonRoundTripRestoresShapes)
     EXPECT_EQ(loaded.get_target_shape(), dataset.get_target_shape());
     EXPECT_EQ(loaded.get_features_number("Input"), dataset.get_features_number("Input"));
     EXPECT_EQ(loaded.get_features_number("Target"), dataset.get_features_number("Target"));
+}
+
+TEST(SegmentationDataset, JsonFromAChangedFolderKeepsTheRescannedSamples)
+{
+    SegmentationFixture fixture(4, 2, 3);
+    SegmentationDataset dataset(fixture.images(), fixture.masks());
+    dataset.set_display(false);
+    dataset.set_sample_roles({"Training", "Validation", "Testing"});
+    Json document;
+    dataset.to_JSON(document);
+
+    SegmentationDataset unchanged;
+    unchanged.set_display(false);
+    unchanged.from_JSON(document);
+    EXPECT_EQ(unchanged.get_sample_roles(), dataset.get_sample_roles());
+
+    // The saved roles would index past the shrunken data, so the load keeps the rescan.
+    filesystem::remove(fixture.images() / "sample_2.bmp");
+    filesystem::remove(fixture.masks() / "sample_2.bmp");
+    SegmentationDataset restored;
+    restored.set_display(false);
+    EXPECT_NO_THROW(restored.from_JSON(document));
+    ASSERT_EQ(restored.get_samples_number(), 2);
+    EXPECT_EQ(ssize(restored.get_sample_roles()), 2);
+    Batch batch(2, &restored, {Device::CPU, Type::FP32, 0});
+    EXPECT_NO_THROW(batch.fill({0, 1}, restored.get_feature_selection(), FillMode::Inference));
 }

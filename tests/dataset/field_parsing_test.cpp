@@ -50,8 +50,35 @@ TEST(FieldParsingTest, ParseRealDefaultFormat)
     EXPECT_NEAR(value, -0.0025f, 1e-9f);
 
     EXPECT_FALSE(parse_real("24,44", value));
-    EXPECT_FALSE(parse_real("50%", value));
     EXPECT_FALSE(parse_real("", value));
+}
+
+// The column a '%' typed numeric used to parse to NaN in every row, and a
+// leading '+' made signed values text.
+TEST(FieldParsingTest, ParseRealReadsPercentAndPlusAsWritten)
+{
+    float value = 0.0f;
+
+    EXPECT_TRUE(parse_real("50%", value));
+    EXPECT_FLOAT_EQ(value, 50.0f);
+
+    EXPECT_TRUE(parse_real(" 12.5 % ", value));
+    EXPECT_FLOAT_EQ(value, 12.5f);
+
+    EXPECT_TRUE(parse_real("+5", value));
+    EXPECT_FLOAT_EQ(value, 5.0f);
+
+    EXPECT_TRUE(parse_real("+.5", value));
+    EXPECT_FLOAT_EQ(value, 0.5f);
+
+    EXPECT_TRUE(parse_real("+1,5", value, {',', '.'}));
+    EXPECT_FLOAT_EQ(value, 1.5f);
+
+    EXPECT_FALSE(parse_real("+", value));
+    EXPECT_FALSE(parse_real("+-5", value));
+    EXPECT_FALSE(parse_real("%", value));
+
+    EXPECT_TRUE(is_numeric_string("+1.5"));
 }
 
 TEST(FieldParsingTest, ParseRealDecimalComma)
@@ -153,8 +180,16 @@ TEST(FieldParsingTest, DetectNumberFormat)
     EXPECT_TRUE(detect({"1.234", "5.678"}).is_default());
 
     EXPECT_EQ(detect({"1.234.567", "2.345.678"}).decimal_separator, ',');
+    EXPECT_EQ(detect({"-1.234.567", "+2.345.678"}).decimal_separator, ',');
     EXPECT_EQ(detect({"1,234,567", "2,345,678"}).group_separator, ',');
     EXPECT_EQ(detect({"1,234.5", "9,876.5"}).group_separator, ',');
+
+    // A dotted date is no grouped number: it read "0.125" as 125.
+    EXPECT_TRUE(detect({"15.03.2024", "0.125", "1.500"}).is_default());
+    EXPECT_TRUE(detect({"2024.03.15", "16.03.2024", "12.500"}).is_default());
+
+    // A percent votes as the number it holds.
+    EXPECT_EQ(detect({"12,5%", "7%"}).decimal_separator, ',');
 }
 
 TEST(FieldParsingTest, NumberFormatNames)
@@ -181,6 +216,100 @@ TEST(FieldParsingTest, IsDateTimeString)
     EXPECT_FALSE(is_date_time_string("not a date"));
     EXPECT_FALSE(is_date_time_string("123"));
     EXPECT_FALSE(is_date_time_string(""));
+}
+
+// A date the converter cannot read is no date: typed as one, every row of the
+// file failed to load. Without a four-digit year a date and a version number
+// cannot be told apart, so both stay text.
+TEST(FieldParsingTest, DatesNeedAFourDigitYearFirstOrLast)
+{
+    for (const char* text : {"1.2.3", "10.0.1", "15/01/20", "01-15-24", "12-34-56", "15/2020/01"})
+    {
+        EXPECT_FALSE(is_date_time_string(text)) << text;
+        EXPECT_FALSE(parse_timestamp(text).has_value()) << text;
+    }
+
+    for (const char* text : {"2020-01-15T13:45:30", "2020-01-15T13:45:30Z", "15.03.2024", "2020-01-15 13:45"})
+    {
+        EXPECT_TRUE(is_date_time_string(text)) << text;
+        EXPECT_TRUE(parse_timestamp(text).has_value()) << text;
+    }
+
+    EXPECT_EQ(parse_timestamp("2020-01-15T13:45:30Z"), parse_timestamp("2020-01-15 13:45:30"));
+}
+
+// The format of a column orders the day and month of dates written year last,
+// and nothing else: a time of day, or a year written first, read under any of
+// them. One hint for the whole file used to make such columns unloadable.
+TEST(FieldParsingTest, DateFormatOnlyOrdersYearLastDates)
+{
+    for (const DateFormat format : {Auto, Dmy, Mdy, Ymd})
+    {
+        EXPECT_EQ(parse_timestamp("2020-01-15", 0, format), parse_timestamp("2020-01-15", 0, Auto));
+        EXPECT_TRUE(parse_timestamp("13:45:30", 0, format).has_value());
+    }
+
+    EXPECT_EQ(parse_timestamp("15/01/1990", 0, Ymd), parse_timestamp("15/01/1990", 0, Dmy));
+    EXPECT_EQ(parse_timestamp("05/06/2020", 0, Dmy), parse_timestamp("2020-06-05", 0, Auto));
+    EXPECT_EQ(parse_timestamp("05/06/2020", 0, Mdy), parse_timestamp("2020-05-06", 0, Auto));
+}
+
+// A time of day alone falls on 2 January 1970, local time: Windows could not
+// count the day the parser used to give it, 31 December 1899, and a float
+// keeps the seconds this close to the epoch.
+TEST(FieldParsingTest, TimeOfDayFallsOnTheSecondOfJanuary1970)
+{
+    tm expected{};
+    expected.tm_year = 70;
+    expected.tm_mday = 2;
+    expected.tm_hour = 13;
+    expected.tm_min = 45;
+    expected.tm_sec = 30;
+    expected.tm_isdst = -1;
+
+    EXPECT_EQ(date_to_timestamp("13:45:30"), mktime(&expected));
+    EXPECT_EQ(date_to_timestamp("1:45:30 PM"), mktime(&expected));
+}
+
+// MSVC's mktime refuses dates before 1970, which glibc reads: a column of birth
+// dates stopped the whole import on Windows.
+TEST(FieldParsingTest, DatesBefore1970AreRead)
+{
+    const optional<time_t> before = parse_timestamp("1965-03-01");
+    const optional<time_t> same_day_later = parse_timestamp("1965-03-01 12:00:00");
+    const optional<time_t> after = parse_timestamp("1970-06-01");
+
+    ASSERT_TRUE(before.has_value());
+    ASSERT_TRUE(same_day_later.has_value());
+    ASSERT_TRUE(after.has_value());
+
+    EXPECT_LT(*before, 0);
+    EXPECT_LT(*before, *after);
+    EXPECT_EQ(*same_day_later - *before, 12 * 3600);
+    EXPECT_EQ(parse_timestamp("01/03/1965", 0, Dmy), before);
+
+    // The last second before the epoch is a valid instant somewhere, and -1
+    // alone does not say the date failed.
+    EXPECT_TRUE(parse_timestamp("1969-12-31 23:59:59").has_value());
+}
+
+TEST(FieldParsingTest, BinaryCategoriesPutThePositiveValueSecond)
+{
+    const auto ordered = [](vector<string> categories)
+    {
+        order_binary_categories(categories);
+        return categories;
+    };
+
+    EXPECT_EQ(ordered({"good", "poor"}), (vector<string>{"poor", "good"}));
+    EXPECT_EQ(ordered({"Yes", "no"}), (vector<string>{"no", "Yes"}));
+    EXPECT_EQ(ordered({"maybe", "no"}), (vector<string>{"no", "maybe"}));
+    EXPECT_EQ(ordered({"+", "-"}), (vector<string>{"-", "+"}));
+
+    EXPECT_EQ(ordered({"no", "yes"}), (vector<string>{"no", "yes"}));
+    EXPECT_EQ(ordered({"0", "1"}), (vector<string>{"0", "1"}));
+    EXPECT_EQ(ordered({"bad", "good"}), (vector<string>{"bad", "good"}));
+    EXPECT_EQ(ordered({"Female", "Male"}), (vector<string>{"Female", "Male"}));
 }
 
 TEST(FieldParsingTest, PaddedFieldsAreNumbers)
@@ -379,21 +508,6 @@ TEST(FieldParsingTest, CsvFilePreservesSemicolonLines)
     ASSERT_EQ(result.lines.size(), size_t(2));
     EXPECT_EQ(string(result.lines[0]), "a;b;c");
     EXPECT_EQ(string(result.lines[1]), "7;8;9");
-}
-
-TEST(FieldParsingTest, CsvFileLineValidatorRuns)
-{
-    opennn_test::TempDir dir("opennn_csv_");
-    const auto path = dir.path / "validator.csv";
-
-    write_text_file(path, "row1\nrow2\nrow3\n");
-
-    Index validated_count = 0;
-
-    const CsvFile result = CsvFile::load(path, [&](string_view) { ++validated_count; });
-
-    ASSERT_EQ(result.lines.size(), size_t(3));
-    EXPECT_EQ(validated_count, Index(3));
 }
 
 TEST(FieldParsingTest, CsvFileEmptyPathThrows)

@@ -20,6 +20,7 @@
 #include "opennn/network/network.h"
 #include "opennn/models/models.h"
 #include "opennn/network/layers/dense_layer.h"
+#include "opennn/network/layers/lstm_layer.h"
 #include "opennn/network/layers/scaling_layer.h"
 #include "opennn/core/statistics.h"
 #include "opennn/core/configuration.h"
@@ -296,6 +297,54 @@ string run_exported_csharp_model(const filesystem::path& directory,
     return run_capturing(run, directory / "opennn_exported_output.txt", "RUN FAILED");
 }
 
+// Opens the exported page the way a browser does: each row goes into the input
+// fields, the button's network() runs, and the output fields are read back.
+// getElementById returns the first element with an id, so every id must be unique.
+string run_exported_javascript_page(const filesystem::path& directory,
+                                    const ModelExpression& model_expression,
+                                    const MatrixR& inputs)
+{
+    const filesystem::path page_path = directory / "model.html";
+    model_expression.save(page_path, ModelExpression::ProgrammingLanguage::JavaScript);
+
+    ostringstream driver;
+    driver << setprecision(9) << R"JS(
+const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const html = fs.readFileSync(process.argv[2], 'utf8');
+const ids = [...html.matchAll(/id="([^"]+)"/g)].map(match => match[1]);
+assert.strictEqual(new Set(ids).size, ids.length, 'repeated element ids: ' + ids.join(' '));
+const nodes = {};
+for (const id of ids) nodes[id] = {value: ''};
+global.document = {getElementById: id => { assert(nodes[id], 'no element ' + id); return nodes[id]; }};
+vm.runInThisContext(html.match(/<script>\r?\n([\s\S]*?)<\/script>/)[1]);
+const fields = ids.filter(id => id.endsWith('_text'));
+const outputs = [...html.matchAll(/id="([^"]+)" value="" type="text"  disabled/g)].map(match => match[1]);
+const rows = [
+)JS";
+
+    for (Index row = 0; row < inputs.rows(); ++row)
+    {
+        driver << "    [";
+        for (Index column = 0; column < inputs.cols(); ++column)
+            driver << (column ? ", " : "") << inputs(row, column);
+        driver << "],\n";
+    }
+
+    driver << R"JS(];
+for (const row of rows) {
+    fields.forEach((id, i) => { nodes[id].value = String(row[i]); });
+    network();
+    console.log(outputs.map(id => nodes[id].value).join(' '));
+}
+)JS";
+
+    const filesystem::path driver_path = directory / "driver.js";
+    write_file(driver_path, driver.str());
+
+    return run_capturing("node " + quoted_path(driver_path) + " " + quoted_path(page_path),
+                         directory / "output.txt", "RUN FAILED");
+}
+
 MatrixR parse_output(const string& text, Index rows, Index columns)
 {
     MatrixR values(rows, columns);
@@ -437,7 +486,7 @@ MatrixR logarithmic_inputs()
 
 // The targets differ only in how the export is run, so every check below is
 // written once and pointed at any of them.
-enum class Target { Python, C, CEmbedded, JavaScript, CSharp, PHP };
+enum class Target { Python, C, CEmbedded, JavaScript, JavaScriptPage, CSharp, PHP };
 
 bool target_available(Target target)
 {
@@ -451,7 +500,7 @@ bool target_available(Target target)
         return system("php -n --version >/dev/null 2>&1") == 0;
 #endif
     }
-    if (target == Target::JavaScript)
+    if (target == Target::JavaScript || target == Target::JavaScriptPage)
     {
 #ifdef _WIN32
         return system("node --version >NUL 2>&1") == 0;
@@ -465,7 +514,7 @@ bool target_available(Target target)
 const char* target_missing(Target target)
 {
     if (target == Target::PHP) return "php is not on PATH.";
-    if (target == Target::JavaScript) return "node is not on PATH.";
+    if (target == Target::JavaScript || target == Target::JavaScriptPage) return "node is not on PATH.";
     if (target == Target::CSharp) return "no C# compiler found.";
     return target == Target::Python ? "python is not on PATH." : "no C compiler on PATH.";
 }
@@ -478,6 +527,7 @@ const char* target_name(Target target)
     case Target::C:         return "c";
     case Target::CEmbedded: return "embedded";
     case Target::JavaScript: return "javascript";
+    case Target::JavaScriptPage: return "javascript_page";
     case Target::CSharp:    return "csharp";
     case Target::PHP:       return "php";
     }
@@ -493,6 +543,7 @@ ModelExpression::ProgrammingLanguage target_language(Target target)
     case Target::C:         return C;
     case Target::CEmbedded: return CEmbedded;
     case Target::JavaScript: return JavaScript;
+    case Target::JavaScriptPage: return JavaScript;
     case Target::CSharp:    return CSharp;
     case Target::PHP:       return PHP;
     }
@@ -537,6 +588,8 @@ void expect_export_matches(Target target, const string& directory_name,
         write_file(script_path, script.str());
         output = run_capturing("node " + quoted_path(script_path), directory / "output.txt", "RUN FAILED");
     }
+    else if (target == Target::JavaScriptPage)
+        output = run_exported_javascript_page(directory, model_expression, inputs);
     else if (target == Target::CSharp)
         output = run_exported_csharp_model(directory, model_expression, inputs);
     else if (target == Target::PHP)
@@ -655,6 +708,11 @@ TEST(ExpressionExecution, PhpHandlesSharedNamesSanitizedCollisionsAndScientificL
     const MatrixR large_inputs = inputs * 1e6f;
     expect_export_matches(Target::PHP, "opennn_php_exponents", *network,
                           large_inputs, network->calculate_outputs(large_inputs));
+    // The response keys are single-quoted strings: an apostrophe would end one
+    // early and a trailing backslash would escape its closing quote.
+    network->set_output_names({"Owner's age", "back\\slash\\"});
+    expect_export_matches(Target::PHP, "opennn_php_quoted_names", *network,
+                          inputs, network->calculate_outputs(inputs));
 }
 
 TEST(ExpressionExecution, PhpForecastingMatchesNetwork)
@@ -667,6 +725,61 @@ TEST(ExpressionExecution, PhpForecastingMatchesNetwork)
     inputs << -1, 2, 0, 0.5f, 1, -2, 3, 0, 1, -1, 0.25f, 0.5f;
     expect_export_matches(Target::PHP, "opennn_php_lstm", network,
                           inputs, network.calculate_outputs(inputs));
+}
+
+// Each LSTM unit writes its gates and cell state right before its output, so an
+// LSTM as last layer interleaves temporaries with the outputs. Every output must
+// still reach the caller, not the cell state written just before it.
+TEST(ExpressionExecution, LstmAsLastLayerMatchesEveryExecutableTarget)
+{
+    Configuration::instance().set(Device::CPU, Type::FP32);
+    Network network;
+    network.add_layer(make_unique<Scaling>(Shape{3, 2}));
+    network.add_layer(make_unique<LSTM>(Shape{3, 2}, Shape{2}));
+    network.compile();
+    network.get_parameters_map().setLinSpaced(-0.4f, 0.5f);
+
+    MatrixR inputs(2, 6);
+    inputs << -1, 2, 0, 0.5f, 1, -2,
+              3, 0, 1, -1, 0.25f, 0.5f;
+    const MatrixR expected = network.calculate_outputs(inputs);
+    bool ran = false;
+    for (const Target target : {Target::Python, Target::C, Target::CEmbedded, Target::JavaScript,
+                                Target::CSharp, Target::PHP})
+    {
+        if (!target_available(target)) continue;
+        ran = true;
+        SCOPED_TRACE(target_name(target));
+        expect_export_matches(target, "opennn_lstm_last", network, inputs, expected);
+    }
+    if (!ran) GTEST_SKIP() << "No export runtime available.";
+}
+
+// A variable named after an activation is no call to it: no export may apply
+// softmax to a regression output called "Softmax score", nor reject an input
+// called "Softmax" as a softmax in a hidden layer.
+TEST(ExpressionExecution, VariablesNamedSoftmaxAreNotSoftmax)
+{
+    Configuration::instance().set(Device::CPU, Type::FP32);
+    auto network = build_network();
+    const MatrixR inputs = sample_inputs();
+    for (const auto& [input_names, output_names] :
+         {pair{vector<string>{"alpha", "beta", "gamma", "delta"}, vector<string>{"Softmax score", "second"}},
+          pair{vector<string>{"Softmax", "beta", "gamma", "delta"}, vector<string>{"first", "second"}}})
+    {
+        SCOPED_TRACE(input_names[0] + ", " + output_names[0]);
+        network->set_input_names(input_names);
+        network->set_output_names(output_names);
+        EXPECT_NO_THROW(ModelExpression(network.get()).build_expression());
+        const MatrixR expected = network->calculate_outputs(inputs);
+        for (const Target target : {Target::Python, Target::C, Target::CEmbedded, Target::JavaScript,
+                                    Target::CSharp, Target::PHP})
+        {
+            if (!target_available(target)) continue;
+            SCOPED_TRACE(target_name(target));
+            expect_export_matches(target, "opennn_softmax_names", *network, inputs, expected);
+        }
+    }
 }
 
 TEST(ExpressionExecution, DenseWithoutBiasMatchesNetwork)
@@ -789,7 +902,7 @@ TEST(ExpressionExecution, UnnamedNetworkExportsProducePredictions)
     const MatrixR expected = network.calculate_outputs(inputs);
 
     bool ran_target = false;
-    for (Target target : {Target::C, Target::Python})
+    for (Target target : {Target::C, Target::Python, Target::JavaScript, Target::JavaScriptPage})
     {
         if (!target_available(target)) continue;
         ran_target = true;
@@ -797,7 +910,7 @@ TEST(ExpressionExecution, UnnamedNetworkExportsProducePredictions)
             string("opennn_unnamed_") + target_name(target),
             network, inputs, expected);
     }
-    if (!ran_target) GTEST_SKIP() << "Neither Python nor a C compiler is available.";
+    if (!ran_target) GTEST_SKIP() << "No export runtime available.";
 }
 
 TEST(ExpressionExecution, JavaScriptPreservesNumericAndOverlappingFeatureLabels)
@@ -904,18 +1017,15 @@ TEST(ExpressionExecution, CSharpModelReproducesDegenerateScaling)
                           *network, inputs, network->calculate_outputs(inputs));
 }
 
-// Auto-associative networks name every output after an input. The C# export
-// must neither declare those locals twice nor overwrite an input that a later
-// neuron still reads - the second case only shows up without a scaling layer.
-TEST(ExpressionExecution, CSharpModelHandlesOutputsNamedAfterInputs)
+// Auto-associative networks name every output after an input. No export may
+// declare those identifiers twice, give an output field the id of an input
+// field, or overwrite an input that a later neuron still reads - the last case
+// only shows up without a scaling layer. The second set of names makes the
+// first output's new identifier another output's own.
+TEST(ExpressionExecution, ExportsHandleOutputsNamedAfterInputs)
 {
-    if (!target_available(Target::CSharp)) GTEST_SKIP() << target_missing(Target::CSharp);
-
+    Configuration::instance().set(Device::CPU, Type::FP32);
     const unique_ptr<ApproximationNetwork> scaled = build_network();
-    scaled->set_output_names({"alpha", "beta"});
-
-    expect_export_matches(Target::CSharp, "opennn_autoassociation_scaled_csharp",
-                          *scaled, sample_inputs(), scaled->calculate_outputs(sample_inputs()));
 
     Network unscaled;
     unscaled.add_layer(make_unique<opennn::Dense>(Shape{2}, Shape{2}, "Tanh"));
@@ -930,8 +1040,24 @@ TEST(ExpressionExecution, CSharpModelHandlesOutputsNamedAfterInputs)
     inputs << 0.5f, -1.0f,
               2.0f,  0.25f;
 
-    expect_export_matches(Target::CSharp, "opennn_autoassociation_unscaled_csharp",
-                          unscaled, inputs, unscaled.calculate_outputs(inputs));
+    bool ran = false;
+    for (const Target target : {Target::Python, Target::C, Target::CEmbedded, Target::JavaScript,
+                                Target::JavaScriptPage, Target::CSharp, Target::PHP})
+    {
+        if (!target_available(target)) continue;
+        ran = true;
+        SCOPED_TRACE(target_name(target));
+        for (const vector<string>& output_names : {vector<string>{"alpha", "beta"},
+                                                   vector<string>{"alpha", "alpha_output"}})
+        {
+            scaled->set_output_names(output_names);
+            expect_export_matches(target, "opennn_autoassociation_scaled", *scaled,
+                                  sample_inputs(), scaled->calculate_outputs(sample_inputs()));
+        }
+        expect_export_matches(target, "opennn_autoassociation_unscaled",
+                              unscaled, inputs, unscaled.calculate_outputs(inputs));
+    }
+    if (!ran) GTEST_SKIP() << "No export runtime available.";
 }
 
 // The degenerate scaler rule has to survive into both exports: the emitters are

@@ -207,3 +207,35 @@ TEST_F(TrainingContextTest, JointGradientSlicesLiveInsideTheTrainingArena)
 
     EXPECT_EQ(covered_elements, network->get_parameters_buffer_size());
 }
+
+
+// Without an explicit cap, cuDNN plans convolutions under one process-wide
+// workspace cap taken from a propagation's largest layer, at their first pass.
+// The optimizer builds the validation pass right after the training context,
+// often for fewer samples; that pass must not shrink the cap the training
+// convolutions are planned under.
+TEST_F(TrainingContextTest, ValidationPassKeepsTheTrainingWorkspaceCap)
+{
+    struct RestoreCap
+    {
+        ~RestoreCap() { device::set_conv_workspace_cap(-1); }
+    } restore;
+    device::set_conv_workspace_cap(-1);
+
+    int64_t training_cap = 0;
+    {
+        TrainingContext context(samples_number, *loss);
+        training_cap = device::conv_workspace_limit_bytes();
+
+        ForwardPropagation validation;
+        validation.set(1, network.get(), &context.forward.arena,
+                       ForwardPropagationMode::Inference);
+
+        EXPECT_EQ(device::conv_workspace_limit_bytes(), training_cap)
+            << "the validation pass replaced the training pass's workspace cap";
+    }
+
+    // With no training pass alive, an inference pass sets its own.
+    const ForwardPropagation inference(1, network.get(), ForwardPropagationMode::Inference);
+    EXPECT_LT(device::conv_workspace_limit_bytes(), training_cap);
+}

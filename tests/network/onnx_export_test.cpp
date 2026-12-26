@@ -12,6 +12,9 @@
 #include "opennn/network/network.h"
 #include "opennn/models/models.h"
 #include "opennn/network/layers/clamping_layer.h"
+#include "opennn/network/layers/convolutional_layer.h"
+#include "opennn/network/layers/flatten_layer.h"
+#include "opennn/core/device_backend.h"
 #include "opennn/network/layers/dense_layer.h"
 #include "opennn/network/layers/detection_v8_layer.h"
 #include "opennn/network/layers/scaling_layer.h"
@@ -273,6 +276,45 @@ TEST(OnnxExport, ImageClassifierMatchesOnnxruntime)
     for (Index i = 0; i < inputs.size(); ++i) inputs.data()[i] = float(i * 19 % 251);
     expect_onnxruntime_matches(network, inputs, "image_classifier");
 }
+
+#ifdef OPENNN_HAS_CUDA
+// A CUDA forward pass leaves the batch-norm running statistics, which are
+// states rather than parameters, on the device; the export folds them into
+// the convolution and has to bring them back to the host first.
+TEST(OnnxExport, CudaBatchNormalizedConvolutionExportsAfterInference)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+    if (!onnxruntime_is_available()) GTEST_SKIP() << "ONNX Runtime is unavailable.";
+
+    Configuration::instance().set(Device::CUDA, Type::FP32);
+    device::set_allow_tf32(false);
+    const ScopeExit restore([]
+    {
+        device::set_allow_tf32(true);
+        Configuration::instance().set(Device::CPU, Type::FP32);
+    });
+
+    Network network;
+    network.add_layer(make_unique<Convolutional>(Shape{6, 8, 3}, Shape{3, 3, 3, 4}, "ReLU",
+                                                 Shape{1, 1}, "Same", BatchNormalization::Yes));
+    network.add_layer(make_unique<Flatten>(Shape{6, 8, 4}));
+    network.add_layer(make_unique<opennn::Dense>(Shape{6 * 8 * 4}, Shape{3}, "Identity"));
+    network.compile();
+    network.set_parameters_random();
+
+    mt19937 generator(11);
+    uniform_real_distribution<float> statistics(0.5f, 1.5f);
+    float* states = network.get_states_data();
+    for (Index i = 0; i < network.get_states_buffer_size(); ++i)
+        states[i] = statistics(generator);
+
+    MatrixR inputs(2, 6 * 8 * 3);
+    for (Index i = 0; i < inputs.size(); ++i) inputs.data()[i] = float(i * 7 % 23) / 23.0f - 0.5f;
+
+    // Runs calculate_outputs on CUDA, which moves the states there, then exports.
+    expect_onnxruntime_matches(network, inputs, "cuda_batch_norm");
+}
+#endif
 #endif
 
 TEST(OnnxExport, EveryDenseActivationMatchesOnnxruntime)

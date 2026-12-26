@@ -54,30 +54,29 @@ int cutout_count_from_json(const Json* source)
 
 vector<string> read_yolo_classes(const filesystem::path& labels_directory)
 {
-    const auto non_empty_lines = [](istream& stream)
-    {
-        vector<string> lines;
-        for (string text; getline(stream, text, '\n');)
-            if (!text.empty())
-                lines.push_back(std::move(text));
-        return lines;
-    };
-
-    const auto names_from_directory = [&](const filesystem::path& folder) -> vector<string>
+    // Files are tried in sorted order so every OS picks the same one. Names are
+    // trimmed and blank lines skipped, so CRLF files read alike on every OS.
+    const auto names_from_directory = [](const filesystem::path& folder) -> vector<string>
     {
         if (!filesystem::is_directory(folder)) return {};
 
-        for (const filesystem::directory_entry& item : filesystem::directory_iterator(folder))
+        const vector<filesystem::path> candidates = list_files(folder,
+            [](const filesystem::path& path) { return path.extension() == ".names"; });
+
+        for (const filesystem::path& candidate : candidates)
         {
-            const filesystem::path& candidate = item.path();
-
-            if (!item.is_regular_file() || candidate.extension() != ".names") continue;
-
             ifstream classes_stream(candidate);
             throw_if(!classes_stream, "YOLO classes file cannot be opened: {}", candidate.string());
 
-            vector<string> names = non_empty_lines(classes_stream);
-            if (!names.empty()) return names;
+            vector<string> names;
+            for (string text; getline(classes_stream, text);)
+                if (const string_view name = trim_view(text); !name.empty())
+                    names.emplace_back(name);
+
+            if (names.empty()) continue;
+            if (candidates.size() > 1)
+                logging::info() << "YOLO class names read from " << candidate.string() << "\n";
+            return names;
         }
 
         return {};
@@ -133,75 +132,23 @@ vector<YoloDataset::Box> read_yolo_boxes(const filesystem::path& label_path)
         return {};
 
     vector<YoloDataset::Box> boxes;
-    string line;
 
-    while (getline(file, line))
+    for (string line; getline(file, line);)
     {
-        if (line.empty()) continue;
+        if (trim_view(line).empty()) continue;
 
+        // Written so NaN fails every test: from_chars accepts "nan", and the class
+        // id must be a finite integer before it is converted.
         const vector<float> values = parse_number_list<float>(line, "YOLO label");
-        throw_if(values.size() != 5 || float(Index(values[0])) != values[0],
+        throw_if(values.size() != 5 || !(abs(values[0]) < 1.0e9f) || floor(values[0]) != values[0],
                  "Invalid YOLO label line in {}: {}", label_path.string(), line);
+        throw_if(!ranges::all_of(values.begin() + 1, values.end(), [](float v) { return v >= 0.0f && v <= 1.0f; }),
+                 "YOLO label values out of range in {}: {}", label_path.string(), line);
 
-        YoloDataset::Box box;
-        box.class_id = Index(values[0]);
-        box.x = values[1];
-        box.y = values[2];
-        box.w = values[3];
-        box.h = values[4];
-
-        if (box.x < 0.0f || box.x > 1.0f || box.y < 0.0f || box.y > 1.0f
-        ||  box.w < 0.0f || box.w > 1.0f || box.h < 0.0f || box.h > 1.0f)
-            throw runtime_error(format("YOLO label values out of range in {}: {}", label_path.string(), line));
-
-        boxes.push_back(box);
+        boxes.push_back({Index(values[0]), values[1], values[2], values[3], values[4]});
     }
 
     return boxes;
-}
-
-uint64_t hash_anchors(const vector<array<float, 2>>& anchors)
-{
-    uint64_t hash_value = 1469598103934665603ull;
-
-    auto mix = [&](uint32_t value)
-    {
-        hash_value ^= value;
-        hash_value *= 1099511628211ull;
-    };
-
-    mix(uint32_t(anchors.size()));
-
-    for (const auto& anchor : anchors)
-    {
-        mix(bit_cast<uint32_t>(anchor[0]));
-        mix(bit_cast<uint32_t>(anchor[1]));
-    }
-
-    return hash_value;
-}
-
-// Both target-cache writers stamp the same header; they differed only in where
-// the sample count and the anchor set came from, and the two copies had already
-// drifted apart in spacing.
-YoloTargetCacheHeader make_target_cache_header(Index grid_size, Index boxes_per_cell,
-                                               Index classes_number, uint64_t samples,
-                                               Index target_record_floats,
-                                               const vector<array<float, 2>>& anchors)
-{
-    YoloTargetCacheHeader header{};
-    memcpy(header.magic, YOLO_TARGET_MAGIC, 8);
-    header.version        = YOLO_CACHE_VERSION;
-    header.grid_size      = uint32_t(grid_size);
-    header.boxes_per_cell = uint32_t(boxes_per_cell);
-    header.classes_number = uint32_t(classes_number);
-    header.samples        = samples;
-    header.target_floats  = uint64_t(target_record_floats);
-    header.anchors_hash   = hash_anchors(anchors);
-    header.anchors_offset = sizeof(YoloTargetCacheHeader);
-    header.targets_offset = header.anchors_offset
-        + uint64_t(anchors.size() * sizeof(array<float, 2>));
-    return header;
 }
 
 uint64_t hash_sources(const filesystem::path& images_dir,
@@ -262,7 +209,7 @@ uint64_t hash_sources(const filesystem::path& images_dir,
 
     return hash_value;
 }
-vector<array<float, 2>> calculate_yolo_anchors(const vector<vector<YoloDataset::Box>>& labels,
+vector<array<float, 2>> calculate_yolo_anchors(span<const YoloDataset::Box> labels,
                                                Index boxes_per_cell)
 {
     if (boxes_per_cell <= 0)
@@ -270,10 +217,9 @@ vector<array<float, 2>> calculate_yolo_anchors(const vector<vector<YoloDataset::
 
     vector<array<float, 2>> boxes;
 
-    for (const auto& sample : labels)
-        for (const auto& box : sample)
-            if (box.w > 0.0f && box.h > 0.0f)
-                boxes.push_back({box.w, box.h});
+    for (const auto& box : labels)
+        if (box.w > 0.0f && box.h > 0.0f)
+            boxes.push_back({box.w, box.h});
 
     if (boxes.empty())
         return vector<array<float, 2>>(size_t(boxes_per_cell), {0.1f, 0.1f});
@@ -518,6 +464,8 @@ void YoloDataset::set(const filesystem::path& new_images_dir,
              "YoloDataset: grid_size must be positive.");
     throw_if(new_boxes_per_cell < 0,
              "YoloDataset: boxes_per_cell must be non-negative (0 = v8 anchor-free mode).");
+    throw_if(!new_anchors.empty() && ssize(new_anchors) != new_boxes_per_cell,
+             "YoloDataset: anchors size must equal boxes_per_cell.");
 
     invalidate_data();
     // Caches store the base grid; optional target layouts are encoded from boxes.
@@ -536,11 +484,29 @@ void YoloDataset::set(const filesystem::path& new_images_dir,
     image_record_bytes = input_shape.size();
     class_names = read_yolo_classes(labels_directory);
 
-    image_cache_path = images_directory / ".cache" / "yolo_images.bin";
-    target_cache_path = images_directory / ".cache" / "yolo_targets.bin";
-    boxes_cache_path = images_directory / ".cache" / "yolo_boxes.bin";
-    images_ram.clear();
-    targets_ram.clear();
+    // One cache per input size, so runs at several resolutions keep theirs.
+    const filesystem::path legacy_folder = images_directory / ".cache";
+    const filesystem::path cache_folder = cache_directory.empty()
+        ? legacy_folder
+        : cache_directory / (images_directory.filename().string() + ".cache");
+    const string size = format("{}x{}x{}.bin", input_shape[0], input_shape[1], input_shape[2]);
+    image_cache_path = cache_folder / ("yolo_images_" + size);
+    boxes_cache_path = cache_folder / ("yolo_boxes_" + size);
+
+    // Earlier versions kept one cache per folder under fixed names and a target
+    // cache: adopt the first two (try_open_cache still checks their shape).
+    for (const auto& [legacy, current] : {pair{"yolo_images.bin", image_cache_path},
+                                          pair{"yolo_boxes.bin", boxes_cache_path},
+                                          pair{"yolo_targets.bin", filesystem::path()}})
+    {
+        error_code ignored;
+        if (!current.empty() && !filesystem::exists(current, ignored))
+            filesystem::rename(legacy_folder / legacy, current, ignored);
+        filesystem::remove(legacy_folder / legacy, ignored);
+        filesystem::remove(legacy_folder / (string(legacy) + ".tmp"), ignored);
+    }
+
+    images_ram = {};
 
     image_filenames = list_files(images_directory, is_supported_image_file);
 
@@ -549,33 +515,41 @@ void YoloDataset::set(const filesystem::path& new_images_dir,
 
 void YoloDataset::set_storage_mode(StorageMode new_storage_mode)
 {
+    // Assigning releases the memory; clear() would keep the whole copy allocated.
     if (new_storage_mode == StorageMode::Matrix)
         load_cache_to_ram();
+    else
+        images_ram = {};
 
     Dataset::set_storage_mode(new_storage_mode);
-
-    if (new_storage_mode == StorageMode::BinaryFile)
-    {
-        images_ram.clear();
-        targets_ram.clear();
-    }
 }
+
 void YoloDataset::open_or_build_cache(const vector<array<float, 2>>& requested_anchors)
 {
-    if (try_open_cache(requested_anchors))
-        return;
+    if (!try_open_cache())
+    {
+        image_cache_reader.close();
+        build_cache();
+    }
 
-    image_cache_reader.close();
-    target_cache_reader.close();
-    boxes_cache_reader.close();
+    // Classes and anchors come from the cached boxes: a new anchor set costs one
+    // k-means pass, which over the same boxes gives the anchors a build would.
+    Index max_class_id = -1;
+    for (const Box& box : cached_boxes)
+        max_class_id = max(max_class_id, box.class_id);
 
-    if (try_rebuild_target_from_boxes(requested_anchors))
-        return;
+    classes_number = class_names.empty() ? max_class_id + 1 : ssize(class_names);
+    throw_if(classes_number <= 0, "YoloDataset: cannot infer classes_number.");
+    assign_default_class_names(class_names, classes_number);
 
-    build_cache(requested_anchors);
+    anchors = requested_anchors.empty()
+        ? calculate_yolo_anchors(cached_boxes, boxes_per_cell)
+        : requested_anchors;
+
+    setup_metadata(ssize(image_filenames));
 }
 
-bool YoloDataset::try_rebuild_target_from_boxes(const vector<array<float, 2>>& requested_anchors)
+bool YoloDataset::try_open_cache()
 {
     if (!filesystem::exists(image_cache_path) || !filesystem::exists(boxes_cache_path))
         return false;
@@ -583,285 +557,126 @@ bool YoloDataset::try_rebuild_target_from_boxes(const vector<array<float, 2>>& r
     try
     {
         image_cache_reader.open(image_cache_path);
-        boxes_cache_reader.open(boxes_cache_path);
+        FileReader boxes_reader;
+        boxes_reader.open(boxes_cache_path);
 
         YoloImageCacheHeader image_header{};
+        YoloBoxesCacheHeader boxes_header{};
         image_cache_reader.read_at(span(&image_header, 1), 0);
+        boxes_reader.read_at(span(&boxes_header, 1), 0);
 
         if (memcmp(image_header.magic, YOLO_IMAGE_MAGIC, 8) != 0
+        ||  memcmp(boxes_header.magic, YOLO_BOXES_MAGIC, 8) != 0
         ||  image_header.version != YOLO_CACHE_VERSION
-        ||  Index(image_header.height)   != input_shape[0]
-        ||  Index(image_header.width)    != input_shape[1]
-        ||  Index(image_header.channels) != input_shape[2]
-        ||  image_header.sources_hash   != hash_sources(images_directory, labels_directory))
-        {
-            image_cache_reader.close();
-            boxes_cache_reader.close();
-            return false;
-        }
-
-        YoloBoxesCacheHeader boxes_header{};
-        boxes_cache_reader.read_at(span(&boxes_header, 1), 0);
-
-        if (memcmp(boxes_header.magic, YOLO_BOXES_MAGIC, 8) != 0
         ||  boxes_header.version != YOLO_CACHE_VERSION
-        ||  boxes_header.samples != image_header.samples)
-        {
-            image_cache_reader.close();
-            boxes_cache_reader.close();
+        ||  Index(image_header.height) != input_shape[0]
+        ||  Index(image_header.width) != input_shape[1]
+        ||  Index(image_header.channels) != input_shape[2]
+        ||  image_header.record_bytes != uint64_t(image_record_bytes)
+        ||  image_header.samples != boxes_header.samples
+        ||  boxes_header.samples != image_filenames.size()
+        ||  image_cache_reader.file_size() != sizeof(YoloImageCacheHeader)
+                                              + image_header.samples * image_header.record_bytes
+        ||  boxes_reader.file_size() != boxes_header.boxes_byte_offset
+                                        + boxes_header.total_boxes * sizeof(YoloBoxRecord)
+        ||  image_header.sources_hash != hash_sources(images_directory, labels_directory))
             return false;
-        }
 
-        const size_t n_samples = static_cast<size_t>(boxes_header.samples);
-        if (image_filenames.size() != n_samples)
-        {
-            image_cache_reader.close();
-            boxes_cache_reader.close();
+        vector<uint64_t> offsets(size_t(boxes_header.samples + 1));
+        boxes_reader.read_at(span(offsets), boxes_header.offsets_byte_offset);
+        if (offsets.front() != 0 || offsets.back() != boxes_header.total_boxes || !ranges::is_sorted(offsets))
             return false;
-        }
 
-        vector<uint64_t> offsets(n_samples + 1);
-        boxes_cache_reader.read_at(span(offsets), boxes_header.offsets_byte_offset);
+        vector<YoloBoxRecord> records(size_t(boxes_header.total_boxes));
+        if (!records.empty())
+            boxes_reader.read_at(span(records), boxes_header.boxes_byte_offset);
 
-        vector<YoloBoxRecord> raw_boxes(static_cast<size_t>(boxes_header.total_boxes));
-        if (boxes_header.total_boxes > 0)
-            boxes_cache_reader.read_at(span(raw_boxes), boxes_header.boxes_byte_offset);
-
-        vector<vector<Box>> labels(n_samples);
-        Index max_class_id = -1;
-        for (size_t i = 0; i < n_samples; ++i)
+        const Index known_classes = class_names.empty() ? Index(-1) : ssize(class_names);
+        vector<Box> boxes(records.size());
+        for (size_t i = 0; i + 1 < offsets.size(); ++i)
         {
-            const size_t start = static_cast<size_t>(offsets[i]);
-            const size_t end   = static_cast<size_t>(offsets[i + 1]);
-            labels[i].reserve(end - start);
-            for (size_t j = start; j < end; ++j)
+            const filesystem::path label_path = label_path_for_image(labels_directory, image_filenames[i]);
+            for (size_t j = size_t(offsets[i]); j < size_t(offsets[i + 1]); ++j)
             {
-                const auto& r = raw_boxes[j];
-                const Index class_id = Index(r.class_id);
-                const filesystem::path label_path = label_path_for_image(
-                    labels_directory, image_filenames[i]);
-                validate_yolo_class_id(class_id,
-                    class_names.empty() ? Index(-1) : ssize(class_names), label_path);
-                labels[i].push_back({class_id, r.x, r.y, r.w, r.h});
-                max_class_id = max(max_class_id, Index(r.class_id));
+                const YoloBoxRecord& record = records[j];
+                validate_yolo_class_id(record.class_id, known_classes, label_path);
+                boxes[j] = {record.class_id, record.x, record.y, record.w, record.h};
             }
         }
 
-        classes_number = class_names.empty() ? max_class_id + 1 : ssize(class_names);
-        if (classes_number <= 0)
-        {
-            image_cache_reader.close();
-            boxes_cache_reader.close();
-            return false;
-        }
-        assign_default_class_names(class_names, classes_number);
-
-        const vector<array<float, 2>> new_anchors = requested_anchors.empty()
-            ? calculate_yolo_anchors(labels, boxes_per_cell)
-            : requested_anchors;
-
-        if (ssize(new_anchors) != boxes_per_cell)
-        {
-            image_cache_reader.close();
-            boxes_cache_reader.close();
-            return false;
-        }
-
-        target_record_floats = grid_size * grid_size * boxes_per_cell * (5 + classes_number);
-
-        filesystem::create_directories(target_cache_path.parent_path());
-        FileWriter target_writer(target_cache_path);
-
-        const YoloTargetCacheHeader target_header = make_target_cache_header(
-            grid_size, boxes_per_cell, classes_number, uint64_t(n_samples),
-            target_record_floats, new_anchors);
-
-        target_writer.write(span(&target_header, 1));
-        target_writer.write(span(new_anchors));
-
-        vector<float> target_buf(static_cast<size_t>(target_record_floats), 0.f);
-        for (const auto& sample_boxes : labels)
-        {
-            fill(target_buf.begin(), target_buf.end(), 0.f);
-            make_target(sample_boxes, new_anchors, grid_size, boxes_per_cell,
-                        classes_number, target_buf.data());
-            target_writer.write(span(target_buf));
-        }
-        target_writer.commit();
-
-        target_cache_reader.open(target_cache_path);
-        anchors            = new_anchors;
-        target_data_offset = target_header.targets_offset;
-        boxes_offsets      = move(offsets);
-        boxes_data_offset  = boxes_header.boxes_byte_offset;
-
-        setup_metadata(Index(n_samples));
-
+        boxes_offsets = std::move(offsets);
+        cached_boxes = std::move(boxes);
+        return true;
+    }
+    catch (const exception& error)
+    {
         if (display)
-            logging::info() << "\nYOLO target cache rebuilt (" << n_samples
-                 << " samples, grid=" << grid_size
-                 << ", bpc=" << boxes_per_cell << ").\n";
-
-        return true;
-    }
-    catch (const exception&)
-    {
-        image_cache_reader.close();
-        target_cache_reader.close();
-        boxes_cache_reader.close();
+            logging::info() << "YOLO cache " << image_cache_path.string() << " is rebuilt: " << error.what() << "\n";
         return false;
     }
 }
 
-bool YoloDataset::try_open_cache(const vector<array<float, 2>>& requested_anchors)
-{
-    if (!filesystem::exists(image_cache_path)
-    ||  !filesystem::exists(target_cache_path)
-    ||  !filesystem::exists(boxes_cache_path))
-        return false;
-
-    try
-    {
-        image_cache_reader.open(image_cache_path);
-        target_cache_reader.open(target_cache_path);
-        boxes_cache_reader.open(boxes_cache_path);
-
-        YoloImageCacheHeader image_header{};
-        YoloTargetCacheHeader target_header{};
-        image_cache_reader.read_at(span(&image_header, 1), 0);
-        target_cache_reader.read_at(span(&target_header, 1), 0);
-
-        if (memcmp(image_header.magic, YOLO_IMAGE_MAGIC, 8) != 0
-        ||  memcmp(target_header.magic, YOLO_TARGET_MAGIC, 8) != 0
-        ||  image_header.version != YOLO_CACHE_VERSION
-        ||  target_header.version != YOLO_CACHE_VERSION)
-            return false;
-
-        if (Index(image_header.height) != input_shape[0]
-        ||  Index(image_header.width) != input_shape[1]
-        ||  Index(image_header.channels) != input_shape[2]
-        ||  Index(target_header.grid_size) != grid_size
-        ||  Index(target_header.boxes_per_cell) != boxes_per_cell
-        ||  image_header.samples != target_header.samples)
-            return false;
-
-        if (image_header.sources_hash != hash_sources(images_directory, labels_directory))
-            return false;
-
-        vector<array<float, 2>> cached_anchors(static_cast<size_t>(boxes_per_cell));
-        target_cache_reader.read_at(span(cached_anchors),
-                                    target_header.anchors_offset);
-
-        const uint64_t cached_hash = hash_anchors(cached_anchors);
-        if (cached_hash != target_header.anchors_hash)
-            return false;
-
-        if (!requested_anchors.empty() && hash_anchors(requested_anchors) != cached_hash)
-            return false;
-
-        const uint64_t expected_image_size = sizeof(YoloImageCacheHeader)
-            + image_header.samples * image_header.record_bytes;
-        const uint64_t expected_target_size = target_header.targets_offset
-            + target_header.samples * target_header.target_floats * sizeof(float);
-
-        if (image_cache_reader.file_size() != expected_image_size
-        ||  target_cache_reader.file_size() != expected_target_size)
-            return false;
-
-        if (!class_names.empty() && Index(target_header.classes_number) != ssize(class_names))
-            return false;
-
-        if (target_header.target_floats != uint64_t(grid_size) * uint64_t(grid_size)
-            * uint64_t(boxes_per_cell) * (5 + target_header.classes_number))
-            return false;
-
-        anchors = std::move(cached_anchors);
-        classes_number = Index(target_header.classes_number);
-        assign_default_class_names(class_names, classes_number);
-
-        target_record_floats = Index(target_header.target_floats);
-        target_data_offset = target_header.targets_offset;
-
-        YoloBoxesCacheHeader boxes_header{};
-        boxes_cache_reader.read_at(span(&boxes_header, 1), 0);
-        if (memcmp(boxes_header.magic, YOLO_BOXES_MAGIC, 8) != 0
-        ||  boxes_header.version != YOLO_CACHE_VERSION
-        ||  boxes_header.samples != image_header.samples
-        ||  image_filenames.size() != size_t(boxes_header.samples))
-            return false;
-
-        boxes_offsets.assign(size_t(boxes_header.samples + 1), 0);
-        boxes_cache_reader.read_at(span(boxes_offsets),
-                                   boxes_header.offsets_byte_offset);
-        if (boxes_offsets.empty()
-        ||  boxes_offsets.front() != 0
-        ||  boxes_offsets.back() != boxes_header.total_boxes)
-            return false;
-
-        for (size_t i = 1; i < boxes_offsets.size(); ++i)
-            if (boxes_offsets[i] < boxes_offsets[i - 1])
-                return false;
-
-        boxes_data_offset = boxes_header.boxes_byte_offset;
-
-        const uint64_t expected_boxes_size = boxes_header.boxes_byte_offset
-            + boxes_header.total_boxes * sizeof(YoloBoxRecord);
-        if (boxes_cache_reader.file_size() != expected_boxes_size)
-            return false;
-
-        vector<YoloBoxRecord> raw_boxes(static_cast<size_t>(boxes_header.total_boxes));
-        if (!raw_boxes.empty())
-            boxes_cache_reader.read_at(span(raw_boxes), boxes_header.boxes_byte_offset);
-
-        for (size_t i = 0; i < size_t(boxes_header.samples); ++i)
-        {
-            const filesystem::path label_path = label_path_for_image(
-                labels_directory, image_filenames[i]);
-            for (size_t j = size_t(boxes_offsets[i]); j < size_t(boxes_offsets[i + 1]); ++j)
-                validate_yolo_class_id(Index(raw_boxes[j].class_id), classes_number, label_path);
-        }
-
-        setup_metadata(Index(image_header.samples));
-        return true;
-    }
-    catch (const exception&)
-    {
-        image_cache_reader.close();
-        target_cache_reader.close();
-        boxes_cache_reader.close();
-        return false;
-    }
-}
-
-void YoloDataset::build_cache(const vector<array<float, 2>>& requested_anchors)
+void YoloDataset::build_cache()
 {
     const vector<filesystem::path>& image_paths = image_filenames;
     throw_if(image_paths.empty(),
              "YoloDataset: no images found in {}", images_directory.string());
 
+    // Labels are checked first, so a bad label fails before the old caches are
+    // deleted or any image is decoded. Boxes are projected once each image's
+    // size is known.
+    const Index known_classes = class_names.empty() ? Index(-1) : ssize(class_names);
     vector<vector<Box>> labels(image_paths.size());
-    Index max_class_id = -1;
+    Index unlabelled = 0;
+    bool has_boxes = false;
 
-    filesystem::create_directories(image_cache_path.parent_path());
-    FileWriter::discard_abandoned(image_cache_path.parent_path());
+    for (size_t i = 0; i < image_paths.size(); ++i)
+    {
+        const filesystem::path label_path = label_path_for_image(labels_directory, image_paths[i]);
+        if (!filesystem::exists(label_path))
+        {
+            ++unlabelled;
+            continue;
+        }
+        labels[i] = read_yolo_boxes(label_path);
+        for (const Box& box : labels[i])
+            validate_yolo_class_id(box.class_id, known_classes, label_path);
+        has_boxes = has_boxes || !labels[i].empty();
+    }
 
-    // The three files are written again whole: remove the old ones, and any left
-    // by a run killed while writing them, so their space counts as free.
-    for (const filesystem::path& old_cache : {image_cache_path, target_cache_path, boxes_cache_path})
+    throw_if(class_names.empty() && !has_boxes,
+             "YoloDataset: cannot infer classes_number.");
+
+    // A missing label file means background, and every image in the folder is a
+    // sample: a wrong labels path would otherwise train on background silently.
+    if (unlabelled > 0)
+        logging::warning() << "YoloDataset: " << unlabelled << " of " << image_paths.size()
+                           << " images have no label file in " << labels_directory.string()
+                           << " and are used as background.\n";
+
+    const filesystem::path cache_folder = image_cache_path.parent_path();
+    filesystem::create_directories(cache_folder);
+    FileWriter::discard_abandoned(cache_folder);
+
+    // Both files are written again whole: remove the old ones, and any left by a
+    // run killed while writing them, so their space counts as free.
+    for (const filesystem::path& old_cache : {image_cache_path, boxes_cache_path})
     {
         error_code ignored;
         filesystem::remove(old_cache, ignored);
         filesystem::remove(old_cache.string() + ".tmp", ignored);
     }
 
+    uint64_t total_boxes = 0;
+    for (const auto& sample_boxes : labels) total_boxes += sample_boxes.size();
+
     // Each image is stored uncompressed at the input size, often ten times the
     // size of the image files, so check the cache fits before building it.
     const uintmax_t samples = image_paths.size();
-    const uintmax_t target_floats = uintmax_t(grid_size * grid_size * boxes_per_cell)
-                                  * (5 + max<uintmax_t>(class_names.size(), 1));
-    throw_if_not_enough_disk_space(image_cache_path.parent_path(),
+    throw_if_not_enough_disk_space(cache_folder,
                                    sizeof(YoloImageCacheHeader) + samples * uintmax_t(image_record_bytes)
-                                   + sizeof(YoloTargetCacheHeader) + samples * target_floats * sizeof(float),
+                                   + sizeof(YoloBoxesCacheHeader) + (samples + 1) * sizeof(uint64_t)
+                                   + total_boxes * sizeof(YoloBoxRecord),
                                    "the image cache");
 
     FileWriter image_writer(image_cache_path);
@@ -897,15 +712,8 @@ void YoloDataset::build_cache(const vector<array<float, 2>>& requested_anchors)
         const YoloLetterbox letterbox(image.dimension(0), image.dimension(1), input_shape[0], input_shape[1]);
         const Tensor3 prepared = letterbox.prepare_image(image);
 
-        const filesystem::path label_path = label_path_for_image(labels_directory, image_paths[i]);
-        labels[i] = read_yolo_boxes(label_path);
         for (Box& box : labels[i])
-        {
-            validate_yolo_class_id(box.class_id,
-                class_names.empty() ? Index(-1) : ssize(class_names), label_path);
             letterbox.project_box(box.x, box.y, box.w, box.h);
-            max_class_id = max(max_class_id, box.class_id);
-        }
 
         Map<Array<uint8_t, Dynamic, 1>>(pixels.data(), image_record_bytes) =
             (Map<const Array<float, Dynamic, 1>>(prepared.data(), image_record_bytes)
@@ -919,43 +727,7 @@ void YoloDataset::build_cache(const vector<array<float, 2>>& requested_anchors)
 
     image_writer.commit();
 
-    classes_number = class_names.empty() ? max_class_id + 1 : ssize(class_names);
-    throw_if(classes_number <= 0,
-             "YoloDataset: cannot infer classes_number.");
-
-    assign_default_class_names(class_names, classes_number);
-
-    anchors = requested_anchors.empty()
-        ? calculate_yolo_anchors(labels, boxes_per_cell)
-        : requested_anchors;
-
-    throw_if(ssize(anchors) != boxes_per_cell,
-             "YoloDataset: anchors size must equal boxes_per_cell.");
-
-    target_record_floats = grid_size * grid_size * boxes_per_cell * (5 + classes_number);
-
-    FileWriter target_writer(target_cache_path);
-
-    const YoloTargetCacheHeader target_header = make_target_cache_header(
-        grid_size, boxes_per_cell, classes_number, uint64_t(image_paths.size()),
-        target_record_floats, anchors);
-
-    target_writer.write(span(&target_header, 1));
-    target_writer.write(span(anchors));
-
-    vector<float> target(static_cast<size_t>(target_record_floats));
-    for (const auto& sample_boxes : labels)
-    {
-        make_target(sample_boxes, anchors, grid_size, boxes_per_cell, classes_number, target.data());
-        target_writer.write(span(target));
-    }
-
-    target_writer.commit();
-
     FileWriter boxes_writer(boxes_cache_path);
-
-    uint64_t total_boxes = 0;
-    for (const auto& sample_boxes : labels) total_boxes += sample_boxes.size();
 
     YoloBoxesCacheHeader boxes_header{};
     memcpy(boxes_header.magic, YOLO_BOXES_MAGIC, 8);
@@ -982,17 +754,14 @@ void YoloDataset::build_cache(const vector<array<float, 2>>& requested_anchors)
 
     boxes_writer.commit();
 
-    image_cache_reader.open(image_cache_path);
-    target_cache_reader.open(target_cache_path);
-    boxes_cache_reader.open(boxes_cache_path);
-    target_data_offset = target_header.targets_offset;
-    boxes_data_offset = boxes_header.boxes_byte_offset;
-    boxes_offsets = std::move(offsets);
-
-    setup_metadata(Index(image_paths.size()));
+    // Opened through the same checks as an existing cache, so files changed by
+    // another process while this one was building are not read as its own.
+    throw_if(!try_open_cache(),
+             "YoloDataset: the images or labels in {} changed while their cache was built.",
+             images_directory.string());
 
     if (display)
-        logging::info() << "\nYOLO cache built (" << samples_number << " samples).\n";
+        logging::info() << "\nYOLO cache built (" << samples << " samples).\n";
 }
 
 void YoloDataset::setup_metadata(Index new_samples_number)
@@ -1007,9 +776,7 @@ void YoloDataset::setup_metadata(Index new_samples_number)
     max_boxes_per_image = Index(maximum);
 
     cache_input_shape = input_shape;
-    cache_grid_size = grid_size;
     cache_image_record_bytes = image_record_bytes;
-    cache_target_record_floats = target_record_floats;
 
     variables.assign(2, Variable());
 
@@ -1030,29 +797,21 @@ void YoloDataset::setup_metadata(Index new_samples_number)
     sample_roles.assign(size_t(samples_number), SampleRole::Training);
     split_samples_random();
 }
+
 void YoloDataset::load_cache_to_ram()
 {
-    if (samples_number == 0) return;
-
     const size_t image_bytes = size_t(samples_number) * size_t(cache_image_record_bytes);
-    const size_t target_values = size_t(samples_number) * size_t(cache_target_record_floats);
-    if (images_ram.size() == image_bytes && targets_ram.size() == target_values)
+    if (samples_number == 0 || images_ram.size() == image_bytes)
         return;
 
     throw_if(!image_cache_reader.is_open(),
              "YoloDataset::load_cache_to_ram: image cache is not open.");
-    throw_if(!target_cache_reader.is_open(),
-             "YoloDataset::load_cache_to_ram: target cache is not open.");
 
     vector<uint8_t> loaded_images(image_bytes);
-    vector<float> loaded_targets(target_values);
-
     image_cache_reader.read_at(span(loaded_images), sizeof(YoloImageCacheHeader));
-    target_cache_reader.read_at(span(loaded_targets), target_data_offset);
-
     images_ram = std::move(loaded_images);
-    targets_ram = std::move(loaded_targets);
 }
+
 void YoloDataset::to_JSON(Json& json) const
 {
     Json& dataset_json = json.append_object("YoloDataset");
@@ -1096,34 +855,6 @@ void YoloDataset::from_JSON(const Json& document)
     const Json* yolo_element = get_json_root(document, "YoloDataset");
     const Json* source = require_json_field(yolo_element, "DataSource");
 
-    set(read_json_string(source, "ImagesPath"),
-        read_json_string(source, "LabelsPath"),
-        {read_json_index(source, "Height"),
-         read_json_index(source, "Width"),
-         read_json_index(source, "Channels")},
-        read_json_index(source, "GridSize"),
-        read_json_index(source, "BoxesPerCell"),
-        anchors_from_json(source));
-
-    if (const Json* heads = source->find("MultiScaleHeads"); heads && !heads->as_array().empty())
-    {
-        vector<Index> grid_sizes;
-        vector<vector<array<float, 2>>> per_head_anchors;
-        for (const Json& head : heads->as_array())
-        {
-            grid_sizes.push_back(read_json_index(&head, "GridSize"));
-            per_head_anchors.push_back(anchors_from_json(&head));
-        }
-        set_multi_scale_heads(grid_sizes, per_head_anchors);
-    }
-    set_v8_mode(read_json_bool(source, "V8Mode", false));
-
-    set_storage_mode(source->has("StorageMode")
-                   ? read_json_string(source, "StorageMode")
-                   : "BinaryFile");
-
-    display_confidence_threshold = read_json_float(source, "DisplayConfidenceThreshold", display_confidence_threshold);
-
     AugmentationPolicy parsed_policy;
     parsed_policy.enabled    = source->has("AugEnabled")    ? (read_json_index(source, "AugEnabled")    != 0) : false;
     parsed_policy.jitter     = source->has("AugJitter")     ? read_json_float(source, "AugJitter")     : 0.2f;
@@ -1135,10 +866,43 @@ void YoloDataset::from_JSON(const Json& document)
     parsed_policy.cutout_count = cutout_count_from_json(source);
     parsed_policy.cutout_max_size_ratio = read_json_float(source, "AugCutoutMaxSizeRatio", 0.04f);
     parsed_policy.factor = read_json_index(source, "AugFactor", 1);
+
+    vector<Index> grid_sizes;
+    vector<vector<array<float, 2>>> per_head_anchors;
+    if (const Json* heads = source->find("MultiScaleHeads"))
+        for (const Json& head : heads->as_array())
+        {
+            grid_sizes.push_back(read_json_index(&head, "GridSize"));
+            per_head_anchors.push_back(anchors_from_json(&head));
+        }
+
+    const string storage = source->has("StorageMode") ? read_json_string(source, "StorageMode") : "BinaryFile";
+
+    // set() rescans the folder and replaces the caches, so whatever the document
+    // can be rejected for is checked first, on a dataset without samples.
+    YoloDataset probe;
+    probe.set_augmentation_policy(parsed_policy);
+    probe.set_storage_mode(storage);
+    if (!grid_sizes.empty()) probe.set_multi_scale_heads(grid_sizes, per_head_anchors);
+
+    set(read_json_string(source, "ImagesPath"),
+        read_json_string(source, "LabelsPath"),
+        {read_json_index(source, "Height"),
+         read_json_index(source, "Width"),
+         read_json_index(source, "Channels")},
+        read_json_index(source, "GridSize"),
+        read_json_index(source, "BoxesPerCell"),
+        anchors_from_json(source));
+
+    if (!grid_sizes.empty())
+        set_multi_scale_heads(grid_sizes, per_head_anchors);
+    set_v8_mode(read_json_bool(source, "V8Mode", false));
+    set_storage_mode(storage);
+    display_confidence_threshold = read_json_float(source, "DisplayConfidenceThreshold", display_confidence_threshold);
     set_augmentation_policy(parsed_policy);
 
     const Json* samples_element = yolo_element->find("Samples");
-    if (samples_element)
+    if (samples_element && saved_samples_match_source(yolo_element, "YoloDataset"))
         samples_from_JSON(samples_element);
 }
 

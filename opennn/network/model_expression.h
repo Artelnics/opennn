@@ -46,9 +46,6 @@ private:
         vector<string> outputs;
         vector<string> fixed_inputs;
         vector<string> fixed_outputs;
-
-        Index inputs_number() const noexcept { return Index(inputs.size()); }
-        Index outputs_number() const noexcept { return Index(outputs.size()); }
     };
 
     ExportNames collect_names() const;
@@ -57,7 +54,7 @@ private:
     void check_parameters_are_finite() const;
 
     void emit_c_prelude(ostringstream&, const ExportNames&) const;
-    void emit_c_calculate_outputs(ostringstream&, const string&, const vector<string>&, bool has_softmax, const ExportNames&) const;
+    void emit_c_calculate_outputs(ostringstream&, const vector<string>&, bool has_softmax, const ExportNames&) const;
     void emit_c_main(ostringstream&, const ExportNames&) const;
 
     void emit_php_prelude(ostringstream&, const ExportNames&) const;
@@ -67,7 +64,7 @@ private:
 
     void emit_python_prelude(ostringstream&, const ExportNames&) const;
     void emit_python_class_header(ostringstream&, const ExportNames&) const;
-    void emit_python_calculate_outputs(ostringstream&, const string&, const vector<string>&, bool has_softmax, const ExportNames&) const;
+    void emit_python_calculate_outputs(ostringstream&, const vector<string>&, bool has_softmax, const ExportNames&) const;
     void emit_python_batch_and_main(ostringstream&, const ExportNames&) const;
 
     void emit_js_prelude(ostringstream&, const ExportNames&) const;
@@ -76,14 +73,11 @@ private:
     void emit_js_runtime(ostringstream&, const string&, const vector<string>&, bool has_softmax, bool use_category_select, const ExportNames&) const;
 
     void emit_csharp_prelude(ostringstream&, const ExportNames&) const;
-    void emit_csharp_calculate_outputs(ostringstream&, const string&, const vector<string>&, bool has_softmax, const ExportNames&) const;
+    void emit_csharp_calculate_outputs(ostringstream&, const vector<string>&, bool has_softmax, const ExportNames&) const;
     void emit_csharp_main(ostringstream&, const ExportNames&) const;
 
     static vector<string> split_expression_lines(const string&);
-    static void rename_spaced_var_definitions(vector<string>&);
-    static vector<string> prepare_body_lines(const string&);
     static vector<string> fix_names(const vector<string>&, const string&);
-    static vector<string> fix_output_names(const string&, const vector<string>&, const ProgrammingLanguage&);
     static string replace_reserved_keywords(const string&);
 
     struct LanguageSyntax

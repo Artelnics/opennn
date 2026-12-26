@@ -12,17 +12,14 @@
 namespace opennn
 {
 
-namespace
-{
-
-// Nearest-neighbour resample of a single-channel mask, then threshold at the
-// midpoint. load_image() would bilinear-resample it, which turns every class
-// boundary into a grey ramp and shifts the mask by up to half a pixel on each
-// side -- an error the segmentation metric charges for as wrong pixels.
-void load_mask(const filesystem::path& path,
-               float* dst,
-               Index height,
-               Index width)
+// Nearest-neighbour resample of a single-channel mask; read_images thresholds it.
+// load_image() would bilinear-resample it, which turns every class boundary into
+// a grey ramp and shifts the mask by up to half a pixel on each side -- an error
+// the segmentation metric charges for as wrong pixels.
+static void load_mask(const filesystem::path& path,
+                      float* dst,
+                      Index height,
+                      Index width)
 {
     const Tensor3 mask = load_image(path);
 
@@ -45,7 +42,7 @@ void load_mask(const filesystem::path& path,
             const Index source_x = min(mask_width - 1,
                                        static_cast<Index>(Index(x) * mask_width / width));
 
-            dst[y * width + x] = src[source_y * mask_width + source_x] >= 127.5f ? 1.0f : 0.0f;
+            dst[y * width + x] = src[source_y * mask_width + source_x];
         }
     }
 }
@@ -53,8 +50,8 @@ void load_mask(const filesystem::path& path,
 
 // A mask file is paired with its image by stem, so the two directories may use
 // different extensions: Oxford Pets ships .jpg images beside .png trimaps.
-filesystem::path find_mask(const filesystem::path& image_path,
-                           const vector<filesystem::path>& mask_files)
+static filesystem::path find_mask(const filesystem::path& image_path,
+                                  const vector<filesystem::path>& mask_files)
 {
     const string stem = image_path.stem().string();
 
@@ -63,8 +60,6 @@ filesystem::path find_mask(const filesystem::path& image_path,
             return mask;
 
     return filesystem::path();
-}
-
 }
 
 SegmentationDataset::SegmentationDataset(const filesystem::path& new_images_directory,
@@ -159,36 +154,39 @@ void SegmentationDataset::read_images()
 
     string load_error;
 
-    #pragma omp parallel
+    // Pixels stay raw 0-255, as in ImageDataset; the network's scaling layer normalizes them.
+    #pragma omp parallel for schedule(dynamic)
+    for (Index i = 0; i < samples_number; ++i)
     {
-        vector<float> mask_pixels_scratch(static_cast<size_t>(mask_pixels));
-
-        #pragma omp for schedule(dynamic)
-        for (Index i = 0; i < samples_number; ++i)
+        try
         {
-            try
-            {
-                float* const sample = &data(i, 0);
-
-                load_image(image_paths[size_t(i)], sample, height, width, channels);
-
-                // Images reach the model normalized to [0, 1]; masks stay binary.
-                Map<Array<float, Dynamic, 1>>(sample, image_pixels) /= 255.0f;
-
-                load_mask(mask_paths[size_t(i)], mask_pixels_scratch.data(), height, width);
-
-                copy_n(mask_pixels_scratch.data(), mask_pixels, sample + image_pixels);
-            }
-            catch (const exception& e)
-            {
-                #pragma omp critical
-                { if (load_error.empty()) load_error = e.what(); }
-            }
+            float* const sample = &data(i, 0);
+            load_image(image_paths[size_t(i)], sample, height, width, channels);
+            load_mask(mask_paths[size_t(i)], sample + image_pixels, height, width);
+        }
+        catch (const exception& e)
+        {
+            #pragma omp critical
+            { if (load_error.empty()) load_error = e.what(); }
         }
     }
 
     throw_if(!load_error.empty(),
              load_error);
+
+    // Binary masks hold 0/255 or 0/1. Label maps such as the Oxford-IIIT Pet
+    // trimaps (1, 2, 3) would otherwise read as background everywhere.
+    auto masks = data.rightCols(mask_pixels);
+    Index brightest_sample = 0;
+    Index brightest_pixel = 0;
+    const float maximum = masks.maxCoeff(&brightest_sample, &brightest_pixel);
+
+    throw_if(maximum > 1.0f && maximum < 128.0f,
+             "SegmentationDataset: mask values reach only {} in {}; masks must be binary (0/255 or 0/1). "
+             "Convert label maps such as Oxford Pet trimaps (1, 2, 3) first.",
+             maximum, mask_paths[size_t(brightest_sample)].string());
+
+    masks = (masks.array() >= (maximum > 1.0f ? 127.5f : 0.5f)).cast<float>().matrix();
 
     split_samples_random();
 
@@ -219,16 +217,13 @@ void SegmentationDataset::fill_targets(const vector<Index>& sample_indices,
                      column_contiguity);
 }
 
-namespace
-{
-
 // Accumulate per-channel min/max/mean/std over `samples` rows of `mat`.
 // Layout: each row has H*W*C image values (HWC order) followed by mask values
 // (which are ignored here). Returns C descriptives.
-FeatureScaling channel_stats(const MatrixR& mat,
-                             const vector<Index>& samples,
-                             Index H, Index W, Index C,
-                             const FeatureScaling& reference)
+static FeatureScaling channel_stats(const MatrixR& mat,
+                                    const vector<Index>& samples,
+                                    Index H, Index W, Index C,
+                                    const FeatureScaling& reference)
 {
     const Index pixels = H * W;
     const Index n      = ssize(samples) * pixels;
@@ -271,8 +266,6 @@ FeatureScaling channel_stats(const MatrixR& mat,
     return fs;
 }
 
-} // anonymous namespace
-
 FeatureScaling SegmentationDataset::prepare_training_scaling(
     VariableRole role, const FeatureScaling& requested, Index expected_features)
 {
@@ -296,8 +289,6 @@ FeatureScaling SegmentationDataset::prepare_training_scaling(
     throw_if(ssize(effective.scalers) != expected_features ||
              (requested.keep_descriptives && requested.size() != expected_features),
              "SegmentationDataset training scaling expects one method and one saved descriptive per channel.");
-    // The decoder already divided the bytes by 255, including during inference.
-    ranges::replace(effective.scalers, ScalerMethod::ImageMinMax, ScalerMethod::None);
     if (requested.keep_descriptives) return effective;
 
     vector<Index> samples = get_sample_indices(SampleRole::Training);
@@ -358,7 +349,8 @@ void SegmentationDataset::from_JSON(const Json& data_set_document)
 
     read_images();
 
-    read_json_blocks(dataset_element);
+    if (saved_samples_match_source(dataset_element, "SegmentationDataset"))
+        read_json_blocks(dataset_element);
 }
 
 }

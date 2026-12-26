@@ -7,6 +7,12 @@
 
 #include "opennn/training/loss.h"
 
+#ifdef OPENNN_HAS_CUDA
+#include "opennn/core/device_backend.h"
+#include "opennn/core/tensor_types.h"
+#include "opennn/training/kernel_losses.cuh"
+#endif
+
 #include <cmath>
 #include <vector>
 
@@ -187,5 +193,131 @@ TEST(YoloLossCheck, ForwardMatchesExpectedValues)
     EXPECT_LT(worst_deviation, 1e-4f)
         << "Summary of cases A to D: at least one closed-form value or gradient sign is wrong.";
 }
+
+#ifdef OPENNN_HAS_CUDA
+
+// The anchor-based loss is written once for both backends, so the CUDA kernels give the CPU's
+// numbers, also in the saturated corner where the two copies used to apply different epsilons.
+TEST(YoloLossCheck, CudaKernelsMatchCpuKernels)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+
+    constexpr Index batch = 3;
+    constexpr Index grid = 4;
+    constexpr Index boxes_per_cell = 2;
+    constexpr Index classes_number = 3;
+    constexpr Index values_per_box = 5 + classes_number;
+    constexpr Index slots = batch * grid * grid * boxes_per_cell;
+    constexpr Index size = slots * values_per_box;
+    const Shape head_shape{batch, grid, grid, boxes_per_cell * values_per_box};
+
+    const auto fraction = [](Index k)
+    {
+        const float x = 0.6180340f * float(k + 1);
+        return x - std::floor(x);
+    };
+
+    vector<float> prediction(size);
+    vector<float> target(size, 0.0f);
+    for (Index k = 0; k < size; ++k)
+        prediction[k] = 0.05f + 0.9f * fraction(k);
+
+    // Every fifth slot holds an object, every seventh of the rest is ignored, the others are background.
+    for (Index slot = 0; slot < slots; ++slot)
+    {
+        float* box_prediction = prediction.data() + slot * values_per_box;
+        float* box_target = target.data() + slot * values_per_box;
+        box_prediction[2] = 0.1f + 0.5f * fraction(3 * slot);
+        box_prediction[3] = 0.1f + 0.5f * fraction(3 * slot + 1);
+
+        if (slot % 5 == 0)
+        {
+            box_target[0] = fraction(7 * slot);
+            box_target[1] = fraction(7 * slot + 1);
+            box_target[2] = 0.1f + 0.5f * fraction(7 * slot + 2);
+            box_target[3] = 0.1f + 0.5f * fraction(7 * slot + 3);
+            box_target[4] = 1.0f;
+            box_target[5 + slot % classes_number] = 1.0f;
+        }
+        else if (slot % 7 == 0)
+            box_target[4] = -1.0f;
+    }
+
+    // Slot 0 holds class 0: saturate its objectness and its labelled class.
+    prediction[4] = 1e-8f;
+    prediction[5] = 1e-8f;
+
+    const Index bytes = size * Index(sizeof(float));
+    Buffer prediction_device(Device::CUDA);
+    Buffer target_device(Device::CUDA);
+    Buffer gradient_device(Device::CUDA);
+    Buffer error_device(Device::CUDA);
+    prediction_device.resize_bytes(bytes, Device::CUDA);
+    target_device.resize_bytes(bytes, Device::CUDA);
+    gradient_device.resize_bytes(bytes, Device::CUDA);
+    error_device.resize_bytes(Index(sizeof(float)), Device::CUDA);
+
+    const auto stream = device::get_compute_stream();
+    device::copy_async(prediction_device.data(), prediction.data(), bytes, device::CopyKind::HostToDevice, stream);
+    device::copy_async(target_device.data(), target.data(), bytes, device::CopyKind::HostToDevice, stream);
+
+    const TensorView prediction_view(prediction.data(), head_shape, Type::FP32);
+    const TensorView target_view(target.data(), head_shape, Type::FP32);
+    const float inv_batch = 1.0f / float(batch);
+
+    for (const bool sigmoid_classes : {false, true})
+        for (const float focal_gamma : {0.0f, 2.0f})
+        {
+            SCOPED_TRACE(string(sigmoid_classes ? "sigmoid" : "softmax") + (focal_gamma > 0.0f ? " focal" : ""));
+
+            const YoloLambdas weights{.giou = 5.0f,
+                                      .dfl = 1.5f,
+                                      .noobj = 0.5f,
+                                      .cls = 1.0f,
+                                      .focal_gamma = focal_gamma,
+                                      .obj_focal_gamma = focal_gamma > 0.0f ? 1.5f : 0.0f};
+
+            vector<float> cpu_gradient(size, 0.0f);
+            const float cpu_error = yolo_error_kernel(prediction_view, target_view,
+                                                      boxes_per_cell, classes_number, sigmoid_classes, weights);
+            yolo_gradient_kernel(prediction_view, target_view, TensorView(cpu_gradient.data(), head_shape, Type::FP32),
+                                 boxes_per_cell, classes_number, sigmoid_classes, inv_batch, weights);
+
+            device::set_zero_async(error_device.data(), Index(sizeof(float)), stream);
+            yolo_error_cuda(prediction_device.as<float>(), target_device.as<float>(), error_device.as<float>(),
+                            int(batch), int(grid), int(boxes_per_cell), int(values_per_box), int(classes_number),
+                            sigmoid_classes ? 1 : 0, weights);
+            yolo_gradient_cuda(prediction_device.as<float>(), target_device.as<float>(), gradient_device.as<float>(),
+                               int(batch), int(grid), int(boxes_per_cell), int(values_per_box), int(classes_number),
+                               sigmoid_classes ? 1 : 0, inv_batch, weights);
+
+            float cuda_error = 0.0f;
+            vector<float> cuda_gradient(size, 0.0f);
+            device::copy_async(&cuda_error, error_device.data(), Index(sizeof(float)), device::CopyKind::DeviceToHost, stream);
+            device::copy_async(cuda_gradient.data(), gradient_device.data(), bytes, device::CopyKind::DeviceToHost, stream);
+            device::synchronize(stream);
+
+            EXPECT_NEAR(cuda_error, cpu_error, 1e-4f * std::abs(cpu_error));
+
+            float largest_relative_error = 0.0f;
+            Index largest_index = 0;
+            for (Index k = 0; k < size; ++k)
+            {
+                const float relative_error = std::abs(cuda_gradient[k] - cpu_gradient[k])
+                                           / std::max(std::abs(cpu_gradient[k]), 1e-2f);
+                if (relative_error > largest_relative_error)
+                {
+                    largest_relative_error = relative_error;
+                    largest_index = k;
+                }
+            }
+
+            EXPECT_LT(largest_relative_error, 1e-4f)
+                << "CUDA gradient " << cuda_gradient[largest_index] << " against CPU " << cpu_gradient[largest_index]
+                << " at flat index " << largest_index;
+        }
+}
+
+#endif
 
 #endif

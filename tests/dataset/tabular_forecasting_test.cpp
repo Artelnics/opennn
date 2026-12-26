@@ -25,6 +25,36 @@ MatrixR forecasting_rows(Index count)
     return rows;
 }
 
+void write_csv(const filesystem::path& csv, const MatrixR& raw)
+{
+    std::ofstream output(csv);
+    output << "input_a,input_b,target_a,target_b\n";
+    for (Index row = 0; row < raw.rows(); ++row)
+        for (Index column = 0; column < raw.cols(); ++column)
+        {
+            if (isnan(raw(row, column))) output << "NA";
+            else output << raw(row, column);
+            output << (column + 1 == raw.cols() ? '\n' : ',');
+        }
+}
+
+void read_binary(TabularDataset& dataset, const filesystem::path& csv, const filesystem::path& cache)
+{
+    dataset.set_storage_mode(Dataset::StorageMode::BinaryFile);
+    dataset.set_binary_cache_path(cache);
+    dataset.set_data_path(csv);
+    dataset.set_separator(Dataset::Separator::Comma);
+    dataset.set_has_header(true);
+    dataset.set_display(false);
+    dataset.read_csv();
+    dataset.set_variable_indices({0, 1}, {2, 3});
+}
+
+bool has_nan(const vector<float>& values)
+{
+    return ranges::any_of(values, [](float value) { return isnan(value); });
+}
+
 }
 
 TEST(TabularForecasting, ConfigurationUsesCompleteChronologicalWindowsAndCanBeCleared)
@@ -193,31 +223,12 @@ TEST(TabularForecasting, MissingRowsExcludeEveryAffectedWindow)
     MatrixR raw = forecasting_rows(10);
     raw(3, 0) = QUIET_NAN;
     raw(8, 3) = QUIET_NAN;
-    {
-        std::ofstream output(csv);
-        output << "input_a,input_b,target_a,target_b\n";
-        for (Index row = 0; row < raw.rows(); ++row)
-            for (Index column = 0; column < raw.cols(); ++column)
-            {
-                if (isnan(raw(row, column))) output << "NA";
-                else output << raw(row, column);
-                output << (column + 1 == raw.cols() ? '\n' : ',');
-            }
-    }
+    write_csv(csv, raw);
     for (bool binary : {false, true})
     {
         TabularDataset dataset(10, {2}, {2});
         if (binary)
-        {
-            dataset.set_storage_mode(Dataset::StorageMode::BinaryFile);
-            dataset.set_binary_cache_path(cache);
-            dataset.set_data_path(csv);
-            dataset.set_separator(Dataset::Separator::Comma);
-            dataset.set_has_header(true);
-            dataset.set_display(false);
-            dataset.read_csv();
-            dataset.set_variable_indices({0, 1}, {2, 3});
-        }
+            read_binary(dataset, csv, cache);
         else
             dataset.set_data(raw);
         dataset.configure_forecasting(2);
@@ -226,6 +237,144 @@ TEST(TabularForecasting, MissingRowsExcludeEveryAffectedWindow)
         dataset.scrub_missing_values();
         EXPECT_EQ(dataset.get_sample_indices("Training"), vector<Index>({0, 4, 5}));
     }
+}
+
+TEST(TabularForecasting, ImputationLeavesNoMissingValueInAnyUsedWindow)
+{
+    using Method = TabularDataset::MissingValuesMethod;
+    for (const Method method : {Method::Mean, Method::Median, Method::Interpolation})
+        for (const bool multi_target : {false, true})
+        {
+            // Rows 4 and 5 are read only by the last training window, which configure_forecasting
+            // leaves in the None tail of the split.
+            TabularDataset dataset(10, {1}, {1});
+            MatrixR raw(10, 2);
+            for (Index row = 0; row < 10; ++row) raw.row(row) << float(row), 100.0f + float(row);
+            raw(4, 0) = QUIET_NAN;
+            raw(5, 1) = QUIET_NAN;
+            dataset.set_data(raw);
+            if (multi_target) dataset.configure_forecasting(2, 2, true);
+            else dataset.configure_forecasting(2);
+            EXPECT_TRUE(dataset.has_nan());
+
+            dataset.set_missing_values_method(method);
+            dataset.scrub_missing_values();
+
+            const vector<Index> used = dataset.get_used_sample_indices();
+            ASSERT_FALSE(used.empty());
+            vector<float> inputs(used.size() * 2);
+            vector<float> targets(used.size() * (multi_target ? 2 : 1));
+            dataset.fill_inputs(used, {0}, inputs.data(), FillMode::Training);
+            dataset.fill_targets(used, {1}, targets.data(), FillMode::Training);
+            EXPECT_FALSE(has_nan(inputs)) << int(method) << " " << multi_target;
+            EXPECT_FALSE(has_nan(targets)) << int(method) << " " << multi_target;
+            EXPECT_FALSE(dataset.has_nan());
+        }
+}
+
+TEST(TabularForecasting, MeanDropsWindowsWithAMissingTargetAndImputesTheirLags)
+{
+    // The target is also an input, and its missing value is inside the training split.
+    TabularDataset dataset(12, {1}, {1});
+    MatrixR raw(12, 2);
+    for (Index row = 0; row < 12; ++row) raw.row(row) << float(row), 100.0f + float(row);
+    raw(3, 1) = QUIET_NAN;
+    dataset.set_data(raw);
+    dataset.set_variable_role(1, "InputTarget");
+    dataset.configure_forecasting(2);
+    ASSERT_EQ(dataset.get_sample_indices("Training"), vector<Index>({0, 1, 2, 3, 4}));
+
+    dataset.scrub_missing_values();
+
+    // Window 1 predicts row 3; windows 2 and 3 read it as a lag.
+    EXPECT_EQ(dataset.get_sample_indices("Training"), vector<Index>({0, 2, 3, 4}));
+    vector<float> inputs(8);
+    dataset.fill_inputs({2, 3}, {0, 1}, inputs.data(), FillMode::Training);
+    EXPECT_FALSE(has_nan(inputs));
+    // Mean of the target over every row the used windows read: 0-6 and 9-11, row 3 excluded.
+    EXPECT_NEAR(inputs[3], 948.0f / 9.0f, 1.0e-3f);
+}
+
+TEST(TabularForecasting, BinaryScrubNeverBringsBackUnusedRows)
+{
+    const filesystem::path csv = filesystem::temp_directory_path() / "opennn_forecasting_scrub.csv";
+    const filesystem::path cache = filesystem::temp_directory_path() / "opennn_forecasting_scrub.bin";
+    const filesystem::path tabular_cache = filesystem::temp_directory_path() / "opennn_tabular_scrub.bin";
+    const ScopeExit cleanup([&]
+    {
+        error_code error;
+        filesystem::remove(csv, error);
+        filesystem::remove(cache, error);
+        filesystem::remove(tabular_cache, error);
+    });
+    MatrixR raw = forecasting_rows(10);
+    raw(5, 2) = QUIET_NAN;
+    raw(7, 0) = QUIET_NAN;
+    write_csv(csv, raw);
+
+    // Forecasting: the split gaps and tails stay None, and the window that predicts row 5 goes.
+    TabularDataset forecasting;
+    read_binary(forecasting, csv, cache);
+    forecasting.configure_forecasting(2);
+    ASSERT_EQ(forecasting.get_sample_indices("Training"), vector<Index>({0, 1, 2, 3}));
+    forecasting.scrub_missing_values();
+    EXPECT_EQ(forecasting.get_sample_indices("Training"), vector<Index>({0, 1, 2}));
+    EXPECT_EQ(forecasting.get_used_samples_number(), 3);
+
+    // Tabular: only a row set aside for a missing input comes back, never one the user unused.
+    TabularDataset tabular;
+    read_binary(tabular, csv, tabular_cache);
+    tabular.set_sample_roles("Training");
+    tabular.set_sample_roles({2, 5, 7}, SampleRole::None);
+    tabular.scrub_missing_values();
+    EXPECT_EQ(tabular.get_sample_roles()[2], SampleRole::None);
+    EXPECT_EQ(tabular.get_sample_roles()[5], SampleRole::None);
+    EXPECT_EQ(tabular.get_sample_roles()[7], SampleRole::Training);
+}
+
+TEST(TabularForecasting, CollinearInputsKeepTheInputTarget)
+{
+    TabularDataset dataset(50, {1}, {1});
+    MatrixR raw(50, 2);
+    for (Index row = 0; row < 50; ++row)
+    {
+        const float y = sin(0.3f * float(row));
+        raw.row(row) << y, y + 0.001f * float(row % 3);
+    }
+    dataset.set_data(raw);
+    dataset.set_variable_role(0, "InputTarget");
+    dataset.set_variable_role(1, "Input");
+    dataset.configure_forecasting(3);
+
+    EXPECT_EQ(dataset.unuse_collinear_variables(0.95f), vector<string>({"variable_2"}));
+    EXPECT_EQ(dataset.get_variables()[0].role, VariableRole::InputTarget);
+    EXPECT_EQ(dataset.get_input_shape(), Shape({3, 1}));
+    EXPECT_EQ(dataset.get_target_shape(), Shape({1}));
+}
+
+TEST(TabularForecasting, ChangingInputsKeepsTheMultiStepTargetShape)
+{
+    TabularDataset dataset(20, {2}, {1});
+    MatrixR raw(20, 3);
+    for (Index row = 0; row < 20; ++row)
+    {
+        const float y = float(row * row % 17);
+        raw.row(row) << 2.0f * y + 1.0f, float(row % 2), y;
+    }
+    dataset.set_data(raw);
+    dataset.configure_forecasting(3, 3, true);
+    ASSERT_EQ(dataset.get_target_shape(), Shape({3}));
+
+    EXPECT_EQ(dataset.unuse_least_correlated_variables(1), vector<string>({"variable_2"}));
+    EXPECT_EQ(dataset.get_input_shape(), Shape({3, 1}));
+    EXPECT_EQ(dataset.get_target_shape(), Shape({3}));
+    Batch batch(2, &dataset, {Device::CPU, Type::FP32, 0});
+    EXPECT_NO_THROW(batch.fill({0, 1}, dataset.get_feature_selection()));
+
+    // Input selection goes through set_variable_indices.
+    dataset.set_variable_indices({0, 1}, {2});
+    EXPECT_EQ(dataset.get_input_shape(), Shape({3, 2}));
+    EXPECT_EQ(dataset.get_target_shape(), Shape({3}));
 }
 
 TEST(TabularForecasting, MissingBinaryCacheThrowsForLargeWindowBatches)
@@ -285,7 +434,7 @@ TEST(TabularForecasting, CudaWindowsMatchHostForResidentAndBf16Staging)
             Batch staged(3, &dataset, config, true);
             Batch destination(3, &dataset, config);
             staged.fill(samples, dataset.get_feature_selection(), mode);
-            EXPECT_EQ(staged.device_gather.has_value(), precision == Type::FP32 && mode == FillMode::Validation);
+            EXPECT_EQ(staged.device_gather.has_value(), mode == FillMode::Validation);
             const DeviceStream stream = device::get_compute_stream();
             staged.upload_to_device_batch_async(destination, stream);
             std::array<float, 18> actual_inputs;
@@ -445,7 +594,9 @@ TEST(TabularForecasting, RejectsOverflowingForecastingWindowWithoutChangingShape
     EXPECT_EQ(dataset.get_input_shape(), Shape({2, 2}));
 }
 
-TEST(TabularForecasting, InterpolationRetainsTabularAndSequencePolicies)
+// Interpolation fills along row distance over the rows the samples read: in forecasting,
+// every row inside a used window, including the target column; in tabular, only used rows.
+TEST(TabularForecasting, InterpolationUsesRowDistanceOverTheRowsWindowsRead)
 {
     MatrixR raw(5, 3);
     raw << 0, QUIET_NAN, 100,
@@ -461,12 +612,12 @@ TEST(TabularForecasting, InterpolationRetainsTabularAndSequencePolicies)
         dataset.set_sample_roles(SampleRole::None);
         dataset.set_sample_roles({0, 1, 4}, SampleRole::Training);
         dataset.impute_missing_values_interpolate();
-        EXPECT_FLOAT_EQ(dataset.get_data()(1, 0), forecasting ? 20.0f : 10.0f);
+        EXPECT_FLOAT_EQ(dataset.get_data()(1, 0), forecasting ? 499.5f : 10.0f);
         EXPECT_FLOAT_EQ(dataset.get_data()(0, 1), 5.0f);
-        EXPECT_FLOAT_EQ(dataset.get_data()(4, 1), 5.0f);
+        EXPECT_FLOAT_EQ(dataset.get_data()(4, 1), forecasting ? 999.0f : 5.0f);
         if (forecasting)
         {
-            EXPECT_FLOAT_EQ(dataset.get_data()(1, 2), 120.0f);
+            EXPECT_FLOAT_EQ(dataset.get_data()(1, 2), 549.5f);
             EXPECT_EQ(dataset.get_sample_roles()[1], SampleRole::Training);
         }
         else

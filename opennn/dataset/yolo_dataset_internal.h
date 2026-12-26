@@ -52,20 +52,6 @@ struct YoloImageCacheHeader
     uint8_t pad[16];
 };
 
-struct YoloTargetCacheHeader
-{
-    char magic[8];
-    uint32_t version;
-    uint32_t grid_size;
-    uint32_t boxes_per_cell;
-    uint32_t classes_number;
-    uint64_t samples;
-    uint64_t target_floats;
-    uint64_t anchors_hash;
-    uint64_t anchors_offset;
-    uint64_t targets_offset;
-};
-
 struct YoloBoxesCacheHeader
 {
     char magic[8];
@@ -89,13 +75,12 @@ struct YoloBoxRecord
 #pragma pack(pop)
 
 static_assert(sizeof(YoloImageCacheHeader) == 64);
-static_assert(sizeof(YoloTargetCacheHeader) == 64);
 static_assert(sizeof(YoloBoxesCacheHeader) == 64);
 static_assert(sizeof(YoloBoxRecord) == 20);
 
+// Targets are encoded from the boxes cache on every fill; there is no target cache.
 constexpr uint32_t YOLO_CACHE_VERSION = 3;
 constexpr char YOLO_IMAGE_MAGIC[8] = {'O','P','E','N','N','Y','I','M'};
-constexpr char YOLO_TARGET_MAGIC[8] = {'O','P','E','N','N','Y','T','G'};
 constexpr char YOLO_BOXES_MAGIC[8] = {'O','P','E','N','N','Y','B','X'};
 inline float yolo_iou_wh(const array<float, 2>& box, const array<float, 2>& anchor)
 {

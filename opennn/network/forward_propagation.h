@@ -55,9 +55,7 @@ struct ForwardPropagation
     ForwardPropagation(Index, Network*,
                        ForwardPropagationMode = ForwardPropagationMode::Training,
                        InferenceShapePolicy = {},
-                       bool inputs_pre_scaled = false,
-                       span<const MemoryPoolEntry> co_planned_lifetimes = {},
-                       bool exhaustive_training_plan = false);
+                       bool inputs_pre_scaled = false);
 
     ~ForwardPropagation();
 
@@ -67,11 +65,7 @@ struct ForwardPropagation
     void set(Index, Network*, Buffer* external_storage = nullptr,
              ForwardPropagationMode = ForwardPropagationMode::Training,
              InferenceShapePolicy = {},
-             bool inputs_pre_scaled = false,
-             span<const MemoryPoolEntry> co_planned_lifetimes = {},
-             bool exhaustive_training_plan = false);
-
-    vector<Index> co_planned_offsets;
+             bool inputs_pre_scaled = false);
 
     void stage_position(DeviceStream stream);
 
@@ -191,8 +185,13 @@ private:
 
     friend struct TrainingContext;
 
+    // With a plan (a TrainingContext's training layout), the arena also holds
+    // the backward entries the plan lists, and the plan gets their offsets.
     void set(Index, Network*, Buffer* external_storage,
-             bool inputs_pre_scaled, TrainingArenaPlan&);
+             ForwardPropagationMode, InferenceShapePolicy,
+             bool inputs_pre_scaled, TrainingArenaPlan*);
+
+    void update_conv_workspace_cap(Index largest_layer_bytes);
 
     friend class ChatSession;
     void release_inference_storage();
@@ -224,6 +223,7 @@ private:
     static constexpr uint8_t only_scratch = 2;
     vector<uint8_t> unwritten_outputs;
     vector<Buffer> restored_outputs;
+    bool sets_conv_workspace_cap = false;
 };
 
 }

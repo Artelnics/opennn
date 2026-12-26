@@ -468,10 +468,14 @@ int main(int argc, char* argv[])
                           << " VOC2007 samples to YOLO format in " << labels_dir << "\n";
             }
 
-            if (!voc_class_filter.empty())
+            // Every image in the folder is a sample, and JPEGImages also holds the
+            // images outside the converted set (VOC2012 has 17,125 against 11,540 in
+            // trainval). Link only the converted ones, or the rest train as background.
             {
-                const filesystem::path filtered_images_dir = data_dir / "voc_images_filtered";
+                const filesystem::path filtered_images_dir = data_dir / (labels_dir.filename().string() + "_images");
                 filesystem::create_directories(filtered_images_dir);
+                for (const auto& entry : filesystem::directory_iterator(filtered_images_dir))
+                    if (entry.is_symlink()) filesystem::remove(entry.path());
                 Index linked = 0;
                 for (const auto& entry : filesystem::directory_iterator(labels_dir))
                 {
@@ -483,16 +487,14 @@ int main(int argc, char* argv[])
                         const auto src = images_dir / (stem + ext);
                         if (filesystem::exists(src))
                         {
-                            const auto dst = filtered_images_dir / (stem + ext);
-                            if (!filesystem::exists(dst))
-                                filesystem::create_symlink(src, dst);
+                            filesystem::create_symlink(filesystem::absolute(src), filtered_images_dir / (stem + ext));
                             ++linked;
                             break;
                         }
                     }
                 }
                 images_dir = filtered_images_dir;
-                cout << "Filtered to " << linked << " images containing the requested classes.\n";
+                cout << "Using the " << linked << " images with converted labels.\n";
             }
 
             grid_size = use_v8 ? 20 : 13;

@@ -24,163 +24,9 @@ namespace opennn
 {
 
 #ifndef OPENNN_NO_VISION
-namespace
-{
 
-struct GIoUResult
-{
-    float giou = 0.0f;
-    float iou  = 0.0f;
-    float cx_gradient = 0.0f;
-    float cy_gradient = 0.0f;
-    float w_gradient  = 0.0f;
-    float h_gradient  = 0.0f;
-};
-
-constexpr float INV_PI2 = 4.0f / (numbers::pi_v<float> * numbers::pi_v<float>);
-
-struct GIoUTerms
-{
-    float predicted_left, predicted_right, predicted_top, predicted_bottom;
-    float ground_left, ground_right, ground_top, ground_bottom;
-    float intersection_width_raw, intersection_height_raw;
-    float intersection_width, intersection_height, intersection_area;
-    float union_area, enclosing_width, enclosing_height, enclosing_area;
-    float iou, giou;
-    float dx, dy, rho2, c2;
-    float v_diff, v, alpha;
-};
-
-GIoUTerms yolo_loss_giou_terms(const float* pred, const float* gt)
-{
-    GIoUTerms t;
-    t.predicted_left = pred[0] - 0.5f * pred[2];
-    t.predicted_right = pred[0] + 0.5f * pred[2];
-    t.predicted_top = pred[1] - 0.5f * pred[3];
-    t.predicted_bottom = pred[1] + 0.5f * pred[3];
-    t.ground_left = gt[0] - 0.5f * gt[2];
-    t.ground_right = gt[0] + 0.5f * gt[2];
-    t.ground_top = gt[1] - 0.5f * gt[3];
-    t.ground_bottom = gt[1] + 0.5f * gt[3];
-
-    t.intersection_width_raw = min(t.predicted_right, t.ground_right) - max(t.predicted_left, t.ground_left);
-    t.intersection_height_raw = min(t.predicted_bottom, t.ground_bottom) - max(t.predicted_top, t.ground_top);
-    t.intersection_width = max(0.0f, t.intersection_width_raw);
-    t.intersection_height = max(0.0f, t.intersection_height_raw);
-    t.intersection_area = t.intersection_width * t.intersection_height;
-
-    const float predicted_area = pred[2] * pred[3];
-    const float ground_area = gt[2] * gt[3];
-    t.union_area = predicted_area + ground_area - t.intersection_area;
-
-    t.enclosing_width = max(t.predicted_right, t.ground_right) - min(t.predicted_left, t.ground_left);
-    t.enclosing_height = max(t.predicted_bottom, t.ground_bottom) - min(t.predicted_top, t.ground_top);
-    t.enclosing_area = t.enclosing_width * t.enclosing_height;
-
-    t.iou  = (t.union_area > 0.0f) ? (t.intersection_area / t.union_area) : 0.0f;
-    t.giou = (t.enclosing_area > 0.0f) ? (t.iou - (t.enclosing_area - t.union_area) / t.enclosing_area) : t.iou;
-
-    t.dx   = pred[0] - gt[0];
-    t.dy   = pred[1] - gt[1];
-    t.rho2 = t.dx*t.dx + t.dy*t.dy;
-    t.c2   = t.enclosing_width*t.enclosing_width + t.enclosing_height*t.enclosing_height + EPSILON;
-
-    t.v_diff = atan2f(gt[2], gt[3]) - atan2f(pred[2], pred[3]);
-    t.v     = INV_PI2 * t.v_diff * t.v_diff;
-    t.alpha = (t.union_area > 0.0f) ? t.v / (1.0f - t.iou + t.v + EPSILON) : 0.0f;
-
-    return t;
-}
-
-GIoUResult yolo_loss_giou_forward(const float* pred, const float* gt)
-{
-    const GIoUTerms t = yolo_loss_giou_terms(pred, gt);
-    GIoUResult r;
-    r.iou = t.iou;
-    r.giou = t.giou - (t.rho2/t.c2 + t.alpha*t.v);
-    return r;
-}
-
-GIoUResult yolo_loss_giou_grad(const float* pred, const float* gt)
-{
-    const float predicted_width = pred[2];
-    const float predicted_height = pred[3];
-    const GIoUTerms t = yolo_loss_giou_terms(pred, gt);
-
-    GIoUResult r;
-    r.iou = t.iou;
-    r.giou = t.giou;
-
-    constexpr float corner_eps = 1e-6f;
-    auto max_grad = [&](float a, float b) -> float {
-        if (a > b + corner_eps) return 1.0f;
-        if (a < b - corner_eps) return 0.0f;
-        return 0.5f;
-    };
-    auto min_grad = [&](float a, float b) -> float {
-        if (a < b - corner_eps) return 1.0f;
-        if (a > b + corner_eps) return 0.0f;
-        return 0.5f;
-    };
-
-    const float intersection_alive = (t.intersection_width_raw > 0.0f && t.intersection_height_raw > 0.0f) ? 1.0f : 0.0f;
-    const float d_intersection_left = intersection_alive * -max_grad(t.predicted_left, t.ground_left) * t.intersection_height;
-    const float d_intersection_right = intersection_alive *  min_grad(t.predicted_right, t.ground_right) * t.intersection_height;
-    const float d_intersection_top = intersection_alive * -max_grad(t.predicted_top, t.ground_top) * t.intersection_width;
-    const float d_intersection_bottom = intersection_alive *  min_grad(t.predicted_bottom, t.ground_bottom) * t.intersection_width;
-
-    const float d_enclosing_left = -min_grad(t.predicted_left, t.ground_left) * t.enclosing_height;
-    const float d_enclosing_right =  max_grad(t.predicted_right, t.ground_right) * t.enclosing_height;
-    const float d_enclosing_top = -min_grad(t.predicted_top, t.ground_top) * t.enclosing_width;
-    const float d_enclosing_bottom =  max_grad(t.predicted_bottom, t.ground_bottom) * t.enclosing_width;
-
-    const float d_area_left = -predicted_height;
-    const float d_area_right =  predicted_height;
-    const float d_area_top = -predicted_width;
-    const float d_area_bottom =  predicted_width;
-
-    auto loss_grad_corner = [&](float d_intersection, float d_area, float d_enclosing) -> float
-    {
-        const float d_union = d_area - d_intersection;
-        const float d_iou = (t.union_area > 0.0f) ? ((d_intersection * t.union_area - t.intersection_area * d_union) / (t.union_area * t.union_area)) : 0.0f;
-        const float d_penalty = (t.enclosing_area > 0.0f) ? ((t.union_area * d_enclosing - t.enclosing_area * d_union) / (t.enclosing_area * t.enclosing_area)) : 0.0f;
-        return -d_iou + d_penalty;
-    };
-
-    const float d_loss_left = loss_grad_corner(d_intersection_left, d_area_left, d_enclosing_left);
-    const float d_loss_right = loss_grad_corner(d_intersection_right, d_area_right, d_enclosing_right);
-    const float d_loss_top = loss_grad_corner(d_intersection_top, d_area_top, d_enclosing_top);
-    const float d_loss_bottom = loss_grad_corner(d_intersection_bottom, d_area_bottom, d_enclosing_bottom);
-
-    r.cx_gradient = d_loss_left + d_loss_right;
-    r.cy_gradient = d_loss_top + d_loss_bottom;
-    r.w_gradient  = 0.5f * (d_loss_right - d_loss_left);
-    r.h_gradient  = 0.5f * (d_loss_bottom - d_loss_top);
-
-    const float ic4 = 1.0f / (t.c2 * t.c2);
-
-    const float dew_dcx = max_grad(t.predicted_right, t.ground_right) - min_grad(t.predicted_left, t.ground_left);
-    const float deh_dcy = max_grad(t.predicted_bottom, t.ground_bottom) - min_grad(t.predicted_top, t.ground_top);
-    const float dew_dw  = 0.5f * (max_grad(t.predicted_right, t.ground_right) + min_grad(t.predicted_left, t.ground_left));
-    const float deh_dh  = 0.5f * (max_grad(t.predicted_bottom, t.ground_bottom) + min_grad(t.predicted_top, t.ground_top));
-    r.cx_gradient += (2.0f*t.dx*t.c2 - t.rho2*2.0f*t.enclosing_width*dew_dcx) * ic4;
-    r.cy_gradient += (2.0f*t.dy*t.c2 - t.rho2*2.0f*t.enclosing_height*deh_dcy) * ic4;
-    r.w_gradient  += -t.rho2 * 2.0f*t.enclosing_width*dew_dw * ic4;
-    r.h_gradient  += -t.rho2 * 2.0f*t.enclosing_height*deh_dh * ic4;
-
-    // Aspect-ratio penalty alpha*v with alpha held constant (Zheng et al.):
-    // dv/dw = -2*INV_PI2*dtheta*h/D and dv/dh = +2*INV_PI2*dtheta*w/D.
-    const float aspect_denominator = predicted_width * predicted_width
-                                   + predicted_height * predicted_height + EPSILON;
-    const float aspect_factor = 2.0f * INV_PI2 * t.alpha * t.v_diff / aspect_denominator;
-    r.w_gradient -= aspect_factor * predicted_height;
-    r.h_gradient += aspect_factor * predicted_width;
-
-    return r;
-}
-
-DetectionHeadMetadata get_detection_head_metadata(const Network& network,
-                                                  Index layer_index)
+static DetectionHeadMetadata get_detection_head_metadata(const Network& network,
+                                                         Index layer_index)
 {
     const auto* const head = dynamic_cast<const DetectionHeadEndpoint*>(
         network.get_layer(layer_index).get());
@@ -196,8 +42,8 @@ DetectionHeadMetadata get_detection_head_metadata(const Network& network,
     return metadata;
 }
 
-DetectionHeadMetadata get_loss_head_metadata(const Network& network,
-                                             const vector<Index>& detection_indices)
+static DetectionHeadMetadata get_loss_head_metadata(const Network& network,
+                                                    const vector<Index>& detection_indices)
 {
     throw_if(detection_indices.empty(),
              "YOLO loss requires at least one detection-head endpoint.");
@@ -221,8 +67,6 @@ DetectionHeadMetadata get_loss_head_metadata(const Network& network,
     return first;
 }
 
-}
-
 float yolo_error_kernel(const TensorView& output,
                         const TensorView& target,
                         Index boxes_per_cell,
@@ -230,14 +74,12 @@ float yolo_error_kernel(const TensorView& output,
                         bool sigmoid_classes,
                         YoloLambdas lam)
 {
-    const float lambda_giou      = lam.giou;
-    const float lambda_noobject  = lam.noobj;
-
     const Index values_per_box = 5 + classes_number;
     const Index batch_size = output.get_shape()[0];
     const Index grid_size  = output.get_shape()[1];
     const Index grid_width = output.get_shape()[2];
     const Index channels   = output.get_shape()[3];
+    const float cells = float(grid_size);
 
     const float* out = output.as<float>();
     const float* tgt = target.as<float>();
@@ -255,56 +97,22 @@ float yolo_error_kernel(const TensorView& output,
 
                 for (Index box = 0; box < boxes_per_cell; ++box)
                 {
-                    const Index base = cell + box * values_per_box;
+                    const float* slot_output = out + cell + box * values_per_box;
+                    const float* slot_target = tgt + cell + box * values_per_box;
 
-                    if (tgt[base + 4] >= 0.5f)
+                    if (slot_target[4] >= 0.5f)
                     {
-                        const float inverse_grid = 1.0f / float(grid_size);
-                        const float cell_x = float(col);
-                        const float cell_y = float(row);
-                        const float output_box[4] = {(out[base + 0] + cell_x) * inverse_grid,
-                                                     (out[base + 1] + cell_y) * inverse_grid,
-                                                     out[base + 2],
-                                                     out[base + 3]};
-                        const float target_box[4] = {(tgt[base + 0] + cell_x) * inverse_grid,
-                                                     (tgt[base + 1] + cell_y) * inverse_grid,
-                                                     tgt[base + 2],
-                                                     tgt[base + 3]};
-                        const GIoUResult g = yolo_loss_giou_forward(output_box, target_box);
+                        const YoloObjectLoss loss = yolo_object_slot_loss(
+                            slot_output, slot_target, float(col), float(row), cells,
+                            int(classes_number), sigmoid_classes, lam.focal_gamma);
 
-                        coordinate_loss += 1.0f - g.giou;
-
-                        const float objectness = out[base + 4];
-                        const float objectness_target = tgt[base + 4];
-                        object_loss -= objectness_target * log(objectness + EPSILON)
-                                     + (1.0f - objectness_target) * log(1.0f - objectness + EPSILON);
-
-                        if (sigmoid_classes)
-                        {
-                            for (Index c = 0; c < classes_number; ++c)
-                            {
-                                const float p = out[base + 5 + c];
-                                const float t = tgt[base + 5 + c];
-                                const float target_probability = (t > 0.5f) ? p : 1.0f - p;
-                                const float modulation = powf(1.0f - target_probability, lam.focal_gamma);
-                                class_loss -= modulation * (t * logf(p + EPSILON)
-                                                            + (1.0f - t) * logf(1.0f - p + EPSILON));
-                            }
-                        }
-                        else
-                        {
-                            for (Index c = 0; c < classes_number; ++c)
-                                if (tgt[base + 5 + c] > 0.0f)
-                                    class_loss -= log(out[base + 5 + c] + EPSILON);
-                        }
+                        coordinate_loss += loss.box;
+                        object_loss += loss.objectness;
+                        class_loss += loss.classes;
                     }
-                    else if (tgt[base + 4] > -0.5f)
+                    else if (slot_target[4] > -0.5f)
                     {
-                        const float objectness = out[base + 4];
-                        const float weight = (lam.obj_focal_gamma > 0.0f)
-                                           ? powf(objectness, lam.obj_focal_gamma)
-                                           : 1.0f;
-                        const float term = -weight * logf(1.0f - objectness + EPSILON);
+                        const float term = -yolo_background_log_likelihood(slot_output[4], lam.obj_focal_gamma, 1.0f);
 
                         // Kahan compensated summation: thousands of small
                         // background terms would otherwise lose float precision.
@@ -316,9 +124,9 @@ float yolo_error_kernel(const TensorView& output,
                 }
             }
 
-    return lambda_giou * coordinate_loss
+    return lam.giou * coordinate_loss
          + object_loss
-         + lambda_noobject * noobject_loss
+         + lam.noobj * noobject_loss
          + lam.cls * class_loss;
 }
 
@@ -334,15 +142,12 @@ void yolo_gradient_kernel(const TensorView& output,
                           float inv_batch,
                           YoloLambdas lam)
 {
-    const float lambda_giou      = lam.giou;
-    const float lambda_noobject  = lam.noobj;
-    constexpr float grad_clip = 10.0f;
-
     const Index values_per_box = 5 + classes_number;
     const Index batch_size = output.get_shape()[0];
     const Index grid_size  = output.get_shape()[1];
     const Index grid_width = output.get_shape()[2];
     const Index channels   = output.get_shape()[3];
+    const float cells = float(grid_size);
 
     const float* out = output.as<float>();
     const float* tgt = target.as<float>();
@@ -361,75 +166,11 @@ void yolo_gradient_kernel(const TensorView& output,
                     const Index base = cell + box * values_per_box;
 
                     if (tgt[base + 4] >= 0.5f)
-                    {
-                        const float output_box[4] = {(out[base + 0] + float(col)) / float(grid_size),
-                                                     (out[base + 1] + float(row)) / float(grid_size),
-                                                     out[base + 2],
-                                                     out[base + 3]};
-                        const float target_box[4] = {(tgt[base + 0] + float(col)) / float(grid_size),
-                                                     (tgt[base + 1] + float(row)) / float(grid_size),
-                                                     tgt[base + 2],
-                                                     tgt[base + 3]};
-                        const GIoUResult g = yolo_loss_giou_grad(output_box, target_box);
-
-                        const float scale = lambda_giou * inv_batch;
-                        delta[base + 0] = scale * clamp(g.cx_gradient, -grad_clip, grad_clip) / float(grid_size);
-                        delta[base + 1] = scale * clamp(g.cy_gradient, -grad_clip, grad_clip) / float(grid_size);
-                        delta[base + 2] = scale * clamp(g.w_gradient,  -grad_clip, grad_clip);
-                        delta[base + 3] = scale * clamp(g.h_gradient,  -grad_clip, grad_clip);
-                        {
-                            const float objectness = out[base + 4];
-                            const float objectness_target = tgt[base + 4];
-                            delta[base + 4] = (objectness - objectness_target)
-                                            / (objectness * (1.0f - objectness) + EPSILON)
-                                            * inv_batch;
-                        }
-
-                        if (sigmoid_classes)
-                        {
-                            for (Index c = 0; c < classes_number; ++c)
-                            {
-                                const float p = out[base + 5 + c];
-                                const float t = tgt[base + 5 + c];
-                                const float target_probability = (t > 0.5f) ? p : 1.0f - p;
-                                const float modulation = powf(1.0f - target_probability, lam.focal_gamma);
-                                delta[base + 5 + c] = lam.cls * modulation * (p - t)
-                                                    / (p * (1.0f - p) + EPSILON)
-                                                    * inv_batch;
-                            }
-                        }
-                        else
-                        {
-                            for (Index c = 0; c < classes_number; ++c)
-                            {
-                                const float class_target = tgt[base + 5 + c];
-                                if (class_target > 0.0f)
-                                    delta[base + 5 + c] = lam.cls
-                                                        * (-class_target / (out[base + 5 + c] + EPSILON))
-                                                        * inv_batch;
-                            }
-                        }
-                    }
+                        yolo_object_slot_gradient(out + base, tgt + base, float(col), float(row), cells,
+                                                  int(classes_number), sigmoid_classes, inv_batch, lam,
+                                                  delta + base);
                     else if (tgt[base + 4] > -0.5f)
-                    {
-                        const float objectness = out[base + 4];
-                        const float focal_exponent = lam.obj_focal_gamma;
-
-                        float probability_gradient;
-                        if (focal_exponent == 0.0f)
-                            probability_gradient = lambda_noobject * objectness
-                                                 / (objectness * (1.0f - objectness) + EPSILON);
-                        else
-                        {
-                            const float complement = max(1.0f - objectness, EPSILON);
-                            const float floored_objectness = max(objectness, EPSILON);
-                            probability_gradient = lambda_noobject
-                                                 * powf(floored_objectness, focal_exponent - 1.0f)
-                                                 * (-focal_exponent * logf(complement) + objectness / complement);
-                        }
-
-                        delta[base + 4] = probability_gradient * inv_batch;
-                    }
+                        delta[base + 4] = yolo_background_slot_gradient(out[base + 4], inv_batch, lam);
                 }
             }
 }
@@ -580,24 +321,6 @@ static float iou_cxcywh(float cx1, float cy1, float w1, float h1,
     return inter / (w1*h1 + w2*h2 - inter + 1e-7f);
 }
 
-static std::array<float, 4> dfl_decode_box(const float* box_logits, Index reg_max, Index col, Index row, Index G)
-{
-    const float inv_g   = 1.0f / float(G);
-
-    if (reg_max <= 1)
-        return {(float(col) + box_logits[0]) * inv_g, (float(row) + box_logits[1]) * inv_g,
-                box_logits[2], box_logits[3]};
-
-    const float cell_cx = (float(col) + 0.5f) * inv_g;
-    const float cell_cy = (float(row) + 0.5f) * inv_g;
-    const float d_l = dfl_decode(box_logits + 0          , reg_max);
-    const float d_t = dfl_decode(box_logits + reg_max     , reg_max);
-    const float d_r = dfl_decode(box_logits + 2 * reg_max , reg_max);
-    const float d_b = dfl_decode(box_logits + 3 * reg_max , reg_max);
-    return {cell_cx + (d_r - d_l) * inv_g * 0.5f, cell_cy + (d_b - d_t) * inv_g * 0.5f,
-            (d_l + d_r) * inv_g, (d_t + d_b) * inv_g};
-}
-
 static TalResult tal_assign_head(const TensorView& output,
                                   const float* gt_list,
                                   Index batch_size, Index G, Index C,
@@ -733,7 +456,7 @@ static float yolo_v8_error_kernel_tal(const TensorView& output,
                     gt_cls = Index(gr[4]) - 1;
 
                     const auto predicted_box = dfl_decode_box(out + base_o, reg_max, col, row, G);
-                    coord_loss += 1.0f - yolo_loss_giou_forward(predicted_box.data(), gr).giou;
+                    coord_loss += 1.0f - yolo_ciou(predicted_box.data(), gr);
 
                     if (reg_max > 1)
                     {
@@ -781,8 +504,6 @@ static void yolo_v8_gradient_kernel_tal(const TensorView& output,
                                          YoloLambdas lam,
                                          Index reg_max = 1)
 {
-    constexpr float grad_clip = 10.0f;
-
     const float* out   = output.as<float>();
     float*       delta = output_delta.as<float>();
     const float inv_g  = 1.0f / float(G);
@@ -814,7 +535,7 @@ static void yolo_v8_gradient_kernel_tal(const TensorView& output,
                     gt_cls = Index(gr[4]) - 1;
 
                     const auto predicted_box = dfl_decode_box(out + base_o, reg_max, col, row, G);
-                    const GIoUResult gr_res = yolo_loss_giou_grad(predicted_box.data(), gr);
+                    const YoloBoxGradient box_gradient = yolo_ciou_gradient(predicted_box.data(), gr);
 
                     if (reg_max > 1)
                     {
@@ -823,10 +544,10 @@ static void yolo_v8_gradient_kernel_tal(const TensorView& output,
                             dfl_targets(gr, col, row, G, inv_g, reg_max);
                         const float* const d_tgts = targets.distance;
 
-                        const float cx_g = clamp(gr_res.cx_gradient, -grad_clip, grad_clip);
-                        const float cy_g = clamp(gr_res.cy_gradient, -grad_clip, grad_clip);
-                        const float w_g  = clamp(gr_res.w_gradient,  -grad_clip, grad_clip);
-                        const float h_g  = clamp(gr_res.h_gradient,  -grad_clip, grad_clip);
+                        const float cx_g = yolo_clip_gradient(box_gradient.cx);
+                        const float cy_g = yolo_clip_gradient(box_gradient.cy);
+                        const float w_g  = yolo_clip_gradient(box_gradient.w);
+                        const float h_g  = yolo_clip_gradient(box_gradient.h);
                         const float d_ciou_dd[4] = {
                             cx_g * (-inv_g * 0.5f) + w_g * inv_g,
                             cy_g * (-inv_g * 0.5f) + h_g * inv_g,
@@ -872,10 +593,10 @@ static void yolo_v8_gradient_kernel_tal(const TensorView& output,
                     }
                     else
                     {
-                        delta[base_o+0] = box_s * inv_g * clamp(gr_res.cx_gradient, -grad_clip, grad_clip);
-                        delta[base_o+1] = box_s * inv_g * clamp(gr_res.cy_gradient, -grad_clip, grad_clip);
-                        delta[base_o+2] = box_s * clamp(gr_res.w_gradient, -grad_clip, grad_clip);
-                        delta[base_o+3] = box_s * clamp(gr_res.h_gradient, -grad_clip, grad_clip);
+                        delta[base_o+0] = box_s * inv_g * yolo_clip_gradient(box_gradient.cx);
+                        delta[base_o+1] = box_s * inv_g * yolo_clip_gradient(box_gradient.cy);
+                        delta[base_o+2] = box_s * yolo_clip_gradient(box_gradient.w);
+                        delta[base_o+3] = box_s * yolo_clip_gradient(box_gradient.h);
                     }
                 }
 
@@ -1115,7 +836,7 @@ void yolo_error_gpu_accumulate(const ForwardPropagation& forward_propagation,
             yolo_error_cuda(head_output.as<float>(), head_target.as<float>(), error_accum,
                             to_int(batch_size), to_int(grid_size), to_int(boxes_per_head),
                             to_int(values_per_box), to_int(classes_number),
-                            sigmoid_classes ? 1 : 0, lam.giou, lam.noobj, lam.cls, lam.focal_gamma, lam.obj_focal_gamma);
+                            sigmoid_classes ? 1 : 0, lam);
         });
 }
 
@@ -1169,8 +890,7 @@ void yolo_gradient_gpu_multi(const ForwardPropagation& forward_propagation,
                                head_delta.as<float>(),
                                to_int(batch_size), to_int(grid_size), to_int(boxes_per_head),
                                to_int(values_per_box), to_int(classes_number),
-                               sigmoid_classes ? 1 : 0, inv_batch,
-                               lam.giou, lam.noobj, lam.cls, lam.focal_gamma, lam.obj_focal_gamma);
+                               sigmoid_classes ? 1 : 0, inv_batch, lam);
         });
 }
 
@@ -1438,11 +1158,11 @@ TensorView Loss::get_class_weights(const TensorView& input) const
     return TensorView(class_weights_device.data(), {classes_number}, Type::FP32, Device::CUDA);
 }
 
+// Per-element scratch of the error, before its reduction floats. The 3-D
+// cross-entropy needs none: its kernel reduces straight into those floats.
 Index Loss::error_workspace_floats(const TensorView& input) const
 {
-    return (error == Error::CrossEntropy3d)
-        ? 3 * (input.size() / input.get_shape().back())
-        : input.size();
+    return error == Error::CrossEntropy3d ? 0 : input.size();
 }
 
 float* Loss::ensure_error_workspace(Buffer& storage,
@@ -1458,24 +1178,6 @@ float* Loss::ensure_error_workspace(Buffer& storage,
                              (workspace_floats + reduction_floats)
                                  * Index(sizeof(float)),
                              format("batch={}", batch_samples));
-    return storage.as<float>();
-}
-
-// Every error writes its per-element terms and reduces them into the three
-// floats after them. The fused 3-D cross-entropy metrics kernel reduces
-// directly into those three scalars: its per-token scratch was left in this
-// allocation by the generic error path, but is neither read nor written here.
-float* Loss::ensure_metrics_workspace(Buffer& storage,
-                                      const TensorView& input,
-                                      Index batch_samples) const
-{
-    if (error != Error::CrossEntropy3d)
-        return ensure_error_workspace(storage, input, batch_samples, 3);
-
-    storage.grow_to(3 * Index(sizeof(float)));
-    memory_debug::record("loss", "ForwardPropagation::loss_workspace",
-                         3 * Index(sizeof(float)),
-                         format("batch={}", batch_samples));
     return storage.as<float>();
 }
 
@@ -1524,12 +1226,9 @@ Loss::EvaluationResult Loss::calculate_error(const Batch& batch,
     case CrossEntropy3d:
     {
         Index correct_tokens = 0;
-        float* const reduction_device = workspace_device
-            ? workspace_device + error_workspace_floats(input)
-            : nullptr;
         cross_entropy_3d(input, target, result.error,
                          result.active_tokens_count, correct_tokens,
-                         workspace_device, reduction_device);
+                         workspace_device);
         result.accuracy = result.active_tokens_count > 0
             ? float(correct_tokens) / float(result.active_tokens_count)
             : 0.0f;
@@ -1569,10 +1268,10 @@ bool Loss::calculate_error_device_metrics(const Batch& batch,
     const TensorView target = batch.get_targets();
     if (input.empty() || target.empty()) return false;
 
-    float* const workspace = ensure_metrics_workspace(forward_propagation.loss_workspace,
-                                                      input, batch.get_batch_size());
-    float* const results_device =
-        workspace + (error == Error::CrossEntropy3d ? 0 : error_workspace_floats(input));
+    // Every error writes its per-element terms and reduces them into the three floats after them.
+    float* const workspace = ensure_error_workspace(forward_propagation.loss_workspace,
+                                                    input, batch.get_batch_size(), 3);
+    float* const results_device = workspace + error_workspace_floats(input);
     cublasHandle_t handle = device::get_cublas_handle();
 
     enum class Reduction { Absolute, Squared };

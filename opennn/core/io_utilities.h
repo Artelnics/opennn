@@ -24,15 +24,17 @@ vector<filesystem::path> list_files(const filesystem::path& directory,
                                     std::function<bool(const filesystem::path&)> predicate);
 vector<filesystem::path> list_directories(const filesystem::path& directory,
                                           std::function<bool(const filesystem::path&)> predicate);
-bool is_file_current(const filesystem::path& file,
-                     const vector<filesystem::path>& sources,
-                     uintmax_t expected_size = 0);
 
 // Throws before a long write that will not fit: without it the write fails part
 // way with a stream error. Does nothing when the free space cannot be read.
 void throw_if_not_enough_disk_space(const filesystem::path& directory,
                                     uintmax_t required_bytes,
                                     string_view purpose);
+
+// Host RAM that new allocations can take without swapping, including the page
+// cache the system can reclaim: MemAvailable on Linux, free plus inactive pages
+// on macOS, ullAvailPhys on Windows. Throws when the system cannot tell.
+size_t available_host_memory();
 
 class FileReader
 {

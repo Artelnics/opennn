@@ -17,29 +17,13 @@ void unpack_image_pixels_cuda(const uint8_t* input, void* output, bool output_bf
                                Index count, int channels, const float* scale,
                                const float* offset, cudaStream_t stream);
 
-void gather_rows_cuda(const float* matrix, const int* row_indices, void* out, const bool out_bf16,
-                      const Index n_rows, const Index n_cols,
-                      const Index matrix_cols, const Index col_offset,
-                      cudaStream_t stream = nullptr);
-
-struct WindowLayout
-{
-    Index batch = 0;
-    Index past = 0;
-    Index matrix_cols = 0;
-    Index matrix_rows = 0;
-};
-
-void gather_window_inputs_cuda(const float* matrix, const int* start_rows, float* out,
-                               const WindowLayout& window,
-                               const Index features, const Index col_offset,
-                               cudaStream_t stream = nullptr);
-
-void gather_window_targets_cuda(const float* matrix, const int* start_rows, float* out,
-                                const WindowLayout& window,
-                                const Index future, const Index target_cols,
-                                const bool multi_target, const Index col_offset,
-                                cudaStream_t stream = nullptr);
+// Each of `samples` outputs holds `steps` rows from its start row plus
+// row_offset, `features` contiguous columns from col_offset, step-major unless
+// feature_major; rows past the end of the matrix are zero.
+void gather_window_cuda(const float* matrix, Index matrix_rows, Index matrix_cols,
+                        const int* starts, Index samples, Index features,
+                        Index col_offset, Index row_offset, Index steps,
+                        bool feature_major, void* out, bool out_bf16, cudaStream_t stream);
 
 #endif
 

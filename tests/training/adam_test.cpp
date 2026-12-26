@@ -3,6 +3,7 @@
 
 #include "tests/common/pch.h"
 #include "opennn/core/configuration.h"
+#include "opennn/core/json.h"
 #include "opennn/core/random_utilities.h"
 #include "opennn/dataset/tabular_dataset.h"
 #include "opennn/dataset/text_dataset.h"
@@ -12,6 +13,7 @@
 #include "opennn/training/adam.h"
 #include "opennn/training/training.h"
 #include "opennn/core/device_backend.h"
+#include "opennn/core/io_utilities.h"
 
 #include "tests/common/test_helpers.h"
 #include "gtest/gtest.h"
@@ -89,6 +91,75 @@ namespace
         error_code error;
         filesystem::remove(file_path, error);
         filesystem::remove_all(file_path + ".cache", error);
+    }
+
+    // Runs the automatic batch-size search with a chosen memory budget.
+    class BatchCapacityProbe final : public Optimizer
+    {
+    public:
+        using Optimizer::Optimizer;
+
+        Index capacity(Index available_bytes) const { return fit_batch_size(available_bytes); }
+
+        bool supports_cuda_graph() const noexcept override { return true; }
+    };
+
+    // 120 training samples of 64 inputs; the other samples have the given role.
+    struct CapacityProblem
+    {
+        TabularDataset dataset;
+        ApproximationNetwork network;
+        Loss loss;
+
+        CapacityProblem(Index other_samples, SampleRole other_role)
+            : dataset(120 + other_samples, {64}, {1}),
+              network({64}, {8}, {1}),
+              loss(&network, &dataset)
+        {
+            dataset.set_data_random();
+            dataset.set_sample_roles(SampleRole::Training);
+            for (Index i = 120; i < 120 + other_samples; ++i)
+                dataset.set_sample_role(i, other_role);
+            loss.set_error(Loss::Error::MeanSquaredError);
+        }
+    };
+
+    // The capacity for budgets from 4 KiB to 64 MiB in 10 % steps; -1 where
+    // not even one sample fits. Fitting budgets must follow the failing ones,
+    // and the capacity can only grow with the budget.
+    vector<Index> capacities(const BatchCapacityProbe& probe)
+    {
+        vector<Index> result;
+        for (double bytes = 4096.0; bytes < 64.0 * 1024.0 * 1024.0; bytes *= 1.1)
+        {
+            try
+            {
+                result.push_back(probe.capacity(Index(bytes)));
+            }
+            catch (const exception&)
+            {
+                EXPECT_TRUE(result.empty() || result.back() == -1) << "a larger budget failed";
+                result.push_back(-1);
+            }
+        }
+
+        for (size_t i = 1; i < result.size(); ++i)
+            EXPECT_LE(result[i - 1], result[i]) << "budget step " << i;
+        return result;
+    }
+
+    // Capacities with an extra memory cost never exceed those without it, and
+    // some budget must show the cost.
+    void expect_smaller_somewhere(const vector<Index>& with_cost, const vector<Index>& without_cost)
+    {
+        ASSERT_EQ(with_cost.size(), without_cost.size());
+        bool smaller = false;
+        for (size_t i = 0; i < with_cost.size(); ++i)
+        {
+            EXPECT_LE(with_cost[i], without_cost[i]) << "budget step " << i;
+            smaller = smaller || with_cost[i] < without_cost[i];
+        }
+        EXPECT_TRUE(smaller);
     }
 }
 
@@ -229,7 +300,7 @@ static void expect_training_augmentation_replay(Device device)
     policy.horizontal_translation_maximum = 2.0f;
     dataset.set_augmentation_policy(policy);
     const auto features = dataset.get_feature_indices(VariableRole::Input);
-    const auto train = [&](Index workers, bool graph)
+    const auto train = [&](bool graph)
     {
         set_seed(43);
         dataset.set_augmentation_epoch(99);
@@ -241,7 +312,6 @@ static void expect_training_augmentation_replay(Device device)
         optimizer->set_loss_goal(-1.0f);
         optimizer->set_display(false);
         optimizer->set_shuffle(false);
-        optimizer->set_workers_number(workers);
         optimizer->set_cuda_graph(graph);
         vector<vector<float>> epochs;
         optimizer->post_epoch_callback = [&](Index epoch, float, float, Network*)
@@ -256,11 +326,11 @@ static void expect_training_augmentation_replay(Device device)
         network.copy_parameters_host();
         return pair{epochs, VectorR(network.get_parameters_map())};
     };
-    const auto expected = train(1, false);
+    const auto expected = train(false);
     ASSERT_EQ(expected.first.size(), 3u);
     EXPECT_NE(expected.first[0], expected.first[1]);
     EXPECT_NE(expected.first[1], expected.first[2]);
-    const auto replay = train(3, device == Device::CUDA);
+    const auto replay = train(device == Device::CUDA);
     EXPECT_EQ(replay.first, expected.first);
     EXPECT_TRUE(replay.second.isApprox(expected.second, 1e-5f));
 }
@@ -431,15 +501,18 @@ static void expect_graph_replay_matches_eager_training(Type dtype)
     if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
     if (dtype == Type::BF16 && device::cuda_compute_capability() < 80)
         GTEST_SKIP() << "BF16 requires an Ampere or newer CUDA device.";
-    const ScopedEnvironmentVariable graph_group_size("OPENNN_RNN_GRAPH_GROUP", "8");
     Configuration::instance().set(Device::CUDA, dtype);
+
+    // Batches above 64 samples train two per graph launch.
+    constexpr Index batch_size = 65;
+    constexpr Index samples = 5 * batch_size + 1;
 
     for (bool resident : {false, true})
     {
         SCOPED_TRACE(testing::Message() << "resident=" << resident);
-        TabularDataset dataset(35, {2}, {1});
-        MatrixR values(35, 3);
-        for (Index i = 0; i < 35; ++i)
+        TabularDataset dataset(samples, {2}, {1});
+        MatrixR values(samples, 3);
+        for (Index i = 0; i < samples; ++i)
             values.row(i) << float(i % 7) / 8.0f, float(i % 5) / 8.0f,
                              float(i % 3) / 4.0f;
         dataset.set_data(values);
@@ -457,7 +530,7 @@ static void expect_graph_replay_matches_eager_training(Type dtype)
             Loss loss(&network, &dataset);
             loss.set_error(Loss::Error::MeanSquaredError);
             Adam optimizer(&loss);
-            optimizer.set_batch_size(2);
+            optimizer.set_batch_size(batch_size);
             optimizer.set_maximum_epochs(3);
             optimizer.set_display(false);
             optimizer.set_shuffle(false);
@@ -495,6 +568,116 @@ TEST_F(AdamTest, GroupedAndTailGraphUpdatesMatchEagerBF16)
     expect_graph_replay_matches_eager_training(Type::BF16);
 }
 
+// Graph slots take forecasting windows from a resident gather or from host
+// staging, and validation reuses the first slot. A resident BF16 window once
+// declined the gather, and the graph then trained on slots nothing wrote.
+static void expect_forecasting_graph_replay_matches_eager_training(Type dtype)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+    if (dtype == Type::BF16 && device::cuda_compute_capability() < 80)
+        GTEST_SKIP() << "BF16 requires an Ampere or newer CUDA device.";
+    Configuration::instance().set(Device::CUDA, dtype);
+
+    // Batches above 64 samples train two per graph launch. About 155 training
+    // windows give two full batches and a tail; 70 validation windows give a
+    // full batch, which reuses the first slot, and a tail.
+    constexpr Index batch_size = 65;
+    constexpr Index rows = 230;
+    constexpr Index validation_samples = batch_size + 5;
+
+    for (bool resident : {false, true})
+    {
+        SCOPED_TRACE(testing::Message() << "resident=" << resident);
+        TabularDataset dataset(rows, {2}, {1});
+        MatrixR values(rows, 3);
+        for (Index i = 0; i < rows; ++i)
+            values.row(i) << float(i % 7) / 8.0f, float(i % 5) / 8.0f,
+                             float(i % 3) / 4.0f;
+        dataset.set_data(values);
+        dataset.configure_forecasting(3);
+        dataset.set_variable_scalers("None");
+        dataset.set_sample_roles(SampleRole::Training);
+        const Index samples = dataset.get_samples_number();
+        for (Index i = samples - validation_samples; i < samples; ++i)
+            dataset.set_sample_role(i, SampleRole::Validation);
+        if (resident) dataset.set_storage_mode(Dataset::StorageMode::GPUPersistantData);
+
+        set_seed(31);
+        ForecastingNetwork eager_network(dataset.get_input_shape(), {4}, dataset.get_target_shape(),
+                                         ForecastingNetwork::Cell::LSTM);
+        ForecastingNetwork graph_network(dataset.get_input_shape(), {4}, dataset.get_target_shape(),
+                                         ForecastingNetwork::Cell::LSTM);
+        graph_network.set_parameters(VectorR(eager_network.get_parameters_map()));
+
+        const auto train = [&](ForecastingNetwork& network, bool graph)
+        {
+            Loss loss(&network, &dataset);
+            loss.set_error(Loss::Error::MeanSquaredError);
+            Adam optimizer(&loss);
+            optimizer.set_batch_size(batch_size);
+            optimizer.set_maximum_epochs(3);
+            optimizer.set_display(false);
+            optimizer.set_shuffle(false);
+            optimizer.set_restore_best(false);
+            optimizer.set_cuda_graph(graph);
+            const TrainingResult result = optimizer.train();
+            EXPECT_FALSE(optimizer.get_cuda_graph_capture_failed());
+            return result;
+        };
+
+        const TrainingResult eager = train(eager_network, false);
+        const TrainingResult graph = train(graph_network, true);
+        ASSERT_EQ(graph.get_epochs_number(), eager.get_epochs_number());
+        for (Index epoch = 0; epoch < eager.get_epochs_number(); ++epoch)
+        {
+            EXPECT_NEAR(graph.training_error_history(epoch), eager.training_error_history(epoch),
+                        1.0e-4f * max(1.0f, abs(eager.training_error_history(epoch))));
+            EXPECT_NEAR(graph.validation_error_history(epoch), eager.validation_error_history(epoch),
+                        1.0e-4f * max(1.0f, abs(eager.validation_error_history(epoch))));
+        }
+        EXPECT_TRUE(logical_parameters_are_approx(
+            eager_network.get_parameter_specs(), VectorR(eager_network.get_parameters_map()),
+            VectorR(graph_network.get_parameters_map()), dtype == Type::BF16 ? 2.0e-4f : 2.0e-5f));
+    }
+}
+
+TEST_F(AdamTest, ForecastingGraphUpdatesMatchEagerFP32)
+{
+    expect_forecasting_graph_replay_matches_eager_training(Type::FP32);
+}
+
+TEST_F(AdamTest, ForecastingGraphUpdatesMatchEagerBF16)
+{
+    expect_forecasting_graph_replay_matches_eager_training(Type::BF16);
+}
+
+// With fewer training samples than a batch, validation batches come from their
+// own pool, which holds one batch while it waits for the next.
+TEST_F(AdamTest, OwnValidationPoolValidatesSeveralBatchesGPU)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+    Configuration::instance().set(Device::CUDA, Type::FP32);
+
+    set_seed(43);
+    TabularDataset dataset(23, {2}, {1});
+    dataset.set_data_random();
+    dataset.set_sample_roles(SampleRole::Validation);
+    for (Index i = 0; i < 3; ++i)
+        dataset.set_sample_role(i, SampleRole::Training);
+
+    ApproximationNetwork network({2}, {4}, {1});
+    Loss loss(&network, &dataset);
+    loss.set_error(Loss::Error::MeanSquaredError);
+    Adam optimizer(&loss);
+    optimizer.set_batch_size(4);
+    optimizer.set_maximum_epochs(2);
+    optimizer.set_display(false);
+
+    const TrainingResult result = optimizer.train();
+    ASSERT_EQ(result.get_epochs_number(), 2);
+    EXPECT_TRUE(isfinite(result.validation_error_history(1)));
+}
+
 static void expect_prefetch_matches_synchronized_training(Type dtype)
 {
     if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
@@ -520,13 +703,12 @@ static void expect_prefetch_matches_synchronized_training(Type dtype)
         set_seed(41);
         ApproximationNetwork reference({2}, {7}, {1});
         const VectorR initial_parameters = reference.get_parameters_map();
-        const auto train = [&](ApproximationNetwork& network, int pool, int device_pool, bool synchronize)
+        const auto train = [&](ApproximationNetwork& network, int device_pool, bool synchronize)
         {
             Loss loss(&network, &dataset);
             loss.set_error(Loss::Error::MeanSquaredError);
             Adam optimizer(&loss);
             optimizer.set_batch_size(4);
-            optimizer.set_batch_pool_size(pool);
             optimizer.set_device_batch_pool_size(device_pool);
             optimizer.set_maximum_epochs(3);
             optimizer.set_display(false);
@@ -538,13 +720,13 @@ static void expect_prefetch_matches_synchronized_training(Type dtype)
                 { device::synchronize(device::get_compute_stream()); };
             return optimizer.train();
         };
-        const TrainingResult expected = train(reference, 1, 1, true);
-        for (const auto [pool, device_pool] : {pair{1, 1}, pair{2, 3}, pair{3, 2}, pair{3, 6}, pair{6, 3}})
+        const TrainingResult expected = train(reference, 1, true);
+        for (const int device_pool : {1, 2, 3, 6})
         {
-            SCOPED_TRACE(testing::Message() << "pool=" << pool << " device_pool=" << device_pool);
+            SCOPED_TRACE(testing::Message() << "device_pool=" << device_pool);
             ApproximationNetwork pipelined({2}, {7}, {1});
             pipelined.set_parameters(initial_parameters);
-            const TrainingResult actual = train(pipelined, pool, device_pool, false);
+            const TrainingResult actual = train(pipelined, device_pool, false);
             ASSERT_EQ(actual.get_epochs_number(), expected.get_epochs_number());
             EXPECT_TRUE(actual.training_error_history.isApprox(expected.training_error_history, 1.0e-4f));
             EXPECT_TRUE(actual.validation_error_history.isApprox(expected.validation_error_history, 1.0e-4f));
@@ -1245,7 +1427,6 @@ TEST_F(AdamTest, Determinism)
     loss_first.set_error(Loss::Error::MeanSquaredError);
     Adam adam_first(&loss_first);
     adam_first.set_batch_size(16);
-    adam_first.set_workers_number(1);
     adam_first.set_maximum_epochs(50);
     adam_first.set_display(false);
     const type error_first = adam_first.train().get_training_error();
@@ -1259,7 +1440,6 @@ TEST_F(AdamTest, Determinism)
     loss_second.set_error(Loss::Error::MeanSquaredError);
     Adam adam_second(&loss_second);
     adam_second.set_batch_size(16);
-    adam_second.set_workers_number(1);
     adam_second.set_maximum_epochs(50);
     adam_second.set_display(false);
     const type error_second = adam_second.train().get_training_error();
@@ -1284,7 +1464,6 @@ TEST_F(AdamTest, RepeatedTrainingResetsState)
 
     Adam adam(&loss);
     adam.set_batch_size(16);
-    adam.set_workers_number(1);
     adam.set_maximum_epochs(20);
     adam.set_display(false);
 
@@ -1296,4 +1475,97 @@ TEST_F(AdamTest, RepeatedTrainingResetsState)
     const float second_error = adam.train().get_training_error();
 
     EXPECT_FLOAT_EQ(first_error, second_error);
+}
+
+TEST_F(AdamTest, JsonKeepsTheSettingsThatChangeTheTrainedModel)
+{
+    Adam adam;
+    adam.set_validation_period(5);
+    adam.set_restore_best(false);
+    adam.set_refit_scaling(false);
+    adam.set_shuffle(false);
+
+    Json written;
+    adam.to_JSON(written);
+    const Json& settings = written.at("Adam");
+    EXPECT_EQ(settings.at("ValidationPeriod").as_long(), 5);
+    EXPECT_FALSE(settings.at("RestoreBest").as_bool());
+    EXPECT_FALSE(settings.at("RefitScaling").as_bool());
+    EXPECT_FALSE(settings.at("Shuffle").as_bool());
+
+    Adam loaded;
+    loaded.from_JSON(Json::parse(written.dump()));
+    Json rewritten;
+    loaded.to_JSON(rewritten);
+    EXPECT_EQ(rewritten.dump(), written.dump());
+
+    // A file written before these keys existed keeps the defaults.
+    Json older = Json::parse(written.dump());
+    std::erase_if(older["Adam"].as_object(), [](const auto& member)
+    {
+        return member.first == "ValidationPeriod" || member.first == "RestoreBest"
+            || member.first == "RefitScaling" || member.first == "Shuffle";
+    });
+    Adam from_older;
+    from_older.from_JSON(older);
+    Json defaults;
+    from_older.to_JSON(defaults);
+    EXPECT_EQ(defaults.at("Adam").at("ValidationPeriod").as_long(), 1);
+    EXPECT_TRUE(defaults.at("Adam").at("RestoreBest").as_bool());
+    EXPECT_TRUE(defaults.at("Adam").at("RefitScaling").as_bool());
+    EXPECT_TRUE(defaults.at("Adam").at("Shuffle").as_bool());
+}
+
+TEST_F(AdamTest, AutomaticBatchSizeGrowsWithMemoryAndCountsValidationCPU)
+{
+    EXPECT_GT(available_host_memory(), size_t(0));
+
+    set_seed(5);
+    CapacityProblem validated(10, SampleRole::Validation);
+    CapacityProblem unvalidated(10, SampleRole::None);
+    const BatchCapacityProbe validated_probe(&validated.loss);
+    const BatchCapacityProbe unvalidated_probe(&unvalidated.loss);
+
+    // No budget leaves room for the fixed memory.
+    EXPECT_ANY_THROW(validated_probe.capacity(0));
+
+    // Enough memory takes every training sample in one batch.
+    EXPECT_EQ(validated_probe.capacity(Index(1) << 40), 120);
+    EXPECT_EQ(unvalidated_probe.capacity(Index(1) << 40), 120);
+
+    const Index automatic = unvalidated_probe.get_maximum_batch_size();
+    EXPECT_GE(automatic, 1);
+    EXPECT_LE(automatic, 120);
+
+    // A batch larger than the 10 validation samples also needs a validation run.
+    expect_smaller_somewhere(capacities(validated_probe), capacities(unvalidated_probe));
+}
+
+TEST_F(AdamTest, AutomaticBatchSizeCountsDeviceSlotsAndValidationPoolGPU)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+    Configuration::instance().set(Device::CUDA, Type::FP32);
+
+    set_seed(6);
+    CapacityProblem shared(120, SampleRole::Validation);
+    CapacityProblem small(10, SampleRole::Validation);
+    CapacityProblem unvalidated(120, SampleRole::None);
+
+    // Validation batches as large as the training ones upload into the
+    // training device slots and cost nothing more; smaller ones need their
+    // own pool and propagation.
+    const BatchCapacityProbe shared_probe(&shared.loss);
+    const BatchCapacityProbe small_probe(&small.loss);
+    const BatchCapacityProbe unvalidated_probe(&unvalidated.loss);
+    const vector<Index> without_validation = capacities(unvalidated_probe);
+    EXPECT_EQ(capacities(shared_probe), without_validation);
+    expect_smaller_somewhere(capacities(small_probe), without_validation);
+
+    // A CUDA graph run allocates a slot per pipeline at least, more than an
+    // eager ring of one device batch.
+    BatchCapacityProbe graph_probe(&unvalidated.loss);
+    graph_probe.set_cuda_graph(true);
+    BatchCapacityProbe eager_probe(&unvalidated.loss);
+    eager_probe.set_device_batch_pool_size(1);
+    expect_smaller_somewhere(capacities(graph_probe), capacities(eager_probe));
 }

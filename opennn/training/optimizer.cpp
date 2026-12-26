@@ -3,16 +3,6 @@
 
 #include "opennn/training/optimizer.h"
 
-#if defined(__APPLE__)
-#include <mach/mach.h>
-#elif defined(__linux__) || defined(__unix__)
-#include <unistd.h>
-#endif
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#endif
-
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -22,6 +12,7 @@
 #include <utility>
 
 #include "opennn/core/device_backend.h"
+#include "opennn/core/io_utilities.h"
 #include "opennn/core/profiler.h"
 #include "opennn/core/random_utilities.h"
 #include "opennn/network/layers/scaling_layer.h"
@@ -45,45 +36,24 @@
 namespace opennn
 {
 
-static Index recurrent_graph_group_size(const Network*, Index batch_size)
+// Batches one CUDA graph launch trains: one for small batches, two otherwise.
+static Index recurrent_graph_group_size(Index batch_size)
 {
-    constexpr Index maximum_group_size = 8;
-    const Index fallback = batch_size <= 64 ? Index(1) : Index(2);
-    const char* text = getenv("OPENNN_RNN_GRAPH_GROUP");
-    if (!text || !text[0]) return fallback;
-    return clamp(Index(atoll(text)), Index(1), maximum_group_size);
+    return batch_size <= 64 ? Index(1) : Index(2);
 }
 
 #ifdef OPENNN_HAS_CUDA
 
-static void clip_gradient_norm_device(Buffer& gradient,
-                                      Buffer& workspace,
-                                      Index gradient_size,
-                                      float max_norm)
-{
-    float* const squared_norm = workspace.ensure<float>(1);
-
-    cublasHandle_t handle = device::get_cublas_handle();
-    {
-        device::CublasPointerModeGuard pointer_mode(handle, CUBLAS_POINTER_MODE_DEVICE);
-        CHECK_CUBLAS(cublasSdot(handle,
-                                to_int(gradient_size),
-                                gradient.as<float>(), 1,
-                                gradient.as<float>(), 1,
-                                squared_norm));
-    }
-
-    clip_gradient_norm_cuda(gradient_size, gradient.as<float>(),
-                            squared_norm, max_norm, GRADIENT_NORM_EPS);
-}
-
+// A single slice, the contiguous gradient without a joint arena, writes its dot
+// product straight into the norm: one dot and one scale, as a whole-buffer clip.
 static void clip_gradient_slices_device(
     const span<const BackPropagation::GradientSlice> slices,
     Buffer& workspace,
     const float max_norm)
 {
-    float* const partials = workspace.ensure<float>(Index(slices.size() + 1));
-    float* const squared_norm = partials + slices.size();
+    const bool single_slice = slices.size() == 1;
+    float* const partials = workspace.ensure<float>(single_slice ? Index(1) : Index(slices.size() + 1));
+    float* const squared_norm = single_slice ? partials : partials + slices.size();
 
     BlasHandle handle = device::get_cublas_handle();
     {
@@ -97,16 +67,14 @@ static void clip_gradient_slices_device(
         }
     }
 
-    sum_squared_norms_cuda(Index(slices.size()), partials, squared_norm);
+    if (!single_slice)
+        sum_squared_norms_cuda(Index(slices.size()), partials, squared_norm);
     for(const auto& slice : slices)
         clip_gradient_norm_cuda(slice.values.size(), slice.values.as<float>(),
                                 squared_norm, max_norm, GRADIENT_NORM_EPS);
 }
 
 #else
-
-static void clip_gradient_norm_device(Buffer&, Buffer&, Index, float)
-    OPENNN_CUDA_STUB_BODY(clip_gradient_norm_device)
 
 static void clip_gradient_slices_device(
     span<const BackPropagation::GradientSlice>, Buffer&, float)
@@ -295,6 +263,7 @@ void Optimizer::TrainingSession::prepare_eager_batches(Index batch_size, Dataset
 void Optimizer::setup_batch_pools(BatchPools& pools,
                                   Dataset& dataset,
                                   Network& network,
+                                  const FeatureSelection& features,
                                   Index training_batch_size,
                                   Index validation_batch_size,
                                   bool has_validation,
@@ -318,14 +287,13 @@ void Optimizer::setup_batch_pools(BatchPools& pools,
 
     const bool validation_reuses_training_pool =
         has_validation && validation_batch_size == training_batch_size;
-    const bool training_prefetch_only = network.is_gpu()
-                                     && device::is_cuda_build()
-                                     && !validation_reuses_training_pool;
 
+    // CUDA training, and validation at the training batch size, upload into the
+    // device slots, so the pool batches stay on the host.
     fill_pool(pools.training_empty_queue,
               pools.training_pool,
               training_batch_size,
-              training_prefetch_only);
+              network.is_gpu() && device::is_cuda_build());
 
     if (network.is_gpu() && device::is_cuda_build())
     {
@@ -339,13 +307,20 @@ void Optimizer::setup_batch_pools(BatchPools& pools,
             const Index training_batches = training_batch_size > 0
                 ? dataset.get_augmented_samples_number() / training_batch_size
                 : 0;
-            const Index graph_group_size = recurrent_graph_group_size(
-                &network, training_batch_size);
+            const Index graph_group_size = recurrent_graph_group_size(training_batch_size);
+
+            // Byte images upload straight from their worker's pinned batch.
+            training_session.resident_gather =
+                dataset.can_device_gather(*training_session.fixed_batch(), features);
+            training_session.staged_h2d =
+                dataset.gpu_input_staging_bytes() == 0
+                && !dataset.is_device_resident()
+                && training_session.fixed_batch()->input.type != Type::BF16;
+
+            // Only an epoch that can run grouped fills the group slots.
             const bool grouped_batches =
                 training_batches >= graph_group_size
-                && (dataset.is_device_resident()
-                    || (training_session.fixed_batch()->input.type != Type::BF16
-                        && dataset.gpu_input_staging_bytes() == 0));
+                && (training_session.resident_gather || training_session.staged_h2d);
 
             if (training_batches > 0 && !grouped_batches)
                 training_session.pipelines[1].slots[0] = make_unique<Batch>(training_batch_size, &dataset, config);
@@ -392,17 +367,14 @@ unique_ptr<BatchPrefetchSession> Optimizer::start_batch_prefetch(
                                              std::move(record));
 }
 
-const int Optimizer::default_workers_number =
+const int Optimizer::workers_number =
     int(max(1LL, env_int_or("OPENNN_BATCH_WORKERS", 2)));
 
 int Optimizer::get_batch_pool_size(const Network& network) const
 {
-
-    if (batch_pool_size_override > 0)
-        return max(1, batch_pool_size_override);
-    return network.is_gpu()
-        ? max(workers_number + 1, 3)
-        : 1;
+    // On CUDA, one pinned batch per worker plus one in transfer, and at least
+    // three: validation on its own pool holds a batch while it waits for the next.
+    return network.is_gpu() ? max(workers_number + 1, 3) : 1;
 }
 
 Index Optimizer::get_maximum_batch_size() const
@@ -418,6 +390,18 @@ Index Optimizer::get_maximum_batch_size() const
     throw_if(!network,
              "Optimizer::get_maximum_batch_size: neural network is not set.");
 
+    if(dataset->get_augmented_samples_number() <= 0) return 0;
+
+    return fit_batch_size(network->is_gpu()
+        ? Index(device::available_memory())
+        : Index(available_host_memory()));
+}
+
+Index Optimizer::fit_batch_size(const Index available_bytes) const
+{
+    const Dataset* dataset = loss->get_dataset();
+    const Network* network = loss->get_network();
+
     const Index training_samples_number = dataset->get_augmented_samples_number();
 
     if(training_samples_number <= 0) return 0;
@@ -426,67 +410,6 @@ Index Optimizer::get_maximum_batch_size() const
         dataset->get_samples_number(SampleRole::Validation);
 
     const bool on_gpu = network->is_gpu();
-
-    Index available_bytes;
-
-    if(on_gpu)
-        available_bytes = Index(device::available_memory());
-    else
-    {
-#if defined(__APPLE__)
-
-        // VM counters are in the kernel's page unit, so the page size must come
-        // from the same host port (it differs from sysconf under Rosetta 2).
-
-        const mach_port_t host = mach_host_self();
-
-        vm_size_t page_size = 0;
-        const kern_return_t page_size_status = host_page_size(host, &page_size);
-
-        vm_statistics64_data_t vm_statistics{};
-        mach_msg_type_number_t statistics_count = HOST_VM_INFO64_COUNT;
-        const kern_return_t statistics_status =
-            host_statistics64(host, HOST_VM_INFO64,
-                              reinterpret_cast<host_info64_t>(&vm_statistics),
-                              &statistics_count);
-
-        mach_port_deallocate(mach_task_self(), host);
-
-        throw_if(page_size_status != KERN_SUCCESS
-                 || statistics_status != KERN_SUCCESS
-                 || page_size == 0,
-                 "Optimizer::get_maximum_batch_size: could not query available RAM from Mach.");
-
-        available_bytes = (Index(vm_statistics.free_count) + Index(vm_statistics.inactive_count))
-                        * Index(page_size);
-
-#elif defined(__linux__) || defined(__unix__)
-
-        const long pages = sysconf(_SC_AVPHYS_PAGES);
-        const long page_size = sysconf(_SC_PAGE_SIZE);
-
-        throw_if(pages <= 0 || page_size <= 0,
-                 "Optimizer::get_maximum_batch_size: sysconf failed to query available RAM.");
-
-        available_bytes = Index(pages) * Index(page_size);
-
-#elif defined(_WIN32)
-
-        MEMORYSTATUSEX status{};
-        status.dwLength = sizeof(status);
-
-        throw_if(!GlobalMemoryStatusEx(&status),
-                 "Optimizer::get_maximum_batch_size: GlobalMemoryStatusEx failed.");
-
-        available_bytes = Index(status.ullAvailPhys);
-
-#else
-
-        throw runtime_error(
-            "Optimizer::get_maximum_batch_size: no portable API to query available RAM on this platform.");
-
-#endif
-    }
 
     const double memory_fraction =
         network->has_recurrent_layers() ? 0.6 : 0.8;
@@ -503,11 +426,6 @@ Index Optimizer::get_maximum_batch_size() const
 
     const bool bf16_input =
         bf16_train && dataset->supports_bf16_inputs();
-
-    const bool fp32_input_staging =
-        bf16_input
-        && !bf16_host_input_cast_enabled()
-        && !dataset->is_device_resident();
 
     Index fixed_bytes =
         (network->get_states_size()
@@ -530,15 +448,11 @@ Index Optimizer::get_maximum_batch_size() const
     const Shape output_shape = network->get_output_shape();
 
     const Type compute_dtype = bf16_train ? Type::BF16 : Type::FP32;
-    const auto batch_data_bytes = [&](const Index batch)
+    const Index pool_size = get_batch_pool_size(*network);
+
+    const auto batch_data_bytes = [&](const Index stored_samples)
     {
         Index bytes = 0;
-        // Bound the ring's total samples without the downward jumps caused by
-        // floor(samples / batch): the capacity search requires monotonic sizes.
-        const Index stored_samples = on_gpu
-            ? (can_use_cuda_graph() ? batch : min(batch * device_batch_pool_size,
-                                                 training_samples_number))
-            : batch * get_batch_pool_size(*network);
 
         if(!input_shape.empty())
             bytes += stored_samples * input_shape.size()
@@ -551,23 +465,46 @@ Index Optimizer::get_maximum_batch_size() const
         if(!decoder_shape.empty())
             bytes += stored_samples * decoder_shape.size() * Index(sizeof(float));
 
-        if(fp32_input_staging && !input_shape.empty())
-            bytes += get_aligned_bytes(stored_samples * input_shape.size(), Type::FP32);
-
         if (on_gpu)
             bytes += stored_samples * dataset->gpu_input_staging_bytes();
 
         return bytes;
     };
 
-    const auto run_bytes = [&](const Index batch)
+    // Samples the training ring holds. The capacity search needs sizes that
+    // grow with the batch, so these are bounds without the downward jumps of
+    // floor(samples / batch). A CUDA graph run fills up to group_size slots
+    // in each pipeline, no more than the epoch's batches, except that the
+    // second pipeline takes a slot even when the epoch has a single batch.
+    const auto training_ring_samples = [&](const Index batch)
+    {
+        if(!on_gpu) return batch * pool_size;
+
+        if(!can_use_cuda_graph())
+            return min(batch * device_batch_pool_size, training_samples_number);
+
+        const Index pipelines = Index(TrainingSession::pipelines_count);
+        return min(pipelines * recurrent_graph_group_size(batch) * batch,
+                   max(training_samples_number, pipelines * batch));
+    };
+
+    // Validation batches come from their own pool when they are smaller than
+    // the training ones. Otherwise they share the training pool and, on CUDA,
+    // its device slots.
+    const auto validation_pool_bytes = [&](const Index batch)
+    {
+        if(validation_samples_number <= 0 || batch <= validation_samples_number) return Index(0);
+
+        return batch_data_bytes(pool_size * validation_samples_number);
+    };
+
+    const auto propagation_bytes = [&](const Index batch)
     {
         if(batch <= 0) return Index(0);
 
         Index bytes =
             get_aligned_bytes(network->get_forward_specs(batch))
-            + get_aligned_bytes(network->get_backward_specs(batch))
-            + batch_data_bytes(batch);
+            + get_aligned_bytes(network->get_backward_specs(batch));
 
         if(!output_shape.empty())
             bytes += get_aligned_bytes(batch * output_shape.size(),
@@ -578,10 +515,12 @@ Index Optimizer::get_maximum_batch_size() const
 
     const auto batch_bytes = [&](const Index batch)
     {
-        Index bytes = run_bytes(batch);
+        Index bytes = propagation_bytes(batch)
+                    + batch_data_bytes(training_ring_samples(batch))
+                    + validation_pool_bytes(batch);
 
         if(validation_samples_number > 0 && batch > validation_samples_number)
-            bytes += run_bytes(validation_samples_number);
+            bytes += propagation_bytes(validation_samples_number);
 
         return bytes;
     };
@@ -731,8 +670,7 @@ void Optimizer::warmup_device_training(
                              network->get_device());
     };
 
-    const Index warmup_group_size = recurrent_graph_group_size(
-        network, training_context.forward.batch_size);
+    const Index warmup_group_size = recurrent_graph_group_size(training_context.forward.batch_size);
     const Index full_batches = training_batches.back().size() == training_batches.front().size()
         ? Index(training_batches.size())
         : Index(training_batches.size() - 1);
@@ -758,9 +696,12 @@ void Optimizer::warmup_device_training(
            && validation_batches
            && !validation_batches->empty())
         {
-            const vector<vector<Index>> validation_warmup_batch{
-                validation_batches->front()
-            };
+            // The tail too, so its batch and propagation exist before the
+            // steady-state allocation guard.
+            vector<vector<Index>> validation_warmup_batch{validation_batches->front()};
+            if (validation_batches->size() > 1
+                && validation_batches->back().size() != validation_batches->front().size())
+                validation_warmup_batch.push_back(validation_batches->back());
 
             evaluate_epoch(*validation_forward_propagation,
                            *validation_empty_queue,
@@ -896,6 +837,7 @@ TrainingResult Optimizer::train()
     setup_batch_pools(batch_pools,
                       *dataset,
                       *network,
+                      features,
                       training_batch_size,
                       validation_batch_size,
                       has_validation,
@@ -974,16 +916,11 @@ TrainingResult Optimizer::train()
         }
     }
 
-    const bool has_validation_tail = has_validation
-        && validation_batch_size > 0
-        && validation_samples_number % validation_batch_size != 0;
-
     const auto measured_training_start = chrono::steady_clock::now();
     double measured_validation_seconds = 0.0;
 
     {
-        device::CudaAllocationGrowthGuard steady_state_guard(
-            needs_cuda_warmup && !has_validation_tail);
+        device::CudaAllocationGrowthGuard steady_state_guard(needs_cuda_warmup);
 
         vector<vector<Index>> next_training_batches;
         future<void> next_training_batches_ready;
@@ -1224,7 +1161,9 @@ optional<StoppingCondition> Optimizer::find_stopping_condition(const EpochReport
         {report.training_error < training_loss_goal, StoppingCondition::LossGoal},
         {report.loss_decrease.has_value() && *report.loss_decrease < minimum_loss_decrease,
          StoppingCondition::MinimumLossDecrease},
-        {report.validation_failures >= maximum_validation_failures,
+        // A limit of 0 means no limit, as Neural Designer reads it; without
+        // validation samples the failure count never leaves 0.
+        {maximum_validation_failures > 0 && report.validation_failures >= maximum_validation_failures,
          StoppingCondition::MaximumValidationErrorIncreases},
         {report.seconds >= maximum_time, StoppingCondition::MaximumTime},
         {report.completed_epochs >= get_epoch_budget(), StoppingCondition::MaximumEpochsNumber}
@@ -1328,23 +1267,34 @@ void Optimizer::write_common_json(Json& json) const
         {"MaximumTime", maximum_time},
         {"GradientClipNorm", gradient_clip_norm},
         {"JointGradientArena", joint_gradient_arena},
-        {"DisplayPeriod", display_period}
+        {"DisplayPeriod", display_period},
+        {"ValidationPeriod", validation_period},
+        {"RestoreBest", restore_best},
+        {"RefitScaling", refit_scaling},
+        {"Shuffle", shuffle_samples}
     });
 }
 
 void Optimizer::read_common_json(const Json* root_element)
 {
-    set_loss_goal(read_json_float(root_element, "LossGoal"));
+    set_loss_goal(read_json_float(root_element, "LossGoal", training_loss_goal));
     set_maximum_validation_failures(read_json_index(root_element,
-        root_element->has("MaximumValidationFailures") ? "MaximumValidationFailures" : "MaximumSelectionFailures"));
-    set_maximum_epochs(read_json_index(root_element, "MaximumEpochsNumber"));
-    set_maximum_time(read_json_float(root_element, "MaximumTime"));
+        root_element->has("MaximumValidationFailures") ? "MaximumValidationFailures" : "MaximumSelectionFailures",
+        maximum_validation_failures));
+    set_maximum_epochs(read_json_index(root_element, "MaximumEpochsNumber", maximum_epochs));
+    set_maximum_time(read_json_float(root_element, "MaximumTime", maximum_time));
 
     set_gradient_clip_norm(read_json_float(root_element, "GradientClipNorm", gradient_clip_norm));
     set_joint_gradient_arena(read_json_bool(root_element, "JointGradientArena",
                                             joint_gradient_arena));
 
     set_display_period(Index(read_json_index(root_element, "DisplayPeriod", display_period)));
+
+    // Files written before these settings were saved keep the current values.
+    set_validation_period(Index(read_json_index(root_element, "ValidationPeriod", validation_period)));
+    set_restore_best(read_json_bool(root_element, "RestoreBest", restore_best));
+    set_refit_scaling(read_json_bool(root_element, "RefitScaling", refit_scaling));
+    set_shuffle(read_json_bool(root_element, "Shuffle", shuffle_samples));
 }
 
 void Optimizer::setup_device_training()
@@ -1399,21 +1349,11 @@ void Optimizer::clip_gradient_norm(BackPropagation& back_propagation,
 {
     if(max_norm <= 0.0f) return;
 
-    Buffer& gradient = back_propagation.gradient;
     const auto& slices = back_propagation.get_gradient_slices();
     if(slices.empty()) return;
 
     if(slices.front().values.get_device() == Device::CUDA)
-    {
-        if(!back_propagation.has_joint_gradient_arena())
-            clip_gradient_norm_device(gradient,
-                                      back_propagation.execution_workspace,
-                                      gradient.size_in_floats(), max_norm);
-        else
-            clip_gradient_slices_device(slices,
-                                        back_propagation.execution_workspace,
-                                        max_norm);
-    }
+        clip_gradient_slices_device(slices, back_propagation.execution_workspace, max_norm);
     else
     {
         float squared_norm = 0.0f;
@@ -1447,13 +1387,9 @@ struct Optimizer::GraphEpochContext
           device_metrics(training_session.device_metrics),
           compute(device::get_compute_stream()), transfer(device::get_transfer_stream()),
           profile_this(env_flag_enabled("OPENNN_PROFILE")),
-          // Byte images upload straight from their worker's pinned batch.
-          staged_h2d(optimizer.loss->get_dataset()->gpu_input_staging_bytes() == 0
-                     && !optimizer.loss->get_dataset()->is_device_resident()
-                     && training_session.fixed_batch()->input.type != Type::BF16),
-          resident_gather(optimizer.loss->get_dataset()->can_device_gather(
-              *training_session.fixed_batch(), features)),
-          group_size(recurrent_graph_group_size(network, forward_propagation.batch_size))
+          staged_h2d(training_session.staged_h2d),
+          resident_gather(training_session.resident_gather),
+          group_size(recurrent_graph_group_size(forward_propagation.batch_size))
     {
         device_metrics.reset();
         if (profile_this)
@@ -1548,6 +1484,13 @@ struct Optimizer::GraphEpochContext
 
     void stage_resident_slot(Batch& slot)
     {
+        // fill_batch may still fill a resident batch on the host.
+        if (!host_batch->device_gather)
+        {
+            host_batch->upload_to_device_batch_async(slot, transfer);
+            host_batch->wait_h2d_on_compute_stream();
+            return release_host_batch();
+        }
         slot.device_gather = host_batch->device_gather;
         release_host_batch();
         slot.upload_to_device_batch_async(slot, transfer);
@@ -1856,7 +1799,9 @@ Loss::EvaluationResult Optimizer::run_epoch_loop(EpochLoopContext& context)
             PROFILE_SCOPE("step:sync_device");
             sync_device(on_gpu, context.has_recurrent_layers, *context.training_session);
 
-            if (on_gpu && context.fill_mode != FillMode::Training)
+            // A batch that uploads into itself must not be refilled while the
+            // step still reads it; fixed device slots are ordered by events.
+            if (on_gpu && context.fill_mode != FillMode::Training && !use_fixed_device_batch)
                 device::synchronize(device::get_compute_stream());
         }
 
@@ -1890,21 +1835,30 @@ struct EpochBatches
     const vector<Index>& tail() const { return all.back(); }
     Index number() const { return Index(complete->size()); }
 
-    void merge_tail(Loss::EvaluationResult& result,
-                    const Loss::EvaluationResult& tail_result,
-                    Index batch_size,
-                    bool tracks_accuracy) const
+    // Weights the complete batches' mean and the tail by the samples each one
+    // counted. A part that counted none adds nothing; with none at all the
+    // mean is NaN.
+    static void merge_tail(Loss::EvaluationResult& result,
+                           const Loss::EvaluationResult& tail_result,
+                           Index complete_count,
+                           Index tail_count,
+                           bool tracks_accuracy)
     {
-        const float complete_samples = float(number() * batch_size);
-        const float tail_samples = float(tail().size());
-        const float total_samples = complete_samples + tail_samples;
+        const float complete_samples = float(complete_count);
+        const float tail_samples = float(tail_count);
 
-        result.error = (result.error * complete_samples
-                        + tail_result.error * tail_samples) / total_samples;
+        const auto mean = [&](float complete, float tail)
+        {
+            if (tail_samples == 0.0f) return complete_samples == 0.0f ? QUIET_NAN : complete;
+            if (complete_samples == 0.0f) return tail;
+            return (complete * complete_samples + tail * tail_samples)
+                 / (complete_samples + tail_samples);
+        };
+
+        result.error = mean(result.error, tail_result.error);
 
         if (tracks_accuracy)
-            result.accuracy = (result.accuracy * complete_samples
-                               + tail_result.accuracy * tail_samples) / total_samples;
+            result.accuracy = mean(result.accuracy, tail_result.accuracy);
 
         result.active_tokens_count += tail_result.active_tokens_count;
     }
@@ -2012,9 +1966,10 @@ struct Optimizer::TrainingEpochContext
         return tail_metrics.read();
     }
 
-    Loss::EvaluationResult train_tail()
+    // Empty when the host path skipped the tail because its error was NaN.
+    optional<Loss::EvaluationResult> train_tail()
     {
-        Loss::EvaluationResult result;
+        optional<Loss::EvaluationResult> result;
         auto& tail = prepare_tail();
         auto& tail_backward = tail.context->backward;
         if (on_gpu && !optimizer.post_batch_callback && optimizer.loss->supports_device_epoch_metrics())
@@ -2026,9 +1981,10 @@ struct Optimizer::TrainingEpochContext
             optimizer.loss->back_propagate(*tail.batch, tail.context->forward, tail_backward);
             if (!std::isnan(tail_backward.metrics.error))
             {
-                result.error = tail_backward.metrics.error;
-                result.accuracy = tail_backward.metrics.accuracy;
-                result.active_tokens_count = tail_backward.metrics.active_tokens_count;
+                result.emplace();
+                result->error = tail_backward.metrics.error;
+                result->accuracy = tail_backward.metrics.accuracy;
+                result->active_tokens_count = tail_backward.metrics.active_tokens_count;
                 optimizer.update_parameters(tail_backward, optimizer_data);
             }
         }
@@ -2066,10 +2022,25 @@ struct Optimizer::TrainingEpochContext
         }
         if (batch_ok)
         {
+            ++counted_batches;
             PROFILE_SCOPE("step:optim_total");
             optimizer.update_parameters(back_propagation, optimizer_data);
         }
         if (optimizer.post_batch_callback) optimizer.post_batch_callback(network);
+    }
+
+    // The host path skips a batch whose error is NaN, so the mean is over the
+    // batches it counted. An epoch that counted none of its batches is NaN: a
+    // diverged run must not read as error 0 and stop with LossGoal.
+    Loss::EvaluationResult average_counted_metrics(Loss::EvaluationResult sums) const
+    {
+        if (counted_batches == 0 && epoch_batches.number() > 0)
+        {
+            sums.error = QUIET_NAN;
+            if (tracks_accuracy) sums.accuracy = QUIET_NAN;
+            return sums;
+        }
+        return average_epoch_metrics(sums, counted_batches, tracks_accuracy);
     }
 
     Loss::EvaluationResult run_cpu_batches()
@@ -2088,7 +2059,7 @@ struct Optimizer::TrainingEpochContext
             run_batch(*batch, result);
         }
         empty_queue.push(batch);
-        return average_epoch_metrics(result, epoch_batches.number(), tracks_accuracy);
+        return average_counted_metrics(result);
     }
 
     Loss::EvaluationResult run_device_batches()
@@ -2110,7 +2081,7 @@ struct Optimizer::TrainingEpochContext
         Loss::EvaluationResult result;
         if (epoch_batches.number() > 0) result = optimizer.run_epoch_loop(context);
         if (use_device_metrics) result = device_metrics.read();
-        result = average_epoch_metrics(result, epoch_batches.number(), tracks_accuracy);
+        result = average_counted_metrics(result);
         if (use_device_metrics)
         {
             back_propagation.metrics.error = result.error;
@@ -2123,9 +2094,11 @@ struct Optimizer::TrainingEpochContext
     {
         if (epoch_batches.has_tail())
         {
-            const Loss::EvaluationResult tail_result = train_tail();
-            epoch_batches.merge_tail(result, tail_result,
-                                     forward_propagation.batch_size, tracks_accuracy);
+            const optional<Loss::EvaluationResult> tail_result = train_tail();
+            EpochBatches::merge_tail(result, tail_result.value_or(Loss::EvaluationResult{}),
+                                     counted_batches * forward_propagation.batch_size,
+                                     tail_result ? Index(epoch_batches.tail().size()) : 0,
+                                     tracks_accuracy);
             back_propagation.metrics.error = result.error;
             back_propagation.metrics.accuracy = result.accuracy;
             back_propagation.metrics.active_tokens_count = result.active_tokens_count;
@@ -2143,9 +2116,12 @@ struct Optimizer::TrainingEpochContext
         if (!on_gpu)
             result = run_cpu_batches();
         else if (use_graph_batches)
+        {
             result = optimizer.run_graph_epoch(training_session, optimizer_data,
                                                 forward_propagation, back_propagation,
                                                 empty_queue, epoch_batches.batches(), features);
+            counted_batches = epoch_batches.number();
+        }
         else
             result = run_device_batches();
 
@@ -2166,6 +2142,7 @@ struct Optimizer::TrainingEpochContext
     OptimizerData& optimizer_data;
     Network* network;
     EpochBatches epoch_batches;
+    Index counted_batches = 0;
     const bool tracks_accuracy;
     const bool on_gpu;
     const bool use_graph_batches;
@@ -2215,7 +2192,22 @@ Loss::EvaluationResult Optimizer::evaluate_epoch(
         const vector<Index>& sample_indices = epoch_batches.tail();
         const Index tail_size = Index(sample_indices.size());
 
-        Batch batch(tail_size, loss->get_dataset(), network->get_config());
+        auto& tail = training_session.validation_tail;
+        if(!tail.forward || tail.size != tail_size || tail.validation_forward != &forward_propagation)
+        {
+            tail.batch = make_unique<Batch>(tail_size, loss->get_dataset(), network->get_config());
+            tail.forward = make_unique<ForwardPropagation>();
+            tail.forward->set(tail_size,
+                              network,
+                              &forward_propagation.arena,
+                              ForwardPropagationMode::Inference,
+                              loss_inference_policy(*loss),
+                              forward_propagation.get_execution_start_layer() != 0);
+            tail.validation_forward = &forward_propagation;
+            tail.size = tail_size;
+        }
+
+        Batch& batch = *tail.batch;
         batch.fill(sample_indices, features, FillMode::Validation);
 
         if(on_gpu)
@@ -2224,16 +2216,10 @@ Loss::EvaluationResult Optimizer::evaluate_epoch(
             batch.wait_h2d_on_compute_stream();
         }
 
-        ForwardPropagation tail_forward_propagation(
-            tail_size,
-            network,
-            ForwardPropagationMode::Inference,
-            loss_inference_policy(*loss),
-            forward_propagation.get_execution_start_layer() != 0);
         network->forward_propagate(batch.get_inputs(),
-                                          tail_forward_propagation,
+                                          *tail.forward,
                                           ForwardPropagationMode::Inference);
-        result = loss->calculate_error(batch, tail_forward_propagation);
+        result = loss->calculate_error(batch, *tail.forward);
 
         if(on_gpu)
             device::synchronize(device::get_compute_stream());
@@ -2245,11 +2231,9 @@ Loss::EvaluationResult Optimizer::evaluate_epoch(
     {
         result = average_epoch_metrics(result, batches_number, tracks_accuracy);
         if (epoch_batches.has_tail())
-        {
-            const Loss::EvaluationResult tail_result = evaluate_tail();
-            epoch_batches.merge_tail(result, tail_result,
-                                     forward_propagation.batch_size, tracks_accuracy);
-        }
+            EpochBatches::merge_tail(result, evaluate_tail(),
+                                     batches_number * forward_propagation.batch_size,
+                                     Index(epoch_batches.tail().size()), tracks_accuracy);
         return result;
     };
 
@@ -2288,6 +2272,10 @@ Loss::EvaluationResult Optimizer::evaluate_epoch(
     if(use_device_metrics)
         device_metrics.reset();
 
+    // At the training batch size, validation uploads into the training device
+    // slots; smaller batches come from their own pool and upload into themselves.
+    Batch* const fixed_batch = training_session.fixed_batch();
+
     EpochLoopContext context{
         &empty_queue,
         &epoch_batches.batches(),
@@ -2296,7 +2284,7 @@ Loss::EvaluationResult Optimizer::evaluate_epoch(
         true,
         network->has_recurrent_layers(),
         &training_session,
-        nullptr,
+        fixed_batch && fixed_batch->batch_size == forward_propagation.batch_size ? fixed_batch : nullptr,
         nullptr,
         {}
     };

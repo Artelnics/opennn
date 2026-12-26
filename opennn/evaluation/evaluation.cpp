@@ -150,12 +150,10 @@ pair<MatrixR, MatrixR> Evaluation::get_targets_and_outputs(const string& sample_
     host_config.device = Device::CPU;
     host_config.training_type = Type::FP32;
 
-    // Reuse the CPU arena until the batch size changes. GPU residency and
-    // graph capture remain owned by Network::calculate_outputs.
-    const bool reuse_arena = !network->is_gpu();
-
+    // One arena and one output matrix per batch size, on either device.
     unique_ptr<Batch> batch;
     unique_ptr<ForwardPropagation> propagation;
+    MatrixR batch_outputs;
 
     for (Index start = 0; start < samples_number; start += current_batch_size)
     {
@@ -164,26 +162,17 @@ pair<MatrixR, MatrixR> Evaluation::get_targets_and_outputs(const string& sample_
 
         if (!batch || batch->get_batch_size() != n)
         {
+            propagation.reset();
             batch = make_unique<Batch>(n, dataset, host_config);
-            if (reuse_arena)
-                propagation = make_unique<ForwardPropagation>(
-                    n, network, ForwardPropagationMode::Inference);
+            propagation = make_unique<ForwardPropagation>(
+                n, network, ForwardPropagationMode::Inference);
         }
 
         batch->fill(batch_indices, features, FillMode::Inference);
         if (target_width > 0)
             target_data.middleRows(start, n) = batch->get_targets().as_matrix();
 
-        MatrixR batch_outputs;
-
-        if (reuse_arena)
-        {
-            network->forward_propagate(batch->get_inputs(), *propagation,
-                                       ForwardPropagationMode::Inference);
-            batch_outputs = propagation->get_outputs().as_matrix();
-        }
-        else
-            batch_outputs = network->calculate_outputs(batch->get_inputs());
+        network->calculate_outputs(batch->get_inputs(), *propagation, batch_outputs);
 
         if (output_data.size() == 0)
             output_data.resize(samples_number, batch_outputs.cols());

@@ -7,6 +7,10 @@
 #include "opennn/network/network.h"
 #include "opennn/network/back_propagation.h"
 
+#ifndef OPENNN_NO_VISION
+#include "opennn/training/yolo_loss_math.h"
+#endif
+
 namespace opennn
 {
 
@@ -153,6 +157,9 @@ protected:
     Error error = Error::MeanSquaredError;
 
     float normalization_coefficient = 1.0f;
+    // Derived data, like normalization_coefficient: set_normalization_coefficient()
+    // recomputes both weights from the training targets at every train(), so values
+    // read from JSON only last until the next training.
     float positives_weight = 1.0f;
     float negatives_weight = 1.0f;
     Index weighted_samples_number = 0;
@@ -202,7 +209,6 @@ private:
     float* ensure_error_workspace(Buffer&, const TensorView&,
                                   Index batch_samples,
                                   Index reduction_floats = 0) const;
-    float* ensure_metrics_workspace(Buffer&, const TensorView&, Index batch_samples) const;
 
     float get_weighted_coefficient(const Batch& batch) const { return get_batch_scale(batch) / (normalization_coefficient + EPSILON); }
 
@@ -227,16 +233,6 @@ private:
 };
 
 #ifndef OPENNN_NO_VISION
-
-struct YoloLambdas
-{
-    float giou            = 5.0f;
-    float dfl             = 1.5f;
-    float noobj           = 0.5f;
-    float cls             = 1.0f;
-    float focal_gamma     = 0.0f;
-    float obj_focal_gamma = 0.0f;
-};
 
 float yolo_error_kernel(const TensorView& output,
                         const TensorView& target,

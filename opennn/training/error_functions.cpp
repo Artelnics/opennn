@@ -91,7 +91,6 @@ OPENNN_CUDA_TEMPLATE_STUB(binary_cross_entropy_gradient_cuda)
 OPENNN_CUDA_TEMPLATE_STUB(categorical_cross_entropy_cuda)
 OPENNN_CUDA_TEMPLATE_STUB(categorical_cross_entropy_gradient_cuda)
 OPENNN_CUDA_TEMPLATE_STUB(weighted_cross_entropy_gradient_cuda)
-OPENNN_CUDA_TEMPLATE_STUB(cross_entropy_3d_multiple_forward_cuda)
 OPENNN_CUDA_TEMPLATE_STUB(cross_entropy_3d_multiple_backward_cuda)
 
 #endif
@@ -452,51 +451,42 @@ void minkowski_error_gradient(const TensorView& input,
 
 void cross_entropy_3d(const TensorView& input, const TensorView& target, float& error,
                       Index& active_tokens_out, Index& correct_tokens_out,
-                      float* errors_device, float* reduction_device)
+                      float* reduction_device)
 {
     const Index vocabulary_size = input.get_shape().back();
 
 #ifdef OPENNN_HAS_CUDA
-    if (input.is_cuda()) {
+    if (input.is_cuda())
+    {
+        // One warp per token sums the loss, the active tokens and the correct ones
+        // straight into the three floats.
+        const Index token_count = input.size() / vocabulary_size;
+        DeviceStream stream = device::get_compute_stream();
+
+        device::set_zero_async(reduction_device, 3 * Index(sizeof(float)), stream);
         input.dispatch([&]<typename T>() {
-            const size_t token_count = static_cast<size_t>(input.size() / vocabulary_size);
-
-            float* valid_mask_device   = errors_device + token_count;
-            float* correct_mask_device = errors_device + 2 * token_count;
-
-            cross_entropy_3d_multiple_forward_cuda<T>(token_count, to_int(vocabulary_size),
-                input.as<T>(), target.as<float>(),
-                errors_device, valid_mask_device, correct_mask_device);
-
-            cublasHandle_t handle = device::get_cublas_handle();
-            {
-                device::CublasPointerModeGuard pointer_mode(handle, CUBLAS_POINTER_MODE_DEVICE);
-                CHECK_CUBLAS(cublasSasum(handle, to_int(token_count), errors_device,       1, reduction_device + 0));
-                CHECK_CUBLAS(cublasSasum(handle, to_int(token_count), valid_mask_device,   1, reduction_device + 1));
-                CHECK_CUBLAS(cublasSasum(handle, to_int(token_count), correct_mask_device, 1, reduction_device + 2));
-            }
-
-            float host_results[3];
-            DeviceStream stream = device::get_compute_stream();
-            device::copy_async(host_results, reduction_device,
-                               3 * Index(sizeof(float)),
-                               device::CopyKind::DeviceToHost,
-                               stream);
-            device::synchronize(stream);
-
-            const float sum_loss      = host_results[0];
-            const float active_count  = host_results[1];
-            const float correct_count = host_results[2];
-
-            active_tokens_out = static_cast<Index>(active_count);
-            correct_tokens_out = static_cast<Index>(correct_count);
-            error = active_count > 0 ? sum_loss / active_count : 0.0f;
+            cross_entropy_3d_metrics_cuda<T>(token_count, to_int(vocabulary_size),
+                                             input.as<T>(), target.as<float>(), reduction_device);
         });
+
+        float host_results[3];
+        device::copy_async(host_results, reduction_device,
+                           3 * Index(sizeof(float)),
+                           device::CopyKind::DeviceToHost,
+                           stream);
+        device::synchronize(stream);
+
+        const float sum_loss      = host_results[0];
+        const float active_count  = host_results[1];
+        const float correct_count = host_results[2];
+
+        active_tokens_out = static_cast<Index>(active_count);
+        correct_tokens_out = static_cast<Index>(correct_count);
+        error = active_count > 0 ? sum_loss / active_count : 0.0f;
         return;
     }
 #endif
 
-    (void)errors_device;
     (void)reduction_device;
 
     const Index token_count = input.size() / vocabulary_size;

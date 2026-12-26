@@ -304,13 +304,8 @@ void RecurrentOperator::apply_delta(const TensorView& input,
     Eigen::Map<MatrixR> all_delta(sequence_delta_scratch.as<float>(),
                                   BT, output_features);
 
-    const char* const fused_sequences_env =
-        getenv("OPENNN_RNN_CPU_FUSED_SEQUENCES");
-    const bool use_fused_sequences = fused_sequences_env
-        ? atoi(fused_sequences_env) != 0
-        : output_features < 96;
-
-    if (use_fused_sequences)
+    // Narrow layers backpropagate every sequence in one fused pass per thread.
+    if (output_features < 96)
     {
         PROFILE_SCOPE_HOST("rnn_cpu:bwd_fused_sequences");
 

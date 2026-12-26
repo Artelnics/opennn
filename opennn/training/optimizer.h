@@ -57,15 +57,11 @@ public:
         display_period = new_display_period;
     }
 
-    void set_workers_number(int new_workers_number) { workers_number = max(1, new_workers_number); }
-
     void set_cuda_graph(bool enabled) { use_cuda_graph = enabled; }
 
     bool get_cuda_graph_capture_failed() const noexcept { return cuda_graph_capture_failed; }
 
     void set_shuffle(bool enabled) { shuffle_samples = enabled; }
-
-    void set_batch_pool_size(int size) { batch_pool_size_override = size; }
 
     // Eager CUDA slots, including the batch in use; graph slots are independent.
     void set_device_batch_pool_size(int size) { device_batch_pool_size = max(1, size); }
@@ -75,6 +71,7 @@ public:
     void set_maximum_time(const float new_maximum_time) { maximum_time = new_maximum_time; }
 
     void set_loss_goal(const float new_loss_goal) { training_loss_goal = new_loss_goal; }
+    // 0 disables early stopping.
     void set_maximum_validation_failures(const Index new_maximum_validation_failures) { maximum_validation_failures = new_maximum_validation_failures; }
     void set_validation_period(const Index n)
     {
@@ -166,13 +163,28 @@ protected:
             bool capture_failed = false;
         };
 
+        // The validation tail keeps its batch and an inference propagation that
+        // aliases the validation arena, so later epochs allocate nothing.
+        struct ValidationTail
+        {
+            unique_ptr<Batch> batch;
+            unique_ptr<ForwardPropagation> forward;
+            const ForwardPropagation* validation_forward = nullptr;
+            Index size = 0;
+        };
+
         array<GraphPipeline, pipelines_count> pipelines;
         vector<unique_ptr<Batch>> transfer_batches;
         TailContext tail;
+        ValidationTail validation_tail;
         Buffer device_metrics{Device::CUDA};
         array<device::CudaEvent, 4> throttle_events;
         size_t throttle_cursor = 0;
         bool cuda_graph_capture_allowed = false;
+        // How graph slots get their data, decided once when they are allocated:
+        // gathered on the device from a resident dataset, or staged from host.
+        bool resident_gather = false;
+        bool staged_h2d = false;
     };
 
     void set_names();
@@ -246,10 +258,15 @@ protected:
     void setup_batch_pools(BatchPools& pools,
                            Dataset& dataset,
                            Network& network,
+                           const FeatureSelection& features,
                            Index training_batch_size,
                            Index validation_batch_size,
                            bool has_validation,
                            TrainingSession& training_session);
+
+    // The largest batch whose training memory fits in available_bytes, as
+    // get_maximum_batch_size counts it. Needs the loss, dataset and network.
+    Index fit_batch_size(Index available_bytes) const;
 
     struct WorkerProfileCounters;
     struct GraphEpochContext;
@@ -371,15 +388,12 @@ protected:
 
     bool shuffle_samples = true;
 
-    int batch_pool_size_override = 0;
     int device_batch_pool_size = TrainingSession::prefetch_slots_count;
 
-    // Workers prepare batches concurrently. The automatic host pool leaves
-    // room for transfer as well as preparation; its capacity is not a worker
-    // count. OPENNN_BATCH_WORKERS overrides the default.
-    static const int default_workers_number;
-
-    int workers_number = default_workers_number;
+    // Workers prepare batches concurrently: two, unless OPENNN_BATCH_WORKERS
+    // says otherwise. The automatic host pool leaves room for transfer as well
+    // as preparation; its capacity is not a worker count.
+    static const int workers_number;
 
     bool use_cuda_graph = false;
     bool cuda_graph_capture_failed = false;

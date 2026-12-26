@@ -343,6 +343,7 @@ TEST(YoloDataset, AugmentationJsonRoundTripsAndRejectsInvalidPolicies)
     EXPECT_EQ(restored.get_augmentation_policy().factor, 1);
     EXPECT_FALSE(restored.get_augmentation_policy().enabled);
     const Json valid = json_source;
+    const string before = augmentation_json(restored);
     for (const auto& [field, value] : vector<pair<string, double>>{
         {"AugCutoutCount", -1}, {"AugCutoutCount", 1.5}, {"AugCutoutCount", 2147483648.0},
         {"AugCutoutMaxSizeRatio", 1.1}, {"AugJitter", 0.5}, {"AugExposure", 0},
@@ -350,7 +351,11 @@ TEST(YoloDataset, AugmentationJsonRoundTripsAndRejectsInvalidPolicies)
     {
         json_source = valid;
         json_source.set(field, value);
+        // Rejected before set() rescans: the new size and storage are not applied.
+        json_source.set("Height", Index(8));
+        json_source.set("StorageMode", "Matrix");
         EXPECT_THROW(restored.from_JSON(document), runtime_error);
+        EXPECT_EQ(augmentation_json(restored), before);
     }
 }
 
@@ -671,8 +676,8 @@ TEST(YoloDataset, RefusesToBuildACacheThatDoesNotFitOnDisk)
     write_bmp_24(images_dir / "sample.bmp", 8, 8, 200, 100, 50);
     write_label(labels_dir / "sample.txt", 0, 0.5f, 0.5f, 0.4f, 0.4f);
 
-    // The cache of another input size, and the temporary file of a run killed
-    // while writing one: both go before the space is measured.
+    // A cache in the single-slot layout of earlier versions, and the temporary
+    // file of a run killed while writing one: both go before the space is measured.
     filesystem::create_directories(cache_dir);
     ofstream(cache_dir / "yolo_images.bin") << "old";
     ofstream(cache_dir / "yolo_images.bin.tmp") << "old";
@@ -723,7 +728,7 @@ TEST(YoloDataset, RejectsOutOfRangeClassIdsFromExistingCache)
     write_label(label_path, 2, 0.5f, 0.5f, 0.4f, 0.4f);
     filesystem::last_write_time(label_path, label_time);
 
-    const filesystem::path boxes_path = images_dir / ".cache" / "yolo_boxes.bin";
+    const filesystem::path boxes_path = images_dir / ".cache" / "yolo_boxes_8x8x3.bin";
     fstream boxes_file(boxes_path, ios::binary | ios::in | ios::out);
     ASSERT_TRUE(boxes_file.good());
     yolo_detail::YoloBoxesCacheHeader header{};
@@ -876,8 +881,7 @@ TEST(YoloDataset, SerializationRestoresTargetLayoutsWithoutExistingCaches)
         }
 
         // A fresh source cache must obtain custom anchors and head settings from JSON.
-        for (const char* file : {"yolo_images.bin", "yolo_targets.bin", "yolo_boxes.bin"})
-            ASSERT_TRUE(filesystem::remove(images_dir / ".cache" / file));
+        ASSERT_GE(filesystem::remove_all(images_dir / ".cache"), 3u);
 
         YoloDataset restored;
         restored.set_display(false);
@@ -1212,4 +1216,253 @@ TEST(YoloDataset, MosaicClipsInSourceCoordinatesAndPreservesAppendOrder)
     EXPECT_FLOAT_EQ(mapped[2].y, 0.375f);
     EXPECT_FLOAT_EQ(mapped[2].w, 0.0625f);
     EXPECT_FLOAT_EQ(mapped[2].h, 0.25f);
+}
+
+TEST(YoloDataset, NewAnchorsReuseTheCachesAndEncodeTargetsFromTheBoxes)
+{
+    TempDir dir("opennn_yolo_anchor_change_");
+    const filesystem::path images_dir = dir.path / "images";
+    const filesystem::path labels_dir = dir.path / "labels";
+    const filesystem::path cache_dir = images_dir / ".cache";
+    filesystem::create_directories(images_dir);
+    filesystem::create_directories(labels_dir);
+    write_bmp_24(images_dir / "sample.bmp", 8, 8, 200, 100, 50);
+    write_label(labels_dir / "sample.txt", 1, 0.25f, 0.75f, 0.5f, 0.25f);
+    write_classes(labels_dir / "classes.names", {"cat", "dog"});
+
+    const vector<std::array<float, 2>> first{{0.1f, 0.1f}, {0.5f, 0.25f}};
+    const vector<std::array<float, 2>> second{{0.5f, 0.25f}, {0.9f, 0.9f}};
+    YoloDataset dataset;
+    dataset.set_display(false);
+    dataset.set(images_dir, labels_dir, {8, 8, 3}, 2, 2, first);
+    const filesystem::path image_cache = cache_dir / "yolo_images_8x8x3.bin";
+    const auto built = filesystem::last_write_time(image_cache);
+
+    // Caches in the single-slot layout of earlier versions are adopted; their
+    // target cache is removed.
+    filesystem::rename(image_cache, cache_dir / "yolo_images.bin");
+    filesystem::rename(cache_dir / "yolo_boxes_8x8x3.bin", cache_dir / "yolo_boxes.bin");
+    ofstream(cache_dir / "yolo_targets.bin") << "old";
+
+    for (const auto& anchors : {first, second})
+    {
+        dataset.set(images_dir, labels_dir, {8, 8, 3}, 2, 2, anchors);
+        vector<float> targets(size_t(dataset.get_target_shape().size()), -1.0f);
+        vector<float> expected(targets.size());
+        dataset.fill_targets({0}, {}, targets.data(), FillMode::Inference);
+        yolo_detail::make_target({{1, 0.25f, 0.75f, 0.5f, 0.25f}}, anchors, 2, 2, 2, expected.data());
+        EXPECT_EQ(targets, expected);
+    }
+    EXPECT_EQ(filesystem::last_write_time(image_cache), built);
+    EXPECT_FALSE(filesystem::exists(cache_dir / "yolo_targets.bin"));
+    EXPECT_FALSE(filesystem::exists(cache_dir / "yolo_images.bin"));
+}
+
+TEST(YoloDataset, RejectsBadAnchorsAndLabelsBeforeTouchingTheCache)
+{
+    TempDir dir("opennn_yolo_early_rejection_");
+    const filesystem::path images_dir = dir.path / "images";
+    const filesystem::path labels_dir = dir.path / "labels";
+    filesystem::create_directories(images_dir);
+    filesystem::create_directories(labels_dir);
+    write_bmp_24(images_dir / "sample.bmp", 8, 8, 200, 100, 50);
+    write_label(labels_dir / "sample.txt", 0, 0.5f, 0.5f, 0.4f, 0.4f);
+    write_classes(labels_dir / "classes.names", {"cat", "dog"});
+
+    YoloDataset dataset;
+    dataset.set_display(false);
+    dataset.set(images_dir, labels_dir, {8, 8, 3}, 2, 1, {{0.2f, 0.2f}});
+    const filesystem::path image_cache = images_dir / ".cache" / "yolo_images_8x8x3.bin";
+    const auto built = filesystem::last_write_time(image_cache);
+
+    EXPECT_THROW(dataset.set(images_dir, labels_dir, {8, 8, 3}, 2, 1, {{0.2f, 0.2f}, {0.4f, 0.4f}}),
+                 runtime_error);
+    write_label(labels_dir / "sample.txt", 15, 0.5f, 0.5f, 0.4f, 0.4f);
+    EXPECT_THROW(dataset.set(images_dir, labels_dir, {8, 8, 3}, 2, 1, {{0.2f, 0.2f}}), runtime_error);
+    EXPECT_EQ(filesystem::last_write_time(image_cache), built);
+}
+
+TEST(YoloDataset, ReadsCrlfFilesAlikeEverywhereAndRejectsNan)
+{
+    TempDir dir("opennn_yolo_crlf_");
+    const filesystem::path images_dir = dir.path / "images";
+    const filesystem::path labels_dir = dir.path / "labels";
+    filesystem::create_directories(images_dir);
+    filesystem::create_directories(labels_dir);
+    write_bmp_24(images_dir / "sample.bmp", 8, 8, 200, 100, 50);
+    // Binary mode keeps the CRs on Windows too; the first file in sorted order wins.
+    ofstream(labels_dir / "b.names", ios::binary) << "x\r\ny\r\nz\r\n";
+    ofstream(labels_dir / "a.names", ios::binary) << "cat\r\n \r\ndog\r\n\r\n";
+    const filesystem::path label = labels_dir / "sample.txt";
+    ofstream(label, ios::binary) << "1 0.5 0.5 0.25 0.25\r\n\r\n";
+
+    YoloDataset dataset;
+    dataset.set_display(false);
+    dataset.set(images_dir, labels_dir, {8, 8, 3}, 2, 1, {{0.25f, 0.25f}});
+    EXPECT_EQ(dataset.get_class_names(), (vector<string>{"cat", "dog"}));
+
+    // Two of these lines have the size of the first label, and the rewrite can land within one
+    // file-clock tick: move the mtime so the cache, keyed on size and mtime, sees each edit.
+    int edit = 0;
+    for (const char* line : {"1 nan 0.5 0.25 0.25\r\n", "nan 0.5 0.5 0.25 0.25\r\n", "1.5 0.5 0.5 0.25 0.25\r\n"})
+    {
+        ofstream(label, ios::binary) << line;
+        filesystem::last_write_time(label, filesystem::last_write_time(label) + chrono::seconds(++edit));
+        EXPECT_THROW(dataset.set(images_dir, labels_dir, {8, 8, 3}, 2, 1, {{0.25f, 0.25f}}), runtime_error)
+            << line;
+    }
+}
+
+TEST(YoloDataset, ImagesWithoutLabelFilesAreBackground)
+{
+    TempDir dir("opennn_yolo_unlabelled_");
+    const filesystem::path images_dir = dir.path / "images";
+    const filesystem::path labels_dir = dir.path / "labels";
+    filesystem::create_directories(images_dir);
+    filesystem::create_directories(labels_dir);
+    write_bmp_24(images_dir / "a.bmp", 8, 8, 200, 100, 50);
+    write_bmp_24(images_dir / "b.bmp", 8, 8, 200, 100, 50);
+    write_label(labels_dir / "a.txt", 0, 0.5f, 0.5f, 0.4f, 0.4f);
+    write_classes(labels_dir / "classes.names", {"only"});
+
+    YoloDataset dataset;
+    dataset.set_display(false);
+    dataset.set(images_dir, labels_dir, {8, 8, 3}, 2, 1, {{0.4f, 0.4f}});
+    ASSERT_EQ(dataset.get_samples_number(), 2);
+
+    const size_t size = size_t(dataset.get_target_shape().size());
+    vector<float> targets(2 * size, -1.0f);
+    dataset.fill_targets({0, 1}, {}, targets.data(), FillMode::Inference);
+    EXPECT_TRUE(ranges::any_of(targets.begin(), targets.begin() + size, [](float x) { return x != 0.0f; }));
+    EXPECT_TRUE(ranges::all_of(targets.begin() + size, targets.end(), [](float x) { return x == 0.0f; }));
+}
+
+TEST(YoloDataset, CachesFollowTheCacheDirectoryAndKeepOnePerInputSize)
+{
+    TempDir dir("opennn_yolo_cache_directory_");
+    const filesystem::path images_dir = dir.path / "images";
+    const filesystem::path labels_dir = dir.path / "labels";
+    const filesystem::path cache_dir = dir.path / "cache" / "images.cache";
+    filesystem::create_directories(images_dir);
+    filesystem::create_directories(labels_dir);
+    write_bmp_24(images_dir / "sample.bmp", 8, 8, 200, 100, 50);
+    write_label(labels_dir / "sample.txt", 0, 0.5f, 0.5f, 0.4f, 0.4f);
+
+    YoloDataset dataset;
+    dataset.set_display(false);
+    dataset.set_cache_directory(dir.path / "cache");
+    dataset.set(images_dir, labels_dir, {8, 8, 3}, 2, 1, {{0.4f, 0.4f}});
+    const auto built = filesystem::last_write_time(cache_dir / "yolo_images_8x8x3.bin");
+    dataset.set(images_dir, labels_dir, {16, 16, 3}, 2, 1, {{0.4f, 0.4f}});
+    dataset.set(images_dir, labels_dir, {8, 8, 3}, 2, 1, {{0.4f, 0.4f}});
+
+    EXPECT_EQ(filesystem::last_write_time(cache_dir / "yolo_images_8x8x3.bin"), built);
+    EXPECT_TRUE(filesystem::exists(cache_dir / "yolo_images_16x16x3.bin"));
+    EXPECT_FALSE(filesystem::exists(images_dir / ".cache"));
+}
+
+TEST(YoloDataset, JsonFromAChangedFolderKeepsTheRescannedSamples)
+{
+    TempDir dir("opennn_yolo_changed_folder_");
+    const filesystem::path images_dir = dir.path / "images";
+    const filesystem::path labels_dir = dir.path / "labels";
+    filesystem::create_directories(images_dir);
+    filesystem::create_directories(labels_dir);
+    write_classes(labels_dir / "classes.names", {"only"});
+    const auto add_sample = [&](int i)
+    {
+        write_bmp_24(images_dir / (to_string(i) + ".bmp"), 8, 8, uint8_t(40 * i), 100, 50);
+        write_label(labels_dir / (to_string(i) + ".txt"), 0, 0.5f, 0.5f, 0.4f, 0.4f);
+    };
+    for (int i = 0; i < 3; ++i) add_sample(i);
+
+    YoloDataset dataset;
+    dataset.set_display(false);
+    dataset.set(images_dir, labels_dir, {8, 8, 3}, 2, 1, {{0.4f, 0.4f}});
+    dataset.set_sample_roles({"Testing", "Training", "Validation"});
+    Json document;
+    dataset.to_JSON(document);
+
+    YoloDataset unchanged;
+    unchanged.set_display(false);
+    unchanged.from_JSON(Json::parse(document.dump()));
+    EXPECT_EQ(unchanged.get_sample_roles(), dataset.get_sample_roles());
+
+    // Grown and shrunk folders keep their own split; saved roles would point past them.
+    const auto expect_rescanned = [&](Index samples)
+    {
+        YoloDataset restored;
+        restored.set_display(false);
+        restored.from_JSON(Json::parse(document.dump()));
+        EXPECT_EQ(restored.get_samples_number(), samples);
+        EXPECT_EQ(ssize(restored.get_sample_roles()), samples);
+        restored.split_samples_random();
+        Json saved;
+        restored.to_JSON(saved);
+    };
+    add_sample(3);
+    add_sample(4);
+    expect_rescanned(5);
+    for (int i = 1; i < 5; ++i)
+        filesystem::remove(images_dir / (to_string(i) + ".bmp"));
+    expect_rescanned(1);
+}
+
+TEST(YoloDataset, CudaByteInputsWithoutAugmentationMatchHost)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+
+    enum class Layout { Anchored, MultiHead, V8 };
+    for (Layout layout : {Layout::Anchored, Layout::MultiHead, Layout::V8})
+    {
+        SCOPED_TRACE(static_cast<int>(layout));
+        YoloAugmentationFixture fixture(Dataset::StorageMode::BinaryFile, 17, 13, 3);
+        for (const auto& entry : filesystem::directory_iterator(fixture.directory.path / "images"))
+            if (entry.path().extension() == ".bmp") add_image_pattern(entry.path());
+        auto& dataset = fixture.dataset;
+        dataset.set(fixture.directory.path / "images", fixture.directory.path / "labels", {13, 17, 3}, 2, 1, {{0.5f, 0.5f}});
+        dataset.set_sample_roles(SampleRole::Training);
+        dataset.set_augmentation_policy({});
+        if (layout == Layout::MultiHead) dataset.set_multi_scale_heads({2, 4}, {{{0.4f, 0.4f}}, {{0.2f, 0.2f}}});
+        dataset.set_v8_mode(layout == Layout::V8);
+
+        const vector<Index> indices{2, 0, 4};
+        const auto read = [&](bool expect_transform)
+        {
+            const auto features = dataset.get_feature_selection();
+            Batch host(3, &dataset, {Device::CPU, Type::FP32, 0});
+            Batch staged(3, &dataset, {Device::CUDA, Type::FP32, 0}, BatchStorage::HostOnly);
+            Batch destination(3, &dataset, {Device::CUDA, Type::FP32, 0}, BatchStorage::DeviceOnly);
+            staged.pack_image_input = true;
+            host.fill(indices, features, FillMode::Training);
+            staged.fill(indices, features, FillMode::Training);
+            EXPECT_EQ(staged.image_transform.has_value(), expect_transform);
+            EXPECT_EQ(staged.device_gather.has_value(), !expect_transform);
+            staged.upload_to_device_batch_async(destination, device::get_transfer_stream());
+            staged.wait_h2d_on_compute_stream();
+            vector<float> inputs(size_t(host.input.shape.size()));
+            vector<float> targets(size_t(host.target.shape.size()));
+            copy_device_to_host_float(destination.input.buffer.data(), destination.input.type,
+                                      host.input.shape.size(), inputs.data(), device::get_compute_stream());
+            device::copy_async(targets.data(), destination.target.buffer.data(),
+                               Index(targets.size() * sizeof(float)), device::CopyKind::DeviceToHost,
+                               device::get_compute_stream());
+            device::synchronize(device::get_compute_stream());
+            for (size_t i = 0; i < inputs.size(); ++i)
+                EXPECT_NEAR(inputs[i], host.input.buffer.as<float>()[i], 2.0f / 255.0f);
+            EXPECT_TRUE(ranges::equal(targets, span(host.target.buffer.as<float>(), targets.size())));
+        };
+
+        read(true);
+        dataset.set_shape(VariableRole::Input, {9, 11, 3});
+        read(true);
+
+        // A resident dataset gathers on the device, as the batch planner expects, and
+        // uploads the inputs at the size set_shape chose, not at the cached size.
+        dataset.set_storage_mode(Dataset::StorageMode::GPUPersistantData);
+        Dataset& base = dataset;
+        base.enable_device_residency();
+        ASSERT_TRUE(dataset.is_device_resident());
+        read(false);
+    }
 }

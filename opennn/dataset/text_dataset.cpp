@@ -284,12 +284,16 @@ void TextDataset::set_storage_mode(StorageMode new_mode)
 {
     throw_if(new_mode == StorageMode::Matrix && get_samples_number() > 0 && data.size() == 0,
              "TextDataset: select Matrix storage before reading the corpus.");
+    throw_if(new_mode == StorageMode::BinaryFile && get_samples_number() > 0 && !cache_reader.is_open(),
+             "TextDataset: select BinaryFile storage before reading the corpus.");
     Dataset::set_storage_mode(new_mode);
 }
 
 void TextDataset::enable_device_residency()
 {
-    if (!device::is_cuda_build() || data.size() == 0 || is_device_resident()) return;
+    // The device gather cannot fill a decoder, so a sequence-to-sequence matrix would only take VRAM.
+    if (!device::is_cuda_build() || data.size() == 0 || is_device_resident()
+        || options.task == Task::SequenceToSequence) return;
 
     MatrixR staged = data;
     Index column = 0;
@@ -348,6 +352,20 @@ void TextDataset::configure(Index samples, Index input_length, Index target_leng
     sample_roles.assign(size_t(samples), SampleRole::Training);
 }
 
+// The cache must belong to this very file: a same-named file in another folder, or a
+// replaced one with an older timestamp, has to be read again. Empty if it cannot be read.
+static string source_identity(const filesystem::path& path)
+{
+    error_code error;
+    const string canonical = filesystem::canonical(path, error).generic_string();
+    if (error) return {};
+    const uintmax_t size = filesystem::file_size(path, error);
+    if (error) return {};
+    const auto time = filesystem::last_write_time(path, error);
+    return error ? string() : format("{}:{} {} {}", canonical.size(), canonical, size,
+                                     time.time_since_epoch().count());
+}
+
 void TextDataset::read_txt(const filesystem::path& path)
 {
     invalidate_data();
@@ -380,15 +398,17 @@ void TextDataset::read_txt(const filesystem::path& path)
             columns_key += column.role == VariableRole::Target ? 't'
                          : column.role == VariableRole::Input ? 'i' : 'n';
     }
-    // v7: word tokens keep their non-ASCII letters, so older caches split them.
-    cache_path = parent / format("text_v7_{}_{}_{}_{}_{}_{}_{}_{}_{}_{}_{}.bin",
+    // v8: binary labels are ordered by polarity, class labels ignore the word limits,
+    // truncated inputs keep their end token and the metadata names its source file.
+    cache_path = parent / format("text_v8_{}_{}_{}_{}_{}_{}_{}_{}_{}_{}_{}.bin",
         task_names.to_string(options.task), layout_names.to_string(options.input_layout),
         options.sequence_length, options.maximum_vocabulary_size, options.minimum_token_frequency,
         get_separator_name(), has_header, has_sample_ids, columns_key,
         tokenizer_identity, target_tokenizer_identity);
     const filesystem::path metadata_path = cache_path.string() + ".json";
-    if (uses_cache() && is_file_current(cache_path, {data_path})
-        && is_file_current(metadata_path, {data_path}) && load_cache(metadata_path))
+    // Taken before reading, so a file changed during the read is not stamped as current.
+    const string source = source_identity(data_path);
+    if (uses_cache() && load_cache(metadata_path, source))
     {
         split_samples_random();
         return;
@@ -396,7 +416,7 @@ void TextDataset::read_txt(const filesystem::path& path)
     logging::info() << "Reading text dataset...\n";
     if (options.task == Task::NextToken) read_corpus();
     else read_rows();
-    if (uses_cache()) save_cache(metadata_path);
+    if (uses_cache()) save_cache(metadata_path, source);
     split_samples_random();
 }
 
@@ -697,14 +717,12 @@ void TextDataset::build_labels(const vector<vector<string>>& targets)
         ranges::sort(labels);
     }
     else
-    {
-        labels = make_vocabulary(counts, sequence_reserved, options.maximum_vocabulary_size,
-                                 options.minimum_token_frequency);
-        labels.erase(labels.begin(), labels.begin() + Index(sequence_reserved.size()));
-        if (labels.size() == 2
-            && (contains(positive_words, labels[0]) || contains(negative_words, labels[1])))
-            swap(labels[0], labels[1]);
-    }
+        // Classes are not vocabulary: the word limits must not drop any of them.
+        labels = make_vocabulary(counts, {}, numeric_limits<Index>::max(), 1);
+    // A binary target is the label's index, so a positive word goes second.
+    if (labels.size() == 2
+        && (contains(positive_words, labels[0]) || contains(negative_words, labels[1])))
+        swap(labels[0], labels[1]);
     throw_if(labels.empty(), "TextDataset: no target classes found.");
 }
 
@@ -781,9 +799,6 @@ void TextDataset::read_rows()
             targets[size_t(sample)].assign(size_t(target_length), 0);
             if (labels.size() != 2)
                 targets[size_t(sample)][size_t(found->second)] = 1;
-            else if (options.input_layout == InputLayout::TokensAndMask)
-                targets[size_t(sample)][0] = contains(positive_words, label)
-                    || (!contains(negative_words, label) && found->second == 1) ? 1 : 0;
             else
                 targets[size_t(sample)][0] = found->second;
         }
@@ -830,9 +845,10 @@ void TextDataset::read_corpus()
     });
 }
 
+// Matrix and GPUPersistantData keep the records in data; only BinaryFile reads them from the cache.
 bool TextDataset::uses_cache() const noexcept
 {
-    return storage_mode != StorageMode::Matrix || options.input_layout == InputLayout::TokensAndMask;
+    return storage_mode == StorageMode::BinaryFile || options.input_layout == InputLayout::TokensAndMask;
 }
 
 void TextDataset::store_matrix_record(Index sample, span<const int32_t> record)
@@ -851,7 +867,8 @@ void TextDataset::store_matrix_record(Index sample, span<const int32_t> record)
 void TextDataset::write_records(Index samples, const function<void(Index, span<int32_t>)>& fill_record)
 {
     FileWriter writer;
-    if (storage_mode == StorageMode::Matrix)
+    const bool in_memory = storage_mode != StorageMode::BinaryFile;
+    if (in_memory)
         data.resize(samples, get_features_number());
     if (uses_cache()) writer.open(cache_path);
     vector<int32_t> record(size_t(record_tokens), 0);
@@ -860,7 +877,7 @@ void TextDataset::write_records(Index samples, const function<void(Index, span<i
         ranges::fill(record, 0);
         fill_record(sample, record);
         if (uses_cache()) writer.write(span(record));
-        if (storage_mode == StorageMode::Matrix) store_matrix_record(sample, record);
+        if (in_memory) store_matrix_record(sample, record);
     }
     if (uses_cache())
     {
@@ -893,7 +910,8 @@ void TextDataset::read_sequences(VariableRole role, const vector<Index>& samples
     if (width == 0) return;
     for (Index sample : samples)
         throw_if(sample < 0 || sample >= get_samples_number(), "TextDataset: sample index is out of range.");
-    if (storage_mode == StorageMode::Matrix)
+    // A switch to GPUPersistantData after a BinaryFile read leaves the records in the cache.
+    if (data.size() > 0)
         return fill_tensor_data(data, samples, features, output, contiguity);
     const Index shift = segment.prefix >= 0 ? 1 : 0;
     if (width == segment.length && features.front() == first_feature && is_contiguous(features))
@@ -1124,14 +1142,16 @@ void TextDataset::read_configuration(const Json* root)
              "TextDataset: serialized tokenizer configuration is incomplete.");
 }
 
-bool TextDataset::load_cache(const filesystem::path& metadata_path)
+bool TextDataset::load_cache(const filesystem::path& metadata_path, const string& source)
 {
+    if (source.empty()) return false;
     try
     {
         const Json document = Json::load(metadata_path);
         const Json* root = get_json_root(document, "TextCache");
         if (read_json_index(root, "Version") != 3
-            || read_json_string(root, "Key") != cache_path.filename().string()) return false;
+            || read_json_string(root, "Key") != cache_path.filename().string()
+            || read_json_string(root, "Source", "") != source) return false;
         TextDataset cached;
         cached.read_configuration(root);
         if (cached.options.task != options.task || cached.options.input_layout != options.input_layout
@@ -1163,7 +1183,7 @@ bool TextDataset::load_cache(const filesystem::path& metadata_path)
         configure(samples, cached.get_sequence_length(cached.token_role()),
                    cached.get_sequence_length(VariableRole::Target));
         cache_reader.open(cache_path);
-        if (storage_mode == StorageMode::Matrix)
+        if (storage_mode != StorageMode::BinaryFile)
         {
             data.resize(samples, get_features_number());
             vector<int32_t> record(size_t(record_tokens), 0);
@@ -1181,11 +1201,11 @@ bool TextDataset::load_cache(const filesystem::path& metadata_path)
     }
 }
 
-void TextDataset::save_cache(const filesystem::path& metadata_path) const
+void TextDataset::save_cache(const filesystem::path& metadata_path, const string& source) const
 {
     Json metadata;
     Json& cache_json = metadata.append_object("TextCache");
-    cache_json.set({{"Version", 3}, {"Key", cache_path.filename().string()},
+    cache_json.set({{"Version", 3}, {"Key", cache_path.filename().string()}, {"Source", source},
                     {"SamplesNumber", get_samples_number()}});
     cache_json.set("SampleIds", json_array(sample_ids));
     write_configuration(cache_json);
@@ -1234,10 +1254,10 @@ void TextDataset::from_JSON(const Json& document)
                  || (target_tokenizer ? target_tokenizer->fingerprint() : 0) != saved_target
                  || labels != saved_labels,
                  "TextDataset: source token or label mapping differs from the saved dataset.");
-        const Index samples = get_samples_number();
         const Index features = get_features_number();
-        read_json_blocks(root);
-        throw_if(get_samples_number() != samples || get_features_number() != features,
+        if (saved_samples_match_source(root, "TextDataset"))
+            read_json_blocks(root);
+        throw_if(get_features_number() != features,
                  "TextDataset: saved metadata dimensions do not match the source corpus.");
     }
     else

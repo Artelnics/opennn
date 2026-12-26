@@ -160,31 +160,11 @@ static int64_t autotune_candidate_limit(const string& tag)
     return found == per_kind.end() ? autotune_candidate_limit() : found->second;
 }
 
-static vector<HeurMode_t> heuristic_modes()
+// cuDNN's mode A heuristics, with its fallback list when they offer nothing.
+static const vector<HeurMode_t>& heuristic_modes()
 {
-    static const vector<HeurMode_t> modes = []
-    {
-        const char* setting = getenv("OPENNN_CUDNN_HEURISTICS");
-        const string value = setting ? setting : "A";
-        if (value == "B")  return vector<HeurMode_t>{HeurMode_t::B, HeurMode_t::FALLBACK};
-        if (value == "AB") return vector<HeurMode_t>{HeurMode_t::A, HeurMode_t::B, HeurMode_t::FALLBACK};
-        return vector<HeurMode_t>{HeurMode_t::A, HeurMode_t::FALLBACK};
-    }();
+    static const vector<HeurMode_t> modes{HeurMode_t::A, HeurMode_t::FALLBACK};
     return modes;
-}
-
-static const vector<NumericalNote_t>& conv_engine_notes()
-{
-    static const vector<NumericalNote_t> notes = []
-    {
-        vector<NumericalNote_t> selected;
-        const char* setting = getenv("OPENNN_CONV_ENGINE_NOTES");
-        const string value = setting ? setting : "";
-        if (value.find("WINOGRAD") != string::npos) selected.push_back(NumericalNote_t::WINOGRAD);
-        if (value.find("FFT") != string::npos)      selected.push_back(NumericalNote_t::FFT);
-        return selected;
-    }();
-    return notes;
 }
 
 static bool build_top_candidates(graph::Graph& graph, int64_t limit)
@@ -263,7 +243,6 @@ static std::filesystem::path plan_cache_file(const graph::Graph& graph)
     for (const char* kind : {"forward", "wgrad", "dgrad"})
         selection = selection * 31 + size_t(autotune_candidate_limit(kind));
     for (const HeurMode_t mode : heuristic_modes()) selection = selection * 31 + size_t(mode) + 1;
-    for (const NumericalNote_t note : conv_engine_notes()) selection = selection * 31 + size_t(note) + 7;
     selection = selection * 31 + (deterministic_algorithms_enabled() ? 11u : 0u);
 
     selection = selection * 31 + (sdpa_autotune_enabled() ? 3u : 0u);
@@ -481,42 +460,23 @@ static bool finalize(graph::Graph& graph, int64_t& workspace_bytes, const string
     check_status(graph.build_operation_graph(handle), tag + " build_operation_graph");
     const int64_t conv_workspace_cap = device::conv_workspace_limit_bytes();
 
-    const bool convolution_graph = tag == "forward" || tag == "wgrad" || tag == "dgrad";
-    const auto prepare_candidates = [&](bool restrict_notes)
-    {
-        check_status(graph.create_execution_plans(heuristic_modes()), tag + " create_execution_plans");
-        if (conv_workspace_cap > 0)
-            graph.deselect_workspace_greater_than(conv_workspace_cap);
-        // IEEE fp32 means no tensor-core (TF32) engine, no engine that
-        // down-converts its inputs, and no engine that reduces in a narrower
-        // type -- the three notes cuDNN uses to say "not the arithmetic the
-        // operands are declared in".
-        if (ieee_fp32)
-            graph.deselect_numeric_notes({NumericalNote_t::TENSOR_CORE,
-                                          NumericalNote_t::DOWN_CONVERT_INPUTS,
-                                          NumericalNote_t::REDUCED_PRECISION_REDUCTION});
-        if (deterministic_algorithms_enabled())
-            graph.deselect_numeric_notes({NumericalNote_t::NONDETERMINISTIC});
-        if (restrict_notes)
-            graph.select_numeric_notes(conv_engine_notes());
-    };
+    check_status(graph.create_execution_plans(heuristic_modes()), tag + " create_execution_plans");
+    if (conv_workspace_cap > 0)
+        graph.deselect_workspace_greater_than(conv_workspace_cap);
+    // IEEE fp32 means no tensor-core (TF32) engine, no engine that
+    // down-converts its inputs, and no engine that reduces in a narrower
+    // type -- the three notes cuDNN uses to say "not the arithmetic the
+    // operands are declared in".
+    if (ieee_fp32)
+        graph.deselect_numeric_notes({NumericalNote_t::TENSOR_CORE,
+                                      NumericalNote_t::DOWN_CONVERT_INPUTS,
+                                      NumericalNote_t::REDUCED_PRECISION_REDUCTION});
+    if (deterministic_algorithms_enabled())
+        graph.deselect_numeric_notes({NumericalNote_t::NONDETERMINISTIC});
 
-    const auto build_candidates = [&]() -> bool
-    {
-        if (request_autotune)
-            return build_top_candidates(graph, autotune_candidate_limit(tag));
-        return graph.build_plans(handle, BuildPlanPolicy_t::HEURISTICS_CHOICE).is_good();
-    };
-
-    bool restricted = convolution_graph && !conv_engine_notes().empty();
-    prepare_candidates(restricted);
-    bool built = build_candidates();
-    if (!built && restricted)
-    {
-        restricted = false;
-        prepare_candidates(false);
-        built = build_candidates();
-    }
+    const bool built = request_autotune
+        ? build_top_candidates(graph, autotune_candidate_limit(tag))
+        : graph.build_plans(handle, BuildPlanPolicy_t::HEURISTICS_CHOICE).is_good();
     if (!built)
         check_status(graph.build_plans(handle, BuildPlanPolicy_t::HEURISTICS_CHOICE), tag + " build_plans");
 

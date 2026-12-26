@@ -128,27 +128,6 @@ TEST(TabularDataset, RawVariableDistributions)
     EXPECT_NEAR(histograms[2].centers(0), 1, EPSILON);
 }
 
-TEST(TabularDataset, ScaleData)
-{
-    TabularDataset dataset(2, { 1 }, { 1 });
-
-    MatrixR original_data(2, 2);
-    original_data << type(10), type(200),
-                     type(30), type(400);
-
-    dataset.set_data(original_data);
-
-    dataset.set_variable_scalers("MinimumMaximum");
-    vector<Descriptives> data_descriptives_minmax = dataset.scale_data();
-    MatrixR scaled_data_minmax = dataset.get_data();
-
-    EXPECT_NEAR(scaled_data_minmax(0, 0), type(-1.0), EPSILON);
-    EXPECT_NEAR(scaled_data_minmax(1, 0), type(1.0), EPSILON);
-
-    EXPECT_NEAR(scaled_data_minmax(0, 1), type(-1.0), EPSILON);
-    EXPECT_NEAR(scaled_data_minmax(1, 1), type(1.0), EPSILON);
-}
-
 TEST(TabularDataset, TrainingScalingTransformsBatchesWithoutMutatingData)
 {
     TabularDataset dataset(3, {1}, {1});
@@ -1188,7 +1167,7 @@ TEST(TabularDataset, BinaryFileStorageStreamsCsvToCache)
     filesystem::remove(cache_path);
 }
 
-TEST(TabularDataset, UnscalingTargetsKeepsTheFittedInputStatistics)
+TEST(TabularDataset, RefittingTargetScalingKeepsTheFittedInputStatistics)
 {
     const opennn_test::TempDir dir("scaling_roles");
     const auto csv = dir.path / "values.csv";
@@ -1208,22 +1187,29 @@ TEST(TabularDataset, UnscalingTargetsKeepsTheFittedInputStatistics)
         dataset.set_sample_roles(SampleRole::Training);
         dataset.set_sample_role(3, SampleRole::Validation);
 
-        const auto inputs = dataset.scale_features("Input");
-        const auto targets = dataset.scale_features("Target");
+        // Fitted on the training rows only: x in [0, 20], y in [1, 3].
+        dataset.prepare_training_scaling(VariableRole::Input, FeatureScaling{}, 1);
+        dataset.prepare_training_scaling(VariableRole::Target, FeatureScaling{}, 1);
         float value;
         dataset.fill_inputs({2}, {0}, &value, FillMode::Training);
         EXPECT_FLOAT_EQ(value, 1.0f);
-        dataset.unscale_features("Target", targets);
+        dataset.fill_targets({2}, {1}, &value, FillMode::Training);
+        EXPECT_FLOAT_EQ(value, 1.0f);
+
+        FeatureScaling unit_range;
+        unit_range.min_range = 0.0f;
+        dataset.prepare_training_scaling(VariableRole::Target, unit_range, 1);
         dataset.fill_inputs({2}, {0}, &value, FillMode::Training);
         EXPECT_FLOAT_EQ(value, 1.0f);
-        dataset.fill_targets({2}, {1}, &value, FillMode::Training);
-        EXPECT_FLOAT_EQ(value, 3.0f);
-
-        dataset.unscale_features("Input", inputs);
-        dataset.fill_inputs({2}, {0}, &value, FillMode::Training);
+        dataset.fill_targets({1}, {1}, &value, FillMode::Training);
+        EXPECT_FLOAT_EQ(value, 0.5f);
+        dataset.fill_inputs({2}, {0}, &value, FillMode::Inference);
         EXPECT_FLOAT_EQ(value, 20.0f);
+
+        // Both storage modes refit on every training row: x in [0, 100].
+        dataset.clear_training_scaling();
         dataset.set_sample_roles(SampleRole::Training);
-        dataset.scale_features("Input");
+        dataset.prepare_training_scaling(VariableRole::Input, FeatureScaling{}, 1);
         dataset.fill_inputs({2}, {0}, &value, FillMode::Training);
         EXPECT_FLOAT_EQ(value, -0.6f);
     }
@@ -1448,4 +1434,86 @@ TEST(TabularDataset, TrainingScalingCanKeepTheRequestedDescriptives)
     const FeatureScaling refitted = dataset.prepare_training_scaling(VariableRole::Input, requested, 1);
     EXPECT_FLOAT_EQ(refitted.descriptives[0].minimum, 10.0f);
     EXPECT_FLOAT_EQ(refitted.descriptives[0].maximum, 30.0f);
+}
+
+// Per-batch training scaling must give what scale_value gives, for every scaler, in any column order.
+TEST(TabularDataset, TrainingScalingMatchesScaleValueForEveryScaler)
+{
+    TabularDataset dataset(4, {6}, {1});
+    MatrixR raw(4, 7);
+    raw << 1.0f,  10.0f,  0.5f,   1.0f, 3.0f, -7.0f, 0.0f,
+           2.0f,  -5.0f,  1.5f,  10.0f, 3.0f,  0.0f, 1.0f,
+           4.0f,   3.0f, -2.0f, 100.0f, 3.0f,  2.5f, 0.0f,
+           8.0f,   7.0f,  3.0f,   0.5f, 3.0f,  9.0f, 1.0f;
+    dataset.set_data(raw);
+    dataset.set_sample_roles(SampleRole::Training);
+    dataset.set_variable_scalers(vector<string>{"MeanStandardDeviation", "MinimumMaximum", "StandardDeviation",
+                                                "Logarithm", "MinimumMaximum", "None", "None"});
+
+    const FeatureScaling fitted = dataset.prepare_training_scaling(VariableRole::Input, {}, 6);
+    ASSERT_EQ(fitted.size(), 6);
+
+    for (const vector<Index>& columns : {vector<Index>{0, 1, 2, 3, 4, 5}, vector<Index>{4, 3, 0}})
+    {
+        vector<float> inputs(4 * columns.size());
+        dataset.fill_inputs({0, 1, 2, 3}, columns, inputs.data(), FillMode::Training);
+
+        for (Index sample = 0; sample < 4; ++sample)
+            for (size_t j = 0; j < columns.size(); ++j)
+            {
+                const size_t column = size_t(columns[j]);
+                EXPECT_FLOAT_EQ(inputs[size_t(sample) * columns.size() + j],
+                                scale_value(fitted.scalers[column], fitted.descriptives[column],
+                                            raw(sample, Index(column)), fitted.min_range, fitted.max_range))
+                    << "sample " << sample << ", column " << column;
+            }
+    }
+
+    EXPECT_TRUE(dataset.get_data().isApprox(raw, 0.0f));
+}
+
+// A column the user unused cannot make a sample incomplete.
+TEST(TabularDataset, MissingValuesInUnusedColumnsAreIgnored)
+{
+    TabularDataset dataset(4, {2}, {1});
+    MatrixR data(4, 3);
+    data << 1.0f, QUIET_NAN, 0.0f,
+            2.0f, QUIET_NAN, 1.0f,
+            3.0f, QUIET_NAN, 0.0f,
+            4.0f, QUIET_NAN, 1.0f;
+    dataset.set_data(data);
+    dataset.set_variable_roles(vector<string>{"Input", "None", "Target"});
+    dataset.set_sample_roles("Training");
+
+    EXPECT_FALSE(dataset.has_nan());
+
+    dataset.set_missing_values_method(TabularDataset::MissingValuesMethod::Unuse);
+    dataset.scrub_missing_values();
+
+    EXPECT_EQ(dataset.get_used_samples_number(), 4);
+}
+
+// Mean and median fill missing inputs with the statistic of the used rows; a missing target unuses its row.
+TEST(TabularDataset, MeanAndMedianImputeInputsAndUnuseMissingTargets)
+{
+    MatrixR data(4, 2);
+    data << 1.0f, 0.0f,
+            QUIET_NAN,  1.0f,
+            2.0f, QUIET_NAN,
+            9.0f, 1.0f;
+
+    using enum TabularDataset::MissingValuesMethod;
+    for (const auto& [method, expected] : {pair{Mean, 4.0f}, pair{Median, 2.0f}})
+    {
+        TabularDataset dataset(4, {1}, {1});
+        dataset.set_data(data);
+        dataset.set_sample_roles("Training");
+        dataset.set_missing_values_method(method);
+        dataset.scrub_missing_values();
+
+        EXPECT_FLOAT_EQ(dataset.get_data()(1, 0), expected);
+        EXPECT_TRUE(isnan(dataset.get_data()(2, 1)));
+        EXPECT_EQ(dataset.get_sample_roles()[2], SampleRole::None);
+        EXPECT_EQ(dataset.get_used_samples_number(), 3);
+    }
 }

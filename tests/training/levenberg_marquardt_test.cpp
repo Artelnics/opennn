@@ -149,6 +149,36 @@ TEST_F(LevenbergMarquardtTest, RecordsValidationErrorWithoutJacobianState)
     EXPECT_TRUE(isfinite(result.validation_error_history(0)));
 }
 
+TEST_F(LevenbergMarquardtTest, AcceptsOnlySquaredErrors)
+{
+    set_seed(3);
+    TabularDataset dataset(16, {2}, {1});
+    dataset.set_data_random();
+    dataset.set_sample_roles("Training");
+    ApproximationNetwork network({2}, {3}, {1});
+    Loss loss(&network, &dataset);
+    loss.set_regularization("None");
+
+    LevenbergMarquardt optimizer(&loss);
+    optimizer.set_maximum_epochs(1);
+    optimizer.set_display(false);
+
+    // The mean absolute error used to pass and be trained as a squared error.
+    for (const Loss::Error error : {Loss::Error::MeanAbsoluteError, Loss::Error::MinkowskiError})
+    {
+        loss.set_error(error);
+        SCOPED_TRACE(loss.get_name());
+        EXPECT_THROW(optimizer.train(), runtime_error);
+    }
+
+    for (const Loss::Error error : {Loss::Error::MeanSquaredError, Loss::Error::NormalizedSquaredError})
+    {
+        loss.set_error(error);
+        SCOPED_TRACE(loss.get_name());
+        EXPECT_NO_THROW(optimizer.train());
+    }
+}
+
 TEST_F(LevenbergMarquardtTest, TrainApproximationCPU)
 {
     set_seed(1);
@@ -287,7 +317,6 @@ TEST_F(LevenbergMarquardtTest, Determinism)
     loss_first.set_error(Loss::Error::MeanSquaredError);
     loss_first.set_regularization("None");
     LevenbergMarquardt levenberg_marquardt_first(&loss_first);
-    levenberg_marquardt_first.set_workers_number(1);
     levenberg_marquardt_first.set_maximum_epochs(20);
     levenberg_marquardt_first.set_minimum_loss_decrease(0.0f);
     levenberg_marquardt_first.set_display(false);
@@ -302,7 +331,6 @@ TEST_F(LevenbergMarquardtTest, Determinism)
     loss_second.set_error(Loss::Error::MeanSquaredError);
     loss_second.set_regularization("None");
     LevenbergMarquardt levenberg_marquardt_second(&loss_second);
-    levenberg_marquardt_second.set_workers_number(1);
     levenberg_marquardt_second.set_maximum_epochs(20);
     levenberg_marquardt_second.set_minimum_loss_decrease(0.0f);
     levenberg_marquardt_second.set_display(false);
@@ -328,7 +356,6 @@ TEST_F(LevenbergMarquardtTest, RepeatedTrainingResetsState)
     loss.set_regularization("None");
 
     LevenbergMarquardt levenberg_marquardt(&loss);
-    levenberg_marquardt.set_workers_number(1);
     levenberg_marquardt.set_maximum_epochs(20);
     levenberg_marquardt.set_minimum_loss_decrease(0.0f);
     levenberg_marquardt.set_display(false);

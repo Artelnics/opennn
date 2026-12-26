@@ -12,6 +12,7 @@
 #include "opennn/network/layers/scaling_layer.h"
 #include "opennn/network/layers/dense_layer.h"
 #include "opennn/core/string_utilities.h"
+#include "opennn/core/random_utilities.h"
 
 using namespace opennn;
 
@@ -299,4 +300,89 @@ TEST_F(CorrelationsTest, CrossCorrelation)
     EXPECT_LT(cross_correlation(0), type(5));
     EXPECT_GT(cross_correlation(1), type(0.9));
 
+}
+
+TEST_F(CorrelationsTest, MicroscaleDataCorrelates)
+{
+    VectorR x(10);
+
+    for (Index i = 0; i < 10; i++) x[i] = type(1.0e-6) * type(i + 1);
+
+    const VectorR y = type(2) * x;
+
+    const Correlation linear = linear_correlation(x, y);
+
+    EXPECT_NEAR(linear.coefficient, type(1), type(1.0e-5));
+    EXPECT_NEAR(linear.slope, type(2), type(1.0e-4));
+
+    EXPECT_NEAR(correlation(MatrixR(x), MatrixR(y)).coefficient, type(1), type(1.0e-5));
+}
+
+TEST_F(CorrelationsTest, CategoriesAgainstLargeNumericValues)
+{
+    set_seed(7);
+
+    const Index samples_number = 60;
+
+    MatrixR categories = MatrixR::Zero(samples_number, 3);
+    MatrixR prices(samples_number, 1);
+
+    for (Index i = 0; i < samples_number; i++)
+    {
+        const Index category = i % 3;
+        categories(i, category) = type(1);
+        prices(i, 0) = type(100) * type(category + 1) + type(i % 7) - type(3);
+    }
+
+    const Correlation categories_first = correlation(categories, prices);
+    const Correlation prices_first = correlation(prices, categories);
+    const Correlation in_thousandths = correlation(categories, MatrixR(type(1000) * prices));
+
+    EXPECT_TRUE(isfinite(categories_first.coefficient));
+    EXPECT_GT(categories_first.coefficient, type(0.8));
+    EXPECT_NEAR(prices_first.coefficient, categories_first.coefficient, type(0.1));
+    EXPECT_NEAR(in_thousandths.coefficient, categories_first.coefficient, type(0.1));
+}
+
+TEST_F(CorrelationsTest, CorrelationMatrixMatchesEveryPair)
+{
+    const Index samples_number = 50;
+
+    vector<MatrixR> variables(4, MatrixR(samples_number, 1));
+
+    for (Index i = 0; i < samples_number; i++)
+    {
+        variables[0](i, 0) = type(i);
+        variables[1](i, 0) = type((i * 37) % 50) + type(0.5) * type(i);
+        variables[2](i, 0) = i % 9 == 0 ? type(NAN) : type((i * 13) % 17);
+        variables[3](i, 0) = type(5);
+    }
+
+    for (const Correlation::Method method : {Correlation::Method::Pearson, Correlation::Method::Spearman})
+    {
+        const Tensor<Correlation, 2> correlations = correlation_matrix(variables, method);
+
+        for (Index i = 0; i < 3; i++)
+        {
+            EXPECT_EQ(correlations(i, i).coefficient, type(1));
+
+            for (Index j = i + 1; j < 4; j++)
+            {
+                const Correlation expected = method == Correlation::Method::Spearman
+                    ? correlation_spearman(variables[i], variables[j])
+                    : correlation(variables[i], variables[j]);
+
+                if (isnan(expected.coefficient))
+                {
+                    EXPECT_TRUE(isnan(correlations(i, j).coefficient));
+                    continue;
+                }
+
+                EXPECT_NEAR(correlations(i, j).coefficient, expected.coefficient, type(1.0e-6));
+                EXPECT_EQ(correlations(j, i).coefficient, correlations(i, j).coefficient);
+            }
+        }
+
+        EXPECT_TRUE(isnan(correlations(3, 3).coefficient));
+    }
 }

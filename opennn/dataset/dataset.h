@@ -240,6 +240,7 @@ public:
     void set_shape(VariableRole, const Shape&);
     void set_shape(string_view role, const Shape& shape) { set_shape(string_to_variable_role(role), shape); }
     virtual void resize_input_shape(Index input_features_count) { set_shape(VariableRole::Input, {input_features_count}); }
+    virtual void resize_target_shape(Index target_features_count) { set_shape(VariableRole::Target, {target_features_count}); }
     virtual void set_data_path(const filesystem::path& new_data_path) { data_path = new_data_path; }
     virtual void set_storage_mode(StorageMode);
     virtual void set_storage_mode(const string&);
@@ -365,7 +366,7 @@ protected:
                                       const FeatureSelection&) const;
 
     void read_data_file_preview(const vector<string_view>&, char, bool has_quotes = false);
-    void check_separators(string_view) const;
+    void check_separators(const vector<string_view>&, const filesystem::path&) const;
     void samples_from_JSON(const Json*);
     virtual void resize_data_from_JSON(Index) {}
     virtual void on_used_samples_changed() {}
@@ -436,6 +437,10 @@ protected:
     Json& write_dataset_json(Json&, initializer_list<pair<const char*, Json>>) const;
 
     void read_json_blocks(const Json*);
+    // For from_JSON after rescanning the source: false, with a warning, when the
+    // sample count changed since saving. The saved roles would then fall on other
+    // samples or past the data, so the caller keeps the scan and its split.
+    bool saved_samples_match_source(const Json*, string_view type_name) const;
 };
 
 struct FoldScope

@@ -65,6 +65,7 @@ public:
     vector<Variable> get_model_target_variables() const override;
     bool sample_order_matters() const noexcept override { return is_forecasting(); }
     void resize_input_shape(Index) override;
+    void resize_target_shape(Index) override;
 
     void set(Index = 0, const Shape& = {}, const Shape& = {});
     void set(const filesystem::path&,
@@ -126,10 +127,9 @@ public:
     vector<Histogram> calculate_variable_distributions(const Index = 10) const;
     vector<BoxPlot> calculate_variables_box_plots() const;
 
-    Tensor<Correlation, 2> calculate_input_variable_correlations(
-        Correlation (*)(const MatrixR&, const MatrixR&), Correlation::Method, const string&) const;
-    Tensor<Correlation, 2> calculate_input_variable_pearson_correlations() const { return calculate_input_variable_correlations(correlation, Correlation::Method::Pearson, "pearson"); }
-    Tensor<Correlation, 2> calculate_input_variable_spearman_correlations() const { return calculate_input_variable_correlations(correlation_spearman, Correlation::Method::Spearman, "spearman"); }
+    Tensor<Correlation, 2> calculate_input_variable_correlations(Correlation::Method, const string&) const;
+    Tensor<Correlation, 2> calculate_input_variable_pearson_correlations() const { return calculate_input_variable_correlations(Correlation::Method::Pearson, "pearson"); }
+    Tensor<Correlation, 2> calculate_input_variable_spearman_correlations() const { return calculate_input_variable_correlations(Correlation::Method::Spearman, "spearman"); }
 
     Tensor<Correlation, 2> calculate_input_target_variable_correlations(
         Correlation (*)(const MatrixR&, const MatrixR&), const string&) const;
@@ -139,10 +139,6 @@ public:
     MatrixR calculate_input_target_correlation_values() const override { return get_correlation_values(calculate_input_target_variable_pearson_correlations()); }
 
     FeatureScaling calculate_used_feature_scaling(VariableRole) const override;
-
-    vector<Descriptives> scale_data();
-    vector<Descriptives> scale_features(const string&);
-    void unscale_features(const string&, const vector<Descriptives>&);
 
     FeatureScaling prepare_training_scaling(
         VariableRole,
@@ -215,6 +211,9 @@ protected:
     string missing_values_label = "NA";
     NumberFormat number_format;
     bool number_format_automatic = true;
+    // Day and month order of each DateTime variable as read_csv found it, so
+    // append_csv reads new rows the same way. Not saved.
+    vector<DateFormat> date_formats;
     MissingValuesMethod missing_values_method = MissingValuesMethod::Mean;
     Index missing_values_number = 0;
     VectorI variables_missing_values_number;
@@ -237,7 +236,6 @@ protected:
                                 float*,
                                 ColumnContiguity column_contiguity = ColumnContiguity::Unknown) const;
 
-    float apply_training_scaling(Index, float) const;
     void apply_training_scaling(const vector<Index>&,
                                 float*,
                                 Index) const;
@@ -249,17 +247,20 @@ protected:
     vector<ScalerMethod> get_feature_scaler_methods() const;
     vector<ScalerMethod> get_feature_scaler_methods(VariableRole) const;
 
+    // Rows the used samples read: the sample rows, or every row of each used forecasting window.
+    vector<Index> get_used_rows() const;
+    // Element r counts the rows before r with a NaN in any of the columns, in memory or in the cache.
+    vector<Index> count_missing_rows(const vector<Index>& columns) const;
     void unuse_samples_with_missing_targets(const vector<Index>&, const vector<Index>&);
 
     void on_used_samples_changed() override;
     void clear_cache_derived_state();
     void refresh_cache_statistics();
     vector<Descriptives> compute_descriptives_streaming(const vector<Index>&) const;
-    vector<Descriptives> fit_scaling_descriptives(const vector<Index>& features,
-                                                  vector<Descriptives>& binary_descriptives) const;
+    vector<Descriptives> fit_scaling_descriptives(const vector<Index>& features) const;
 
-    DateFormat configure_csv_columns(vector<string_view>&, char, bool);
-    void load_csv_data(const vector<string_view>&, char, bool, DateFormat);
+    void configure_csv_columns(vector<string_view>&, char, bool);
+    void load_csv_data(const vector<string_view>&, char, bool);
 
     filesystem::path cache_path;
     filesystem::path cache_path_override;
@@ -267,9 +268,7 @@ protected:
     Index cache_columns_number = 0;
 
     vector<Descriptives> cache_feature_descriptives;
-    vector<Descriptives> cache_transform_descriptives;
     vector<float> cache_feature_replacement;
-    vector<ScalerMethod> cache_feature_transforms;
 
     struct TrainingTransform
     {
@@ -285,14 +284,21 @@ protected:
                 ? scale_value(scaler, descriptives, value, min_range, max_range)
                 : value;
         }
+
+        // Factors of an affine scaling; constant and logarithmic columns have none.
+        optional<scaling_detail::Factors> affine_factors() const
+        {
+            if (!configured || scaler == ScalerMethod::None || scaler == ScalerMethod::Logarithm) return nullopt;
+            const scaling_detail::Factors factors = scaling_factors(false, scaler, descriptives, min_range, max_range);
+            if (factors.multiplier == 0.0f) return nullopt;
+            return factors;
+        }
     };
 
     vector<TrainingTransform> training_transforms;
     bool defer_input_scaling = false;
 
-    DateFormat infer_column_types(const vector<string_view>&, char, bool has_quotes = false);
-
-    void apply_scaler(Index feature_index, ScalerMethod scaler, const Descriptives& descriptives, bool unscale);
+    void infer_column_types(const vector<string_view>&, char, bool has_quotes = false);
 };
 
 }

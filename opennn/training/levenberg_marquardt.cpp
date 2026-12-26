@@ -231,13 +231,12 @@ TrainingResult LevenbergMarquardt::train()
              "its Jacobian and gradient computation map device pointers as host memory. "
              "Use Adam or SGD on GPU.");
 
-    const string loss_name = loss->get_name();
-    throw_if(loss_name == "MinkowskiError",
-             "Levenberg-Marquardt algorithm cannot work with Minkowski error.");
-    throw_if(loss_name == "CrossEntropy" || loss_name == "WeightedCrossEntropy",
-             "Levenberg-Marquardt algorithm cannot work with cross-entropy error.");
-    throw_if(loss_name == "WeightedSquaredError",
-             "Levenberg-Marquardt algorithm is not implemented with weighted squared error.");
+    // Levenberg-Marquardt minimises the sum of squared residuals and reports their
+    // mean, ||e||^2 / (samples * outputs), whichever squared error was selected.
+    const Loss::Error error = loss->get_error();
+    throw_if(error != Loss::Error::MeanSquaredError && error != Loss::Error::NormalizedSquaredError,
+             "Levenberg-Marquardt works only with MeanSquaredError or NormalizedSquaredError, not {}.",
+             loss->get_name());
 
     FullBatchContext context;
     prepare_full_batch_training(context, "Starting Levenberg-Marquardt training");
@@ -355,8 +354,8 @@ void LevenbergMarquardt::from_JSON(const Json& document)
 {
     const Json* root_element = get_json_root(document, "LevenbergMarquardt");
 
-    set_damping_parameter_factor(read_json_float(root_element, "DampingParameterFactor"));
-    set_minimum_loss_decrease(read_json_float(root_element, "MinimumLossDecrease"));
+    set_damping_parameter_factor(read_json_float(root_element, "DampingParameterFactor", damping_parameter_factor));
+    set_minimum_loss_decrease(read_json_float(root_element, "MinimumLossDecrease", minimum_loss_decrease));
     read_common_json(root_element);
 }
 

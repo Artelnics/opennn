@@ -276,7 +276,6 @@ TEST_F(QuasiNewtonTest, Determinism)
     Loss loss_first(&network_first, &dataset_first);
     loss_first.set_error(Loss::Error::MeanSquaredError);
     QuasiNewton quasi_newton_first(&loss_first);
-    quasi_newton_first.set_workers_number(1);
     quasi_newton_first.set_maximum_epochs(30);
     quasi_newton_first.set_minimum_loss_decrease(0.0f);
     quasi_newton_first.set_display(false);
@@ -290,7 +289,6 @@ TEST_F(QuasiNewtonTest, Determinism)
     Loss loss_second(&network_second, &dataset_second);
     loss_second.set_error(Loss::Error::MeanSquaredError);
     QuasiNewton quasi_newton_second(&loss_second);
-    quasi_newton_second.set_workers_number(1);
     quasi_newton_second.set_maximum_epochs(30);
     quasi_newton_second.set_minimum_loss_decrease(0.0f);
     quasi_newton_second.set_display(false);
@@ -315,7 +313,6 @@ TEST_F(QuasiNewtonTest, RepeatedTrainingResetsState)
     loss.set_error(Loss::Error::MeanSquaredError);
 
     QuasiNewton quasi_newton(&loss);
-    quasi_newton.set_workers_number(1);
     quasi_newton.set_maximum_epochs(20);
     quasi_newton.set_minimum_loss_decrease(0.0f);
     quasi_newton.set_display(false);

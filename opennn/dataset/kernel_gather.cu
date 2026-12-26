@@ -77,157 +77,77 @@ void unpack_image_pixels_cuda(const uint8_t* input, void* output, bool bf16, Ind
     });
 }
 
-static inline int row_threads(const int cols)
+// Per sample s: `steps` rows from starts[s] + row_offset, `features` contiguous
+// columns from col_offset each, step-major unless feature_major. Rows past the
+// last matrix row are zero. A plain row gather (Window false) is one step at
+// offset zero, the copy that resident training runs every step.
+template<typename TDst, bool Window>
+__global__ void gather_window_kernel(const float* __restrict__ matrix,
+                                     const int* __restrict__ starts,
+                                     TDst* __restrict__ out,
+                                     const int samples,
+                                     const int steps,
+                                     const int features,
+                                     const int matrix_cols,
+                                     const int matrix_rows,
+                                     const int col_offset,
+                                     const int row_offset,
+                                     const bool feature_major)
 {
-    return cols < block_size ? ((cols + 31) / 32) * 32 : block_size;
+    const int s = blockIdx.x * blockDim.y + threadIdx.y;
+
+    if (s >= samples) return;
+
+    const int width = steps * features;
+    TDst* __restrict__ dst = out + size_t(s) * width;
+
+    if constexpr (!Window)
+    {
+        const float* __restrict__ src = matrix + size_t(starts[s]) * matrix_cols + col_offset;
+        for (int j = threadIdx.x; j < width; j += blockDim.x)
+            dst[j] = static_cast<TDst>(src[j]);
+    }
+    else
+    {
+        const long long first = (long long)starts[s] + row_offset;
+        for (int j = threadIdx.x; j < width; j += blockDim.x)
+        {
+            const int step = feature_major ? j % steps : j / features;
+            const int feature = feature_major ? j / steps : j % features;
+            const long long row = first + step;
+            dst[j] = static_cast<TDst>(row < matrix_rows
+                ? matrix[size_t(row) * matrix_cols + col_offset + feature]
+                : 0.0f);
+        }
+    }
 }
 
-template<typename TDst>
-__global__ void gather_rows_kernel(const float* __restrict__ matrix,
-                                   const int* __restrict__ row_indices,
-                                   TDst* __restrict__ out,
-                                   const int n_rows,
-                                   const int n_cols,
-                                   const int matrix_cols,
-                                   const int col_offset)
+void gather_window_cuda(const float* matrix, const Index matrix_rows, const Index matrix_cols,
+                        const int* starts, const Index samples, const Index features,
+                        const Index col_offset, const Index row_offset, const Index steps,
+                        const bool feature_major, void* out, const bool out_bf16, cudaStream_t stream)
 {
-    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const int width = checked_int(steps * features);
+    if (samples == 0 || width == 0) return;
 
-    if (row >= n_rows) return;
-
-    const float* __restrict__ src = matrix + size_t(row_indices[row]) * matrix_cols + col_offset;
-    TDst* __restrict__ dst = out + size_t(row) * n_cols;
-
-    for (int j = threadIdx.x; j < n_cols; j += blockDim.x)
-        dst[j] = static_cast<TDst>(src[j]);
-}
-
-void gather_rows_cuda(const float* matrix, const int* row_indices, void* out, const bool out_bf16,
-                      const Index n_rows, const Index n_cols,
-                      const Index matrix_cols, const Index col_offset,
-                      cudaStream_t stream)
-{
-    if (n_rows == 0 || n_cols == 0) return;
-    if (stream == nullptr) stream = opennn::device::get_compute_stream();
-
-    const int rows = checked_int(n_rows);
-    const int cols = checked_int(n_cols);
-
+    // Up to a block per sample: narrow rows share a block, wide ones get one each.
     constexpr int block_threads = 256;
     int col_threads = 1;
-    while (col_threads < cols && col_threads < 32) col_threads *= 2;
+    while (col_threads < width && col_threads < block_threads) col_threads *= 2;
     const int rows_per_block = block_threads / col_threads;
+    const int rows = checked_int(samples);
     const int blocks = (rows + rows_per_block - 1) / rows_per_block;
 
     dispatch_float_bf16(out_bf16, [&]<typename TDst>()
     {
-        OPENNN_CUDA_LAUNCH(gather_rows_kernel<TDst>
-            <<<blocks, dim3(col_threads, rows_per_block), 0, stream>>>(
-            matrix, row_indices, static_cast<TDst*>(out), rows, cols,
-            checked_int(matrix_cols), checked_int(col_offset)));
-    });
-}
-
-__global__ void gather_window_inputs_kernel(const float* __restrict__ matrix,
-                                            const int* __restrict__ start_rows,
-                                            float* __restrict__ out,
-                                            const int features,
-                                            const int matrix_cols,
-                                            const int matrix_rows,
-                                            const int col_offset)
-{
-    const int s = blockIdx.x;
-    const int t = blockIdx.y;
-
-    const long long row = (long long)start_rows[s] + t;
-    float* __restrict__ dst = out + (size_t(s) * gridDim.y + t) * features;
-
-    if (row >= matrix_rows)
-    {
-        for (int f = threadIdx.x; f < features; f += blockDim.x) dst[f] = 0.0f;
-        return;
-    }
-
-    const float* __restrict__ src = matrix + size_t(row) * matrix_cols + col_offset;
-    for (int f = threadIdx.x; f < features; f += blockDim.x)
-        dst[f] = src[f];
-}
-
-void gather_window_inputs_cuda(const float* matrix, const int* start_rows, float* out,
-                               const WindowLayout& window,
-                               const Index features, const Index col_offset,
-                               cudaStream_t stream)
-{
-    if (window.batch == 0 || window.past == 0 || features == 0) return;
-    if (stream == nullptr) stream = opennn::device::get_compute_stream();
-
-    const int batch = checked_int(window.batch);
-    const int past = checked_int(window.past);
-    const int cols = checked_int(features);
-
-    OPENNN_CUDA_LAUNCH(gather_window_inputs_kernel<<<dim3(batch, past), row_threads(cols), 0, stream>>>(
-        matrix, start_rows, out, cols,
-        checked_int(window.matrix_cols), checked_int(window.matrix_rows), checked_int(col_offset)));
-}
-
-template<bool MultiTarget>
-__global__ void gather_window_targets_kernel(const float* __restrict__ matrix,
-                                             const int* __restrict__ start_rows,
-                                             float* __restrict__ out,
-                                             const int past,
-                                             const int future,
-                                             const int target_cols,
-                                             const int matrix_cols,
-                                             const int matrix_rows,
-                                             const int col_offset)
-{
-    const int s = blockIdx.x;
-
-    const long long base = (long long)start_rows[s] + past;
-
-    if constexpr (MultiTarget)
-    {
-        const int width = target_cols * future;
-        float* __restrict__ dst = out + size_t(s) * width;
-        for (int i = threadIdx.x; i < width; i += blockDim.x)
+        const auto launch = [&](auto kernel)
         {
-            const long long row = base + i % future;
-            dst[i] = (row < matrix_rows)
-                ? matrix[size_t(row) * matrix_cols + col_offset + i / future]
-                : 0.0f;
-        }
-    }
-    else
-    {
-        const long long row = base + future - 1;
-        float* __restrict__ dst = out + size_t(s) * target_cols;
-        for (int j = threadIdx.x; j < target_cols; j += blockDim.x)
-            dst[j] = (row < matrix_rows)
-                ? matrix[size_t(row) * matrix_cols + col_offset + j]
-                : 0.0f;
-    }
-}
-
-void gather_window_targets_cuda(const float* matrix, const int* start_rows, float* out,
-                                const WindowLayout& window,
-                                const Index future, const Index target_cols,
-                                const bool multi_target, const Index col_offset,
-                                cudaStream_t stream)
-{
-    if (window.batch == 0 || future == 0 || target_cols == 0) return;
-    if (stream == nullptr) stream = opennn::device::get_compute_stream();
-
-    const int batch = checked_int(window.batch);
-    const int width = checked_int(multi_target ? target_cols * future : target_cols);
-
-    auto launch = [&](auto kernel)
-    {
-        OPENNN_CUDA_LAUNCH(kernel<<<batch, row_threads(width), 0, stream>>>(
-            matrix, start_rows, out, checked_int(window.past), checked_int(future),
-            checked_int(target_cols),
-            checked_int(window.matrix_cols), checked_int(window.matrix_rows), checked_int(col_offset)));
-    };
-
-    if (multi_target) launch(gather_window_targets_kernel<true>);
-    else              launch(gather_window_targets_kernel<false>);
+            OPENNN_CUDA_LAUNCH(kernel<<<blocks, dim3(col_threads, rows_per_block), 0, stream>>>(
+                matrix, starts, static_cast<TDst*>(out), rows, checked_int(steps), checked_int(features),
+                checked_int(matrix_cols), checked_int(matrix_rows), checked_int(col_offset),
+                checked_int(row_offset), feature_major));
+        };
+        if (steps > 1 || row_offset > 0) launch(gather_window_kernel<TDst, true>);
+        else                             launch(gather_window_kernel<TDst, false>);
+    });
 }

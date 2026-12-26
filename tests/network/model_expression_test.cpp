@@ -6,6 +6,12 @@
 #include "opennn/network/network.h"
 #include "opennn/models/models.h"
 #include "opennn/network/layers/dense_layer.h"
+#include "opennn/core/device_backend.h"
+
+#ifndef OPENNN_NO_VISION
+#include "opennn/network/layers/convolutional_layer.h"
+#include "opennn/network/layers/flatten_layer.h"
+#endif
 
 #include <array>
 #include <chrono>
@@ -251,6 +257,7 @@ TEST_F(ModelExpressionTest, SavePythonExpression)
 
     EXPECT_FALSE(source.empty());
     EXPECT_TRUE(contains_token(source, "import numpy as np"));
+    EXPECT_FALSE(contains_token(source, "pandas"));
     EXPECT_TRUE(contains_token(source, "class Network"));
     EXPECT_TRUE(contains_token(source, "def calculate_outputs"));
     EXPECT_TRUE(contains_token(source, "def calculate_batch_output"));
@@ -540,6 +547,80 @@ TEST(ModelExpressionActivationTest, ExportsEveryActivationToEveryLanguage)
             EXPECT_TRUE(contains_token(embedded_source, "nn_softmax_inplace"));
     }
 }
+
+// Every exporter writes each layer as a function of the one before it. A layer
+// that reads an earlier one, or a gated Dense, cannot be written that way, so
+// every language must refuse the network instead of emitting a different model.
+TEST(ModelExpressionTopologyTest, EveryLanguageRejectsWhatItCannotWrite)
+{
+    Configuration::instance().set(Device::CPU, Type::FP32);
+
+    Network skipping;
+    skipping.add_layer(make_unique<opennn::Dense>(Shape{2}, Shape{2}, "Tanh"));
+    skipping.add_layer(make_unique<opennn::Dense>(Shape{2}, Shape{2}, "Tanh"));
+    skipping.add_layer(make_unique<opennn::Dense>(Shape{2}, Shape{2}, "Identity"), {0});
+    skipping.compile();
+
+    Network gated;
+    auto gated_dense = make_unique<opennn::Dense>(Shape{2}, Shape{2}, "Identity");
+    gated_dense->set_gated(true);
+    gated.add_layer(std::move(gated_dense));
+    gated.compile();
+
+    using enum ModelExpression::ProgrammingLanguage;
+    for (const Network* network : {&skipping, &gated})
+        for (const ModelExpression::ProgrammingLanguage language : {C, CEmbedded, Python, JavaScript, PHP, CSharp})
+        {
+            SCOPED_TRACE(string(network == &skipping ? "skipping " : "gated ") + to_string(int(language)));
+            const filesystem::path path = unique_model_expression_path("rejected_model.txt");
+            EXPECT_THROW(ModelExpression(network).save(path, language), runtime_error);
+            EXPECT_FALSE(filesystem::exists(path));
+        }
+}
+
+#if defined(OPENNN_HAS_CUDA) && !defined(OPENNN_NO_VISION)
+// A CUDA forward pass leaves the batch-normalization statistics on the device
+// next to the parameters. The export folds both into the convolution weights,
+// so it must bring both to the host, and give the CPU network's expression.
+TEST(ModelExpressionCudaTest, BatchNormalizedConvolutionExportsAfterCudaInference)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+
+    const ScopeExit restore_configuration([]
+    {
+        Configuration::instance().set(Device::CPU, Type::FP32);
+    });
+
+    const auto build = [](Device device)
+    {
+        Configuration::instance().set(device, Type::FP32);
+        auto network = make_unique<Network>();
+        network->add_layer(make_unique<Convolutional>(Shape{4, 4, 1}, Shape{3, 3, 1, 2}, "ReLU",
+                                                      Shape{1, 1}, "Same", BatchNormalization::Yes));
+        network->add_layer(make_unique<Flatten>(network->get_output_shape()));
+        network->add_layer(make_unique<opennn::Dense>(network->get_output_shape(), Shape{1}, "Identity"));
+        network->compile();
+        network->set_parameters(VectorR::LinSpaced(network->get_parameters_buffer_size(), -0.5f, 0.6f));
+        network->set_states(VectorR::LinSpaced(network->get_states_buffer_size(), 0.25f, 1.5f));
+        return network;
+    };
+
+    const auto reference = build(Device::CPU);
+    ASSERT_GT(reference->get_states_buffer_size(), 0);
+    const string expected = ModelExpression(reference.get()).build_expression();
+
+    const auto network = build(Device::CUDA);
+    Tensor4 images(2, 4, 4, 1);
+    for (Index i = 0; i < images.size(); ++i) images.data()[i] = float(i % 7) * 0.25f - 0.5f;
+    const MatrixR outputs = network->calculate_outputs(images);
+
+    string exported;
+    ASSERT_NO_THROW(exported = ModelExpression(network.get()).build_expression());
+    EXPECT_EQ(exported, expected);
+    EXPECT_TRUE(network->calculate_outputs(images).isApprox(outputs, 1e-4f))
+        << "the export did not give the device its parameters and states back";
+}
+#endif
 
 TEST_F(ModelExpressionTest, RejectsUnknownProgrammingLanguage)
 {

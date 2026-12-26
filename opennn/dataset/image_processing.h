@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "opennn/core/image_transform.h"
 #include "opennn/core/opennn_types.h"
 
 namespace opennn
@@ -28,9 +29,9 @@ inline float bilinear_blend(Pixel v00, Pixel v01, Pixel v10, Pixel v11, float dx
     return top * (1.0f - dy) + bottom * dy;
 }
 
-void reflect_image_horizontal(TensorMap3&);
-void reflect_image_vertical(TensorMap3&);
-void rotate_image(const TensorMap3&, TensorMap3&, float);
-void translate_image_x(TensorMap3&, Index);
-void translate_image_y(TensorMap3&, Index);
+// Writes the height x width x channels image `input` moved by the transform into `output`, which must
+// not overlap it, in one gather: the geometry of the CUDA affine kernel (translate, rotate about the
+// image centre, mirror). Pixel is uint8_t or float.
+template<typename Pixel>
+void transform_image(const Pixel*, float*, Index, Index, Index, const ImageAffineTransform&);
 }

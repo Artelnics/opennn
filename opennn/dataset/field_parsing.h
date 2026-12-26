@@ -12,7 +12,7 @@ namespace opennn
 class CsvFile
 {
 public:
-    static CsvFile load(const filesystem::path&, const function<void(string_view)>& validate = {});
+    static CsvFile load(const filesystem::path&);
 
     vector<string_view> lines;
     bool has_quotes = false;
@@ -62,9 +62,12 @@ bool is_date_time_string(string_view);
 extern const vector<string> positive_words;
 extern const vector<string> negative_words;
 
+void order_binary_categories(vector<string>&);
+
 enum DateFormat {Auto, Dmy, Mdy, Ymd};
 
 DateFormat detect_date_format(string_view);
+optional<time_t> parse_timestamp(string_view, Index = 0, DateFormat format = Auto);
 time_t date_to_timestamp(string_view, Index = 0, DateFormat format = Auto);
 
 }

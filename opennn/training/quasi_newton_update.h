@@ -8,22 +8,20 @@
 namespace opennn::detail
 {
 
-// Internal CPU kernel. Matrices are symmetric n-by-n, vectors have length n,
-// and output/work storage must not overlap the inputs or each other.
+// Internal CPU kernel. Updates the symmetric n-by-n inverse Hessian in place;
+// vectors have length n and work must not overlap the other arguments.
 // Nocedal (1980), "Updating Quasi-Newton Matrices With Limited Storage",
 // equations (1) and (3): H+ = (I-rho*s*yT) H (I-rho*y*sT) + rho*s*sT.
-inline bool bfgs_inverse_update(const Eigen::Ref<const MatrixR>& previous,
+// Returns false, with the matrix unchanged, when the update is unusable.
+inline bool bfgs_inverse_update(Eigen::Ref<MatrixR> inverse_hessian,
                                 const Eigen::Ref<const VectorR>& step,
                                 const Eigen::Ref<const VectorR>& gradient_change,
-                                Eigen::Ref<MatrixR> updated,
                                 Eigen::Ref<VectorR> work)
 {
-    updated = previous;
-
     const float curvature = step.dot(gradient_change);
     if (!(curvature > EPSILON) || !std::isfinite(curvature)) return false;
 
-    work.noalias() = previous * gradient_change;
+    work.noalias() = inverse_hessian * gradient_change;
     const float quadratic = gradient_change.dot(work);
     if (!(quadratic > EPSILON) || !std::isfinite(quadratic)) return false;
 
@@ -35,14 +33,16 @@ inline bool bfgs_inverse_update(const Eigen::Ref<const MatrixR>& previous,
     work = float(coefficient) * step - float(rho) * work;
     if (!work.allFinite()) return false;
 
-    updated.selfadjointView<Eigen::Lower>().rankUpdate(step, work);
-    updated.triangularView<Eigen::Upper>() = updated.triangularView<Eigen::Lower>().transpose();
+    // No entry of H+ exceeds max|H| + 2*max|s|*max|q|. Checking that bound before
+    // writing, with half the float range left for rounding, keeps H as it was
+    // when the update could overflow, without a second n-by-n matrix to restore.
+    const double bound = double(inverse_hessian.cwiseAbs().maxCoeff())
+                       + 2.0 * double(step.cwiseAbs().maxCoeff()) * double(work.cwiseAbs().maxCoeff());
+    if (!(bound < 0.5 * double(std::numeric_limits<float>::max()))) return false;
 
-    if (!updated.allFinite())
-    {
-        updated = previous;
-        return false;
-    }
+    inverse_hessian.selfadjointView<Eigen::Lower>().rankUpdate(step, work);
+    inverse_hessian.triangularView<Eigen::Upper>() = inverse_hessian.triangularView<Eigen::Lower>().transpose();
+
     return true;
 }
 

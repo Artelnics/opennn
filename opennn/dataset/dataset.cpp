@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
 #include "opennn/dataset/dataset.h"
+#include "opennn/core/log.h"
 #include "opennn/core/memory_debug.h"
 
 #include <utility>
@@ -655,8 +656,8 @@ void Dataset::set_variable_indices(const vector<Index>& input_variables,
         set_variable_role(index, variables[index].role == VariableRole::Input
             ? VariableRole::InputTarget : VariableRole::Target);
 
-    set_shape(VariableRole::Input, {get_features_number(VariableRole::Input)});
-    set_shape(VariableRole::Target, {get_features_number(VariableRole::Target)});
+    resize_input_shape(get_features_number(VariableRole::Input));
+    resize_target_shape(get_features_number(VariableRole::Target));
 }
 
 void Dataset::set_input_variables_unused()
@@ -835,8 +836,9 @@ void Dataset::samples_to_JSON(Json &json) const
 
     samples_json.set("SamplesNumber", get_samples_number());
 
+    // As a list, as the categories are: an id can hold the separator.
     if (has_sample_ids)
-        samples_json.set("SamplesId", vector_to_string(sample_ids, get_separator_string()));
+        samples_json.set("SamplesId", json_array(sample_ids));
 
     vector<Index> sample_roles_vector(get_samples_number());
     ranges::transform(sample_roles, sample_roles_vector.begin(),
@@ -944,6 +946,20 @@ void Dataset::read_json_blocks(const Json* dataset_element)
         preview_data_from_JSON(preview_data_element);
 }
 
+bool Dataset::saved_samples_match_source(const Json* dataset_element, string_view type_name) const
+{
+    const Json* samples_element = dataset_element->find("Samples");
+    if (!samples_element) return true;
+
+    const Index saved = read_json_index(samples_element, "SamplesNumber");
+    if (saved == get_samples_number()) return true;
+
+    logging::warning() << type_name << ": the source now holds " << get_samples_number()
+                       << " samples, not the saved " << saved
+                       << "; it keeps a new random split instead of the saved sample roles.\n";
+    return false;
+}
+
 void Dataset::save(const filesystem::path& file_name) const
 {
     save_json_file(file_name, *this);
@@ -980,11 +996,14 @@ void Dataset::read_data_file_preview(const vector<string_view>& all_lines, char 
         append_row(all_lines.back());
 }
 
-void Dataset::check_separators(string_view line) const
+// Checked on the first line and on rows spread through the file, not on every
+// line. A comma in a text field, "Calle Mayor, 5" in a semicolon file, is no
+// wrong separator: Excel quotes only the fields that hold the separator itself.
+// Another delimiter on every line checked, the first included, is: "1,5;2,5"
+// read with commas.
+void Dataset::check_separators(const vector<string_view>& lines, const filesystem::path& path) const
 {
     const string separator_string = get_separator_string();
-    const string separator_name = get_separator_name();
-
     const char expected_character = separator_string.empty() ? ',' : separator_string.front();
 
     const auto is_foreign_delimiter = [this](const Separator candidate, const string& text)
@@ -998,64 +1017,71 @@ void Dataset::check_separators(string_view line) const
         if (is_foreign_delimiter(sep, str))
             delimiter_characters.push_back(str.front());
 
-    const auto delimiter_name = [&](const char character) -> string_view
-    {
-        for (const auto& [sep, str, name] : separator_map)
-            if (is_foreign_delimiter(sep, str) && str.front() == character)
-                return name;
+    constexpr size_t maximum_lines_to_check = 100;
+    const size_t lines_number = lines.size();
+    const size_t lines_to_check = min(maximum_lines_to_check, lines_number);
 
-        return {};
-    };
-
-    const auto is_digit_at = [line](const size_t position)
-    {
-        return position < line.size() && isdigit(static_cast<unsigned char>(line[position]));
-    };
-
-    bool inside_quotes = false;
-    bool expected_found = false;
-    bool decimal_comma_found = false;
-    bool conflict_found = false;
+    size_t lines_with_conflict = 0;
     char conflicting_character = '\0';
-    string_view conflicting_name;
 
-    for (size_t i = 0; i < line.size(); ++i)
+    for (size_t checked = 0; checked < lines_to_check; ++checked)
     {
-        const char character = line[i];
+        const string_view line = lines[checked * lines_number / lines_to_check];
 
-        if (character == '"')
+        bool inside_quotes = false;
+        bool expected_found = false;
+        bool decimal_comma_found = false;
+        char conflict = '\0';
+
+        for (size_t i = 0; i < line.size(); ++i)
         {
-            inside_quotes = !inside_quotes;
-            continue;
+            const char character = line[i];
+
+            if (character == '"')
+            {
+                inside_quotes = !inside_quotes;
+                continue;
+            }
+
+            if (inside_quotes) continue;
+
+            if (character == expected_character)
+            {
+                expected_found = true;
+                continue;
+            }
+
+            if (delimiter_characters.find(character) == string::npos) continue;
+
+            const bool between_digits = character == ',' && i > 0 && i + 1 < line.size()
+                && isdigit(static_cast<unsigned char>(line[i - 1]))
+                && isdigit(static_cast<unsigned char>(line[i + 1]));
+
+            if (between_digits)
+                decimal_comma_found = true;
+            else if (conflict == '\0')
+                conflict = character;
         }
 
-        if (inside_quotes) continue;
+        throw_if(!expected_found && (conflict != '\0' || decimal_comma_found),
+                 "Separator '{}' not found in line {}.\n",
+                 separator_string, line);
 
-        if (character == expected_character)
-        {
-            expected_found = true;
-            continue;
-        }
-
-        if (delimiter_characters.find(character) == string::npos) continue;
-
-        if (character == ',' && i > 0 && is_digit_at(i - 1) && is_digit_at(i + 1))
-            decimal_comma_found = true;
-        else if (!conflict_found)
-        {
-            conflict_found = true;
-            conflicting_character = character;
-            conflicting_name = delimiter_name(character);
-        }
+        if (conflict != '\0' && lines_with_conflict++ == 0)
+            conflicting_character = conflict;
     }
 
-    throw_if(expected_found && conflict_found,
-             "Found {} ('{}') in data file {}, but separator is {} ('{}').",
-             conflicting_name, conflicting_character, data_path.string(), separator_name, separator_string);
+    if (lines_to_check == 0 || lines_with_conflict < lines_to_check) return;
 
-    throw_if(!expected_found && (conflict_found || decimal_comma_found),
-             "Separator '{}' not found in line {}.\n",
-             separator_string, line);
+    string_view conflicting_name;
+
+    for (const auto& [sep, str, name] : separator_map)
+        if (is_foreign_delimiter(sep, str) && str.front() == conflicting_character)
+            conflicting_name = name;
+
+    throw runtime_error(format("Found {} ('{}') in data file {}, but separator is {} ('{}').",
+                               conflicting_name, conflicting_character, path.string(),
+                               get_separator_name(), separator_string));
 }
 
 void Dataset::fill_inputs(const vector<Index>&, const vector<Index>&, float*, FillMode, ColumnContiguity) const
@@ -1188,8 +1214,34 @@ void Dataset::samples_from_JSON(const Json *samples_element)
 
     const Index samples_number = read_json_index(samples_element, "SamplesNumber");
 
+    sample_ids.clear();
+
     if (has_sample_ids)
-        sample_ids = get_tokens(read_json_string(samples_element, "SamplesId"), get_separator_string());
+    {
+        const Json* const ids = samples_element->find("SamplesId");
+
+        if (ids && ids->is_array())
+        {
+            sample_ids = read_json_strings(samples_element, "SamplesId");
+            throw_if(ssize(sample_ids) != samples_number,
+                     "The dataset holds {} sample ids for {} samples.", ssize(sample_ids), samples_number);
+        }
+        else
+        {
+            // Saved before as one string joined with the separator, which an id
+            // holding the separator split in two, moving every later id one
+            // sample on. Such ids are dropped rather than shown against the
+            // wrong samples.
+            sample_ids = get_tokens(read_json_string(samples_element, "SamplesId"), get_separator_string());
+
+            if (ssize(sample_ids) != samples_number)
+            {
+                logging::warning() << "The sample ids saved with this dataset do not match its "
+                                   << samples_number << " samples and are not used.\n";
+                sample_ids.assign(size_t(samples_number), string());
+            }
+        }
+    }
 
     on_sample_roles_changed();
     sample_roles.assign(size_t(samples_number), SampleRole::Training);

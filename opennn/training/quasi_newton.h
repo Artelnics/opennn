@@ -20,8 +20,7 @@ public:
         OldGradient,
         GradientDifference,
         BfgsWork,
-        InverseHessian,
-        OldInverseHessian
+        InverseHessian
     };
 
     explicit QuasiNewton(Loss* = nullptr);
@@ -37,8 +36,6 @@ private:
                                       ForwardPropagation&,
                                       BackPropagation&,
                                       OptimizerData&);
-
-    void calculate_inverse_hessian(OptimizerData&) const;
 
     struct LineSearchState
     {

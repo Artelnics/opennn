@@ -23,25 +23,18 @@ struct BackPropagation
         Index parameter_offset = 0;
     };
 
-    BackPropagation(Index, Loss&,
-                    Buffer* external_arena = nullptr,
-                    span<const Index> arena_offsets = {},
-                    Buffer* external_gradient = nullptr,
-                    span<const Index> gradient_arena_offsets = {});
+    BackPropagation(Index, Loss&);
 
     virtual ~BackPropagation() = default;
 
-    void set(Index, Loss&,
-             Buffer* external_arena = nullptr,
-             span<const Index> arena_offsets = {},
-             Buffer* external_gradient = nullptr,
-             span<const Index> gradient_arena_offsets = {});
+    void set(Index, Loss&);
 
     Loss* get_loss() const noexcept { return loss; }
     Network* get_network() const;
 
+    // The delta lifetimes a training arena plans next to the forward slots,
+    // in the forward pass's step numbering.
     static vector<MemoryPoolEntry> make_co_planned_lifetimes(Loss&, Index batch_size);
-    static vector<MemoryPoolEntry> make_gradient_co_planned_lifetimes(Loss&);
 
     bool has_joint_gradient_arena() const noexcept
     {
@@ -124,8 +117,12 @@ private:
     void set(Index, Loss&, Buffer* external_arena,
              Buffer* external_gradient, const TrainingArenaPlan&);
 
+    void bind_loss(Index, Loss&);
+
     DeltaLayout build_delta_layout(const vector<vector<TensorSpec>>&) const;
     DeltaPlan build_delta_plan();
+    static pair<DeltaPlan, vector<MemoryPoolEntry>> plan_deltas(Loss&, Index batch_size);
+    static vector<MemoryPoolEntry> make_gradient_co_planned_lifetimes(Loss&);
     static vector<MemoryPoolEntry> to_pool_entries(const vector<DeltaEntry>&,
                                                    Index step_offset = 0);
 

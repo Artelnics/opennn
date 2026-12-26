@@ -6,12 +6,12 @@
 
 #include <utility>
 
+#include "opennn/core/box_geometry.h"
 #include "opennn/core/io_utilities.h"
 #include "opennn/core/json.h"
 #include "opennn/core/random_utilities.h"
 #include "opennn/core/string_utilities.h"
 #include "opennn/dataset/image_processing.h"
-#include "opennn/network/detection_head.h"
 
 namespace opennn
 {
@@ -87,6 +87,8 @@ AugmentationTransform sample_augmentation_transform(uint64_t epoch_seed, Index s
 }
 
 // A Mosaic tile keeps the colour of its source image, whichever copy it fills.
+// The stream is salted: unsalted, it replays the source's own copy stream, so
+// copy 1 would be flipped exactly when its tile is darkened.
 AugmentationTransform sample_source_color(uint64_t epoch_seed, Index source,
                                           const YoloDataset::AugmentationPolicy& policy)
 {
@@ -94,7 +96,8 @@ AugmentationTransform sample_source_color(uint64_t epoch_seed, Index source,
     color_policy.jitter = 0.0f;
     color_policy.flip = false;
 
-    RandomStream random(derive_random_seed(epoch_seed, uint64_t(source)));
+    RandomStream random(derive_random_seed(derive_random_seed(epoch_seed, uint64_t(source)),
+                                           0x434F4C4F52ull));
     return draw_augmentation_transform(random, color_policy);
 }
 
@@ -471,7 +474,6 @@ vector<YoloDetection> decode_yolo_v8_fpn_detections(const vector<YoloFpnHead>& h
         const Index ch = box_ch + head.classes_number;
         throw_if(head.data.size() < size_t(G * G * ch),
                  "decode_yolo_v8_fpn_detections: head data is smaller than its shape.");
-        const float inv_grid = 1.0f / float(G);
 
         for (Index row = 0; row < G; ++row)
             for (Index col = 0; col < G; ++col)
@@ -489,27 +491,8 @@ vector<YoloDetection> decode_yolo_v8_fpn_detections(const vector<YoloFpnHead>& h
 
                 if (best_prob < confidence_threshold) continue;
 
-                float pred_cx, pred_cy, pred_w, pred_h;
-                if (reg_max > 1)
-                {
-                    const float cell_cx = (float(col) + 0.5f) * inv_grid;
-                    const float cell_cy = (float(row) + 0.5f) * inv_grid;
-                    const float d_l = dfl_decode(head.data.data() + base, reg_max);
-                    const float d_t = dfl_decode(head.data.data() + base + reg_max, reg_max);
-                    const float d_r = dfl_decode(head.data.data() + base + 2 * reg_max, reg_max);
-                    const float d_b = dfl_decode(head.data.data() + base + 3 * reg_max, reg_max);
-                    pred_cx = cell_cx + (d_r - d_l) * inv_grid * 0.5f;
-                    pred_cy = cell_cy + (d_b - d_t) * inv_grid * 0.5f;
-                    pred_w  = (d_l + d_r) * inv_grid;
-                    pred_h  = (d_t + d_b) * inv_grid;
-                }
-                else
-                {
-                    pred_cx = (float(col) + head.data[base + 0]) * inv_grid;
-                    pred_cy = (float(row) + head.data[base + 1]) * inv_grid;
-                    pred_w  = head.data[base + 2];
-                    pred_h  = head.data[base + 3];
-                }
+                const auto [pred_cx, pred_cy, pred_w, pred_h] =
+                    dfl_decode_box(head.data.data() + base, reg_max, col, row, G);
 
                 candidates.push_back({pred_cx, pred_cy, pred_w, pred_h, best_prob, float(best_class)});
             }
@@ -554,6 +537,11 @@ void YoloDataset::enable_device_residency()
         return;
     }
 
+    if (variables.empty() || is_device_resident()) return;
+
+    // Dataset::set_shape leaves the image variable at the cached size, but the upload
+    // sizes its input columns from it while fill_inputs writes input_shape per sample.
+    variables[0].features = input_shape.size();
     upload_device_samples();
 }
 
@@ -748,7 +736,8 @@ void YoloDataset::fill_batch(Batch& batch, const vector<Index>& sample_indices,
                               const FeatureSelection& features, FillMode mode) const
 {
     batch.image_transform.reset();
-    if (!batch.uses_cuda() || mode != FillMode::Training
+    // A resident dataset (never augmented) gathers on the device, as the batch planner expects.
+    if (!batch.uses_cuda() || mode != FillMode::Training || can_device_gather(batch, features)
         || (!augmentation_policy.enabled && !batch.pack_image_input))
         return Dataset::fill_batch(batch, sample_indices, features, mode);
     throw_if(ssize(sample_indices) != batch.batch_size,
@@ -926,33 +915,14 @@ void YoloDataset::fill_targets(const vector<Index>& sample_indices,
 
     const auto augmentation = prepare_augmentation_batch(sample_indices, mode);
     const auto& policy = augmentation.policy;
-    const bool matrix_storage = storage_mode == StorageMode::Matrix;
-
-    const bool grid_changed = (grid_size != cache_grid_size);
-    const bool reencode = policy.enabled || grid_changed || is_multi_scale() || v8_mode;
 
     string omp_error;
 
-    const auto read_sample_boxes = [&](Index sample_index, vector<Box>& output,
-                                       vector<YoloBoxRecord>& records)
+    const auto sample_boxes = [&](Index sample_index)
     {
-        throw_if(sample_index < 0 || sample_index >= samples_number,
-                 "YoloDataset box sample index is out of range.");
-
         const uint64_t begin = boxes_offsets[size_t(sample_index)];
-        const uint64_t end = boxes_offsets[size_t(sample_index) + 1];
-        throw_if(end < begin, "YoloDataset box cache offsets are invalid.");
-
-        const size_t count = size_t(end - begin);
-        output.resize(count);
-        records.resize(count);
-        if (count == 0) return;
-
-        boxes_cache_reader.read_at(span(records),
-                                   boxes_data_offset + begin * sizeof(YoloBoxRecord));
-        for (size_t box = 0; box < count; ++box)
-            output[box] = {records[box].class_id, records[box].x, records[box].y,
-                           records[box].w, records[box].h};
+        return span<const Box>(cached_boxes).subspan(size_t(begin),
+                                                     size_t(boxes_offsets[size_t(sample_index) + 1] - begin));
     };
 
     const int workers = max(1, min(omp_get_max_threads(), to_int(batch_size)));
@@ -960,8 +930,6 @@ void YoloDataset::fill_targets(const vector<Index>& sample_indices,
     #pragma omp parallel num_threads(workers)
     {
         vector<Box> boxes;
-        vector<Box> quad_boxes;
-        vector<YoloBoxRecord> box_records;
 
         #pragma omp for
         for (Index i = 0; i < batch_size; ++i)
@@ -973,59 +941,39 @@ void YoloDataset::fill_targets(const vector<Index>& sample_indices,
                          "YoloDataset target sample index is out of range.");
 
                 const bool augments = augmentation.augments(i);
+                float* const target_ptr = target_data + i * target_record_floats;
 
-                if (reencode)
+                boxes.clear();
+                if (augments && policy.mosaic)
                 {
-                    float* const target_ptr = target_data + i * target_record_floats;
+                    const Index H = cache_input_shape[0];
+                    const Index W = cache_input_shape[1];
+                    const array<MosaicQuad, 4> quads = compute_mosaic_layout(
+                        augmentation.seed, sample_indices[size_t(i)], sample_index, augmentation.training_indices, H, W);
 
-                    if (augments && policy.mosaic)
-                    {
-                        const Index H = cache_input_shape[0];
-                        const Index W = cache_input_shape[1];
-                        const array<MosaicQuad, 4> quads = compute_mosaic_layout(
-                            augmentation.seed, sample_indices[size_t(i)], sample_index, augmentation.training_indices, H, W);
-
-                        boxes.clear();
-                        for (const MosaicQuad& q : quads)
-                        {
-                            read_sample_boxes(q.si, quad_boxes, box_records);
-                            append_mosaic_boxes(quad_boxes,
-                                                {float(q.dst_x) / float(W), float(q.dst_y) / float(H)},
-                                                {float(q.qw) / float(W), float(q.qh) / float(H)}, boxes);
-                        }
-                    }
-                    else
-                        read_sample_boxes(sample_index, boxes, box_records);
-
-                    if (augments)
-                        apply_geometric_to_boxes(boxes, sample_augmentation_transform(
-                            augmentation.seed, sample_index, augmentation.samples.copies[size_t(i)], policy));
-
-                    if (v8_mode)
-                        make_target_v8_gtlist(boxes, classes_number, target_ptr, target_record_floats / 5);
-                    else if (is_multi_scale())
-                        make_target_multi_scale(boxes, head_anchors, head_grid_sizes,
-                                                boxes_per_head, classes_number, target_ptr);
-                    else
-                        make_target(boxes, anchors, grid_size, boxes_per_cell,
-                                    classes_number, target_ptr);
-                }
-                else if (matrix_storage)
-                {
-                    copy_n(targets_ram.data()
-                               + size_t(sample_index) * size_t(cache_target_record_floats),
-                           cache_target_record_floats,
-                           target_data + i * target_record_floats);
+                    for (const MosaicQuad& q : quads)
+                        append_mosaic_boxes(sample_boxes(q.si),
+                                            {float(q.dst_x) / float(W), float(q.dst_y) / float(H)},
+                                            {float(q.qw) / float(W), float(q.qh) / float(H)}, boxes);
                 }
                 else
                 {
-                    target_cache_reader.read_at(
-                        span(target_data + i * target_record_floats,
-                             size_t(cache_target_record_floats)),
-                        target_data_offset
-                            + uint64_t(sample_index)
-                            * uint64_t(cache_target_record_floats) * sizeof(float));
+                    const span<const Box> source = sample_boxes(sample_index);
+                    boxes.assign(source.begin(), source.end());
                 }
+
+                if (augments)
+                    apply_geometric_to_boxes(boxes, sample_augmentation_transform(
+                        augmentation.seed, sample_index, augmentation.samples.copies[size_t(i)], policy));
+
+                if (v8_mode)
+                    make_target_v8_gtlist(boxes, classes_number, target_ptr, target_record_floats / 5);
+                else if (is_multi_scale())
+                    make_target_multi_scale(boxes, head_anchors, head_grid_sizes,
+                                            boxes_per_head, classes_number, target_ptr);
+                else
+                    make_target(boxes, anchors, grid_size, boxes_per_cell,
+                                classes_number, target_ptr);
             }
             catch (const exception& e)
             {
