@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <fstream>
+#include <numbers>
 #include <zlib.h>
 extern "C" {
 #include <jpeglib.h>
