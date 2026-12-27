@@ -35,9 +35,17 @@ def build(features: int, opts: dict):
     """The LSTM family. Nothing else here constructs the network."""
     keras = engine.keras
     engine.seed()
+    # The orthogonal recurrent initializer runs a QR decomposition, which has no
+    # bfloat16 kernel. It draws in float32 and casts, so the pure bfloat16
+    # inference policy can build the layer; float32 variables are unchanged.
+    orthogonal = keras.initializers.Orthogonal()
+
+    def recurrent_initializer(shape, dtype=None):
+        return keras.ops.cast(orthogonal(shape, dtype="float32"), dtype or "float32")
+
     return keras.Sequential([
         keras.Input((opts["past"], features)),
-        keras.layers.LSTM(opts["hidden"]),
+        keras.layers.LSTM(opts["hidden"], recurrent_initializer=recurrent_initializer),
         keras.layers.Dense(1),
     ])
 
