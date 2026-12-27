@@ -243,6 +243,24 @@ bool Dense::try_wire_drelu_fusion(Dense& producer, Index producer_layer)
     return true;
 }
 
+// A narrow BF16 ReLU layer that no consumer takes the derivative from writes
+// its ReLU bitmask from the small-K kernel as it writes its output, and its
+// own backward reads one bit a value instead of the 16-bit output.
+bool Dense::try_own_relu_mask(Type training_type)
+{
+    const bool eligible = !gated && !batch_norm.active() && !dropout.active()
+        && combination.use_bias && !tied_source && is_trainable
+        && activation_operator.activation_function == ActivationFunction::ReLU
+        && !activation_operator.backward_fused_by_consumer && !combination.emit_relu_mask
+        && linear_writes_free_relu_mask(get_input_features(), output_features, training_type);
+
+    if (!eligible) return false;
+
+    combination.emit_relu_mask = true;
+    combination.own_relu_mask = true;
+    return true;
+}
+
 bool Dense::try_wire_single_output_relu_fusion(Dense& producer, Index producer_layer)
 {
     const bool producer_eligible = !producer.gated
@@ -271,7 +289,9 @@ bool Dense::fuses_with_producer(const Dense& producer, size_t producer_layer) co
         && producer.combination.fused_activation == ActivationFunction::ReLU
         && !batch_norm.active() && !gated && !tied_source
         && activation != ActivationFunction::Softmax && !activation_needs_input(activation)
-        && !combination.transposed_inference_active && !producer.combination.transposed_inference_active
+        && !combination.transposed_inference_active
+        && (!producer.combination.transposed_inference_active
+            || relu_head_reads_transposed_weights(producer.combination.weights.get_type()))
         && combination.weight_scale.empty() && producer.combination.weight_scale.empty();
 }
 
@@ -281,10 +301,14 @@ Index Dense::producer_output_bytes(const Dense& producer, size_t producer_layer,
     const TensorView& weights = producer.combination.weights;
     if (!fuses_with_producer(producer, producer_layer) || weights.get_rank() != 2) return 0;
 
+    // The verdict of the layout inference will hold the hidden weights in.
+    const bool transposed = producer.combination.transposed_inference_active
+        || (producer_output.dtype == Type::FP32 && fp32_inference_weights_transposed()
+            && relu_head_reads_transposed_weights(Type::FP32));
     const Index inputs = weights.get_shape()[0];
     const Index hidden = weights.get_shape()[1];
     return hidden > 0 ? relu_head_remembered_scratch_bytes(producer_output.shape.size() / hidden, inputs, hidden,
-                                                           producer_output.dtype)
+                                                           producer_output.dtype, transposed)
                       : 0;
 }
 
@@ -310,7 +334,8 @@ bool Dense::forward_propagate_with_producer(ForwardPropagation& forward_propagat
                              producer.combination.weights, producer.combination.bias,
                              combination.weights, combination.bias, activation_operator.activation_function,
                              hidden, combination.get_output(forward_propagation, layer),
-                             only_partials ? function<void()>{} : function<void()>(in_turn));
+                             only_partials ? function<void()>{} : function<void()>(in_turn),
+                             producer.combination.transposed_inference_active);
 }
 
 void Dense::reset_single_output_relu_fusion()
@@ -331,6 +356,7 @@ void Dense::reset_drelu_fusion()
     }
 
     combination.emit_relu_mask = false;
+    combination.own_relu_mask = false;
     combination.relu_mask_fusion_disabled = false;
     combination.drelu_source = nullptr;
     combination.drelu_source_layer = -1;

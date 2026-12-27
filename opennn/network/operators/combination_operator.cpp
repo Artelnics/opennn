@@ -54,90 +54,121 @@ void CombinationOperator::set_parameters_pytorch()
     if (!bias.empty()) set_random_uniform(bias.as_vector(), -limit, limit);
 }
 
+// The bias and a fused ReLU, as one epilogue of the product.
+static LinearEpilogue bias_relu_epilogue(bool bias, bool relu)
+{
+    if (bias) return relu ? LinearEpilogue::ReluBias : LinearEpilogue::Bias;
+    return relu ? LinearEpilogue::Relu : LinearEpilogue::Default;
+}
+
 void CombinationOperator::forward_propagate(ForwardPropagation& forward_propagation, size_t layer, ForwardPropagationMode pass)
 {
     PROFILE_SCOPE("op:combination_fwd");
+    const TensorView& input = get_input(forward_propagation, layer);
     TensorView& output = get_output(forward_propagation, layer);
 
     if (Index(layer) == forward_propagation.binary_logits_layer)
     {
         TensorView& logits = forward_propagation.binary_logits;
-        linear_forward(get_input(forward_propagation, layer), weights, bias, logits,
-                       use_bias ? LinearEpilogue::Bias : LinearEpilogue::Default,
-                       nullptr, weight_scale);
-        copy(logits, output);
+        linear_forward(input, weights, bias, logits, bias_relu_epilogue(use_bias, false), nullptr, weight_scale);
         if (fused_activation == ActivationFunction::Sigmoid)
-            activation_forward(output, ActivationFunction::Sigmoid);
+            activation_forward(logits, output, ActivationFunction::Sigmoid);
+        else
+            copy(logits, output);
         return;
     }
 
     if (tied_transposed)
-        return linear_forward_transposed(get_input(forward_propagation, layer), weights, output, weight_scale);
+        return linear_forward_transposed(input, weights, output, weight_scale);
 
     if (transposed_inference_active)
-    {
-        const TensorView transposed(weights.get_data(), {output_features, input_features},
-                                    weights.get_type(), weights.get_device());
-        return linear_forward_transposed(get_input(forward_propagation, layer), transposed, output, weight_scale);
-    }
+        return forward_transposed_weights(forward_propagation, layer);
 
     if (fused_activation == ActivationFunction::GELUTanh
         && output_slots.size() > 1
         && output.is_cuda())
     {
         TensorView& activated = forward_propagation.slots[layer][output_slots[1]];
-        return linear_forward(get_input(forward_propagation, layer), weights, bias,
-                              activated, LinearEpilogue::GeluAuxBias, &output, weight_scale);
+        return linear_forward(input, weights, bias, activated, LinearEpilogue::GeluAuxBias, &output, weight_scale);
     }
 
-    const bool relu = (fused_activation == ActivationFunction::ReLU);
-    uint8_t* const relu_mask_fused = emit_relu_mask
-        ? &forward_propagation.drelu_fused_by_layer[layer]
-        : nullptr;
-    if (relu_mask_fused) *relu_mask_fused = 0;
+    if (forward_with_relu_mask(forward_propagation, layer, pass))
+        return;
 
-    if (relu && emit_relu_mask && !relu_mask_fusion_disabled
-        && is_training(pass) && output.is_cuda()
-        && (output.is_fp32() || output.is_bf16()))
-    {
-        try
-        {
-            throw_if(!relu_mask_slot,
-                     "CombinationOperator: fused ReLU mask slot was not planned.");
-            TensorView& relu_mask = forward_propagation.slots[layer][*relu_mask_slot];
-            throw_if(relu_mask.empty(),
-                     "CombinationOperator: fused ReLU mask slot was not planned.");
-            linear_forward(get_input(forward_propagation, layer), weights, bias, output,
-                           LinearEpilogue::ReluAuxBias, &relu_mask, weight_scale);
-            *relu_mask_fused = 1;
-            return;
-        }
-        catch (const runtime_error& error)
-        {
-            static once_flag reported;
-            call_once(reported, [&]{
-                logging::warning() << "linear_forward: ReLU-mask epilogue unavailable ("
-                     << error.what() << "); ReLU backward runs unfused.\n"; });
-            relu_mask_fusion_disabled = true;
-        }
-    }
+    const bool relu = fused_activation == ActivationFunction::ReLU;
 
     if (output_features == 1 && fused_activation != ActivationFunction::Identity)
-        return linear_forward(get_input(forward_propagation, layer), weights, bias, output,
-                              use_bias ? LinearEpilogue::Bias : LinearEpilogue::Default,
+        return linear_forward(input, weights, bias, output, bias_relu_epilogue(use_bias, false),
                               nullptr, weight_scale, fused_activation);
 
-    const LinearEpilogue epilogue = use_bias
-        ? (relu ? LinearEpilogue::ReluBias : LinearEpilogue::Bias)
-        : (relu ? LinearEpilogue::Relu      : LinearEpilogue::Default);
-    linear_forward(get_input(forward_propagation, layer), weights, bias, output, epilogue, nullptr, weight_scale);
+    linear_forward(input, weights, bias, output, bias_relu_epilogue(use_bias, relu), nullptr, weight_scale);
+}
+
+// Inference holds these weights transposed (Network::activate_transposed_inference_weights);
+// the bias and the fused activation are applied as on the stored layout.
+void CombinationOperator::forward_transposed_weights(ForwardPropagation& forward_propagation, size_t layer) const
+{
+    TensorView& output = get_output(forward_propagation, layer);
+    const TensorView transposed(weights.get_data(), {output_features, input_features},
+                                weights.get_type(), weights.get_device());
+    const bool relu = fused_activation == ActivationFunction::ReLU;
+
+    linear_forward_transposed(get_input(forward_propagation, layer), transposed, output, weight_scale,
+                              use_bias ? bias : TensorView{}, bias_relu_epilogue(use_bias, relu));
+
+    if (fused_activation == ActivationFunction::GELUTanh && output_slots.size() > 1)
+        activation_forward(output, forward_propagation.slots[layer][output_slots[1]],
+                           ActivationFunction::GELUTanh);
+    else if (fused_activation != ActivationFunction::Identity && !relu)
+        activation_forward(output, fused_activation);
+}
+
+// A training pass on CUDA writes the ReLU bitmask from the product's epilogue,
+// so the backward reads one bit per element. Returns false when the layer
+// does not emit the mask or the epilogue is unavailable; the caller then
+// runs the plain product.
+bool CombinationOperator::forward_with_relu_mask(ForwardPropagation& forward_propagation, size_t layer,
+                                                 ForwardPropagationMode pass)
+{
+    if (!emit_relu_mask) return false;
+
+    uint8_t& relu_mask_fused = forward_propagation.drelu_fused_by_layer[layer];
+    relu_mask_fused = 0;
+
+    TensorView& output = get_output(forward_propagation, layer);
+    if (fused_activation != ActivationFunction::ReLU || relu_mask_fusion_disabled
+        || !is_training(pass) || !output.is_cuda() || !(output.is_fp32() || output.is_bf16()))
+        return false;
+
+    try
+    {
+        throw_if(!relu_mask_slot,
+                 "CombinationOperator: fused ReLU mask slot was not planned.");
+        TensorView& relu_mask = forward_propagation.slots[layer][*relu_mask_slot];
+        throw_if(relu_mask.empty(),
+                 "CombinationOperator: fused ReLU mask slot was not planned.");
+        linear_forward(get_input(forward_propagation, layer), weights, bias, output,
+                       LinearEpilogue::ReluAuxBias, &relu_mask, weight_scale);
+        relu_mask_fused = own_relu_mask ? relu_mask_for_own_backward : 1;
+        return true;
+    }
+    catch (const runtime_error& error)
+    {
+        static once_flag reported;
+        call_once(reported, [&]{
+            logging::warning() << "linear_forward: ReLU-mask epilogue unavailable ("
+                 << error.what() << "); ReLU backward runs unfused.\n"; });
+        relu_mask_fusion_disabled = true;
+    }
+    return false;
 }
 
 // The ReLU fused into the forward product comes back here on CUDA: one sweep
 // over the delta applies its derivative and reduces the bias gradient, so the
-// weight-gradient product leaves the bias alone. A consumer that already
-// applied the derivative leaves just the bias. Returns the bias gradient the
-// product still has to reduce, empty when none.
+// weight-gradient product leaves the bias alone. It reads the layer's ReLU
+// bitmask when the forward wrote one, else its output. A consumer that
+// already applied the derivative leaves just the bias. Returns the bias
+// gradient the product still has to reduce, empty when none.
 const TensorView& CombinationOperator::apply_own_relu_backward(ForwardPropagation& forward_propagation,
                                                                size_t layer,
                                                                TensorView& output_delta) const
@@ -145,9 +176,14 @@ const TensorView& CombinationOperator::apply_own_relu_backward(ForwardPropagatio
     static const TensorView no_bias_gradient;
     const uint8_t consumer_fused = layer < forward_propagation.drelu_fused_by_layer.size()
         ? forward_propagation.drelu_fused_by_layer[layer] : uint8_t{0};
-    const bool relu_pending = fuse_relu_backward && output_delta.is_cuda() && consumer_fused == 0;
+    const bool own_mask = consumer_fused == relu_mask_for_own_backward;
+    const bool relu_pending = fuse_relu_backward && output_delta.is_cuda()
+        && (consumer_fused == 0 || own_mask);
     const TensorView& output = get_output(forward_propagation, layer);
     const bool bias_reduced = consumer_fused == relu_and_bias_fused_by_consumer
+        || (relu_pending && own_mask
+            && relu_mask_backward_bias_gradient(forward_propagation.slots[layer][*relu_mask_slot],
+                                                output_delta, bias_gradient))
         || (relu_pending && relu_backward_bias_gradient(output, output_delta, bias_gradient));
     if (relu_pending && !bias_reduced)
         activation_backward(output, output_delta, ActivationFunction::ReLU);
@@ -162,12 +198,13 @@ void CombinationOperator::back_propagate(ForwardPropagation& forward_propagation
 
     const TensorView& input  = get_input(forward_propagation, layer);
     TensorView& output_delta = get_output_delta(back_propagation, layer);
-    const TensorView& unreduced_bias_gradient =
-        apply_own_relu_backward(forward_propagation, layer, output_delta);
 
     TensorView empty_input_delta;
     TensorView& input_delta = slot_or(backward_slots, input_delta_slots, 0,
                                       empty_input_delta);
+
+    const TensorView& unreduced_bias_gradient =
+        apply_own_relu_backward(forward_propagation, layer, output_delta);
 
     bool recover_unfused = false;
     const bool drelu_fused = drelu_source && drelu_source_layer >= 0

@@ -247,6 +247,12 @@ static std::filesystem::path plan_cache_file(const graph::Graph& graph)
 
     selection = selection * 31 + (sdpa_autotune_enabled() ? 3u : 0u);
 
+    // Convolution plans have been chosen on device-timed readings since
+    // selection 2 (select_convolution_plan); a winner of the frontend's
+    // back-to-back timing is not reused.
+    constexpr size_t convolution_selection = 2;
+    selection = selection * 31 + convolution_selection;
+
     // The cached entry is the plan that won an autotune, and the SDPA workspace
     // cap changes which plan that is, so a capped build must not load an
     // uncapped winner from the same directory. Only the override belongs here:
@@ -504,13 +510,44 @@ static bool is_convolution_tag(const char* tag)
     return tag && std::string_view(tag).find("ConvolutionOperator") != std::string_view::npos;
 }
 
+struct Reading { int64_t index; float microseconds; double millijoules; };
+
+// Time: the median of five device-timed runs, after one warm-up, on the
+// same stream the plan will execute on. Plans that fail are left out.
+static vector<Reading> time_plans(int64_t count, const function<bool(int64_t)>& execute, cudaStream_t stream,
+                                  const device::CudaEvent& start, const device::CudaEvent& stop)
+{
+    vector<Reading> timed;
+    for (int64_t index = 0; index < count; ++index)
+    {
+        if (!execute(index)) continue;
+        float samples[5] = {};  // microseconds
+        bool ok = true;
+        for (float& sample : samples)
+        {
+            const optional<float> milliseconds = device::time_on_device(
+                stream, [&] { return execute(index); }, 1, start, stop);
+            ok = milliseconds.has_value();
+            if (!ok) break;
+            sample = *milliseconds * 1000.0f;
+        }
+        if (!ok) continue;
+        std::sort(samples, samples + 5);
+        timed.push_back({index, samples[2], 0.0});
+    }
+    return timed;
+}
+
 // Runs after graph.autotune() has ranked the built plans by time, winner at
-// index 0. Re-times each plan briefly (the frontend keeps its timings
-// private), meters the energy of every plan inside the tolerance, and makes
-// the cheapest of them the candidate. build_plan_at_index() on an already
-// built plan is the frontend's way of selecting it: it skips the build and
-// sets the candidate, which is what execute() and serialize() then use.
-static void select_plan_by_energy(graph::Graph& graph, VariantPack& tensors, void* workspace, const char* tag)
+// index 0. That ranking times back-to-back executions, which on a fast card
+// time the host's launch cost as much as the plan, so every plan is timed
+// again on the device alone (device::time_on_device) and the fastest made the
+// candidate; with the energy stage on, the energy of every plan inside the
+// tolerance is metered and the cheapest made the candidate instead.
+// build_plan_at_index() on an already built plan is the frontend's way of
+// selecting it: it skips the build and sets the candidate, which is what
+// execute() and serialize() then use.
+static void select_convolution_plan(graph::Graph& graph, VariantPack& tensors, void* workspace, const char* tag)
 {
     const int64_t count = graph.get_execution_plan_count();
     if (count < 2) return;
@@ -523,41 +560,42 @@ static void select_plan_by_energy(graph::Graph& graph, VariantPack& tensors, voi
     const auto stop = device::CudaEvent::try_create_timing();
     if (!stop) return;
 
-    const auto measure = [&](int64_t index, int64_t runs, float& milliseconds)
+    const auto execute = [&](int64_t index)
+    {
+        return !graph.execute_plan_at_index(handle, tensors, workspace, index).is_bad();
+    };
+
+    // The energy window runs for hundreds of milliseconds, long enough to be
+    // device-bound, and a hold in front would dilute the power it averages.
+    const auto measure_window = [&](int64_t index, int64_t runs, float& milliseconds)
     {
         if (cudaEventRecord(start.get(), stream) != cudaSuccess) return false;
         for (int64_t run = 0; run < runs; ++run)
-            if (graph.execute_plan_at_index(handle, tensors, workspace, index).is_bad()) return false;
+            if (!execute(index)) return false;
         return cudaEventRecord(stop.get(), stream) == cudaSuccess
             && cudaEventSynchronize(stop.get()) == cudaSuccess
             && cudaEventElapsedTime(&milliseconds, start.get(), stop.get()) == cudaSuccess;
     };
 
-    struct Reading { int64_t index; float microseconds; double millijoules; };
-    vector<Reading> timed;
-
-    // Time: the median of five back-to-back runs, after one warm-up, on the
-    // same stream the plan will execute on.
-    for (int64_t index = 0; index < count; ++index)
-    {
-        if (graph.execute_plan_at_index(handle, tensors, workspace, index).is_bad()) continue;
-        float samples[5] = {};  // microseconds
-        bool ok = true;
-        for (float& sample : samples)
-        {
-            float milliseconds = 0.0f;
-            ok = measure(index, 1, milliseconds);
-            if (!ok) break;
-            sample = milliseconds * 1000.0f;
-        }
-        if (!ok) continue;
-        std::sort(samples, samples + 5);
-        timed.push_back({index, samples[2], 0.0});
-    }
+    vector<Reading> timed = time_plans(count, execute, stream, start, stop);
     if (timed.size() < 2) { device::reset_last_error(); return; }
 
     const auto fastest = std::min_element(timed.begin(), timed.end(),
         [](const Reading& a, const Reading& b) { return a.microseconds < b.microseconds; });
+
+    const auto select = [&](int64_t index)
+    {
+        if (index == 0) return;
+        const auto selected = graph.build_plan_at_index(handle, index);
+        (void)selected;
+    };
+
+    if (!conv_energy_stage_active())
+    {
+        device::reset_last_error();
+        return select(fastest->index);
+    }
+
     const float budget = fastest->microseconds * (1.0f + conv_energy_tolerance());
 
     // Energy: each admissible plan runs back to back for the window while
@@ -570,25 +608,23 @@ static void select_plan_by_energy(graph::Graph& graph, VariantPack& tensors, voi
     vector<Reading*> admissible;
     for (Reading& reading : timed)
         if (reading.microseconds <= budget) admissible.push_back(&reading);
-    if (admissible.size() < 2) { device::reset_last_error(); return; }
+    if (admissible.size() < 2) { device::reset_last_error(); return select(fastest->index); }
 
     for (Reading* reading : admissible)
     {
         const int64_t runs = std::max<int64_t>(10, int64_t(double(conv_energy_window_ms()) * 1000.0
                                                            / double(std::max(reading->microseconds, 1.0f))));
-        if (graph.execute_plan_at_index(handle, tensors, workspace, reading->index).is_bad()
-            || cudaStreamSynchronize(stream) != cudaSuccess) continue;
+        if (!execute(reading->index) || cudaStreamSynchronize(stream) != cudaSuccess) continue;
         const unsigned long long window_begin = device::energy_meter_begin();
         float milliseconds = 0.0f;
-        if (!measure(reading->index, runs, milliseconds)) continue;
+        if (!measure_window(reading->index, runs, milliseconds)) continue;
         int samples = 0;
         const double watts = device::energy_meter_window_watts(window_begin, samples);
         reading->millijoules = samples >= 5 && watts > 0.0
             ? watts * double(milliseconds) / double(runs)      // W * ms = mJ
             : 0.0;
-        // The window's own timing is the better time figure -- many runs, not
-        // five -- so it replaces the short one for the decision below.
-        reading->microseconds = milliseconds * 1000.0f / float(runs);
+        // The time stays the device-timed one: on a card that outruns the
+        // host, the window's back-to-back runs time the queuing as well.
     }
     device::reset_last_error();
 
@@ -596,7 +632,7 @@ static void select_plan_by_energy(graph::Graph& graph, VariantPack& tensors, voi
     for (Reading* reading : admissible)
         if (reading->millijoules > 0.0 && (!baseline || reading->microseconds < baseline->microseconds))
             baseline = reading;
-    if (!baseline) return;
+    if (!baseline) return select(fastest->index);
 
     Reading* chosen = baseline;
     for (Reading* reading : admissible)
@@ -620,11 +656,7 @@ static void select_plan_by_energy(graph::Graph& graph, VariantPack& tensors, voi
         message << "\n";
     }
 
-    if (chosen != baseline)
-    {
-        const auto selected = graph.build_plan_at_index(handle, chosen->index);
-        (void)selected;
-    }
+    select(chosen->index);
 }
 
 // Timing runs the graph again and again, so a tensor written over memory that
@@ -690,8 +722,8 @@ static void autotune_now(bool& pending, graph::Graph& graph,
         if (tune_bytes > 0) tune_workspace.resize_bytes(Index(tune_bytes), Device::CUDA);
         check_status(graph.autotune(device::get_cudnn_handle(), timed, tune_workspace.data()), "autotune");
 
-        if (is_convolution_tag(tag) && conv_energy_stage_active())
-            select_plan_by_energy(graph, timed, tune_workspace.data(), tag);
+        if (is_convolution_tag(tag))
+            select_convolution_plan(graph, timed, tune_workspace.data(), tag);
 
         store_cached_plan(graph);
     }

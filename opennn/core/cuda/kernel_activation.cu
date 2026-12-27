@@ -81,7 +81,7 @@ __global__ void activation_kernel(const int n_vec, const int n,
     {
         float y[VEC], v[VEC];
         if constexpr (Backward) VecIO<T, VEC>::load_float(outputs + i * VEC, y);
-        VecIO<T, VEC>::load_float(data + i * VEC, v);
+        VecIO<T, VEC>::load_float((Backward || !outputs ? data : outputs) + i * VEC, v);
 
         #pragma unroll
         for (int k = 0; k < VEC; ++k)
@@ -99,7 +99,7 @@ __global__ void activation_kernel(const int n_vec, const int n,
             data[i] = static_cast<T>(opennn_activation_grad(static_cast<float>(outputs[i]),
                                                            static_cast<float>(data[i]), function));
         else
-            data[i] = static_cast<T>(opennn_activation_value(static_cast<float>(data[i]), function));
+            data[i] = static_cast<T>(opennn_activation_value(static_cast<float>(outputs ? outputs[i] : data[i]), function));
     }
 }
 
@@ -109,6 +109,15 @@ void activation_forward_cuda(const Index n, T* data, const int function)
     launch_vec_on<vec16<T>>(opennn::device::get_compute_stream(), n,
                             are_aligned<16>(data),
                             activation_kernel<T, vec16<T>, false>, nullptr, data, function);
+}
+
+// In forward, a non-null `outputs` is the source and `data` the destination.
+template<typename T>
+void activation_forward_cuda(const Index n, const T* source, T* destination, const int function)
+{
+    launch_vec_on<vec16<T>>(opennn::device::get_compute_stream(), n,
+                            are_aligned<16>(source, destination),
+                            activation_kernel<T, vec16<T>, false>, source, destination, function);
 }
 
 template<typename T>
@@ -175,6 +184,7 @@ void dropout_backward_cuda(const Index n, const T* output_delta, T* input_delta,
     template void swiglu_forward_cuda<T>(const int, const T*, const T*, T*); \
     template void swiglu_backward_cuda<T>(const int, const T*, const T*, const T*, T*, T*); \
     template void activation_forward_cuda<T>(const Index, T*, const int); \
+    template void activation_forward_cuda<T>(const Index, const T*, T*, const int); \
     template void activation_backward_cuda<T>(const Index, const T*, T*, const int); \
     template void dropout_forward_cuda<T>(const Index, T*, uint8_t*, const float, const unsigned long long*); \
     template void dropout_backward_cuda<T>(const Index, const T*, T*, const uint8_t*, const float);

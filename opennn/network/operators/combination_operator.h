@@ -35,11 +35,16 @@ public:
     // derivative and also reduced the layer's bias gradient.
     static constexpr uint8_t relu_and_bias_fused_by_consumer = 2;
 
+    // drelu_fused_by_layer value of a ReLU layer that wrote its own ReLU
+    // bitmask in this forward pass, for its own backward to read.
+    static constexpr uint8_t relu_mask_for_own_backward = 3;
+
     // This layer's own ReLU backward and bias reduction run in back_propagate
     // on CUDA; the layer's activation operator skips them there.
     bool fuse_relu_backward = false;
 
     bool emit_relu_mask = false;
+    bool own_relu_mask = false;
     mutable bool relu_mask_fusion_disabled = false;
     optional<size_t> relu_mask_slot;
     const CombinationOperator* drelu_source = nullptr;
@@ -70,6 +75,8 @@ public:
 
 private:
 
+    void forward_transposed_weights(ForwardPropagation&, size_t) const;
+    bool forward_with_relu_mask(ForwardPropagation&, size_t, ForwardPropagationMode);
     const TensorView& apply_own_relu_backward(ForwardPropagation&, size_t, TensorView&) const;
 };
 

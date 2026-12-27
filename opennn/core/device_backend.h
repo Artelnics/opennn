@@ -394,6 +394,21 @@ private:
     DeviceEvent handle = nullptr;
 };
 
+#ifdef OPENNN_HAS_CUDA
+// Keeps the stream's device busy for `nanoseconds` of wall time.
+void hold_stream(DeviceStream, unsigned long long nanoseconds);
+
+// The device time of `runs` calls of `launch` queued on `stream`, between
+// `start` and `stop`, or nullopt when a call fails. A call shorter than the
+// host's cost of queuing it (a 1024x1024 GEMM takes 13 us on an H100) leaves
+// the device idle between calls, and plain events would time the host: one
+// tuner took a 17.9 us CUTLASS tile over cuBLASLt's 13.2 us kernel that way.
+// A hold keeps the device busy while the calls are queued, and it is
+// lengthened until the start event is still pending once they are.
+optional<float> time_on_device(DeviceStream stream, const function<bool()>& launch, int runs,
+                               const CudaEvent& start, const CudaEvent& stop);
+#endif
+
 struct GraphExecDeleter { void operator()(DeviceGraphExec) const noexcept; };
 
 using GraphExecHandle = unique_ptr<remove_pointer_t<DeviceGraphExec>, GraphExecDeleter>;

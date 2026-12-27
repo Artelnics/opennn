@@ -268,18 +268,13 @@ Measurement measure(int rows, int contraction, int out_features,
 
         if (!start || !stop) continue;
 
-        bool ok = cudaEventRecord(start.get(), stream) == cudaSuccess;
-        for (int run_index = 0; run_index < timed_runs && ok; ++run_index) ok = run();
-        ok = ok && cudaEventRecord(stop.get(), stream) == cudaSuccess
-                && cudaEventSynchronize(stop.get()) == cudaSuccess;
+        const std::optional<float> milliseconds =
+            opennn::device::time_on_device(stream, run, timed_runs, start, stop);
+        if (!milliseconds) { cudaGetLastError(); continue; }
 
-        float milliseconds = 0.0f;
-        ok = ok && cudaEventElapsedTime(&milliseconds, start.get(), stop.get()) == cudaSuccess;
-        if (!ok) { cudaGetLastError(); continue; }
-
-        if (milliseconds < best_ms)
+        if (*milliseconds < best_ms)
         {
-            best_ms = milliseconds;
+            best_ms = *milliseconds;
             measurement.variant = variant;
         }
     }

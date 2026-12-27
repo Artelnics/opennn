@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
+#include <algorithm>
+
 #include "opennn/core/cuda/kernel_common.cuh"
 #include "opennn/core/device_backend.h"
 #include "opennn/core/cuda/kernel_normalization.cuh"
@@ -201,17 +203,8 @@ constexpr Index BN_REDUCE_BLOCKS_PER_SM = 4;
 // step of every run, which a gradient depends on.
 static Index batchnorm_target_blocks()
 {
-    static const Index target = []() -> Index
-    {
-        int device = 0, sm_count = 0;
-        if (cudaGetDevice(&device) == cudaSuccess
-            && cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device) == cudaSuccess
-            && sm_count > 0)
-            return Index(sm_count) * BN_REDUCE_BLOCKS_PER_SM;
-        cudaGetLastError();
-        return BN_MAX_ROW_BLOCKS;
-    }();
-    return target;
+    return multiprocessor_count() > 0 ? Index(multiprocessor_count()) * BN_REDUCE_BLOCKS_PER_SM
+                                      : BN_MAX_ROW_BLOCKS;
 }
 
 // Blocks the backward reduce is compiled to fit per multiprocessor. This is a
@@ -261,9 +254,14 @@ __device__ static inline unsigned batchnorm_mask_bits(const uint8_t* mask, const
     return mask ? unsigned(mask[i / 8]) >> (c0 & 4) : 0xFFu;
 }
 
+// A narrow-channel layer fits its channels in one column of blocks, which leaves
+// the rows as the only axis to fill the card with. BN_MAX_ROW_BLOCKS was that
+// axis' whole budget, under one block per SM on a 132-SM H100, so the cap grows
+// to the blocks the card wants; a card that wants fewer keeps the old one.
 Index batchnorm_partial_rows(const Index rows)
 {
-    return rows < BN_MAX_ROW_BLOCKS ? (rows <= 0 ? 1 : rows) : BN_MAX_ROW_BLOCKS;
+    const Index cap = std::max(BN_MAX_ROW_BLOCKS, batchnorm_target_blocks());
+    return rows < cap ? (rows <= 0 ? 1 : rows) : cap;
 }
 
 static Index batchnorm_block_rows(const Index lanes)

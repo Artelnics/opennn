@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "opennn/core/image_transform.h"
 #include "opennn/core/scaling.h"
 #include "opennn/network/layers/layer.h"
 #include "opennn/network/operators/operator.h"
@@ -96,9 +97,11 @@ public:
 
     // Inference on the GPU: the layer's input scaled into `widened`, whose
     // rows are wider than the input's, each row's scaled channels followed
-    // by zeros, in place of the layer's own output. False, writing nothing,
-    // when it cannot.
-    bool scale_widened(ForwardPropagation&, size_t, TensorView& widened) const;
+    // by zeros, in place of the layer's own output; with space_to_depth, the
+    // input's images scaled into that layout. False, writing nothing, when
+    // it cannot.
+    bool scale_widened(ForwardPropagation&, size_t, TensorView& widened,
+                       const SpaceToDepth* space_to_depth = nullptr) const;
 
     float* link_states(float*, Device) override;
 

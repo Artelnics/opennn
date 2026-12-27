@@ -128,6 +128,10 @@ static void wire_drelu_fusions(vector<unique_ptr<Layer>>& layers,
         if (!consumer->try_wire_single_output_relu_fusion(*producer, sources[0]) && drelu_enabled)
             consumer->try_wire_drelu_fusion(*producer, sources[0]);
     }
+
+    for (auto& layer : layers)
+        if (auto* dense = dynamic_cast<Dense*>(layer.get()))
+            dense->try_own_relu_mask(training_type);
 }
 
 // Layer i and the next as one inference step, when the next can compute
@@ -148,7 +152,9 @@ static bool forward_propagate_with_next(const vector<unique_ptr<Layer>>& layers,
 #ifndef OPENNN_NO_VISION
     const auto& scaling = static_cast<const Scaling&>(producer);
     return static_cast<Convolutional&>(next).forward_propagate_widened(forward_propagation, i + 1,
-        [&](TensorView& widened) { return scaling.scale_widened(forward_propagation, i, widened); });
+        [&](TensorView& widened, const SpaceToDepth* space_to_depth) {
+            return scaling.scale_widened(forward_propagation, i, widened, space_to_depth);
+        });
 #else
     return false;
 #endif
@@ -1553,7 +1559,8 @@ void Network::copy_parameters_device()
     {
         const bool bf16_released = config.training_type == Type::BF16 && !parameter_store.bf16.empty();
         const bool int8_released = config.training_type == Type::INT8 && !parameter_store.int8.empty();
-        throw_if(!bf16_released && !int8_released,
+        const bool fp32_released = config.training_type == Type::FP32 && !parameter_store.fp32_inference.empty();
+        throw_if(!bf16_released && !int8_released && !fp32_released,
                  "Network::copy_parameters_device: parameters are a non-owning view.");
         return link_parameters();
     }
@@ -1640,9 +1647,13 @@ void Network::release_bf16_fp32_parameter_master_for_inference()
 
 void Network::upload_parameters_bf16_inference()
 {
+    // fp32 is deployed to compact storage too where inference holds its
+    // weights transposed (fp32_inference_weights_transposed): the layout is
+    // rewritten in place, so the master is released as for bf16.
+    const bool compact_fp32 = config.training_type == Type::FP32 && fp32_inference_weights_transposed();
     const bool can_upload_low_precision_parameters =
         config.device == Device::CUDA
-        && is_one_of(config.training_type, Type::BF16, Type::INT8)
+        && (is_one_of(config.training_type, Type::BF16, Type::INT8) || compact_fp32)
         && !parameter_store.master.empty()
         && parameter_store.master.get_device() == Device::CPU
         && parameter_store.master.owns_memory();
@@ -1719,11 +1730,45 @@ void Network::upload_parameters_int8_inference()
     upload_parameters_bf16_inference();
 }
 
+// Whether inference holds this combination's weights transposed: int8
+// weights without a fused activation, a layer configured for it, and the fp32
+// dense layers when fp32_layout is set (Hopper reads that layout; see
+// fp32_inference_weights_transposed). A one-output layer is the same bytes
+// either way.
+static bool transposes_for_inference(const CombinationOperator& combination, const Layer& layer,
+                                     size_t combination_count, bool int8_training, bool fp32_layout)
+{
+    const TensorView& weight = combination.weights;
+    if (layer.get_tied_weight().source || combination.transposed_inference_active
+        || combination.tied_transposed || (combination.use_bias && weight.is_int8())
+        || !weight.is_cuda() || weight.get_rank() != 2)
+        return false;
+
+    if (int8_training && weight.is_int8() && combination.fused_activation == ActivationFunction::Identity)
+        return true;
+
+    if (combination_count != 1) return false;
+    if (combination.transposed_inference_preferred) return !weight.is_int8();
+
+    const auto* dense = dynamic_cast<const Dense*>(&layer);
+    return fp32_layout && weight.is_fp32() && dense && !dense->get_gated() && weight.get_shape()[1] > 1;
+}
+
 void Network::activate_transposed_inference_weights()
 {
     PROFILE_SCOPE_HOST("load:transpose_inference_weights");
 
     const bool int8_training = get_training_type() == Type::INT8;
+    const bool fp32_transposed = fp32_inference_weights_transposed();
+    const bool heads_read_transposed = relu_head_reads_transposed_weights(Type::FP32);
+
+    // The hidden layers fused with a one-output layer after them stay as they
+    // are unless the fused kernels read them transposed.
+    vector<const CombinationOperator*> head_producers;
+    for (const auto& layer : layers)
+        for (const CombinationOperator* combination : get_combination_operators(*layer))
+            if (combination->fuse_input_relu && combination->input_relu_source)
+                head_producers.push_back(combination->input_relu_source);
 
     // The weights are chosen before anything is enqueued so that one scratch,
     // sized for the largest of them, serves every transpose.
@@ -1732,26 +1777,18 @@ void Network::activate_transposed_inference_weights()
 
     for (const auto& layer : layers)
     {
-        const bool has_tied_weight = bool(layer->get_tied_weight().source);
-        const vector<CombinationOperator*> combinations =
-            get_combination_operators(*layer);
+        const vector<CombinationOperator*> combinations = get_combination_operators(*layer);
 
         for (CombinationOperator* combination : combinations)
         {
-            const TensorView& weight = combination->weights;
-            const bool automatic_int8 = int8_training && weight.is_int8()
-                && combination->fused_activation == ActivationFunction::Identity;
-            const bool configured = combinations.size() == 1
-                && combination->transposed_inference_preferred && !weight.is_int8();
+            const bool fp32_layout = fp32_transposed
+                && (heads_read_transposed || ranges::find(head_producers, combination) == head_producers.end());
 
-            if (has_tied_weight || combination->transposed_inference_active
-                || combination->tied_transposed || combination->use_bias
-                || (!automatic_int8 && !configured)
-                || !weight.is_cuda() || weight.get_rank() != 2)
+            if (!transposes_for_inference(*combination, *layer, combinations.size(), int8_training, fp32_layout))
                 continue;
 
             pending.push_back(combination);
-            scratch_bytes = max(scratch_bytes, weight.byte_size());
+            scratch_bytes = max(scratch_bytes, combination->weights.byte_size());
         }
     }
 

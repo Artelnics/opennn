@@ -4,12 +4,20 @@
 #include "opennn/core/cuda/kernel_common.cuh"
 #include "opennn/core/cuda/cutlass_linear.cuh"
 
-// The narrowest block of hidden units behind one partial sum of the ReLU head.
-static constexpr int relu_head_narrowest_tile = 128;
+#ifdef OPENNN_HAS_HOPPER_KERNELS
+#include "opennn/core/cuda/cutlass_relu_head_sm90.cuh"
+#endif
 
-int cutlass_relu_head_most_tiles(int outputs)
+// The narrowest block of hidden units behind one partial sum of the ReLU head,
+// and the tallest block of rows, which Hopper's tiles pad the partials to.
+static constexpr int relu_head_narrowest_tile = 128;
+static constexpr int relu_head_tallest_tile = 256;
+
+long long cutlass_relu_head_partial_floats(int rows, int outputs)
 {
-    return (outputs + relu_head_narrowest_tile - 1) / relu_head_narrowest_tile;
+    const long long tiles = (outputs + relu_head_narrowest_tile - 1) / relu_head_narrowest_tile;
+    const long long padded_rows = (rows + relu_head_tallest_tile - 1LL) / relu_head_tallest_tile * relu_head_tallest_tile;
+    return padded_rows * tiles;
 }
 
 #ifdef OPENNN_HAS_CUTLASS
@@ -36,6 +44,18 @@ static bool has_tensor_core_tiles()
 {
     static const bool supported = opennn::device::cuda_compute_capability() >= 80;
     return supported;
+}
+
+// Hopper's tiles are built for sm_90a and run on compute capability 9.0 alone.
+static int hopper_head_count(bool bf16)
+{
+#ifdef OPENNN_HAS_HOPPER_KERNELS
+    static const bool hopper = opennn::device::cuda_compute_capability() == 90;
+    return hopper ? cutlass_relu_head_sm90_variant_count(bf16) : 0;
+#else
+    (void)bf16;
+    return 0;
+#endif
 }
 
 namespace cutlass::epilogue::threadblock
@@ -308,22 +328,46 @@ bool cutlass_linear_forward(int variant, int rows, int inputs, int outputs, cons
                                                                           weights, bias, output, stream);
 }
 
-int cutlass_relu_head_variant_count(bool bf16)
+// Ampere's tiles read the weights as stored, [inputs, outputs]; transposed
+// fp32 weights are read by Hopper's TF32 tiles alone, and bf16 ones by none.
+static int ampere_head_count(bool bf16, bool weights_transposed)
 {
-    if (!has_tensor_core_tiles()) return 0;
+    if (weights_transposed) return 0;
     return bf16 ? int(std::size(bf16_heads)) : int(std::size(fp32_heads));
 }
 
-int cutlass_relu_head_forward(int variant, bool bf16, int rows, int inputs, int outputs,
-                              const void* input, const void* weights, const void* bias,
-                              const void* head, float* partials, cudaStream_t stream)
+int cutlass_relu_head_variant_count(bool bf16, bool weights_transposed)
+{
+    if (!has_tensor_core_tiles() || (bf16 && weights_transposed)) return 0;
+    const bool hopper = bf16 || weights_transposed;
+    return ampere_head_count(bf16, weights_transposed) + (hopper ? hopper_head_count(bf16) : 0);
+}
+
+ReluHeadPartials cutlass_relu_head_forward(int variant, bool bf16, bool weights_transposed, int rows, int inputs,
+                                           int outputs, const void* input, const void* weights, const void* bias,
+                                           const void* head, float* partials, cudaStream_t stream)
 {
     if (!loadable(bf16, rows, inputs, outputs, {input, weights, bias, head, partials}) || !head || !partials
-        || variant < 0 || variant >= cutlass_relu_head_variant_count(bf16))
-        return 0;
+        || variant < 0 || variant >= cutlass_relu_head_variant_count(bf16, weights_transposed))
+        return {};
 
-    return (bf16 ? bf16_heads : fp32_heads)[variant](rows, inputs, outputs, input, weights, bias, head,
-                                                     partials, stream);
+    // Past Ampere's tiles come Hopper's, whose partials run down the rows.
+    const int ampere_heads = ampere_head_count(bf16, weights_transposed);
+    if (variant >= ampere_heads)
+    {
+#ifdef OPENNN_HAS_HOPPER_KERNELS
+        int tile_stride = 0;
+        const int tiles = cutlass_relu_head_sm90_forward(variant - ampere_heads, bf16, rows, inputs, outputs,
+                                                         input, weights, bias, head, partials, &tile_stride,
+                                                         stream);
+        if (tiles > 0) return {tiles, 1, tile_stride};
+#endif
+        return {};
+    }
+
+    const int tiles = (bf16 ? bf16_heads : fp32_heads)[variant](rows, inputs, outputs, input, weights, bias,
+                                                                head, partials, stream);
+    return tiles > 0 ? ReluHeadPartials{tiles, tiles, 1} : ReluHeadPartials{};
 }
 
 #else
@@ -339,15 +383,15 @@ bool cutlass_linear_forward(int, int, int, int, const float*, const float*, cons
     return false;
 }
 
-int cutlass_relu_head_variant_count(bool)
+int cutlass_relu_head_variant_count(bool, bool)
 {
     return 0;
 }
 
-int cutlass_relu_head_forward(int, bool, int, int, int, const void*, const void*, const void*,
-                              const void*, float*, cudaStream_t)
+ReluHeadPartials cutlass_relu_head_forward(int, bool, bool, int, int, int, const void*, const void*, const void*,
+                                           const void*, float*, cudaStream_t)
 {
-    return 0;
+    return {};
 }
 
 #endif

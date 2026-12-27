@@ -114,6 +114,8 @@ void softmax(TensorView&);
 void softmax_backward(const TensorView&, TensorView&, float alpha = 1.0f);
 
 void activation_forward(TensorView&, ActivationFunction);
+// output = activation(input); one pass on CUDA, a copy and the in-place form otherwise.
+void activation_forward(const TensorView& input, TensorView& output, ActivationFunction);
 void activation_backward(const TensorView&, TensorView&, ActivationFunction);
 
 // A ReLU layer's backward and its bias gradient in one pass over the delta, on
@@ -122,6 +124,15 @@ void activation_backward(const TensorView&, TensorView&, ActivationFunction);
 // the delta is not on the GPU or there is no bias gradient.
 bool relu_backward_bias_gradient(const TensorView& outputs, TensorView& delta,
                                  const TensorView& bias_gradient);
+
+// The same with the layer's ReLU bitmask (int8, rows x features / 8) in place
+// of its outputs: a sixteenth of the bytes to read. BF16 deltas only.
+bool relu_mask_backward_bias_gradient(const TensorView& mask, TensorView& delta,
+                                      const TensorView& bias_gradient);
+
+// Whether a CUDA linear of this shape and type writes its ReLU bitmask as
+// part of the output write (the small-K kernel), with no cuBLASLt epilogue.
+bool linear_writes_free_relu_mask(Index inputs, Index outputs, Type);
 
 void linear_forward(const TensorView&, const TensorView&, const TensorView&,
                     TensorView&, LinearEpilogue epilogue = LinearEpilogue::Bias,
@@ -146,19 +157,30 @@ bool linear_forward_batched(const TensorView& input,
 // timed once per shape and process, and remembered for later processes. false
 // leaves the output to run_in_turn. An empty run_in_turn says the hidden layer
 // has room only for the partials: the fused kernel then runs if it can.
-// OPENNN_RELU_HEAD_FUSION=0 turns it off.
+// OPENNN_RELU_HEAD_FUSION=0 turns it off. weights_transposed says the hidden
+// layer's weights are held [hidden, inputs] (fp32_inference_weights_transposed).
 bool relu_head_forward(const TensorView& input, const TensorView& weights, const TensorView& bias,
                        const TensorView& head_weights, const TensorView& head_bias,
                        ActivationFunction head_activation, TensorView& scratch, TensorView& output,
-                       const function<void()>& run_in_turn);
+                       const function<void()>& run_in_turn, bool weights_transposed = false);
 
 // The name relu_head_forward keeps its verdict for these shapes under, with
 // device::remember_choice: the fused variant, or -1 for the two layers in turn.
-string relu_head_choice_name(Index rows, Index inputs, Index hidden, Type type);
+string relu_head_choice_name(Index rows, Index inputs, Index hidden, Type type, bool weights_transposed = false);
 
 // The bytes relu_head_forward's partials take, when an earlier timing found
 // the fused kernel faster for these shapes; 0 when none did.
-Index relu_head_remembered_scratch_bytes(Index rows, Index inputs, Index hidden, Type type);
+Index relu_head_remembered_scratch_bytes(Index rows, Index inputs, Index hidden, Type type,
+                                         bool weights_transposed = false);
+
+// Whether inference holds fp32 weights transposed, [outputs, inputs]: on TF32
+// from compute capability 9.0, whose warpgroup MMA reads both operands
+// K-major, so the library's [inputs, outputs] weights cost cuBLASLt a slower
+// kernel. Training keeps the stored layout.
+bool fp32_inference_weights_transposed();
+
+// Whether a fused ReLU head can read its hidden layer's weights transposed.
+bool relu_head_reads_transposed_weights(Type type);
 
 struct LinearBackwardOptions
 {
@@ -178,8 +200,11 @@ void linear_backward(const TensorView&, const TensorView&, const TensorView&,
                      TensorView&, bool accumulate_input_delta = false,
                      const LinearBackwardOptions& options = {});
 
+// output = input * embed_weight^T, the weights held [outputs, inputs]. A bias
+// and a ReLU epilogue are those of linear_forward; INT8 weights take neither.
 void linear_forward_transposed(const TensorView& input, const TensorView& embed_weight, TensorView& output,
-                          const TensorView& weight_scale = {});
+                          const TensorView& weight_scale = {}, const TensorView& bias = {},
+                          LinearEpilogue epilogue = LinearEpilogue::Default);
 
 MatrixR append_rows(const MatrixR&, const MatrixR&);
 MatrixR append_columns(const MatrixR&, const MatrixR&);

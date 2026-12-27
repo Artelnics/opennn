@@ -55,18 +55,12 @@ static void scale_gpu(const TensorView& input,
                TensorView& output, bool inverse)
 {
     const Index features = scalers.size();
+    const FeatureScalers feature_scalers{minimums.as<float>(), maximums.as<float>(), means.as<float>(),
+                                         standard_deviations.as<float>(), scalers.as<float>(),
+                                         min_range, max_range, inverse};
 
     visit_type_pair<Type::FP32, Type::BF16>(input.get_type(), output.get_type(), [&]<typename TIn, typename TOut>() {
-        scale_cuda<TIn, TOut>(output.size(), to_int(features),
-                              input.as<TIn>(),
-                              minimums.as<float>(),
-                              maximums.as<float>(),
-                              means.as<float>(),
-                              standard_deviations.as<float>(),
-                              scalers.as<float>(),
-                              min_range, max_range,
-                              output.as<TOut>(),
-                              inverse);
+        scale_cuda<TIn, TOut>(output.size(), to_int(features), input.as<TIn>(), feature_scalers, output.as<TOut>());
     });
 }
 
@@ -281,37 +275,46 @@ void Scaling::forward_propagate(ForwardPropagation& forward_propagation, size_t 
     Layer::forward_propagate(forward_propagation, layer, pass);
 }
 
-bool Scaling::scale_widened(ForwardPropagation& forward_propagation, size_t layer, TensorView& widened) const
+bool Scaling::scale_widened(ForwardPropagation& forward_propagation, size_t layer, TensorView& widened,
+                            const SpaceToDepth* space_to_depth) const
 {
 #ifdef OPENNN_HAS_CUDA
     const TensorView& input = scale_op.get_input(forward_propagation, layer);
     const Index channels = ssize(config.descriptives);
+    const Shape& input_shape = input.get_shape();
+    const Shape& widened_shape = widened.get_shape();
 
     if (is_passthrough() || !scale_op.minimums.get_data() || !input.is_cuda() || !widened.is_cuda()
         || !(input.is_fp32() || input.is_bf16()) || !(widened.is_fp32() || widened.is_bf16())
-        || channels == 0 || input.get_shape().back() != channels
-        || widened.get_shape().back() <= channels
-        || input.size() / channels != widened.size() / widened.get_shape().back())
+        || channels == 0 || input_shape.back() != channels
+        || widened_shape.back() <= channels)
         return false;
 
-    const Index rows = input.size() / channels;
+    if (space_to_depth
+            ? input_shape.get_rank() != 4 || widened_shape.get_rank() != 4 || widened_shape[0] != input_shape[0]
+              || widened_shape.back() % 4 != 0 || widened_shape.back() < 4 * channels
+            : input.size() / channels != widened.size() / widened_shape.back())
+        return false;
+
+    const FeatureScalers scalers{scale_op.minimums.as<float>(), scale_op.maximums.as<float>(),
+                                 scale_op.means.as<float>(), scale_op.standard_deviations.as<float>(),
+                                 scale_op.scalers.as<float>(), scale_op.min_range, scale_op.max_range,
+                                 scale_op.invert};
 
     visit_type_pair<Type::FP32, Type::BF16>(input.get_type(), widened.get_type(),
         [&]<typename TIn, typename TOut>() {
-            scale_widened_cuda<TIn, TOut>(rows, to_int(channels), to_int(widened.get_shape().back()),
-                                          input.as<TIn>(),
-                                          scale_op.minimums.as<float>(),
-                                          scale_op.maximums.as<float>(),
-                                          scale_op.means.as<float>(),
-                                          scale_op.standard_deviations.as<float>(),
-                                          scale_op.scalers.as<float>(),
-                                          scale_op.min_range, scale_op.max_range,
-                                          widened.as<TOut>(),
-                                          scale_op.invert);
+            if (space_to_depth)
+                scale_space_to_depth_cuda<TIn, TOut>(input_shape[0], input_shape[1], input_shape[2], to_int(channels),
+                                                     space_to_depth->pad_top, space_to_depth->pad_left,
+                                                     widened_shape[1], widened_shape[2], to_int(widened_shape[3]),
+                                                     input.as<TIn>(), scalers, widened.as<TOut>());
+            else
+                scale_widened_cuda<TIn, TOut>(input.size() / channels, to_int(channels), to_int(widened_shape.back()),
+                                              input.as<TIn>(), scalers, widened.as<TOut>());
         });
     return true;
 #else
-    (void)forward_propagation; (void)layer; (void)widened;
+    (void)forward_propagation; (void)layer; (void)widened; (void)space_to_depth;
     return false;
 #endif
 }

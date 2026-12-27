@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdio>
+#include "opennn/core/image_transform.h"
 #include "opennn/network/layers/layer.h"
 #include "opennn/network/operators/activation_operator.h"
 #include "opennn/network/operators/batch_norm_operator.h"
@@ -147,13 +148,41 @@ public:
 
     // Inference with the widened input written by fill in place of the
     // layer's input, which goes unread: a scaling layer before it then scales
-    // and widens in one pass. False, before any work, when the pass would not
-    // widen or fill writes nothing; the layer then runs as usual.
-    bool forward_propagate_widened(ForwardPropagation&, size_t, const function<bool(TensorView&)>& fill);
+    // and widens in one pass. fill writes the view it is given, in
+    // space-to-depth layout when it is given one. False when the pass would
+    // not widen or fill writes nothing; the layer then runs as usual.
+    bool forward_propagate_widened(ForwardPropagation&, size_t,
+                                   const function<bool(TensorView&, const SpaceToDepth*)>& fill);
 
 private:
 
     void apply_activation(ActivationFunction);
+
+    // Folded inference on the GPU widens an input of one to three channels,
+    // like an image's, to four with zeros, so that the convolution loads four
+    // channels at a time: ResNet-50's first layer at batch 32 on an RTX 3060
+    // Laptop took 1.54 ms with three channels and 1.14 ms with four in fp32,
+    // 1.28 and 0.78 ms in bf16. 0 when the input is not widened.
+    Index padded_input_channels() const noexcept;
+
+    // A layout of the widened input: each pixel's channels followed by zeros
+    // up to `channels`, or, with space_to_depth, each two-by-two block of
+    // pixels as one pixel of `channels` values (space_to_depth_cuda), which a
+    // stride-2 convolution reads with stride 1. With scale_in_weights that
+    // convolution's weights carry the batch normalization scale.
+    struct WidenedLayout
+    {
+        Index channels = 0;
+        bool space_to_depth = false;
+        bool scale_in_weights = false;
+    };
+
+    // The layouts the widened input can take, the first served until the
+    // others are timed for a batch size. Empty when the input is not widened.
+    vector<WidenedLayout> widened_layouts() const;
+
+    // Rows, columns and channels of one image of the input in that layout.
+    Shape widened_image_shape(const WidenedLayout&) const;
 
 #ifdef OPENNN_HAS_CUDA
     Buffer folded_parameters;
@@ -162,14 +191,25 @@ private:
     bool   scale_in_weights = false;
 
     void update_folded_parameters();
+    void apply_folded(const ConvolutionOperator& folded, const TensorView& input, bool weights_carry_scale,
+                      ForwardPropagation&, size_t layer);
     bool forward_propagate_folded(ForwardPropagation&, size_t,
-                                  const function<bool(TensorView&)>* fill_widened_input = nullptr);
+                                  const function<bool(TensorView&, const SpaceToDepth*)>* fill_widened_input = nullptr);
 
-    // The convolution over the input widened to padded_input_channels(), with
-    // the weights widened alike, rebuilt when the layer's geometry changes.
-    unique_ptr<ConvolutionOperator> padded_convolution;
-    Buffer padded_weights;
-    const ConvolutionOperator& widened_convolution(Index channels, bool weights_changed);
+    // The convolution over the input in each of widened_layouts(), with the
+    // weights rearranged alike, built when first used; all of them, and the
+    // layouts timed fastest per batch size, dropped when the layer's geometry
+    // or its weights' type changes.
+    struct WidenedConvolution
+    {
+        unique_ptr<ConvolutionOperator> convolution;
+        Buffer weights;
+        bool weights_stale = true;
+    };
+    vector<WidenedConvolution> widened_convolutions;
+    vector<pair<Index, int>> widened_choices;
+    array<Index, 14> widened_source{};
+    const ConvolutionOperator& widened_convolution(const WidenedLayout&, size_t index);
 #endif
 
     // Weights written from outside training leave the folded inference parameters stale.
@@ -179,13 +219,6 @@ private:
         folded_dirty = true;
 #endif
     }
-
-    // Folded inference on the GPU widens an input of one to three channels,
-    // like an image's, to four with zeros, so that the convolution loads four
-    // channels at a time: ResNet-50's first layer at batch 32 on an RTX 3060
-    // Laptop took 1.54 ms with three channels and 1.14 ms with four in fp32,
-    // 1.28 and 0.78 ms in bf16. 0 when the input is not widened.
-    Index padded_input_channels() const noexcept;
 
     Index input_channels = 0;
 

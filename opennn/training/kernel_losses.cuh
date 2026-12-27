@@ -61,6 +61,16 @@ void cross_entropy_3d_multiple_backward_cuda(const Index, const int, const T*, c
 
 void accumulate_scaled_metric_cuda(const float*, float, float*);
 
+// error_sum[0] += scale times the sum of |terms| (or of their squares), in one
+// launch and a fixed order. false when n is too large for one block; the
+// caller then reduces with cuBLAS and accumulate_scaled_metric_cuda.
+bool accumulate_metric_terms_cuda(const float* terms, Index n, bool squared, float scale, float* error_sum);
+
+// The same for binary cross-entropy from the logits, its terms never stored.
+template<typename T>
+bool accumulate_binary_cross_entropy_logits_cuda(const Index n, const float* targets, const T* logits,
+                                                 const float scale, float* error_sum);
+
 void accumulate_cross_entropy_3d_metrics_cuda(const float*, float*, float*);
 
 template<typename T>

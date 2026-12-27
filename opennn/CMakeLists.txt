@@ -452,6 +452,8 @@ if(OPENNN_HAS_CUDA)
     target_compile_definitions(opennn PUBLIC OPENNN_HAS_CUDA)
     file(GLOB_RECURSE CUDA_SOURCES CONFIGURE_DEPENDS "*.cu" "*.cuh")
     list(FILTER CUDA_SOURCES EXCLUDE REGEX "/flash_attention_shim/")
+    # Hopper's tiles are compiled apart, for sm_90a alone (below).
+    list(FILTER CUDA_SOURCES EXCLUDE REGEX "/cutlass_relu_head_sm90\\.cu$")
     target_sources(opennn PRIVATE ${CUDA_SOURCES})
     target_link_libraries(opennn PUBLIC
         CUDA::cudart CUDA::cublas CUDA::cublasLt CUDA::nvrtc CUDA::cuda_driver
@@ -489,6 +491,28 @@ if(OPENNN_HAS_CUDA)
                             ${CMAKE_CURRENT_SOURCE_DIR}/core/cuda/cutlass_linear.cu
                      APPEND PROPERTY COMPILE_DEFINITIONS OPENNN_HAS_CUTLASS)
         message(STATUS "OpenNN: CUTLASS kernels enabled (${OpenNN_CUTLASS_INCLUDE_DIR})")
+
+        # Hopper's tiles for the fused ReLU and one-output layers use sm_90a's
+        # warpgroup MMA and TMA, so their source is compiled for that
+        # architecture alone, whatever CMAKE_CUDA_ARCHITECTURES holds, and
+        # cutlass_linear.cu offers them on a compute capability 9.0 device alone.
+        if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0)
+            add_library(opennn_hopper OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/core/cuda/cutlass_relu_head_sm90.cu)
+            set_target_properties(opennn_hopper PROPERTIES
+                CUDA_ARCHITECTURES 90a
+                CUDA_SEPARABLE_COMPILATION OFF)
+            target_compile_features(opennn_hopper PRIVATE cuda_std_20)
+            target_include_directories(opennn_hopper PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+            target_include_directories(opennn_hopper SYSTEM PRIVATE ${OpenNN_CUTLASS_INCLUDE_DIR})
+            target_compile_options(opennn_hopper PRIVATE
+                --expt-relaxed-constexpr
+                $<$<BOOL:${MSVC}>:-Xcompiler=/Zc:preprocessor>)
+            target_link_libraries(opennn_hopper PRIVATE CUDA::cudart)
+            target_sources(opennn PRIVATE $<TARGET_OBJECTS:opennn_hopper>)
+            set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/core/cuda/cutlass_linear.cu
+                         APPEND PROPERTY COMPILE_DEFINITIONS OPENNN_HAS_HOPPER_KERNELS)
+            message(STATUS "OpenNN: Hopper (sm_90a) CUTLASS kernels enabled")
+        endif()
     else()
         message(STATUS "OpenNN: CUTLASS kernels disabled (set OpenNN_CUTLASS_INCLUDE_DIR to enable them)")
     endif()

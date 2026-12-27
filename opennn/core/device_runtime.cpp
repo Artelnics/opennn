@@ -15,7 +15,9 @@
 #include <utility>
 
 #ifdef __linux__
+#include <fstream>
 #include <sched.h>
+#include <string>
 #endif
 
 namespace opennn
@@ -156,6 +158,28 @@ void refresh_blas_math_mode()
 
 namespace opennn
 {
+
+#ifdef __linux__
+// CPUs granted by the cgroup's CPU quota, rounded up; 0 when there is none. Containers
+// (docker --cpus, Kubernetes limits) leave every host core in the affinity mask and
+// enforce the limit as CFS bandwidth: a 224-thread pod throttled to 24 CPUs.
+static int cgroup_cpu_quota()
+{
+    long long quota = 0;
+    long long period = 0;
+
+    if (ifstream limits("/sys/fs/cgroup/cpu.max"); limits)
+    {
+        string text;   // cgroup v2: "<quota|max> <period>"
+        if (limits >> text >> period && text != "max") quota = atoll(text.c_str());
+    }
+    else if (ifstream quota_file("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
+                      period_file("/sys/fs/cgroup/cpu/cpu.cfs_period_us"); quota_file && period_file)
+        quota_file >> quota, period_file >> period;   // cgroup v1: quota -1 means none
+
+    return quota > 0 && period > 0 ? int((quota + period - 1) / period) : 0;
+}
+#endif
 
 Backend::Backend()
 {
@@ -307,16 +331,20 @@ void Backend::set_threads_number(int num_threads)
 {
     if (num_threads <= 0)
     {
-        // Affinity first, machine size second. `hardware_concurrency` counts
-        // the cores the machine has, not the ones this process may run on, so
-        // under `taskset` or a cgroup CPU limit it oversubscribes -- 28
-        // threads onto 16 permitted CPUs in the benchmark harness, which also
+        // Affinity first, capped by any cgroup CPU quota, machine size last.
+        // `hardware_concurrency` counts the cores the machine has, not the ones
+        // this process may run on, so under `taskset` or a cgroup CPU limit it
+        // oversubscribes -- 28 threads onto 16 permitted CPUs in the benchmark
+        // harness, 224 onto a 24-CPU container on an H100 host -- which also
         // makes every per-thread sizing decision downstream come out wrong.
 #ifdef __linux__
         cpu_set_t permitted;
 
         if (sched_getaffinity(0, sizeof(permitted), &permitted) == 0)
             num_threads = CPU_COUNT(&permitted);
+
+        if (const int quota = cgroup_cpu_quota(); quota > 0 && (num_threads <= 0 || num_threads > quota))
+            num_threads = quota;
 #endif
         if (num_threads <= 0) num_threads = thread::hardware_concurrency();
         if (num_threads <= 0) num_threads = omp_get_max_threads();

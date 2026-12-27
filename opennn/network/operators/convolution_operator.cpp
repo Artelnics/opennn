@@ -36,15 +36,34 @@ struct ConvolutionOperator::ConvGraphCache
 {
     mutex access_mutex;
 
+    // The backward graphs, each with the tensors its variant pack names. Where
+    // cuDNN offers a fused form -- the weight gradient stored in fp32 by the
+    // convolution itself, the residual delta added by the data gradient -- the
+    // plain form is built beside it, because the engines behind the fused form
+    // depend on the card: on Hopper only cuDNN's generic kernels served it, 8x
+    // slower than the plain form and a separate pass. The first call outside
+    // capture times both and keeps the faster; the fused form serves until then.
+    struct WeightGradient
+    {
+        cudnn_frontend::GraphSlot slot;
+        shared_ptr<cudnn_frontend::graph::Tensor_attributes> X, DY, DW;
+        bool fp32_output = false;
+    };
+
+    struct DataGradient
+    {
+        cudnn_frontend::GraphSlot slot;
+        shared_ptr<cudnn_frontend::graph::Tensor_attributes> W, DY, DX, R;
+        bool adds = false;
+    };
+
     struct Entry
     {
-        cudnn_frontend::GraphSlot fwd, wgrad, bgrad, dgrad;
+        cudnn_frontend::GraphSlot fwd, bgrad;
         shared_ptr<cudnn_frontend::graph::Tensor_attributes> fwd_X, fwd_W, fwd_S, fwd_B, fwd_R, fwd_Y;
-        shared_ptr<cudnn_frontend::graph::Tensor_attributes> wgrad_X, wgrad_DY, wgrad_DW;
         shared_ptr<cudnn_frontend::graph::Tensor_attributes> bgrad_DY, bgrad_DB;
-        shared_ptr<cudnn_frontend::graph::Tensor_attributes> dgrad_W, dgrad_DY, dgrad_DX, dgrad_R;
-        bool wgrad_fp32_output = false;
-        bool dgrad_adds = false;
+        WeightGradient wgrad, wgrad_alternative;
+        DataGradient dgrad, dgrad_alternative;
         device::CudaEvent fork_event, join_event;
 
         // What a folded fp32 forward runs on: cuDNN's plan (-1), a CUTLASS
@@ -169,24 +188,24 @@ void build_forward(ConvolutionOperator::ConvGraphCache::Entry& entry, const Dims
     entry.fwd.build(graph, "forward", dtype == Type::FP32);
 }
 
-void build_wgrad(ConvolutionOperator::ConvGraphCache::Entry& entry, const Dims& d, Type dtype,
-                 bool fp32_output = false)
+void build_wgrad(ConvolutionOperator::ConvGraphCache::WeightGradient& wgrad, const Dims& d, Type dtype,
+                 bool fp32_output)
 {
     auto graph = new_graph(dtype);
 
-    entry.wgrad_DY = nhwc_tensor(*graph, "DY", d.batch, d.kernels, d.output_height, d.output_width);
-    entry.wgrad_X  = nhwc_tensor(*graph, "X", d.batch, d.channels, d.height, d.width);
+    wgrad.DY = nhwc_tensor(*graph, "DY", d.batch, d.kernels, d.output_height, d.output_width);
+    wgrad.X  = nhwc_tensor(*graph, "X", d.batch, d.channels, d.height, d.width);
 
-    entry.wgrad_DW = graph->conv_wgrad(entry.wgrad_DY, entry.wgrad_X,
-                                       conv_attributes<graph::Conv_wgrad_attributes>(d));
-    entry.wgrad_DW->set_output(true)
-                   .set_dim({d.kernels, d.channels, d.kernel_height, d.kernel_width})
-                   .set_stride(krsc_strides(d));
+    wgrad.DW = graph->conv_wgrad(wgrad.DY, wgrad.X, conv_attributes<graph::Conv_wgrad_attributes>(d));
+    wgrad.DW->set_output(true)
+             .set_dim({d.kernels, d.channels, d.kernel_height, d.kernel_width})
+             .set_stride(krsc_strides(d));
 
     if (fp32_output)
-        entry.wgrad_DW->set_data_type(DataType_t::FLOAT);
+        wgrad.DW->set_data_type(DataType_t::FLOAT);
 
-    entry.wgrad.build(graph, "wgrad", dtype == Type::FP32);
+    wgrad.fp32_output = fp32_output;
+    wgrad.slot.build(graph, "wgrad", dtype == Type::FP32);
 }
 
 void build_bgrad(ConvolutionOperator::ConvGraphCache::Entry& entry, const Dims& d, Type dtype)
@@ -204,31 +223,30 @@ void build_bgrad(ConvolutionOperator::ConvGraphCache::Entry& entry, const Dims& 
     entry.bgrad.build(graph, "bgrad", dtype == Type::FP32);
 }
 
-void build_dgrad(ConvolutionOperator::ConvGraphCache::Entry& entry, const Dims& d, Type dtype,
-                 bool add_residual = false)
+void build_dgrad(ConvolutionOperator::ConvGraphCache::DataGradient& dgrad, const Dims& d, Type dtype,
+                 bool add_residual)
 {
     auto graph = new_graph(dtype);
 
-    entry.dgrad_DY = nhwc_tensor(*graph, "DY", d.batch, d.kernels, d.output_height, d.output_width);
-    entry.dgrad_W  = krsc_tensor(*graph, "W", d);
-    entry.dgrad_R  = nullptr;
+    dgrad.DY = nhwc_tensor(*graph, "DY", d.batch, d.kernels, d.output_height, d.output_width);
+    dgrad.W  = krsc_tensor(*graph, "W", d);
+    dgrad.R  = nullptr;
 
-    entry.dgrad_DX = graph->conv_dgrad(entry.dgrad_DY, entry.dgrad_W,
-                                       conv_attributes<graph::Conv_dgrad_attributes>(d));
+    dgrad.DX = graph->conv_dgrad(dgrad.DY, dgrad.W, conv_attributes<graph::Conv_dgrad_attributes>(d));
 
     if (add_residual)
     {
-        entry.dgrad_DX->set_dim({d.batch, d.channels, d.height, d.width})
-                      .set_stride(nhwc_strides(d.channels, d.height, d.width));
-        entry.dgrad_R  = nhwc_tensor(*graph, "R", d.batch, d.channels, d.height, d.width);
-        entry.dgrad_DX = graph->pointwise(entry.dgrad_DX, entry.dgrad_R,
-                                          graph::Pointwise_attributes()
-                                          .set_mode(PointwiseMode_t::ADD));
+        dgrad.DX->set_dim({d.batch, d.channels, d.height, d.width})
+                 .set_stride(nhwc_strides(d.channels, d.height, d.width));
+        dgrad.R  = nhwc_tensor(*graph, "R", d.batch, d.channels, d.height, d.width);
+        dgrad.DX = graph->pointwise(dgrad.DX, dgrad.R,
+                                    graph::Pointwise_attributes().set_mode(PointwiseMode_t::ADD));
     }
 
-    set_nhwc_output(entry.dgrad_DX, d.batch, d.channels, d.height, d.width);
+    set_nhwc_output(dgrad.DX, d.batch, d.channels, d.height, d.width);
 
-    entry.dgrad.build(graph, "dgrad", dtype == Type::FP32);
+    dgrad.adds = add_residual;
+    dgrad.slot.build(graph, "dgrad", dtype == Type::FP32);
 }
 
 string conv_timing_label(const ConvolutionOperator& op, const char* kind)
@@ -366,6 +384,22 @@ bool build_preferred(const ConvolutionOperator& op, const char* kind, int64_t ba
                  << consequence << ".\n";
         return false;
     }
+}
+
+// Runs `chosen`, timing it first against `alternative` when there is one and
+// timing is allowed, and keeping the faster. Every run writes the same result,
+// so the timing runs leave nothing behind.
+template<typename Graph, typename Run>
+void run_faster(Graph& chosen, Graph& alternative, const Run& run)
+{
+    if (alternative.slot && device::variant_timing_allowed())
+    {
+        if (device::fastest_variant([&] { run(chosen); },
+                                    [&](int) { run(alternative); return true; }, 1) == 0)
+            swap(chosen, alternative);
+        alternative = {};
+    }
+    run(chosen);
 }
 
 }
@@ -717,10 +751,10 @@ void ConvolutionOperator::apply_delta_gpu(const TensorView& input,
     const bool ran = cudnn_frontend::frontend_enabled()
         && cudnn_frontend::run_frontend(*conv_graph_cache, "ConvolutionOperator", [&](ConvGraphCache& cache)
     {
-        auto& entry = detail::bounded_cache_entry(
-            cache.entries, input.get_shape()[0],
-            cudnn_frontend::graph_cache_capacity);
-        const auto dims = cudnn_frontend::make_dims(*this, input.get_shape()[0]);
+        const Index batch = input.get_shape()[0];
+        const Type type = input.get_type();
+        auto& entry = detail::bounded_cache_entry(cache.entries, batch, cudnn_frontend::graph_cache_capacity);
+        const auto dims = cudnn_frontend::make_dims(*this, batch);
 
         const bool fork_wgrad = device::lanes_available() > 1 && device::active_lane() == 0
             && input_delta.get_data() && input_delta.size() != 0;
@@ -734,33 +768,37 @@ void ConvolutionOperator::apply_delta_gpu(const TensorView& input,
             device::stream_wait_event(device::lane_stream(1), entry.fork_event.get());
         }
 
-        if (!entry.wgrad.graph)
+        if (!entry.wgrad.slot)
         {
-            entry.wgrad_fp32_output = input.is_bf16()
-                && cudnn_frontend::build_preferred(*this, "wgrad", input.get_shape()[0],
-                       "BF16 store + widening cast per step",
-                       [&] { cudnn_frontend::build_wgrad(entry, dims, input.get_type(), true); });
-            if (!entry.wgrad_fp32_output)
-                cudnn_frontend::build_wgrad(entry, dims, input.get_type(), false);
+            if (input.is_bf16()
+                && cudnn_frontend::build_preferred(*this, "wgrad", batch, "BF16 store + widening cast per step",
+                       [&] { cudnn_frontend::build_wgrad(entry.wgrad, dims, type, true); }))
+                cudnn_frontend::build_preferred(*this, "wgrad", batch, "FP32 store kept untimed",
+                    [&] { cudnn_frontend::build_wgrad(entry.wgrad_alternative, dims, type, false); });
+            else
+                cudnn_frontend::build_wgrad(entry.wgrad, dims, type, false);
         }
 
-        const bool wgrad_bf16 = input.is_bf16() && !entry.wgrad_fp32_output;
-        bfloat16* dw_bf16 = wgrad_bf16 ? ensure_bf16_gradient_workspace(weight_gradient.size()) : nullptr;
+        cudnn_frontend::run_faster(entry.wgrad, entry.wgrad_alternative, [&](ConvGraphCache::WeightGradient& wgrad)
+        {
+            const bool widen = input.is_bf16() && !wgrad.fp32_output;
+            bfloat16* dw_bf16 = widen ? ensure_bf16_gradient_workspace(weight_gradient.size()) : nullptr;
 
-        cudnn_frontend::VariantPack tensors;
-        tensors[entry.wgrad_DY] = output_delta.get_data();
-        tensors[entry.wgrad_X]  = input.get_data();
-        tensors[entry.wgrad_DW] = wgrad_bf16 ? static_cast<void*>(dw_bf16) : weight_gradient.get_data();
+            cudnn_frontend::VariantPack tensors;
+            tensors[wgrad.DY] = output_delta.get_data();
+            tensors[wgrad.X]  = input.get_data();
+            tensors[wgrad.DW] = widen ? static_cast<void*>(dw_bf16) : weight_gradient.get_data();
 
-        cudnn_frontend::run_slot(entry.wgrad, tensors, "ConvolutionOperator wgrad",
-                                 cudnn_frontend::conv_timing_label(*this, "conv_wgrad"), false);
+            cudnn_frontend::run_slot(wgrad.slot, tensors, "ConvolutionOperator wgrad",
+                                     cudnn_frontend::conv_timing_label(*this, "conv_wgrad"), false);
 
-        if (wgrad_bf16)
-            cast_bf16_to_fp32(weight_gradient.size(), dw_bf16, weight_gradient.as<float>());
+            if (widen)
+                cast_bf16_to_fp32(weight_gradient.size(), dw_bf16, weight_gradient.as<float>());
+        });
 
         if (use_bias)
         {
-            if (!entry.bgrad.graph) cudnn_frontend::build_bgrad(entry, dims, input.get_type());
+            if (!entry.bgrad.graph) cudnn_frontend::build_bgrad(entry, dims, type);
 
             cudnn_frontend::VariantPack bgrad_tensors;
             bgrad_tensors[entry.bgrad_DY] = output_delta.get_data();
@@ -780,27 +818,35 @@ void ConvolutionOperator::apply_delta_gpu(const TensorView& input,
         {
             const bool want_add = addend.get_data() && addend.size() == input_delta.size();
 
-            if (!entry.dgrad.graph)
+            if (!entry.dgrad.slot)
             {
-                entry.dgrad_adds = want_add
-                    && cudnn_frontend::build_preferred(*this, "dgrad", input.get_shape()[0],
-                           "residual delta added separately",
-                           [&] { cudnn_frontend::build_dgrad(entry, dims, input.get_type(), true); });
-                if (!entry.dgrad_adds)
-                    cudnn_frontend::build_dgrad(entry, dims, input.get_type(), false);
+                if (want_add
+                    && cudnn_frontend::build_preferred(*this, "dgrad", batch, "residual delta added separately",
+                           [&] { cudnn_frontend::build_dgrad(entry.dgrad, dims, type, true); }))
+                    cudnn_frontend::build_preferred(*this, "dgrad", batch, "residual addition kept fused",
+                        [&] { cudnn_frontend::build_dgrad(entry.dgrad_alternative, dims, type, false); });
+                else
+                    cudnn_frontend::build_dgrad(entry.dgrad, dims, type, false);
             }
 
-            cudnn_frontend::VariantPack dgrad_tensors;
-            dgrad_tensors[entry.dgrad_DY] = output_delta.get_data();
-            dgrad_tensors[entry.dgrad_W]  = weights.get_data();
-            dgrad_tensors[entry.dgrad_DX] = input_delta.get_data();
-            if (entry.dgrad_adds) dgrad_tensors[entry.dgrad_R] = addend.get_data();
+            // Timing reruns the addition, which is only harmless when it does not read its own output.
+            if (addend.get_data() == input_delta.get_data())
+                entry.dgrad_alternative = {};
 
-            cudnn_frontend::run_slot(entry.dgrad, dgrad_tensors, "ConvolutionOperator dgrad",
-                                     cudnn_frontend::conv_timing_label(*this, "conv_dgrad"), false);
+            cudnn_frontend::run_faster(entry.dgrad, entry.dgrad_alternative, [&](ConvGraphCache::DataGradient& dgrad)
+            {
+                cudnn_frontend::VariantPack dgrad_tensors;
+                dgrad_tensors[dgrad.DY] = output_delta.get_data();
+                dgrad_tensors[dgrad.W]  = weights.get_data();
+                dgrad_tensors[dgrad.DX] = input_delta.get_data();
+                if (dgrad.adds) dgrad_tensors[dgrad.R] = addend.get_data();
 
-            if (want_add && !entry.dgrad_adds)
-                add(input_delta, addend, input_delta);
+                cudnn_frontend::run_slot(dgrad.slot, dgrad_tensors, "ConvolutionOperator dgrad",
+                                         cudnn_frontend::conv_timing_label(*this, "conv_dgrad"), false);
+
+                if (want_add && !dgrad.adds)
+                    add(input_delta, addend, input_delta);
+            });
         }
 
         if (fork_wgrad)

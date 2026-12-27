@@ -409,6 +409,117 @@ void accumulate_scaled_metric_cuda(const float* value, float scale, float* error
     launch_single(nullptr, accumulate_scaled_metric_kernel, value, scale, error_sum);
 }
 
+constexpr int metric_terms_threads = 1024;
+
+// The terms a metric adds: |x| or x^2 of a stored per-element term, or binary
+// cross-entropy straight from the logits, which leaves out the kernel that
+// would store its terms. one(i) is element i, four(v) elements 4v to 4v + 3.
+template<bool Squared>
+struct StoredTerms
+{
+    const float* terms;
+
+    __device__ static float value(const float x) { return Squared ? x * x : fabsf(x); }
+    __device__ float one(const int i) const { return value(terms[i]); }
+    __device__ float four(const int v) const
+    {
+        const float4 x = reinterpret_cast<const float4*>(terms)[v];
+        return value(x.x) + value(x.y) + value(x.z) + value(x.w);
+    }
+};
+
+template<typename T>
+struct BinaryLogitTerms
+{
+    const T* logits;
+    const float* targets;
+
+    __device__ static float value(const float x, const float t)
+    {
+        return fabsf(fmaxf(x, 0.0f) - x * t + log1pf(expf(-fabsf(x))));
+    }
+    __device__ float one(const int i) const { return value(element_to_float(logits[i]), targets[i]); }
+    __device__ float four(const int v) const
+    {
+        float x[4];
+        VecIO<T, 4>::load_float(logits + size_t(v) * 4, x);
+        const float4 t = reinterpret_cast<const float4*>(targets)[v];
+        return value(x[0], t.x) + value(x[1], t.y) + value(x[2], t.z) + value(x[3], t.w);
+    }
+};
+
+// One block, four groups of four terms in flight a thread: each thread adds
+// its strided terms, the warps fold theirs and the first warp folds the
+// warps', a fixed order whatever the stream. error_sum[0] += scale * the sum.
+template<typename Terms>
+__global__ void accumulate_metric_terms_kernel(const int n, const bool vectorized, const Terms terms,
+                                               const float scale, float* __restrict__ error_sum)
+{
+    constexpr int unroll = 4;
+    __shared__ float warp_sums[metric_terms_threads / 32];
+
+    const int vectors = vectorized ? n / 4 : 0;
+
+    float sum = 0.0f;
+    for (int base = int(threadIdx.x); base < vectors; base += metric_terms_threads * unroll)
+    {
+        float part[unroll];
+        #pragma unroll
+        for (int u = 0; u < unroll; ++u)
+        {
+            const int v = base + u * metric_terms_threads;
+            part[u] = v < vectors ? terms.four(v) : 0.0f;
+        }
+        #pragma unroll
+        for (int u = 0; u < unroll; ++u) sum += part[u];
+    }
+    for (int i = vectors * 4 + int(threadIdx.x); i < n; i += metric_terms_threads)
+        sum += terms.one(i);
+
+    for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, offset);
+
+    const int lane = int(threadIdx.x & 31);
+    const int warp = int(threadIdx.x >> 5);
+    if (lane == 0) warp_sums[warp] = sum;
+    __syncthreads();
+    if (warp != 0) return;
+
+    sum = warp_sums[lane];
+    for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    if (lane == 0) error_sum[0] += sum * scale;
+}
+
+// A batch's terms in one launch instead of cuBLAS's two passes and the
+// accumulation after them. One multiprocessor reads half a megabyte in about
+// the time those take; past that the grid-wide reduction wins.
+template<typename Terms>
+static bool launch_metric_terms(const Index n, const bool vectorized, const Terms& terms, const float scale,
+                                float* error_sum)
+{
+    constexpr Index most_terms = Index(1) << 17;
+    if (n <= 0 || n > most_terms) return false;
+
+    OPENNN_CUDA_LAUNCH((accumulate_metric_terms_kernel<Terms><<<1, metric_terms_threads, 0,
+                        opennn::device::get_compute_stream()>>>(int(n), vectorized, terms, scale, error_sum)));
+    return true;
+}
+
+bool accumulate_metric_terms_cuda(const float* terms, const Index n, const bool squared, const float scale,
+                                  float* error_sum)
+{
+    const bool vectorized = is_aligned<16>(terms);
+    return squared ? launch_metric_terms(n, vectorized, StoredTerms<true>{terms}, scale, error_sum)
+                   : launch_metric_terms(n, vectorized, StoredTerms<false>{terms}, scale, error_sum);
+}
+
+template<typename T>
+bool accumulate_binary_cross_entropy_logits_cuda(const Index n, const float* targets, const T* logits,
+                                                 const float scale, float* error_sum)
+{
+    const bool vectorized = is_aligned<16>(targets) && is_aligned<4 * sizeof(T)>(logits);
+    return launch_metric_terms(n, vectorized, BinaryLogitTerms<T>{logits, targets}, scale, error_sum);
+}
+
 __global__ void accumulate_cross_entropy_3d_metrics_kernel(const float* __restrict__ values,
                                                            float* __restrict__ error_sum,
                                                            float* __restrict__ accuracy_sum)
@@ -629,6 +740,7 @@ void yolo_gradient_cuda(const float* output, const float* target, float* delta,
 #define INSTANTIATE(T) \
     template void binary_cross_entropy_cuda<T>(const Index, float*, const float*, const T*, const float); \
     template void binary_cross_entropy_logits_cuda<T>(const Index, float*, const float*, const T*); \
+    template bool accumulate_binary_cross_entropy_logits_cuda<T>(const Index, const float*, const T*, const float, float*); \
     template void binary_cross_entropy_gradient_cuda<T>(const Index, T*, const float*, const T*, const float, const float); \
     template void categorical_cross_entropy_cuda<T>(const Index, float*, const float*, const T*, const float, const float*, const int); \
     template void categorical_cross_entropy_gradient_cuda<T>(const Index, T*, const float*, const T*, const float); \

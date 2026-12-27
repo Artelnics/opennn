@@ -1257,6 +1257,26 @@ bool Loss::supports_device_epoch_metrics() const
 
 #ifdef OPENNN_HAS_CUDA
 
+// Reduces the per-element terms in the workspace, scaled, into the epoch's
+// error sum: one fused kernel when it runs, else a cuBLAS reduction into
+// results_device and a scaled add.
+static void accumulate_metric_terms(float* workspace, Index size, bool squared, float scale,
+                                    float* results_device, float* error_sum_device)
+{
+    if (accumulate_metric_terms_cuda(workspace, size, squared, scale, error_sum_device))
+        return;
+
+    cublasHandle_t handle = device::get_cublas_handle();
+    {
+        device::CublasPointerModeGuard pointer_mode(handle, CUBLAS_POINTER_MODE_DEVICE);
+        if (squared)
+            CHECK_CUBLAS(cublasSdot(handle, to_int(size), workspace, 1, workspace, 1, results_device));
+        else
+            CHECK_CUBLAS(cublasSasum(handle, to_int(size), workspace, 1, results_device));
+    }
+    accumulate_scaled_metric_cuda(results_device, scale, error_sum_device);
+}
+
 bool Loss::calculate_error_device_metrics(const Batch& batch,
                                           const ForwardPropagation& forward_propagation,
                                           float* error_sum_device,
@@ -1272,19 +1292,12 @@ bool Loss::calculate_error_device_metrics(const Batch& batch,
     float* const workspace = ensure_error_workspace(forward_propagation.loss_workspace,
                                                     input, batch.get_batch_size(), 3);
     float* const results_device = workspace + error_workspace_floats(input);
-    cublasHandle_t handle = device::get_cublas_handle();
 
     enum class Reduction { Absolute, Squared };
     auto reduce_and_accumulate = [&](float scale, Reduction reduction = Reduction::Absolute)
     {
-        {
-            device::CublasPointerModeGuard pointer_mode(handle, CUBLAS_POINTER_MODE_DEVICE);
-            if (reduction == Reduction::Squared)
-                CHECK_CUBLAS(cublasSdot(handle, to_int(input.size()), workspace, 1, workspace, 1, results_device));
-            else
-                CHECK_CUBLAS(cublasSasum(handle, to_int(input.size()), workspace, 1, results_device));
-        }
-        accumulate_scaled_metric_cuda(results_device, scale, error_sum_device);
+        accumulate_metric_terms(workspace, input.size(), reduction == Reduction::Squared, scale,
+                                results_device, error_sum_device);
     };
 
     using enum Error;
@@ -1320,10 +1333,15 @@ bool Loss::calculate_error_device_metrics(const Batch& batch,
         if (!forward_propagation.binary_logits.empty())
         {
             const TensorView logits = forward_propagation.binary_logits;
+            const float scale = 1.0f / static_cast<float>(input.get_shape()[0]);
+            bool accumulated = false;
             logits.dispatch([&]<typename T>() {
-                binary_cross_entropy_logits_cuda<T>(logits.size(), workspace, target.as<float>(), logits.as<T>());
+                accumulated = accumulate_binary_cross_entropy_logits_cuda<T>(
+                    logits.size(), target.as<float>(), logits.as<T>(), scale, error_sum_device);
+                if (!accumulated)
+                    binary_cross_entropy_logits_cuda<T>(logits.size(), workspace, target.as<float>(), logits.as<T>());
             });
-            reduce_and_accumulate(1.0f / static_cast<float>(input.get_shape()[0]));
+            if (!accumulated) reduce_and_accumulate(scale);
             return true;
         }
         input.dispatch([&]<typename T>()

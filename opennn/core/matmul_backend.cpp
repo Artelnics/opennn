@@ -391,7 +391,7 @@ namespace
     struct MatmulPlanCacheRecord
     {
         uint32_t magic = 0x4c50544fu;   // "OTPL"
-        uint32_t version = 3;
+        uint32_t version = 4;
         array<int, 14> key{};
 
         // Every knob the tuner reads, in the order it reads them: the cuBLASLt
@@ -417,7 +417,9 @@ namespace
         // position it held in the tuner's candidate list is kept for the
         // record only. Version 3 added the enumeration index: rebuilding the
         // whole set to find the winner again cost a Qwen3-4B session about
-        // twelve seconds of warm-up.
+        // twelve seconds of warm-up. Version 4 times the candidates on the
+        // device alone (device::time_on_device), so no winner of the
+        // host-bound timing before it is reused.
         cublasLtMatmulAlgo_t algorithm{};
         uint64_t workspace_bytes = 0;
         int cudnn_candidate = -1;
@@ -1082,16 +1084,7 @@ namespace
                                    int timed_runs)
     {
         if(!launch()) return nullopt;
-        device::record_event(start.get(), stream);
-        bool ok = true;
-        for(int run = 0; run < timed_runs && ok; ++run) ok = launch();
-        device::record_event(stop.get(), stream);
-        device::synchronize_event(stop.get());
-        if(!ok) return nullopt;
-
-        float milliseconds = 0.0f;
-        CHECK_CUDA(cudaEventElapsedTime(&milliseconds, start.get(), stop.get()));
-        return milliseconds;
+        return device::time_on_device(stream, launch, timed_runs, start, stop);
     }
 
     // Times every launch, then those within reach of the fastest again in the
@@ -1825,6 +1818,34 @@ bool device::variant_timing_allowed()
         return false;
     }
     return capture == cudaStreamCaptureStatusNone;
+}
+
+optional<float> device::time_on_device(DeviceStream stream, const function<bool()>& launch, int runs,
+                                       const CudaEvent& start, const CudaEvent& stop)
+{
+    // Enough for the host to queue a cuDNN graph per run, quadrupled while
+    // the device still reaches the start event before the calls are queued.
+    unsigned long long hold_nanoseconds = 20'000ULL + 30'000ULL * (unsigned long long)max(runs, 1);
+    constexpr int most_holds = 3;
+
+    for(int hold = 1; ; ++hold, hold_nanoseconds *= 4)
+    {
+        hold_stream(stream, hold_nanoseconds);
+        record_event(start.get(), stream);
+        bool ok = true;
+        for(int run = 0; run < runs && ok; ++run) ok = launch();
+        record_event(stop.get(), stream);
+
+        const cudaError_t started = cudaEventQuery(start.get());
+        if(started != cudaSuccess) reset_last_error();
+        synchronize_event(stop.get());
+        if(!ok) return nullopt;
+        if(started != cudaErrorNotReady && hold < most_holds) continue;
+
+        float milliseconds = 0.0f;
+        CHECK_CUDA(cudaEventElapsedTime(&milliseconds, start.get(), stop.get()));
+        return milliseconds;
+    }
 }
 
 int device::fastest_variant(const function<void()>& run_baseline,

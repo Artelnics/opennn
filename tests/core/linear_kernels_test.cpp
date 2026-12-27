@@ -144,28 +144,40 @@ void check_linear(int rows, int inputs, int outputs)
 
 // The ReLU head's partials, summed on the host, against relu(input x weights +
 // bias) x head, the hidden values rounded as a stored layer would hold them.
-void check_relu_head(Type type, int rows, int inputs, int hidden)
+// weights_transposed hands the kernels the weights as [hidden, inputs].
+void check_relu_head(Type type, int rows, int inputs, int hidden, bool weights_transposed = false)
 {
     const bool bf16 = type == Type::BF16;
     const HostLinear product(rows, inputs, hidden, type);
     vector<float> head(size_t(hidden), 0.0f);
     for (size_t i = 0; i < head.size(); ++i) head[i] = 0.125f * float((i * 3) % 11) - 0.6f;
 
-    const DeviceBlock input(product.input, type), weights(product.weights, type),
+    vector<float> stored_weights = product.weights;
+    if (weights_transposed)
+        for (int feature = 0; feature < inputs; ++feature)
+            for (int unit = 0; unit < hidden; ++unit)
+                stored_weights[size_t(unit) * size_t(inputs) + size_t(feature)] =
+                    product.weights[size_t(feature) * size_t(hidden) + size_t(unit)];
+
+    const DeviceBlock input(product.input, type), weights(stored_weights, type),
                       bias(product.bias, type), head_weights(head, type);
-    const int most_tiles = cutlass_relu_head_most_tiles(hidden);
+    const long long partial_floats = cutlass_relu_head_partial_floats(rows, hidden);
     const float tolerance = bf16 ? 1.6e-2f : 5.0e-3f;
 
-    for (int variant = 0; variant < cutlass_relu_head_variant_count(bf16); ++variant)
+    for (int variant = 0; variant < cutlass_relu_head_variant_count(bf16, weights_transposed); ++variant)
         for (const bool with_bias : {false, true})
         {
-            const DeviceBlock partials(vector<float>(size_t(rows) * size_t(most_tiles), 7.0f), Type::FP32);
-            const int tiles = cutlass_relu_head_forward(variant, bf16, rows, inputs, hidden, input.data,
-                                                        weights.data, with_bias ? bias.data : nullptr,
-                                                        head_weights.data, static_cast<float*>(partials.data),
-                                                        device::get_compute_stream());
-            ASSERT_GT(tiles, 0) << "variant " << variant << " declined " << rows << "x" << inputs << "x" << hidden;
-            ASSERT_LE(tiles, most_tiles);
+            const DeviceBlock partials(vector<float>(size_t(partial_floats), 7.0f), Type::FP32);
+            const ReluHeadPartials sums = cutlass_relu_head_forward(variant, bf16, weights_transposed, rows,
+                                                                    inputs, hidden, input.data, weights.data,
+                                                                    with_bias ? bias.data : nullptr,
+                                                                    head_weights.data,
+                                                                    static_cast<float*>(partials.data),
+                                                                    device::get_compute_stream());
+            ASSERT_GT(sums.tiles, 0) << "variant " << variant << " declined " << rows << "x" << inputs << "x"
+                                     << hidden;
+            ASSERT_LT((long long)(sums.tiles - 1) * sums.tile_stride + (long long)(rows - 1) * sums.row_stride,
+                      partial_floats);
 
             const vector<float> got = partials.download();
             Index failures = 0;
@@ -181,10 +193,12 @@ void check_relu_head(Type type, int rows, int inputs, int hidden)
                 }
 
                 double sum = 0.0;
-                for (int tile = 0; tile < tiles; ++tile) sum += got[size_t(row) * size_t(tiles) + size_t(tile)];
+                for (int tile = 0; tile < sums.tiles; ++tile)
+                    sum += got[size_t(row) * size_t(sums.row_stride) + size_t(tile) * size_t(sums.tile_stride)];
                 if (fabs(sum - expected) <= tolerance * max(1.0, magnitude)) continue;
                 ++failures;
-                ADD_FAILURE() << (bf16 ? "bf16" : "fp32") << " head variant " << variant
+                ADD_FAILURE() << (bf16 ? "bf16" : "fp32") << (weights_transposed ? " transposed" : "")
+                              << " head variant " << variant
                               << (with_bias ? ", bias" : "") << ", row " << row << ": " << sum
                               << " instead of " << expected;
             }
@@ -327,6 +341,12 @@ TEST(CutlassReluHeadTest, VariantsMatchHostSums)
         check_relu_head(type, 9, 32, 128);
         check_relu_head(type, 300, 96, 1024);
     }
+
+    // Hopper's TF32 tiles read the weights transposed; no other variant does.
+    EXPECT_EQ(cutlass_relu_head_variant_count(true, true), 0);
+    check_relu_head(Type::FP32, 77, 64, 264, true);
+    check_relu_head(Type::FP32, 9, 32, 128, true);
+    check_relu_head(Type::FP32, 300, 96, 1024, true);
 }
 
 TEST(CutlassReluHeadTest, DeclinesWhatItsAccessesCannotLoad)
@@ -347,15 +367,15 @@ TEST(CutlassReluHeadTest, DeclinesWhatItsAccessesCannotLoad)
 
         for (int variant = 0; variant < cutlass_relu_head_variant_count(bf16); ++variant)
         {
-            EXPECT_EQ(cutlass_relu_head_forward(variant, bf16, 16, odd, 256, input.data, weights.data,
-                                                nullptr, head.data, sums, stream), 0);
-            EXPECT_EQ(cutlass_relu_head_forward(variant, bf16, 15, 32, 256, input.at(1), weights.data,
-                                                nullptr, head.data, sums, stream), 0);
-            EXPECT_EQ(cutlass_relu_head_forward(variant, bf16, 16, 32, 256, input.data, weights.data,
-                                                nullptr, nullptr, sums, stream), 0);
+            EXPECT_EQ(cutlass_relu_head_forward(variant, bf16, false, 16, odd, 256, input.data, weights.data,
+                                                nullptr, head.data, sums, stream).tiles, 0);
+            EXPECT_EQ(cutlass_relu_head_forward(variant, bf16, false, 15, 32, 256, input.at(1), weights.data,
+                                                nullptr, head.data, sums, stream).tiles, 0);
+            EXPECT_EQ(cutlass_relu_head_forward(variant, bf16, false, 16, 32, 256, input.data, weights.data,
+                                                nullptr, nullptr, sums, stream).tiles, 0);
         }
-        EXPECT_EQ(cutlass_relu_head_forward(cutlass_relu_head_variant_count(bf16), bf16, 16, 32, 256,
-                                            input.data, weights.data, nullptr, head.data, sums, stream), 0);
+        EXPECT_EQ(cutlass_relu_head_forward(cutlass_relu_head_variant_count(bf16), bf16, false, 16, 32, 256,
+                                            input.data, weights.data, nullptr, head.data, sums, stream).tiles, 0);
 
         for (const float value : partials.download()) ASSERT_EQ(value, 7.0f);
     }

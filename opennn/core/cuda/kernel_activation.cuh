@@ -19,6 +19,10 @@ void dropout_backward_cuda(const Index n, const T* output_delta, T* input_delta,
 template<typename T>
 void activation_forward_cuda(const Index n, T* data, const int function);
 
+// destination = activation(source), out of place.
+template<typename T>
+void activation_forward_cuda(const Index n, const T* source, T* destination, const int function);
+
 template<typename T>
 void activation_backward_cuda(const Index n, const T* outputs, T* delta, const int function);
 

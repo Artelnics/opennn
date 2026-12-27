@@ -91,6 +91,7 @@ public:
     void set_momentum(float);
 
     bool try_wire_drelu_fusion(Dense& producer, Index producer_layer);
+    bool try_own_relu_mask(Type training_type);
 
     bool try_wire_single_output_relu_fusion(Dense& producer, Index producer_layer);
     // Inference of this one-output layer and the ReLU layer wired before it as

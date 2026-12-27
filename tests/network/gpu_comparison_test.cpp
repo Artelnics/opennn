@@ -41,6 +41,9 @@
 #include "opennn/core/cuda/cutlass_conv.cuh"
 #include "opennn/core/cuda/flash_attention.cuh"
 #include "opennn/core/cuda/kernel_prelude.cuh"
+#include "opennn/core/cuda/kernel_normalization.cuh"
+#include "opennn/core/cuda/kernel_tensor.cuh"
+#include "opennn/network/layers/kernel_scaling.cuh"
 #include "opennn/core/random_utilities.h"
 #include "opennn/network/layers/layer_registry.h"
 
@@ -424,6 +427,214 @@ TEST_F(GpuComparison, DenseFusedBiasReductionGradient)
 
     ASSERT_EQ(cpu_gradient.size(), gpu_gradient.size());
     EXPECT_LT(relative_difference(cpu_gradient, gpu_gradient), 1.0e-3f);
+}
+
+// A first layer over 28 features, rows that are not 16-byte multiples, and a
+// long batch: its BF16 weight gradient may run split along the rows, the
+// slices' FP32 products added in order. Whichever form the timing keeps, the
+// gradient matches the CPU's.
+TEST_F(GpuComparison, NarrowInputBf16WeightGradientMatchesCpu)
+{
+    if (device::cuda_compute_capability() < 80)
+        GTEST_SKIP() << "BF16 training needs compute capability 8.0.";
+
+    const Index samples_number = 4096;
+    const Index inputs_number = 28;
+    const Index hidden_number = 256;
+
+    Configuration::instance().set(Device::CPU, Type::FP32);
+    TabularDataset dataset(samples_number, {inputs_number}, {1});
+    dataset.set_data_random();
+    dataset.set_sample_roles("Training");
+
+    const auto build = [&](Network& network)
+    {
+        network.add_layer(make_unique<opennn::Dense>(Shape{inputs_number}, Shape{hidden_number}, "ReLU"));
+        network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{1}, "Identity"));
+        network.compile();
+    };
+
+    Network cpu_network;
+    build(cpu_network);
+    cpu_network.set_parameters_random();
+    const VectorR parameters = read_host_parameters(cpu_network);
+
+    Loss cpu_loss(&cpu_network, &dataset);
+    cpu_loss.set_error(Loss::Error::MeanSquaredError);
+    const VectorR cpu_gradient = calculate_gradient(cpu_loss);
+
+    Configuration::instance().set(Device::CUDA, Type::BF16);
+    Network gpu_network;
+    build(gpu_network);
+    gpu_network.set_parameters(parameters);
+
+    Loss gpu_loss(&gpu_network, &dataset);
+    gpu_loss.set_error(Loss::Error::MeanSquaredError);
+    const VectorR gpu_gradient = calculate_gradient(gpu_loss);
+
+    ASSERT_EQ(cpu_gradient.size(), gpu_gradient.size());
+    EXPECT_LT(relative_difference(cpu_gradient, gpu_gradient), 2.0e-2f);
+}
+
+// The same narrow first layer feeding a second ReLU layer: the small-K kernel
+// also writes the first layer's ReLU bitmask, and its backward reads the bits
+// instead of its output. The mask agrees with the output and the gradient
+// with the CPU's.
+TEST_F(GpuComparison, NarrowInputBf16ReluMaskMatchesCpu)
+{
+    if (device::cuda_compute_capability() < 80)
+        GTEST_SKIP() << "BF16 training needs compute capability 8.0.";
+
+    const Index samples_number = 1000;
+    const Index inputs_number = 28;
+    const Index hidden_number = 256;
+
+    Configuration::instance().set(Device::CPU, Type::FP32);
+    TabularDataset dataset(samples_number, {inputs_number}, {1});
+    dataset.set_data_random();
+    dataset.set_sample_roles("Training");
+
+    const auto build = [&](Network& network)
+    {
+        network.add_layer(make_unique<opennn::Dense>(Shape{inputs_number}, Shape{hidden_number}, "ReLU"));
+        network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{hidden_number}, "ReLU"));
+        network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{1}, "Identity"));
+        network.compile();
+    };
+
+    Network cpu_network;
+    build(cpu_network);
+    cpu_network.set_parameters_random();
+    const VectorR parameters = read_host_parameters(cpu_network);
+
+    Loss cpu_loss(&cpu_network, &dataset);
+    cpu_loss.set_error(Loss::Error::MeanSquaredError);
+    const VectorR cpu_gradient = calculate_gradient(cpu_loss);
+
+    Configuration::instance().set(Device::CUDA, Type::BF16);
+    Network gpu_network;
+    build(gpu_network);
+    gpu_network.set_parameters(parameters);
+
+    MatrixR inputs(samples_number, inputs_number);
+    inputs.setRandom();
+    ForwardPropagation forward(samples_number, &gpu_network);
+    gpu_network.forward_propagate({TensorView(inputs.data(), {samples_number, inputs_number})},
+                                  forward, ForwardPropagationMode::Training);
+    ASSERT_EQ(forward.drelu_fused_by_layer[0], CombinationOperator::relu_mask_for_own_backward);
+
+    const auto mask = ranges::find_if(forward.slots[0],
+        [](const TensorView& slot) { return slot.is_int8() && !slot.empty(); });
+    ASSERT_NE(mask, forward.slots[0].end());
+    const TensorView& hidden = forward.slots[0].back();
+    ASSERT_EQ(hidden.size(), samples_number * hidden_number);
+
+    vector<float> hidden_host(static_cast<size_t>(hidden.size()));
+    vector<uint8_t> bits(static_cast<size_t>(mask->size()));
+    copy_device_to_host_float(hidden.get_data(), hidden.get_type(), hidden.size(),
+                              hidden_host.data(), device::get_compute_stream());
+    device::copy_async(bits.data(), mask->get_data(), Index(bits.size()), device::CopyKind::DeviceToHost);
+    device::synchronize(device::get_compute_stream());
+
+    Index mismatches = 0;
+    for (Index row = 0; row < samples_number; ++row)
+        for (Index feature = 0; feature < hidden_number; ++feature)
+        {
+            const uint8_t byte = bits[static_cast<size_t>(row * (hidden_number / 8) + feature / 8)];
+            mismatches += bool((byte >> (feature % 8)) & 1)
+                          != (hidden_host[static_cast<size_t>(row * hidden_number + feature)] > 0.0f);
+        }
+    EXPECT_EQ(mismatches, 0);
+
+    Loss gpu_loss(&gpu_network, &dataset);
+    gpu_loss.set_error(Loss::Error::MeanSquaredError);
+    const VectorR gpu_gradient = calculate_gradient(gpu_loss);
+
+    ASSERT_EQ(cpu_gradient.size(), gpu_gradient.size());
+    EXPECT_LT(relative_difference(cpu_gradient, gpu_gradient), 2.0e-2f);
+}
+
+// Inference with weights held transposed: a layer that asks for it, with its
+// bias and ReLU, and in fp32 every layer where the device prefers that layout
+// (fp32_inference_weights_transposed), the ReLU layer before the one-output
+// layer included when the fused kernel reads it. The outputs match the CPU's.
+TEST_F(GpuComparison, TransposedInferenceWeightsMatchCpu)
+{
+    const Index samples_number = 300;
+    const Index inputs_number = 32;
+    const Index hidden_number = 128;
+
+    const auto build = [&](Network& network)
+    {
+        auto first = make_unique<opennn::Dense>(Shape{inputs_number}, Shape{hidden_number}, "ReLU");
+        first->set_transposed_inference(true);
+        network.add_layer(std::move(first));
+        network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{hidden_number}, "ReLU"));
+        network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{1}, "Sigmoid"));
+        network.compile();
+    };
+
+    const auto transposed = [](Network& network, Index layer)
+    {
+        for (Operator* op : network.get_layer(layer)->get_operators())
+            if (const auto* combination = dynamic_cast<const CombinationOperator*>(op))
+                return combination->transposed_inference_active;
+        return false;
+    };
+
+    MatrixR inputs(samples_number, inputs_number);
+    inputs.setRandom();
+
+    Configuration::instance().set(Device::CPU, Type::FP32);
+    Network cpu_network;
+    build(cpu_network);
+    cpu_network.set_parameters_random();
+    const VectorR parameters = read_host_parameters(cpu_network);
+    const MatrixR expected = cpu_network.calculate_outputs(inputs);
+
+    vector<Type> types = {Type::FP32};
+    if (device::cuda_compute_capability() >= 80) types.push_back(Type::BF16);
+
+    for (const Type type : types)
+    {
+        SCOPED_TRACE(type == Type::BF16 ? "bf16" : "fp32");
+        Configuration::instance().set(Device::CUDA, type);
+        Network network;
+        build(network);
+        network.set_parameters(parameters);
+
+        Buffer input_buffer;
+        const Index input_bytes = inputs.size() * Index(sizeof(float));
+        input_buffer.resize_bytes(input_bytes, Device::CUDA);
+        device::copy_async(input_buffer.data(), inputs.data(), input_bytes, device::CopyKind::HostToDevice);
+        const TensorView input_view(input_buffer.data(), {samples_number, inputs_number}, Type::FP32, Device::CUDA);
+
+        ForwardPropagation forward_propagation(samples_number, &network, ForwardPropagationMode::Inference);
+        network.upload_parameters_bf16_inference();
+
+        // fp32 is deployed to compact storage only where it is transposed.
+        const bool deployed = type == Type::BF16 || fp32_inference_weights_transposed();
+        EXPECT_EQ(transposed(network, 0), deployed);
+        if (type == Type::FP32 && deployed)
+            EXPECT_EQ(transposed(network, 1), relu_head_reads_transposed_weights(Type::FP32));
+        EXPECT_FALSE(transposed(network, 2));
+
+        // The first pass may time the fused head against the two layers in turn.
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            const TensorView outputs = network.calculate_outputs_resident({input_view}, forward_propagation, true);
+            vector<float> host(size_t(outputs.size()));
+            device::synchronize();
+            copy_device_to_host_float(outputs.get_data(), outputs.get_type(), outputs.size(), host.data(),
+                                      device::get_compute_stream());
+            device::synchronize();
+
+            ASSERT_EQ(Index(host.size()), samples_number);
+            const float tolerance = type == Type::BF16 ? 3.0e-2f : 1.0e-2f;
+            for (Index row = 0; row < samples_number; ++row)
+                ASSERT_NEAR(host[size_t(row)], expected(row, 0), tolerance) << "pass " << pass << ", row " << row;
+        }
+    }
 }
 
 TEST_F(GpuComparison, ClassificationForward)
@@ -2646,8 +2857,14 @@ TEST_F(GpuComparison, DenseReluHeadScratchOnlyHiddenMatchesCpu)
             gpu_network.copy_parameters_device();
 
             // As though an earlier process had timed the one kernel faster.
-            device::remember_choice(relu_head_choice_name(samples_number, hidden_inputs, hidden_number, type), 0);
-            if (relu_head_remembered_scratch_bytes(samples_number, hidden_inputs, hidden_number, type) == 0)
+            // On Hopper an fp32 network infers with its hidden weights transposed,
+            // and the timing it reuses is the one for that layout.
+            const bool transposed = type == Type::FP32 && fp32_inference_weights_transposed()
+                                    && relu_head_reads_transposed_weights(Type::FP32);
+            device::remember_choice(relu_head_choice_name(samples_number, hidden_inputs, hidden_number, type,
+                                                          transposed), 0);
+            if (relu_head_remembered_scratch_bytes(samples_number, hidden_inputs, hidden_number, type,
+                                                   transposed) == 0)
                 continue;   // Without CUTLASS, TF32 or the plan cache, no plan is made smaller.
 
             ForwardPropagation inference(samples_number, &gpu_network, ForwardPropagationMode::Inference);
@@ -2732,6 +2949,245 @@ TEST_F(GpuComparison, WidenedImageChannelsInferenceMatchesCpu)
     }
 
     Configuration::instance().set(Device::CPU, Type::FP32);
+}
+
+// A stride-2 convolution is a stride-1 one over its input in space-to-depth
+// layout, with half the kernel and the weights rearranged alike: the first
+// convolution of an image network may run so on the GPU. Odd extents, padding
+// on either axis, uneven kernels and every channel count the layout takes are
+// checked against a double-precision reference, with the batch normalization
+// scale applied by the graph and, in bf16, carried by the weights; and the
+// scaling layer's kernel must write the layout the copy writes.
+TEST_F(GpuComparison, SpaceToDepthConvolutionMatchesReference)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "CUDA device unavailable.";
+
+    struct Case { int batch, height, width, channels, kernel_height, kernel_width, padding_height, padding_width, blocked_channels; };
+    const vector<Case> cases = {
+        {2, 13, 11, 3, 7, 7, 3, 3, 12},
+        {2, 13, 11, 3, 7, 7, 3, 3, 16},
+        {1, 10, 9, 1, 3, 3, 1, 1, 4},
+        {2, 9, 12, 2, 4, 5, 0, 2, 8},
+        {1, 8, 8, 3, 2, 2, 0, 0, 12},
+    };
+    constexpr int kernels = 8;
+
+    mt19937 generator(13);
+    uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+
+    const auto upload = [](const vector<float>& host, Type type, Buffer& buffer)
+    {
+        buffer.resize_bytes(Index(host.size()) * type_bytes(type), Device::CUDA);
+        if (type == Type::BF16)
+        {
+            vector<uint16_t> staged(host.size());
+            for (size_t i = 0; i < host.size(); ++i) staged[i] = float_to_bfloat16_host(host[i]);
+            ASSERT_EQ(cudaMemcpy(buffer.data(), staged.data(), staged.size() * 2, cudaMemcpyHostToDevice), cudaSuccess);
+        }
+        else
+            ASSERT_EQ(cudaMemcpy(buffer.data(), host.data(), host.size() * 4, cudaMemcpyHostToDevice), cudaSuccess);
+    };
+    const auto download = [](const Buffer& buffer, size_t size, Type type)
+    {
+        vector<float> host(size);
+        if (type == Type::BF16)
+        {
+            vector<uint16_t> staged(size);
+            EXPECT_EQ(cudaMemcpy(staged.data(), buffer.data(), size * 2, cudaMemcpyDeviceToHost), cudaSuccess);
+            for (size_t i = 0; i < size; ++i) host[i] = bfloat16_to_float_host(staged[i]);
+        }
+        else
+            EXPECT_EQ(cudaMemcpy(host.data(), buffer.data(), size * 4, cudaMemcpyDeviceToHost), cudaSuccess);
+        return host;
+    };
+
+    for (const Case& c : cases)
+    {
+        const int output_height = (c.height + 2 * c.padding_height - c.kernel_height) / 2 + 1;
+        const int output_width = (c.width + 2 * c.padding_width - c.kernel_width) / 2 + 1;
+        const int blocked_kernel_height = (c.kernel_height + 1) / 2;
+        const int blocked_kernel_width = (c.kernel_width + 1) / 2;
+        const int blocked_height = output_height + blocked_kernel_height - 1;
+        const int blocked_width = output_width + blocked_kernel_width - 1;
+
+        const size_t input_size = size_t(c.batch) * c.height * c.width * c.channels;
+        const size_t weight_size = size_t(kernels) * c.kernel_height * c.kernel_width * c.channels;
+        const size_t output_size = size_t(c.batch) * output_height * output_width * kernels;
+        const size_t blocked_size = size_t(c.batch) * blocked_height * blocked_width * c.blocked_channels;
+        const size_t blocked_weight_size = size_t(kernels) * blocked_kernel_height * blocked_kernel_width * c.blocked_channels;
+
+        vector<float> input(input_size), weights(weight_size), scale(kernels), shift(kernels);
+        for (float& value : input) value = uniform(generator);
+        for (float& value : weights) value = 0.2f * uniform(generator);
+        for (int k = 0; k < kernels; ++k)
+        {
+            scale[size_t(k)] = 1.0f + 0.5f * uniform(generator);
+            shift[size_t(k)] = 0.25f * uniform(generator);
+        }
+
+        const string name = format("{}x{}x{} k{}x{} pad {},{} into {} channels", c.height, c.width, c.channels,
+                                   c.kernel_height, c.kernel_width, c.padding_height, c.padding_width,
+                                   c.blocked_channels);
+
+        for (const Type type : {Type::FP32, Type::BF16})
+        {
+            if (type == Type::BF16 && device::cuda_compute_capability() < 80) continue;
+
+            // The reference takes the operands as the device holds them.
+            const auto held = [&](float value) {
+                return type == Type::BF16 ? bfloat16_to_float_host(float_to_bfloat16_host(value)) : value;
+            };
+
+            vector<double> reference(output_size);
+            double largest = 0.0;
+            for (int n = 0; n < c.batch; ++n)
+                for (int p = 0; p < output_height; ++p)
+                    for (int q = 0; q < output_width; ++q)
+                        for (int k = 0; k < kernels; ++k)
+                        {
+                            double sum = 0.0;
+                            for (int r = 0; r < c.kernel_height; ++r)
+                                for (int t = 0; t < c.kernel_width; ++t)
+                                {
+                                    const int h = 2 * p - c.padding_height + r;
+                                    const int w = 2 * q - c.padding_width + t;
+                                    if (h < 0 || h >= c.height || w < 0 || w >= c.width) continue;
+                                    for (int channel = 0; channel < c.channels; ++channel)
+                                        sum += double(held(input[((size_t(n) * c.height + h) * c.width + w) * c.channels + channel]))
+                                             * double(held(weights[((size_t(k) * c.kernel_height + r) * c.kernel_width + t) * c.channels + channel]));
+                                }
+                            const double value = max(double(scale[size_t(k)]) * sum + double(shift[size_t(k)]), 0.0);
+                            reference[((size_t(n) * output_height + p) * output_width + q) * kernels + k] = value;
+                            largest = max(largest, value);
+                        }
+            ASSERT_GT(largest, 0.0) << name;
+
+            Buffer device_input, device_weights, device_scale, device_shift, device_shift_bf16;
+            upload(input, type, device_input);
+            upload(weights, type, device_weights);
+            upload(scale, Type::FP32, device_scale);
+            upload(shift, Type::FP32, device_shift);
+            upload(shift, Type::BF16, device_shift_bf16);
+
+            Buffer blocked, blocked_weights, output;
+            blocked.resize_bytes(Index(blocked_size) * type_bytes(type), Device::CUDA);
+            blocked_weights.resize_bytes(Index(blocked_weight_size) * type_bytes(type), Device::CUDA);
+            output.resize_bytes(Index(output_size) * type_bytes(type), Device::CUDA);
+
+            const TensorView input_view(device_input.data(), Shape{c.batch, c.height, c.width, c.channels}, type, Device::CUDA);
+            input_view.dispatch([&]<typename T>() {
+                space_to_depth_cuda<T>(c.batch, c.height, c.width, c.channels, c.padding_height, c.padding_width,
+                                       blocked_height, blocked_width, c.blocked_channels,
+                                       device_input.as<T>(), blocked.as<T>());
+                space_to_depth_cuda<T>(kernels, c.kernel_height, c.kernel_width, c.channels, 0, 0,
+                                       blocked_kernel_height, blocked_kernel_width, c.blocked_channels,
+                                       device_weights.as<T>(), blocked_weights.as<T>());
+            });
+
+            for (const bool scale_in_weights : {false, true})
+            {
+                if (scale_in_weights && type != Type::BF16) continue;
+
+                Buffer scaled_weights;
+                const void* weights_data = blocked_weights.data();
+                if (scale_in_weights)
+                {
+                    scaled_weights.resize_bytes(Index(blocked_weight_size) * 2, Device::CUDA);
+                    ASSERT_EQ(cudaMemcpy(scaled_weights.data(), blocked_weights.data(), blocked_weight_size * 2,
+                                         cudaMemcpyDeviceToDevice), cudaSuccess);
+                    batchnorm_scale_weights_cuda(kernels, Index(blocked_weight_size) / kernels,
+                                                 device_scale.as<float>(), scaled_weights.as<__nv_bfloat16>());
+                    weights_data = scaled_weights.data();
+                }
+
+                ConvolutionOperator convolution;
+                convolution.input_height = blocked_height;
+                convolution.input_width = blocked_width;
+                convolution.kernels_number = kernels;
+                convolution.kernel_height = blocked_kernel_height;
+                convolution.kernel_width = blocked_kernel_width;
+                convolution.kernel_channels = c.blocked_channels;
+                convolution.row_stride = convolution.column_stride = 1;
+                convolution.padding_height = convolution.padding_width = 0;
+                convolution.use_bias = false;
+                convolution.compute_dtype = type;
+                convolution.weights = TensorView(const_cast<void*>(weights_data),
+                                                 Shape{kernels, blocked_kernel_height, blocked_kernel_width, c.blocked_channels},
+                                                 type, Device::CUDA);
+
+                const TensorView blocked_view(blocked.data(), Shape{c.batch, blocked_height, blocked_width, c.blocked_channels},
+                                              type, Device::CUDA);
+                const TensorView scale_view(device_scale.data(), Shape{kernels}, Type::FP32, Device::CUDA);
+                const TensorView shift_view = scale_in_weights
+                    ? TensorView(device_shift_bf16.data(), Shape{kernels}, Type::BF16, Device::CUDA)
+                    : TensorView(device_shift.data(), Shape{kernels}, Type::FP32, Device::CUDA);
+                TensorView output_view(output.data(), Shape{c.batch, output_height, output_width, kernels}, type, Device::CUDA);
+
+                ASSERT_EQ(cudaMemset(output.data(), 0xff, output_size * type_bytes(type)), cudaSuccess);
+                convolution.apply_gpu_folded(blocked_view, scale_in_weights ? nullptr : &scale_view, shift_view,
+                                             true, output_view);
+                ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+                const vector<float> observed = download(output, output_size, type);
+                double worst = 0.0;
+                for (size_t i = 0; i < output_size; ++i)
+                {
+                    ASSERT_TRUE(isfinite(observed[i])) << name << " left element " << i << " unwritten";
+                    worst = max(worst, abs(double(observed[i]) - reference[i]));
+                }
+                EXPECT_LT(worst / largest, type == Type::BF16 ? 3.0e-2 : 5.0e-3)
+                    << name << (type == Type::BF16 ? ", bf16" : ", fp32")
+                    << (scale_in_weights ? ", scale in the weights" : "");
+            }
+
+            // The scaling layer's kernel against scaling then rearranging:
+            // the stored values, scaled back by a mean and deviation per channel.
+            vector<float> raw(input_size), means(size_t(c.channels)), deviations(size_t(c.channels)),
+                          minimums(size_t(c.channels), 0.0f), maximums(size_t(c.channels), 1.0f),
+                          scalers(size_t(c.channels), float(int(ScalerMethod::MeanStandardDeviation)));
+            for (int channel = 0; channel < c.channels; ++channel)
+            {
+                means[size_t(channel)] = 100.0f * float(channel + 1);
+                deviations[size_t(channel)] = 20.0f + 5.0f * float(channel);
+            }
+            for (size_t i = 0; i < input_size; ++i)
+                raw[i] = means[i % size_t(c.channels)] + deviations[i % size_t(c.channels)] * input[i];
+
+            Buffer device_raw, device_means, device_deviations, device_minimums, device_maximums, device_scalers;
+            upload(raw, Type::FP32, device_raw);
+            upload(means, Type::FP32, device_means);
+            upload(deviations, Type::FP32, device_deviations);
+            upload(minimums, Type::FP32, device_minimums);
+            upload(maximums, Type::FP32, device_maximums);
+            upload(scalers, Type::FP32, device_scalers);
+
+            Buffer scaled, via_copy, direct;
+            scaled.resize_bytes(Index(input_size) * type_bytes(type), Device::CUDA);
+            via_copy.resize_bytes(Index(blocked_size) * type_bytes(type), Device::CUDA);
+            direct.resize_bytes(Index(blocked_size) * type_bytes(type), Device::CUDA);
+            ASSERT_EQ(cudaMemset(direct.data(), 0xff, blocked_size * type_bytes(type)), cudaSuccess);
+
+            const FeatureScalers feature_scalers{
+                .minimums = device_minimums.as<float>(), .maximums = device_maximums.as<float>(),
+                .means = device_means.as<float>(), .standard_deviations = device_deviations.as<float>(),
+                .scalers = device_scalers.as<float>()};
+
+            input_view.dispatch([&]<typename T>() {
+                scale_cuda<float, T>(Index(input_size), c.channels, device_raw.as<float>(),
+                                     feature_scalers, scaled.as<T>());
+                space_to_depth_cuda<T>(c.batch, c.height, c.width, c.channels, c.padding_height, c.padding_width,
+                                       blocked_height, blocked_width, c.blocked_channels,
+                                       scaled.as<T>(), via_copy.as<T>());
+                scale_space_to_depth_cuda<float, T>(c.batch, c.height, c.width, c.channels,
+                                                    c.padding_height, c.padding_width,
+                                                    blocked_height, blocked_width, c.blocked_channels,
+                                                    device_raw.as<float>(), feature_scalers, direct.as<T>());
+            });
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            EXPECT_EQ(download(via_copy, blocked_size, type), download(direct, blocked_size, type))
+                << name << (type == Type::BF16 ? ", bf16" : ", fp32");
+        }
+    }
 }
 
 static float transformer_forward_difference(Index batch_size, Type gpu_type)

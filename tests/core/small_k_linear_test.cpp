@@ -16,6 +16,10 @@
 // declines what it does not cover - fp32, an odd contraction, an output
 // width that is not a multiple of 64 - and cuBLASLt must then give the same
 // answer, which the last tests check.
+//
+// In training the kernel can also write the ReLU bitmask that the next
+// layer's DRELU epilogue reads. It must use cuBLASLt's RELU_AUX layout, so
+// the mask test runs both: the kernel at 28 features and cuBLASLt at 64.
 
 #include "tests/common/pch.h"
 
@@ -181,16 +185,55 @@ void check_direct_forward(Index rows, Index features, Index outputs, Type bias_t
     const DeviceTensor bias(bias_host, bias_type);
     const DeviceTensor output(vector<float>(static_cast<size_t>(rows * outputs), 0.0f), Type::BF16);
 
+    // A bitmask of rows x outputs / 8 bytes, allocated as bf16 pairs.
+    const bool emits_mask = epilogue == LinearEpilogue::ReluAuxBias;
+    const DeviceTensor mask(vector<float>(emits_mask ? static_cast<size_t>(rows * outputs / 16) : 1, 0.0f),
+                            Type::BF16);
+    TensorView mask_view(mask.data, Shape{rows, outputs / 8}, Type::INT8, Device::CUDA);
+
     TensorView output_view = output.view(Shape{rows, outputs});
     linear_forward(input.view(Shape{rows, features}), weights.view(Shape{features, outputs}),
-                   bias.view(Shape{outputs}), output_view, epilogue);
+                   bias.view(Shape{outputs}), output_view, epilogue, emits_mask ? &mask_view : nullptr);
 
     vector<float> measured(static_cast<size_t>(rows * outputs), 0.0f);
     copy_device_to_host_float(output.data, Type::BF16, rows * outputs,
                               measured.data(), device::get_compute_stream());
+    vector<uint8_t> bits(emits_mask ? static_cast<size_t>(rows * outputs / 8) : 0);
+    if (emits_mask)
+        device::copy_async(bits.data(), mask.data, Index(bits.size()), device::CopyKind::DeviceToHost);
     device::synchronize(device::get_compute_stream());
 
-    const bool relu = epilogue == LinearEpilogue::ReluBias;
+    const bool relu = epilogue == LinearEpilogue::ReluBias || emits_mask;
+
+    // Bit f % 8 of byte f / 8 of a row is set where the output is positive.
+    // A sum that lands on zero is a tie: cuBLASLt sets its bit, the kernel
+    // (like the unfused ReLU backward) does not, and either derivative is valid.
+    if (emits_mask)
+    {
+        Index mismatches = 0;
+        Index set = 0;
+        for (Index row = 0; row < rows; ++row)
+            for (Index column = 0; column < outputs; ++column)
+            {
+                const uint8_t byte = bits[static_cast<size_t>(row * (outputs / 8) + column / 8)];
+                const bool bit = (byte >> (column % 8)) & 1;
+                const float value = measured[static_cast<size_t>(row * outputs + column)];
+                set += bit;
+                if (bit == (value > 0.0f)) continue;
+
+                float expected = bias_host[static_cast<size_t>(column)];
+                for (Index feature = 0; feature < features; ++feature)
+                    expected += input_host[static_cast<size_t>(row * features + feature)]
+                              * weight_host[static_cast<size_t>(feature * outputs + column)];
+                const bool tie = value == 0.0f && fabs(expected) < tolerance;
+                if (!tie && mismatches++ < 5)
+                    ADD_FAILURE() << "row " << row << ", column " << column << ": bit " << bit
+                                  << ", output " << value << ", reference " << expected;
+            }
+        EXPECT_EQ(mismatches, 0) << "rows " << rows << ", features " << features << ", outputs " << outputs;
+        EXPECT_GT(set, 0);
+        EXPECT_LT(set, rows * outputs);
+    }
 
     Index reported = 0;
     for (Index row = 0; row < rows && reported < 5; ++row)
@@ -281,6 +324,23 @@ TEST(SmallKLinear, Fp32BiasFromDeviceViews)
     check_direct_forward(1000, 28, 1024, Type::FP32, LinearEpilogue::Bias, 1e-2f);
     check_direct_forward(1000, 28, 1024, Type::BF16, LinearEpilogue::ReluBias, 1e-2f);
     check_direct_forward(200, 32, 64, Type::BF16, LinearEpilogue::Bias, 1e-2f);
+#else
+    GTEST_SKIP() << "Built without CUDA.";
+#endif
+}
+
+// The ReLU bitmask for a training consumer's DRELU epilogue: from the kernel,
+// over a ragged last tile, and from cuBLASLt's RELU_AUX epilogue, which the
+// kernel's layout must match.
+TEST(SmallKLinear, ReluMaskMatchesTheCublasLtLayout)
+{
+#ifdef OPENNN_HAS_CUDA
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+    if (device::cuda_compute_capability() < 80) GTEST_SKIP() << "BF16 needs compute capability 8.0.";
+
+    check_direct_forward(1000, 28, 1024, Type::BF16, LinearEpilogue::ReluAuxBias, 1e-2f);
+    check_direct_forward(1000, 28, 256, Type::FP32, LinearEpilogue::ReluAuxBias, 1e-2f);
+    check_direct_forward(1000, 64, 1024, Type::BF16, LinearEpilogue::ReluAuxBias, 1e-2f);
 #else
     GTEST_SKIP() << "Built without CUDA.";
 #endif

@@ -14,11 +14,16 @@
 //
 // input is rows x contraction, weights contraction x out_features, output
 // rows x out_features, all row-major bf16. bias has out_features entries,
-// bf16 or fp32 (bias_fp32), or is null.
+// bf16 or fp32 (bias_fp32), or is null. relu_mask, when not null (relu
+// only), receives cuBLASLt's ReLU bitmask: rows x out_features / 8 bytes,
+// bit f % 8 of byte f / 8 set where feature f's pre-activation was positive.
 bool small_k_linear_forward_cuda(Index rows, Index contraction, Index out_features,
                                  const void* input, const void* weights,
                                  const void* bias, bool bias_fp32,
-                                 void* output, bool relu, cudaStream_t stream);
+                                 void* output, bool relu, void* relu_mask, cudaStream_t stream);
+
+// Whether the kernel takes a bf16 contraction x out_features product at all.
+bool small_k_linear_covers(Index contraction, Index out_features);
 
 #endif
 

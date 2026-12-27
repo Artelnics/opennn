@@ -48,17 +48,25 @@ static inline int grid_size_for(int n)
     return ceil_div(n, block_size);
 }
 
-static inline int grid_size_strided_for(int n)
+// The card's multiprocessors, queried once; 0 when the query fails.
+static inline int multiprocessor_count()
 {
-    static const int max_blocks = [] {
+    static const int count = [] {
         int device = 0, sm_count = 0;
         if (cudaGetDevice(&device) == cudaSuccess
             && cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device) == cudaSuccess
             && sm_count > 0)
-            return 32 * sm_count;
+            return sm_count;
         cudaGetLastError();
-        return std::numeric_limits<int>::max();
+        return 0;
     }();
+    return count;
+}
+
+static inline int grid_size_strided_for(int n)
+{
+    static const int max_blocks = multiprocessor_count() > 0 ? 32 * multiprocessor_count()
+                                                             : std::numeric_limits<int>::max();
     const int blocks = ceil_div(n, block_size);
     return blocks < max_blocks ? blocks : max_blocks;
 }

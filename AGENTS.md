@@ -199,7 +199,8 @@ prompt. OpenMP is required. Dependency versions/licences are in
 
 ### CUDA batch preparation
 
-`OPENNN_THREADS` overrides the CPU thread count (Linux otherwise uses affinity).
+`OPENNN_THREADS` overrides the CPU thread count (Linux otherwise uses affinity,
+capped by any cgroup CPU quota).
 Dynamic OpenMP teams are opt-in through `OPENNN_OMP_DYNAMIC=1`. On hybrid Intel
 CPUs with GCC/libgomp, benchmark `GOMP_SPINCOUNT=300000` or `OMP_WAIT_POLICY=active`
 when barrier latency matters; set these before starting the process.

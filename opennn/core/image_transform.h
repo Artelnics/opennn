@@ -50,6 +50,15 @@ struct ImageRegion
     Index height = 0;
 };
 
+// Images in space_to_depth_cuda's layout (core/cuda/kernel_tensor.cuh): each
+// two-by-two block of pixels as one pixel, the image padded with pad_top
+// rows and pad_left columns of zeros first.
+struct SpaceToDepth
+{
+    Index pad_top = 0;
+    Index pad_left = 0;
+};
+
 struct ImageTransformParameters
 {
     ImageCropTransform crop;

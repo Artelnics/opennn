@@ -1,23 +1,23 @@
 {
   "limits": {
     "files": 223,
-    "nloc": 61000,
-    "functions": 3740,
+    "nloc": 61421,
+    "functions": 3764,
     "functions_nloc_100": 31,
-    "functions_ccn_25": 30,
+    "functions_ccn_25": 29,
     "maximum_function_nloc": 262,
     "maximum_function_ccn": 47,
     "duplicate_percent": 0.48,
-    "physical_lines": 79818,
-    "cuda_files": 50,
-    "cuda_nloc": 6833,
-    "cuda_functions": 392,
-    "cuda_functions_nloc_100": 1,
-    "cuda_functions_ccn_25": 1,
-    "cuda_maximum_function_nloc": 119,
-    "cuda_maximum_function_ccn": 28,
-    "cuda_duplicate_percent": 2.79,
-    "cuda_physical_lines": 9011,
-    "combined_duplicate_percent": 0.76
+    "physical_lines": 80466,
+    "cuda_files": 53,
+    "cuda_nloc": 7361,
+    "cuda_functions": 428,
+    "cuda_functions_nloc_100": 0,
+    "cuda_functions_ccn_25": 0,
+    "cuda_maximum_function_nloc": 89,
+    "cuda_maximum_function_ccn": 22,
+    "cuda_duplicate_percent": 2.41,
+    "cuda_physical_lines": 9815,
+    "combined_duplicate_percent": 0.72
   }
 }

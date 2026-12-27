@@ -37,6 +37,69 @@ TEST(LinearForwardTransposedTest, LogitsAreInputTimesEmbeddingTransposed)
     EXPECT_NEAR(output[5], 10.0f, 1.0e-5f);
 }
 
+// The bias and ReLU epilogues on weights held [outputs, inputs] give what
+// linear_forward gives on the same weights stored [inputs, outputs], on the
+// CPU and, in fp32, on CUDA.
+TEST(LinearForwardTransposedTest, EpiloguesMatchTheStoredLayout)
+{
+    constexpr Index rows = 37, inputs = 24, outputs = 40;
+    vector<float> input(size_t(rows * inputs)), stored(size_t(inputs * outputs)),
+                  transposed(stored.size()), bias(static_cast<size_t>(outputs));
+    for (size_t i = 0; i < input.size(); ++i) input[i] = float(int(i * 7 % 13) - 6) / 8.0f;
+    for (Index i = 0; i < inputs; ++i)
+        for (Index o = 0; o < outputs; ++o)
+        {
+            stored[size_t(i * outputs + o)] = float(int((i * 5 + o * 3) % 11) - 5) / 16.0f;
+            transposed[size_t(o * inputs + i)] = stored[size_t(i * outputs + o)];
+        }
+    for (Index o = 0; o < outputs; ++o) bias[size_t(o)] = float(int(o % 7) - 3) / 4.0f;
+
+    const vector<Device> devices = device::has_cuda_device() ? vector<Device>{Device::CPU, Device::CUDA}
+                                                             : vector<Device>{Device::CPU};
+    for (const Device device : devices)
+        for (const LinearEpilogue epilogue : {LinearEpilogue::Relu, LinearEpilogue::Bias, LinearEpilogue::ReluBias})
+        {
+            SCOPED_TRACE(format("device={}, epilogue={}", device == Device::CPU ? "cpu" : "cuda", int(epilogue)));
+            Buffer buffers[6];
+            const auto place = [&](size_t slot, const vector<float>& values, const Shape& shape) {
+                buffers[slot].resize_bytes(Index(values.size() * sizeof(float)), device);
+                device::copy_async(buffers[slot].data(), values.data(), Index(values.size() * sizeof(float)),
+                                   device == Device::CPU ? device::CopyKind::HostToHost
+                                                         : device::CopyKind::HostToDevice,
+                                   device::get_compute_stream());
+                return TensorView(buffers[slot].data(), shape, Type::FP32, device);
+            };
+            const TensorView x = place(0, input, {rows, inputs});
+            const TensorView w = place(1, stored, {inputs, outputs});
+            const TensorView w_t = place(2, transposed, {outputs, inputs});
+            const TensorView b = place(3, bias, {outputs});
+            // Each output in a buffer of its own: Eigen's maps take aligned
+            // storage, which an offset of rows x outputs floats is not.
+            buffers[4].resize_bytes(rows * outputs * Index(sizeof(float)), device);
+            buffers[5].resize_bytes(rows * outputs * Index(sizeof(float)), device);
+            TensorView expected(buffers[4].data(), {rows, outputs}, Type::FP32, device);
+            TensorView actual(buffers[5].data(), {rows, outputs}, Type::FP32, device);
+            const bool with_bias = epilogue != LinearEpilogue::Relu;
+
+            linear_forward(x, w, with_bias ? b : TensorView{}, expected, epilogue);
+            linear_forward_transposed(x, w_t, actual, {}, with_bias ? b : TensorView{}, epilogue);
+
+            vector<float> host(size_t(2 * rows * outputs));
+            for (size_t half = 0; half < 2; ++half)
+                device::copy_async(host.data() + half * size_t(rows * outputs), buffers[4 + half].data(),
+                                   rows * outputs * Index(sizeof(float)),
+                                   device == Device::CPU ? device::CopyKind::HostToHost
+                                                         : device::CopyKind::DeviceToHost,
+                                   device::get_compute_stream());
+            device::synchronize(device::get_compute_stream());
+
+            // TF32 rounds each product's operands; both layouts round the same values.
+            const float tolerance = device == Device::CPU ? 1.0e-5f : 1.0e-2f;
+            for (Index i = 0; i < rows * outputs; ++i)
+                ASSERT_NEAR(host[size_t(rows * outputs + i)], host[size_t(i)], tolerance) << "element " << i;
+        }
+}
+
 #ifdef OPENNN_HAS_CUDA
 namespace
 {
