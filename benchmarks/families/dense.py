@@ -4,7 +4,8 @@
 
 """PyTorch dense benchmark matching dense.cpp. Modes: train, infer, capacity and quality.
 Inputs are normalized HIGGS CSV files from prepare.py. FP32 permits TF32; BF16 uses
-autocast; strict disables TF32.
+autocast; strict disables TF32. Started by torchrun with several processes, train
+runs data parallel with DistributedDataParallel, one process per GPU.
 """
 
 from __future__ import annotations
@@ -120,6 +121,31 @@ def parse_opts(argv: list[str], first: int) -> dict:
         "tf32": allow_tf32,
     }
 
+def join_processes(opts: dict) -> tuple[int, int]:
+    """The data-parallel run torchrun started: (processes, this rank), or (1, 0) alone.
+
+    One process per GPU, as data-parallel OpenNN runs under
+    tools/launch_data_parallel.sh. DDP keeps every process on the same
+    parameters, so only rank 0 reports.
+    """
+    processes = int(os.environ.get("WORLD_SIZE", "1"))
+    if processes == 1:
+        return 1, 0
+    if opts["device"] != "cuda":
+        raise SystemExit("data-parallel training needs cuda")
+
+    import torch.distributed as dist
+
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    dist.init_process_group("nccl", device_id=torch.device("cuda", local_rank))
+
+    rank = dist.get_rank()
+    if rank != 0:
+        sys.stdout = open(os.devnull, "w")
+    print(f"nccl_version={'.'.join(str(part) for part in torch.cuda.nccl.version())}")
+    return processes, rank
+
 def autocast_ctx(opts: dict):
     if not opts["autocast"]:
         return contextlib.nullcontext()
@@ -150,6 +176,7 @@ def train_like(argv: list[str], mode: str) -> int:
     epochs = int(argv[4]) if len(argv) > 4 else 1
     batches = batches_of(argv[5] if len(argv) > 5 else "1024")
     opts = parse_opts(argv, 6)
+    processes, rank = join_processes(opts)
 
     print(f"baseline_rss_mib={resident_mib():.1f}")
     report_anonymous_baseline()
@@ -164,9 +191,19 @@ def train_like(argv: list[str], mode: str) -> int:
     warmup = 2 if mode == "train" else 0
 
     for batch in batches:
+        # batch is the global batch, as in OpenNN: each process trains its
+        # contiguous share of every one, and DDP averages their gradients.
+        if batch % processes:
+            raise SystemExit(f"batch {batch} does not split evenly over {processes} processes")
+        share = batch // processes
+
         model = build(x.shape[1], opts)
         if batch == batches[0]:
             print(f"parameters={sum(p.numel() for p in model.parameters())}", flush=True)
+        trained = model
+        if processes > 1:
+            from torch.nn.parallel import DistributedDataParallel
+            trained = DistributedDataParallel(model, device_ids=[torch.cuda.current_device()])
         loss_fn = torch.nn.BCEWithLogitsLoss()
         optimizer = torch.optim.Adam(model.parameters())
         ctx = autocast_ctx(opts)
@@ -174,7 +211,7 @@ def train_like(argv: list[str], mode: str) -> int:
         def step(xb, yb):
             optimizer.zero_grad(set_to_none=True)
             with ctx:
-                loss = loss_fn(model(xb), yb)
+                loss = loss_fn(trained(xb), yb)
             loss.backward()
             optimizer.step()
 
@@ -185,9 +222,10 @@ def train_like(argv: list[str], mode: str) -> int:
         starts = range(0, x.shape[0] - batch + 1, batch)
 
         def run_epoch():
-            model.train()
+            trained.train()
             for start in starts:
-                step_fn(x[start:start + batch], y[start:start + batch])
+                first = start + rank * share
+                step_fn(x[first:first + share], y[first:first + share])
             sync(opts)
 
         for _ in range(warmup):
@@ -218,6 +256,8 @@ def train_like(argv: list[str], mode: str) -> int:
         print(f"batch_{batch}_test_accuracy={metrics['test_accuracy']:.6g}"
               f" test_roc_auc={metrics['test_roc_auc']:.6g}", flush=True)
 
+    if processes > 1:
+        torch.distributed.destroy_process_group()
     print("RESULT=OK")
     return 0
 

@@ -181,17 +181,18 @@ def session_id() -> str:
     """
     return os.environ.get(SESSION_ENV) or f"adhoc-{os.getpid()}"
 
-def clocks_locked() -> bool:
+def clocks_locked(gpus: int = 1) -> bool:
     """Read OPENNN_BENCH_CLOCKS_LOCKED on Windows/WSL, or use Linux persistence mode as a proxy.
     Persistence mode alone does not prove that clocks are locked.
     """
     if os.name == "nt" or "microsoft" in platform.release().lower():
         return os.environ.get("OPENNN_BENCH_CLOCKS_LOCKED") == "1"
 
-    # One line per GPU: the first is the card every other reading here is of.
+    # One line per GPU, in PCI bus order: a run uses the first `gpus` of them,
+    # and every other reading here is of those.
     modes = run_text(["nvidia-smi", "--query-gpu=persistence_mode",
-                      "--format=csv,noheader"], timeout=10)
-    return modes.split("\n")[0].strip() == "Enabled"
+                      "--format=csv,noheader"], timeout=10).splitlines()
+    return len(modes) >= gpus and all(mode.strip() == "Enabled" for mode in modes[:gpus])
 
 def cpu_busy_fraction(seconds: float = 1.0,
                      cores: list[int] | None = None) -> float:
@@ -350,9 +351,9 @@ class ForeignActivity:
 
 
 def result_destination(dirty: bool | None = None, device: str = "cuda",
-                       busy: bool = False) -> Path:
+                       busy: bool = False, gpus: int = 1) -> Path:
     """Use scratch unless provenance is explicitly clean and conditions pass."""
-    unlocked = device == "cuda" and not clocks_locked()
+    unlocked = device == "cuda" and not clocks_locked(gpus)
     destination = (RESULTS / "scratch"
                    if (dirty is not False or unlocked or bool(busy)) else RESULTS)
     destination.mkdir(parents=True, exist_ok=True)
@@ -409,10 +410,10 @@ _STATE_KEYS = ("name", "driver_version", "sm_clock_mhz", "sm_clock_max_mhz",
                "software_power_cap", "software_thermal_slowdown",
                "hardware_thermal_slowdown", "hardware_power_brake_slowdown")
 
-def gpu_state() -> dict[str, Any]:
+def gpu_state(index: int = 0) -> dict[str, Any]:
     """Clocks, temperature, power and any active throttle reason, so a number
     that looks wrong later can be checked against the state it was taken in."""
-    line = run_text(["nvidia-smi", f"--query-gpu={_STATE_FIELDS}",
+    line = run_text(["nvidia-smi", f"--id={index}", f"--query-gpu={_STATE_FIELDS}",
                      "--format=csv,noheader,nounits"], timeout=10)
     if not line:
         return {"error": "nvidia-smi unavailable"}
@@ -433,8 +434,9 @@ def used_mib() -> float:
     return float(line.splitlines()[0]) if line else 0.0
 
 def wait_for_idle(seconds: float = 30.0, mib_threshold: float = 1200.0,
-                  idle_watts: float | None = None, watt_margin: float = 12.0) -> bool:
-    """Wait for the previous run to let go of the card. True if it settled.
+                  idle_watts: float | None = None, watt_margin: float = 12.0,
+                  gpus: int = 1) -> bool:
+    """Wait for the previous run to let go of the cards it uses. True if they settled.
 
     VRAM is always waited on; power only when `idle_watts` is given. An energy
     measurement taken while the card is still coming down from the last run
@@ -444,15 +446,18 @@ def wait_for_idle(seconds: float = 30.0, mib_threshold: float = 1200.0,
 
     while time.time() < deadline:
         query = "memory.used,power.draw" if idle_watts is not None else "memory.used"
-        line = run_text(["nvidia-smi", f"--query-gpu={query}",
-                         "--format=csv,noheader,nounits"], timeout=10)
-        if not line:
+        lines = run_text(["nvidia-smi", f"--query-gpu={query}",
+                          "--format=csv,noheader,nounits"], timeout=10).splitlines()
+        if not lines:
             return True                      # no GPU: nothing to wait for
 
-        readings = [float(x) for x in line.splitlines()[0].split(",")]
-        if readings[0] <= mib_threshold:
-            if idle_watts is None or readings[1] <= idle_watts + watt_margin:
-                return True
+        settled = True
+        for line in lines[:gpus]:
+            readings = [float(x) for x in line.split(",")]
+            settled = settled and readings[0] <= mib_threshold and (
+                idle_watts is None or readings[1] <= idle_watts + watt_margin)
+        if settled:
+            return True
 
         time.sleep(0.5)
 
@@ -634,7 +639,7 @@ class Monitor:
     MIN_WINDOW_SAMPLES = 50
 
     def __init__(self, interval_ms: int = 20, measure_idle_first: bool = True,
-                 device: str = "cuda"):
+                 device: str = "cuda", gpu_index: int = 0):
         # Under WSL2 every NVML query crosses into the Windows driver, and
         # polling at 20 ms slowed a Python framework's dense inference by 7%
         # while OpenNN was unaffected. WSL gives no power samples anyway, so
@@ -645,6 +650,7 @@ class Monitor:
         self.interval_ms = int(os.environ.get("OPENNN_BENCH_MONITOR_MS", interval_ms))
         self.power_drain_ms = int(os.environ.get("OPENNN_BENCH_POWER_DRAIN_MS", 1000))
         self.device = device
+        self.gpu_index = gpu_index
         self.memory_samples: list[tuple[float, float]] = []    # unix, MiB
         self.power_samples: list[tuple[float, float]] = []     # unix, watts
         self.telemetry_samples: list[dict[str, float | bool]] = []
@@ -697,12 +703,12 @@ class Monitor:
             return self
 
         if self._measure_idle:
-            self.idle_mib, self.idle_watts = self._read_once()
+            self.idle_mib, self.idle_watts = self._read_once(self.gpu_index)
 
         # The driver's own 20 ms power samples, drained in-process. See Nvml
         # for why nothing nvidia-smi prints can replace them.
         try:
-            self._nvml = Nvml()
+            self._nvml = Nvml(self.gpu_index)
         except OSError:
             self._nvml = None
 
@@ -721,7 +727,8 @@ class Monitor:
         self.power_metric = "nvidia_smi_power_draw_1s_average"
         try:
             self._process = subprocess.Popen(
-                ["nvidia-smi", "--query-gpu=memory.used,power.draw,temperature.gpu,"
+                ["nvidia-smi", f"--id={self.gpu_index}",
+                 "--query-gpu=memory.used,power.draw,temperature.gpu,"
                  "utilization.gpu,clocks.current.sm,clocks.current.memory,"
                  "clocks_throttle_reasons.sw_power_cap,"
                  "clocks_throttle_reasons.sw_thermal_slowdown,"
@@ -755,8 +762,8 @@ class Monitor:
             self._nvml = None
 
     @staticmethod
-    def _read_once() -> tuple[float, float]:
-        line = run_text(["nvidia-smi", "--query-gpu=memory.used,power.draw",
+    def _read_once(index: int = 0) -> tuple[float, float]:
+        line = run_text(["nvidia-smi", f"--id={index}", "--query-gpu=memory.used,power.draw",
                          "--format=csv,noheader,nounits"], timeout=10)
         if not line:
             return 0.0, 0.0
@@ -1033,6 +1040,61 @@ class Monitor:
                                          for sample in telemetry),
             },
         }
+
+def combine_gpu_summaries(per_gpu: list[dict[str, Any]]) -> dict[str, Any]:
+    """One launch across several GPUs, each sampled by its own Monitor.
+
+    Memory and energy add up: each card's peak above its own idle reading,
+    and each board's energy over the same timed window. Telemetry keeps the
+    worst card, so a throttle on either one fails the launch. The readings of
+    every card stay in `gpus`.
+    """
+    if len(per_gpu) == 1:
+        return per_gpu[0]
+
+    def total(key: str, digits: int) -> float | None:
+        values = [summary.get(key) for summary in per_gpu]
+        return round(sum(values), digits) if None not in values else None
+
+    def worst(choose, key: str) -> float | None:
+        values = [summary["telemetry"][key] for summary in per_gpu
+                  if summary["telemetry"].get(key) is not None]
+        return choose(values) if values else None
+
+    measurable = all(summary["energy_measurable"] for summary in per_gpu)
+    notes = [f"gpu {index}: {summary['energy_note']}"
+             for index, summary in enumerate(per_gpu) if summary.get("energy_note")]
+    metrics = {summary["energy_metric"] for summary in per_gpu}
+
+    return {
+        "peak_mib": total("peak_mib", 1),
+        "memory_metric": "device_used_minus_idle_summed_over_gpus",
+        "idle_mib": total("idle_mib", 1),
+        "idle_watts": total("idle_watts", 1),
+        "energy_joules": total("energy_joules", 2) if measurable else None,
+        "energy_wh": total("energy_wh", 5) if measurable else None,
+        "mean_watts": total("mean_watts", 1),
+        "samples": min(summary["samples"] for summary in per_gpu),
+        "window_samples": min(summary["window_samples"] for summary in per_gpu),
+        "energy_measurable": measurable,
+        "energy_note": "; ".join(notes) or None,
+        "energy_domain": "board_summed_over_gpus",
+        "energy_metric": metrics.pop() if len(metrics) == 1 else "mixed",
+        "run_energy_joules": total("run_energy_joules", 1),
+        "telemetry": {
+            "max_temperature_c": worst(max, "max_temperature_c"),
+            "max_utilization_percent": worst(max, "max_utilization_percent"),
+            "min_sm_clock_mhz": worst(min, "min_sm_clock_mhz"),
+            "max_sm_clock_mhz": worst(max, "max_sm_clock_mhz"),
+            "min_memory_clock_mhz": worst(min, "min_memory_clock_mhz"),
+            "max_memory_clock_mhz": worst(max, "max_memory_clock_mhz"),
+            "power_throttled": any(summary["telemetry"]["power_throttled"]
+                                   for summary in per_gpu),
+            "thermal_throttled": any(summary["telemetry"]["thermal_throttled"]
+                                     for summary in per_gpu),
+        },
+        "gpus": per_gpu,
+    }
 
 # --------------------------------------------------------------------------
 # CPU: which cores, and what state they are in

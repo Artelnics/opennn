@@ -68,6 +68,7 @@ JSON file with every launch. Change `OPENNN_BIN` when you switch family.
 | `--engines` | `opennn,pytorch` (default), `opennn,pytorch,tensorflow`, or add `onnxruntime` to dense infer cells |
 | `--epochs`, `--repeats` | timed epochs (train) or passes (infer) per launch; raise them until the timed window lasts seconds |
 | `--train-data` | a training file in place of the family default, read by every engine (e.g. the full `higgs/higgs_train.csv` for GPU dense) |
+| `--gpus` | `2` trains data parallel on the first two GPUs, one process each, with `--batch` as the global batch: dense only, OpenNN built with `OpenNN_ENABLE_NCCL=ON` and PyTorch under torchrun ([§14](PROTOCOL.md#14-data-parallel-training-on-several-gpus)) |
 
 Run `python benchmarks/run.py --help` for the rest. `startup`, `deployment` and
 `quality` have their own procedures in [PROTOCOL.md](PROTOCOL.md).

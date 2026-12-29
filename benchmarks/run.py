@@ -16,7 +16,9 @@ import re
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -24,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
 from common import (  # noqa: E402
     BENCHMARKS,
     clocks_locked,
+    combine_gpu_summaries,
     core_layout,
     cpu_state,
     physical_cores,
@@ -85,12 +88,20 @@ PYTHON_ENGINES = {
 def engine_python(engine: str) -> str:
     return os.environ.get(PYTHON_ENGINES[engine][1]) or sys.executable
 
-def engine_command(family: str, engine: str) -> list[str]:
+# A data-parallel cell starts one process per GPU: OpenNN through its launcher,
+# PyTorch through torchrun. Only these drivers train data parallel.
+DATA_PARALLEL_LAUNCHER = BENCHMARKS.parent / "tools" / "launch_data_parallel.sh"
+DATA_PARALLEL_ENGINES = {"opennn", "pytorch"}
+DATA_PARALLEL_FAMILIES = {"dense"}
+
+def engine_command(family: str, engine: str, gpus: int = 1) -> list[str]:
     """OpenNN is a compiled program, PyTorch and TensorFlow scripts; all take the same tail."""
     if engine == "opennn":
         path, found = find_binary(f"{family}_opennn")
         if not found:
             raise SystemExit(f"{family}_opennn not built (looked at {path})")
+        if gpus > 1:
+            return [str(DATA_PARALLEL_LAUNCHER), str(gpus), path]
         return [path]
 
     if engine not in PYTHON_ENGINES:
@@ -99,6 +110,9 @@ def engine_command(family: str, engine: str) -> list[str]:
     script = BENCHMARKS / "families" / f"{family}{PYTHON_ENGINES[engine][0]}.py"
     if not script.exists():
         raise SystemExit(f"{script} does not exist")
+    if gpus > 1:
+        return [engine_python(engine), "-m", "torch.distributed.run", "--standalone",
+                f"--nproc-per-node={gpus}", str(script)]
     return [engine_python(engine), str(script)]
 
 def engine_arguments(mode: str, data: dict, batch: int, args) -> list[str]:
@@ -138,6 +152,21 @@ def engine_library_path(family: str, engine: str) -> str | None:
         return None
     match = re.search(r"libcudnn\.so\.\d+\s+=>\s+(\S+)", listing)
     return str(Path(match.group(1)).parent) if match else None
+
+def nccl_provenance(family: str, engines: list[str], launches: list[dict]) -> dict:
+    """The NCCL each engine averaged gradients with: OpenNN links the system's
+    library, PyTorch's wheel ships its own."""
+    versions: dict = {}
+    if "opennn" in engines:
+        path, found = find_binary(f"{family}_opennn")
+        listing = (subprocess.run(["ldd", path], capture_output=True, text=True,
+                                  timeout=30).stdout if found else "")
+        match = re.search(r"libnccl\.so\S*\s+=>\s+(\S+)", listing)
+        versions["opennn"] = os.path.realpath(match.group(1)) if match else None
+    if "pytorch" in engines:
+        versions["pytorch"] = next((item["fields"].get("nccl_version") for item in launches
+                                    if item["engine"] == "pytorch"), None)
+    return versions
 
 def engine_frameworks(engines: list[str]) -> dict:
     """Framework provenance, each probed in the interpreter its engine actually ran."""
@@ -254,7 +283,8 @@ def capacity_summary(launches: list[dict]) -> dict:
 def launch(command: list[str], quiet_wait: bool, device: str = "cuda",
            threads: int | None = None,
            watched_cores: list[int] | None = None,
-           library_path: str | None = None) -> dict:
+           library_path: str | None = None,
+           gpus: int = 1) -> dict:
     """One execution, fully instrumented.
 
     The monitor samples for the whole process; energy is integrated only
@@ -266,7 +296,7 @@ def launch(command: list[str], quiet_wait: bool, device: str = "cuda",
     """
     if quiet_wait:
         if device == "cuda":
-            wait_for_idle(seconds=30.0)
+            wait_for_idle(seconds=30.0, gpus=gpus)
         else:
             time.sleep(float(os.environ.get("OPENNN_BENCH_CPU_SETTLE", "8")))
 
@@ -283,7 +313,17 @@ def launch(command: list[str], quiet_wait: bool, device: str = "cuda",
         environment["LD_LIBRARY_PATH"] = (f"{library_path}:{inherited}" if inherited
                                           else library_path)
 
-    with Monitor(device=device) as monitor:
+    # The first `gpus` cards in PCI bus order, the order the monitors read them in.
+    rank_logs = tempfile.TemporaryDirectory(prefix="opennn-dp-") if gpus > 1 else None
+    if gpus > 1:
+        environment["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        environment["CUDA_VISIBLE_DEVICES"] = ",".join(str(gpu) for gpu in range(gpus))
+        environment["OPENNN_DP_LOG_DIR"] = rank_logs.name
+
+    with ExitStack() as stack:
+        monitors = [stack.enter_context(Monitor(device=device, gpu_index=gpu))
+                    for gpu in range(gpus if device == "cuda" else 1)]
+        monitor = monitors[0]
         started = time.perf_counter()
 
         # Popen rather than run(), so a CPU launch can be watched for its peak
@@ -325,7 +365,15 @@ def launch(command: list[str], quiet_wait: bool, device: str = "cuda",
 
     start, end = mark("TIMED_START_UNIX"), mark("TIMED_END_UNIX")
 
-    instruments = monitor.summary(start, end)
+    instruments = combine_gpu_summaries([item.summary(start, end) for item in monitors])
+
+    # OpenNN's other ranks write only to their logs; keep the end of each.
+    other_ranks = {}
+    if rank_logs is not None:
+        for log in sorted(Path(rank_logs.name).glob("rank*.log")):
+            if log.name != "rank0.log":
+                other_ranks[log.stem] = stderr_excerpt(log.read_text(errors="replace"))
+        rank_logs.cleanup()
     activity = foreign.worst(start, end)
 
     if instruments.get("memory_metric") == HOST_MEMORY_METRIC:
@@ -368,6 +416,7 @@ def launch(command: list[str], quiet_wait: bool, device: str = "cuda",
         "blas": fields.get("blas"),
         "fields": fields,
         "stderr_excerpt": stderr_excerpt(completed.stderr),
+        "other_ranks_excerpt": other_ranks or None,
     }
 
 def format_wh(value: float | None) -> str:
@@ -466,6 +515,9 @@ def main() -> int:
     parser.add_argument("--epochs", type=int, default=5, help="timed epochs per launch")
     parser.add_argument("--repeats", type=int, default=5, help="timed passes, infer")
     parser.add_argument("--rounds", type=int, default=3, help="launches per engine, order rotated")
+    parser.add_argument("--gpus", type=int, default=1,
+                        help="CUDA training data parallel on the first N GPUs, one process "
+                             "each; --batch is the global batch (dense, opennn and pytorch)")
     parser.add_argument("--warmup-rounds", type=int, default=0,
                         help="untimed launches per engine first, at one epoch or pass, so "
                              "on-disk plan and compile caches are filled before round 1; "
@@ -504,12 +556,25 @@ def main() -> int:
     engines = [e.strip() for e in args.engines.split(",") if e.strip()]
     start_batch, to_oom = rungs(args.batch)
     if (not engines or not start_batch or min(start_batch) < 1
-            or min(args.epochs, args.repeats, args.rounds) < 1 or args.warmup_rounds < 0):
+            or min(args.epochs, args.repeats, args.rounds, args.gpus) < 1 or args.warmup_rounds < 0):
         parser.error("provide at least one engine, a positive batch and positive work counts")
+    if args.gpus > 1:
+        if (args.device != "cuda" or args.mode != "train" or to_oom
+                or args.family not in DATA_PARALLEL_FAMILIES
+                or not set(engines) <= DATA_PARALLEL_ENGINES):
+            parser.error("--gpus above 1 measures CUDA training throughput of the dense "
+                         "family, with the opennn and pytorch engines")
+        if any(batch % args.gpus for batch in start_batch):
+            parser.error(f"every batch must split evenly over the {args.gpus} GPUs")
+        available = len(subprocess.run(["nvidia-smi", "--list-gpus"], capture_output=True,
+                                       text=True).stdout.splitlines())
+        if available < args.gpus:
+            parser.error(f"--gpus {args.gpus}, but nvidia-smi lists {available}")
     git = git_metadata()
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
-    print(f"=== {args.family} {args.mode} {args.precision} {args.device} ===")
+    print(f"=== {args.family} {args.mode} {args.precision} {args.device}"
+          f"{f' x{args.gpus} GPUs' if args.gpus > 1 else ''} ===")
 
     watched_cores = core_layout()["performance"] if args.device != "cuda" else None
     # The first second after start-up is this process's own work: the thread
@@ -536,10 +601,10 @@ def main() -> int:
         print(f"  warm-up {index + 1} (untimed)")
         for engine in engines:
             for batch in start_batch:
-                outcome = launch(engine_command(args.family, engine)
+                outcome = launch(engine_command(args.family, engine, args.gpus)
                                  + engine_arguments(args.mode, data, batch, warmup_args),
                                  not args.no_wait, args.device, args.threads, watched_cores,
-                                 engine_library_path(args.family, engine))
+                                 engine_library_path(args.family, engine), args.gpus)
                 outcome.update(engine=engine, batch=batch, round=0)
                 warmup_launches.append(outcome)
                 print(f"    {engine:<8} b{batch:<7} "
@@ -581,11 +646,11 @@ def main() -> int:
 
             for engine in order:
                 for batch in start_batch:
-                    outcome = launch(engine_command(args.family, engine)
+                    outcome = launch(engine_command(args.family, engine, args.gpus)
                                      + engine_arguments(args.mode, data, batch, args),
                                      not args.no_wait, args.device, args.threads,
                                      watched_cores,
-                                     engine_library_path(args.family, engine))
+                                     engine_library_path(args.family, engine), args.gpus)
                     outcome.update(engine=engine, batch=batch, round=index + 1)
                     launches.append(outcome)
 
@@ -651,17 +716,24 @@ def main() -> int:
     failed_checks = [name for name, passed in checks.items() if not passed]
     artifact = {
         "schema_version": 1,
-        "benchmark_id": f"{args.device}-{args.family}-{args.mode}",
+        "benchmark_id": (f"{args.device}-{args.family}-{args.mode}"
+                         + (f"-{args.gpus}gpu" if args.gpus > 1 else "")),
         "run_id": run_id,
         "session_id": session_id(),
         "label": args.label,
         "configuration": vars(args) | {"data_root": str(BENCH_DATA)},
         "git": git,
         "machine": gpu_state(),
+        "machine_gpus": ([gpu_state(gpu) for gpu in range(args.gpus)]
+                         if args.gpus > 1 else None),
+        "nccl": nccl_provenance(args.family, engines, launches) if args.gpus > 1 else None,
+        # Direct P2P or NVLink between the cards, or the host in between.
+        "gpu_topology": (subprocess.run(["nvidia-smi", "topo", "-m"], capture_output=True,
+                                        text=True).stdout if args.gpus > 1 else None),
         "cpu": cpu_state(),
         "frameworks": engine_frameworks(engines),
         "datasets": dataset_info,
-        "clocks_locked": clocks_locked(),
+        "clocks_locked": clocks_locked(args.gpus),
         "machine_quiet": {"busy_before": round(busy_before, 4),
                           "busy_after": round(busy_after, 4),
                           "busy_during_max": round(busy_during, 4),
@@ -678,7 +750,8 @@ def main() -> int:
     }
 
     name = f"{artifact['benchmark_id']}{'-' + args.label if args.label else ''}-{run_id}.json"
-    path = result_destination(git.get("dirty"), args.device, machine_busy or bool(failed_checks)) / name
+    path = result_destination(git.get("dirty"), args.device, machine_busy or bool(failed_checks),
+                              args.gpus) / name
     path.write_text(json.dumps(artifact, indent=2, default=str))
 
     print()
@@ -725,7 +798,7 @@ def main() -> int:
         # printed a traceback instead of its reason.
         print(f"\n  machine was {max(busy_before, busy_after, busy_during):.1%} "
               "busy -> results/scratch/, not the evidence store")
-    elif args.device == "cuda" and not clocks_locked():
+    elif args.device == "cuda" and not clocks_locked(args.gpus):
         print("\n  clocks unlocked -> results/scratch/. Provisional: margins under"
               "\n  ~2% are not resolvable while the clock floats.")
 
