@@ -14,6 +14,7 @@ import csv
 import gzip
 import hashlib
 import io
+import itertools
 import math
 import os
 import random
@@ -53,6 +54,13 @@ def fetch(url: str, target: Path) -> Path:
 
 HIGGS_URL = "https://archive.ics.uci.edu/static/public/280/higgs.zip"
 HIGGS_FEATURES = 28
+HIGGS_SUBSET_ROWS = 250_000
+
+def write_higgs_subset(train_csv: Path, subset_csv: Path) -> None:
+    """The first training rows, run.py's default training file for dense."""
+    print(f"  writing {subset_csv.name}")
+    with open(train_csv, "rb") as source, open(subset_csv, "wb") as subset:
+        subset.writelines(itertools.islice(source, HIGGS_SUBSET_ROWS))
 
 def prepare_dense(root: Path, args) -> None:
     """HIGGS, normalised by training statistics, label moved last.
@@ -69,9 +77,12 @@ def prepare_dense(root: Path, args) -> None:
     out = root / "higgs"
     out.mkdir(parents=True, exist_ok=True)
     train_csv, test_csv = out / "higgs_train.csv", out / "higgs_test.csv"
+    subset_csv = out / "higgs_train_250k.csv"
 
     if train_csv.exists() and test_csv.exists() and not args.force:
         print(f"  have {train_csv.name} and {test_csv.name}")
+        if not subset_csv.exists():
+            write_higgs_subset(train_csv, subset_csv)
         return
 
     archive = fetch(HIGGS_URL, out / "raw" / "higgs.zip")
@@ -116,6 +127,8 @@ def prepare_dense(root: Path, args) -> None:
                       for i in range(HIGGS_FEATURES)]
             scaled.append(row[0])
             (train_writer if index < args.train_rows else test_writer).writerow(scaled)
+
+    write_higgs_subset(train_csv, subset_csv)
 
 # --------------------------------------------------------------------------
 # cnn -- ImageNet subset

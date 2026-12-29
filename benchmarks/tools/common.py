@@ -188,8 +188,10 @@ def clocks_locked() -> bool:
     if os.name == "nt" or "microsoft" in platform.release().lower():
         return os.environ.get("OPENNN_BENCH_CLOCKS_LOCKED") == "1"
 
-    return run_text(["nvidia-smi", "--query-gpu=persistence_mode",
-                     "--format=csv,noheader"], timeout=10).strip() == "Enabled"
+    # One line per GPU: the first is the card every other reading here is of.
+    modes = run_text(["nvidia-smi", "--query-gpu=persistence_mode",
+                      "--format=csv,noheader"], timeout=10)
+    return modes.split("\n")[0].strip() == "Enabled"
 
 def cpu_busy_fraction(seconds: float = 1.0,
                      cores: list[int] | None = None) -> float:
