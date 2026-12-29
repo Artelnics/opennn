@@ -1580,7 +1580,13 @@ void Loss::back_propagate_layers(ForwardPropagation& forward_propagation,
             }
         }
         else layers[i]->back_propagate(forward_propagation, back_propagation, i);
+
+        if (back_propagation.layer_gradient_ready)
+            back_propagation.layer_gradient_ready(static_cast<size_t>(i));
     }
+
+    if (back_propagation.gradient_ready)
+        back_propagation.gradient_ready();
 }
 
 float Loss::calculate_regularization(const VectorR& parameters_vec) const

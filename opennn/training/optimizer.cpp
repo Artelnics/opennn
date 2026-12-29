@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "opennn/core/device_backend.h"
+#include "opennn/core/distributed.h"
 #include "opennn/core/io_utilities.h"
 #include "opennn/core/profiler.h"
 #include "opennn/core/random_utilities.h"
@@ -781,6 +782,14 @@ TrainingResult Optimizer::train()
 
     const bool on_gpu = network->is_gpu();
 
+    // A data-parallel run may silence display; both come back on return.
+    ScopeExit data_parallel_cleanup([this, requested_display = display]
+    {
+        data_parallel_run = false;
+        display = requested_display;
+    });
+    const Index processes = begin_data_parallel_run(on_gpu);
+
     if (display) logging::info() << "Starting " << get_display_name() << " training"
                                  << (on_gpu ? " on CUDA" : "") << "\n";
 
@@ -813,16 +822,10 @@ TrainingResult Optimizer::train()
     const Index training_samples_number = ssize(training_sample_indices);
     const Index validation_samples_number = dataset->get_samples_number(SampleRole::Validation);
 
-    const Index effective_batch_size = batch_size <= 0
-        ? get_maximum_batch_size()
-        : batch_size;
-
-    const Index training_batch_size = (effective_batch_size <= 0 || effective_batch_size > training_samples_number)
-        ? training_samples_number
-        : effective_batch_size;
-    const Index validation_batch_size = (effective_batch_size <= 0 || effective_batch_size > validation_samples_number)
-        ? validation_samples_number
-        : effective_batch_size;
+    const BatchSizes batch_sizes = plan_batch_sizes(processes, training_samples_number, validation_samples_number);
+    const Index training_batch_size = batch_sizes.training;
+    const Index local_batch_size = batch_sizes.local;
+    const Index validation_batch_size = batch_sizes.validation;
     const Index training_batches_number = (training_batch_size > 0)
         ? (training_samples_number + training_batch_size - 1) / training_batch_size
         : 0;
@@ -838,12 +841,12 @@ TrainingResult Optimizer::train()
                       *dataset,
                       *network,
                       features,
-                      training_batch_size,
+                      local_batch_size,
                       validation_batch_size,
                       has_validation,
                       training_session);
 
-    TrainingContext training_context(training_batch_size, *loss,
+    TrainingContext training_context(local_batch_size, *loss,
                                      inputs_pre_scaled,
                                      nullptr,
                                      uses_joint_gradient_arena());
@@ -869,6 +872,9 @@ TrainingResult Optimizer::train()
     setup_device_training();
     ScopeExit device_cleanup([this] { teardown_device_training(); });
 
+    prepare_data_parallel_run(*network, training_back_propagation);
+    attach_gradient_buckets(training_back_propagation);
+
     const Index parameters_buffer_size = network->get_parameters_buffer_size();
     const Device device = network->get_device();
 
@@ -889,6 +895,7 @@ TrainingResult Optimizer::train()
     if (needs_cuda_warmup)
     {
         dataset->get_batches(training_sample_indices, training_batch_size, Shuffle::No, training_batches);
+        keep_training_shard(training_batches);
         if (has_validation)
             dataset->get_batches(validation_sample_indices, validation_batch_size, Shuffle::No, validation_batches);
 
@@ -936,13 +943,15 @@ TrainingResult Optimizer::train()
                 training_batches.swap(next_training_batches);
             }
             else
+            {
                 dataset->get_batches(training_sample_indices, training_batch_size,
-                                     training_shuffle, training_batches);
+                                     training_shuffle, training_batches, training_shuffle_seed(epoch));
+                keep_training_shard(training_batches);
+            }
 
             if (on_gpu && epoch + 1 < epoch_budget)
             {
-                const unsigned shuffle_seed =
-                    unsigned(random_integer(0, numeric_limits<int>::max()));
+                const unsigned shuffle_seed = next_shuffle_seed(epoch + 1);
 
                 next_training_batches_ready = async(launch::async, [&, shuffle_seed]
                 {
@@ -951,17 +960,19 @@ TrainingResult Optimizer::train()
                     omp_set_num_threads(1);
                     dataset->get_batches(training_sample_indices, training_batch_size,
                                          training_shuffle, next_training_batches, shuffle_seed);
+                    keep_training_shard(next_training_batches);
                 });
             }
 
             on_epoch_begin(epoch, optimizer_data);
 
-            const Loss::EvaluationResult training_evaluation_result = train_epoch(training_context,
-                                                                                 batch_pools.training_empty_queue,
-                                                                                 training_batches,
-                                                                                 features,
-                                                                                 training_session,
-                                                                                 optimizer_data);
+            Loss::EvaluationResult training_evaluation_result = train_epoch(training_context,
+                                                                           batch_pools.training_empty_queue,
+                                                                           training_batches,
+                                                                           features,
+                                                                           training_session,
+                                                                           optimizer_data);
+            average_training_evaluation(training_evaluation_result, training_back_propagation);
 
             training_error = training_evaluation_result.error;
             training_accuracy = training_evaluation_result.accuracy;
@@ -977,11 +988,15 @@ TrainingResult Optimizer::train()
                 dataset->get_batches(validation_sample_indices, validation_batch_size,
                                      Shuffle::No, validation_batches);
 
-                const Loss::EvaluationResult validation_evaluation_result = evaluate_epoch(*validation_fp,
-                                                                                          batch_pools.validation_queue(),
-                                                                                          validation_batches,
-                                                                                          features,
-                                                                                          training_session);
+                Loss::EvaluationResult validation_evaluation_result = evaluate_epoch(*validation_fp,
+                                                                                    batch_pools.validation_queue(),
+                                                                                    validation_batches,
+                                                                                    features,
+                                                                                    training_session);
+
+                // Every process validates all samples; averaging makes the
+                // figures identical, so all of them keep the same best model.
+                average_evaluation(validation_evaluation_result, false);
 
                 validation_error = validation_evaluation_result.error;
                 validation_accuracy = validation_evaluation_result.accuracy;
@@ -1007,7 +1022,7 @@ TrainingResult Optimizer::train()
             if (post_epoch_callback)
                 post_epoch_callback(epoch, training_error, validation_error, network);
 
-            results.stopping_condition = find_stopping_condition(report);
+            results.stopping_condition = agree_on_stopping(find_stopping_condition(report));
             if (results.stopping_condition) break;
         }
     }
@@ -1031,6 +1046,10 @@ TrainingResult Optimizer::train()
 
 void Optimizer::prepare_full_batch_training(FullBatchContext& context, const char* banner)
 {
+    throw_if(data_parallel && distributed::is_enabled(),
+             "{} does not train data parallel; call set_data_parallel(false) to train each "
+             "process on its own.", get_display_name());
+
     if (display) logging::info() << banner << "\n";
 
     Dataset* dataset = loss->get_dataset();
@@ -1368,6 +1387,247 @@ void Optimizer::clip_gradient_norm(BackPropagation& back_propagation,
     }
 }
 
+Optimizer::BatchSizes Optimizer::plan_batch_sizes(const Index processes,
+                                                  const Index training_samples,
+                                                  const Index validation_samples) const
+{
+    // batch_size is the global batch, shared by all processes in a data-parallel
+    // run; the automatic size is what fits on one GPU, so the global is that times the GPUs.
+    const Index effective = batch_size <= 0
+        ? smallest_across_processes(get_maximum_batch_size()) * processes
+        : batch_size;
+
+    BatchSizes sizes;
+    sizes.training = (effective <= 0 || effective > training_samples) ? training_samples : effective;
+
+    // An automatic batch is split evenly; a chosen one must already be.
+    if (batch_size <= 0) sizes.training -= sizes.training % processes;
+
+    // Memory is sized for this process's share. Each process validates every
+    // sample, in batches of that share, since validation sits in the training arena.
+    sizes.local = sizes.training / processes;
+    throw_if(data_parallel_run && (sizes.local == 0 || sizes.training % processes != 0),
+             "Data-parallel training: the batch of {} samples must be a multiple of the {} processes.",
+             sizes.training, processes);
+
+    const Index local_effective = effective / processes;
+    sizes.validation = (local_effective <= 0 || local_effective > validation_samples)
+        ? validation_samples
+        : local_effective;
+
+    return sizes;
+}
+
+Index Optimizer::begin_data_parallel_run(const bool on_gpu)
+{
+    if (!data_parallel || !distributed::is_enabled()) return 1;
+
+    throw_if(!on_gpu,
+             "Data-parallel training needs the network on a GPU; call set_data_parallel(false) "
+             "to train each process on its own.");
+
+    data_parallel_run = true;
+
+    // Connect the processes first: NCCL takes GPU memory the batch size must leave free.
+    all_processes_agree(true);
+
+    // Only rank 0 reports, since every process sees the same averaged figures.
+    if (distributed::rank() != 0) display = false;
+
+    const Index processes = distributed::world_size();
+    if (display) logging::info() << "Data-parallel training on " << processes << " GPUs\n";
+
+    // Each process trains on its share of every batch.
+    return processes;
+}
+
+void Optimizer::prepare_data_parallel_run(Network& network, BackPropagation& back_propagation)
+{
+    if (!data_parallel_run) return;
+
+    // Every process starts from rank 0's parameters and states...
+    distributed::broadcast(network.get_parameters_data(), network.get_parameters_buffer_size());
+    distributed::broadcast(network.get_states_data(), network.get_states_buffer_size());
+    network.cast_parameters_to_bf16();
+
+    // ...and shuffles with rank 0's seed, so all of them split the same batches.
+    array<double, 1> seed{double(random_integer(0, numeric_limits<int>::max()))};
+    distributed::broadcast(seed);
+    data_parallel_seed = unsigned(seed[0]);
+
+    // The first average connects the processes, before any graph is captured.
+    average_gradient(back_propagation);
+    device::synchronize(device::get_compute_stream());
+}
+
+unsigned Optimizer::next_shuffle_seed(const Index epoch) const
+{
+    return data_parallel_run
+        ? *training_shuffle_seed(epoch)
+        : unsigned(random_integer(0, numeric_limits<int>::max()));
+}
+
+void Optimizer::average_training_evaluation(Loss::EvaluationResult& result,
+                                            BackPropagation& back_propagation) const
+{
+    if (!data_parallel_run) return;
+
+    average_evaluation(result, true);
+
+    BackPropagation::Metrics& metrics = back_propagation.metrics;
+    metrics.error = result.error;
+    metrics.accuracy = result.accuracy;
+    metrics.loss_value = metrics.error + metrics.regularization;
+}
+
+void Optimizer::keep_training_shard(vector<vector<Index>>& batches) const
+{
+    if (data_parallel_run)
+        distributed::keep_shard(batches, distributed::rank(), distributed::world_size());
+}
+
+optional<unsigned> Optimizer::training_shuffle_seed(const Index epoch) const
+{
+    if (!data_parallel_run) return nullopt;
+    return unsigned(derive_random_seed(data_parallel_seed, uint64_t(epoch)));
+}
+
+void Optimizer::average_gradient(BackPropagation& back_propagation) const
+{
+    if (!data_parallel_run) return;
+
+    // Already averaged, bucket by bucket, while the backward pass ran.
+    if (back_propagation.gradient_ready) return;
+
+    Buffer& gradient = back_propagation.gradient;
+    if (gradient.size_in_floats() > 0)
+        return distributed::average(gradient.as<float>(), gradient.size_in_floats());
+
+    // A joint arena keeps each layer's gradient apart.
+    for (const BackPropagation::GradientSlice& slice : back_propagation.get_gradient_slices())
+        distributed::average(static_cast<float*>(slice.values.get_data()), slice.values.size());
+}
+
+void Optimizer::attach_gradient_buckets(BackPropagation& back_propagation) const
+{
+    back_propagation.layer_gradient_ready = nullptr;
+    back_propagation.gradient_ready = nullptr;
+
+    if (!data_parallel_run) return;
+
+    // OPENNN_DP_BUCKET_KB sets the bucket size; 0 averages the whole gradient
+    // after the backward pass instead.
+    const Index bucket_bytes = Index(env_int_or("OPENNN_DP_BUCKET_KB", 4096)) * 1024;
+    if (bucket_bytes <= 0) return;
+
+    const Network& network = *back_propagation.get_network();
+    const vector<unique_ptr<Layer>>& layers = network.get_layers();
+    const Index first_trainable = network.get_first_trainable_layer_index();
+    const Index last_trainable = network.get_last_trainable_layer_index();
+
+    // The backward pass runs from the last layer to the first, so a layer's
+    // gradient is final after its own backward, or after that of a layer run
+    // later that ties its weight to it. A layer outside the trainable range is
+    // never ready (-1) and travels in the last bucket.
+    vector<Index> ready_after(layers.size(), -1);
+    for (Index layer = first_trainable; layer <= last_trainable; ++layer)
+        ready_after[size_t(layer)] = layer;
+
+    for (Index layer = first_trainable; layer <= last_trainable; ++layer)
+    {
+        const Layer* source = layers[size_t(layer)]->get_tied_weight().source;
+        if (!source) continue;
+
+        for (size_t candidate = 0; candidate < layers.size(); ++candidate)
+            if (layers[candidate].get() == source && ready_after[candidate] >= 0)
+                ready_after[candidate] = min(ready_after[candidate], layer);
+    }
+
+    vector<size_t> order;
+    for (size_t layer = 0; layer < layers.size(); ++layer)
+        if (!back_propagation.get_layer_gradient(layer).empty())
+            order.push_back(layer);
+
+    ranges::stable_sort(order, [&](size_t a, size_t b)
+    {
+        return ready_after[a] != ready_after[b] ? ready_after[a] > ready_after[b] : a > b;
+    });
+
+    vector<span<float>> gradient_ranges;
+    vector<Index> ready_steps;
+    for (const size_t layer : order)
+    {
+        const TensorView& gradient = back_propagation.get_layer_gradient(layer);
+        gradient_ranges.emplace_back(static_cast<float*>(gradient.get_data()), size_t(gradient.size()));
+        ready_steps.push_back(ready_after[layer]);
+    }
+
+    auto buckets = make_shared<distributed::GradientBuckets>(move(gradient_ranges), bucket_bytes);
+
+    back_propagation.layer_gradient_ready = [this, buckets, ready_steps](size_t layer)
+    {
+        if (!data_parallel_run) return;
+
+        // Every range whose last writer has now run, which leads the list.
+        const auto ready = ranges::partition_point(ready_steps, [layer](Index step)
+        {
+            return step >= Index(layer);
+        });
+        buckets->mark_ready(size_t(ready - ready_steps.begin()));
+    };
+
+    back_propagation.gradient_ready = [this, buckets]
+    {
+        if (data_parallel_run) buckets->finish();
+    };
+}
+
+Index Optimizer::smallest_across_processes(const Index value) const
+{
+    if (!data_parallel_run) return value;
+
+    // The GPU that drives a display has less free memory, so it fits a smaller batch.
+    array<double, 1> smallest{double(value)};
+    distributed::minimum(smallest);
+    return Index(smallest[0]);
+}
+
+bool Optimizer::all_processes_agree(const bool value) const
+{
+    if (!data_parallel_run) return value;
+
+    array<double, 1> dissent{value ? 0.0 : 1.0};
+    distributed::sum(dissent);
+    return dissent[0] == 0.0;
+}
+
+void Optimizer::average_evaluation(Loss::EvaluationResult& result, const bool samples_split) const
+{
+    if (!data_parallel_run) return;
+
+    // Every process counted the same number of samples, so the plain mean is the global one.
+    array<double, 3> values{double(result.error), double(result.accuracy), double(result.active_tokens_count)};
+    distributed::sum(values);
+
+    const double processes = double(distributed::world_size());
+    result.error = float(values[0] / processes);
+    result.accuracy = float(values[1] / processes);
+
+    // Split samples add their tokens up; when each process saw them all, its count stands.
+    if (samples_split) result.active_tokens_count = Index(values[2]);
+}
+
+optional<StoppingCondition> Optimizer::agree_on_stopping(const optional<StoppingCondition> condition) const
+{
+    if (!data_parallel_run) return condition;
+
+    // Rank 0 decides for all: each process measures the time limit apart.
+    array<double, 1> code{condition ? double(int(*condition)) : -1.0};
+    distributed::broadcast(code);
+    if (code[0] < 0.0) return nullopt;
+    return static_cast<StoppingCondition>(int(code[0]));
+}
+
 struct Optimizer::GraphEpochContext
 {
     GraphEpochContext(Optimizer& new_optimizer,
@@ -1446,6 +1706,7 @@ struct Optimizer::GraphEpochContext
                 slot, forward_propagation, back_propagation,
                 device_metrics.error_sum(), tracks_accuracy ? device_metrics.accuracy_sum() : nullptr))
             throw runtime_error("Device epoch metrics unexpectedly unsupported for this loss.");
+        optimizer.average_gradient(back_propagation);
         optimizer.update_parameters(back_propagation, optimizer_data, UpdateMode::Capturable);
     }
 
@@ -1905,6 +2166,7 @@ struct Optimizer::TrainingEpochContext
             tail.context = make_unique<TrainingContext>(
                 tail_size, *optimizer.loss, main_context.forward.get_execution_start_layer() != 0, &main_context,
                 main_context.backward.has_joint_gradient_arena());
+            optimizer.attach_gradient_buckets(tail.context->backward);
             tail.size = tail_size;
             tail.capture_failed = false;
         }
@@ -1930,6 +2192,7 @@ struct Optimizer::TrainingEpochContext
                     *tail.batch, tail.context->forward, tail.context->backward,
                     tail_metrics.error_sum(), tracks_accuracy ? tail_metrics.accuracy_sum() : nullptr))
                 throw runtime_error("Tail CUDA graph requires device epoch metrics.");
+            optimizer.average_gradient(tail.context->backward);
             optimizer.update_parameters(tail.context->backward, optimizer_data, update_mode);
         };
 
@@ -1979,12 +2242,14 @@ struct Optimizer::TrainingEpochContext
             network->forward_propagate(tail.batch->get_inputs(), tail.context->forward,
                                       ForwardPropagationMode::Training);
             optimizer.loss->back_propagate(*tail.batch, tail.context->forward, tail_backward);
-            if (!std::isnan(tail_backward.metrics.error))
+            // A NaN tail is skipped by all processes, so they keep the same parameters.
+            if (optimizer.all_processes_agree(!std::isnan(tail_backward.metrics.error)))
             {
                 result.emplace();
                 result->error = tail_backward.metrics.error;
                 result->accuracy = tail_backward.metrics.accuracy;
                 result->active_tokens_count = tail_backward.metrics.active_tokens_count;
+                optimizer.average_gradient(tail_backward);
                 optimizer.update_parameters(tail_backward, optimizer_data);
             }
         }
@@ -2014,7 +2279,9 @@ struct Optimizer::TrainingEpochContext
             else
                 optimizer.loss->back_propagate(batch, forward_propagation, back_propagation);
         }
-        const bool batch_ok = device_metrics || !std::isnan(back_propagation.metrics.error);
+        // A NaN batch is skipped by all processes, so they keep the same parameters.
+        const bool batch_ok = device_metrics
+            || optimizer.all_processes_agree(!std::isnan(back_propagation.metrics.error));
         if (!device_metrics && batch_ok)
         {
             result.error += back_propagation.metrics.error;
@@ -2024,6 +2291,7 @@ struct Optimizer::TrainingEpochContext
         {
             ++counted_batches;
             PROFILE_SCOPE("step:optim_total");
+            optimizer.average_gradient(back_propagation);
             optimizer.update_parameters(back_propagation, optimizer_data);
         }
         if (optimizer.post_batch_callback) optimizer.post_batch_callback(network);

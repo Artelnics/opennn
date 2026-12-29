@@ -218,6 +218,26 @@ const TensorView& BackPropagation::input_delta_addend(size_t layer, size_t input
     return input_delta_addends[layer][input];
 }
 
+// Each layer's gradient follows the previous one's in one buffer, as
+// Network::link_gradients lays them out.
+static void view_layer_gradients(const vector<vector<TensorSpec>>& parameter_specs,
+                                 float* gradient,
+                                 const Device device,
+                                 vector<TensorView>& layer_gradient_views)
+{
+    Index parameter_offset = 0;
+    for(size_t layer = 0; layer < parameter_specs.size(); ++layer)
+    {
+        const Index layer_floats = get_aligned_bytes(parameter_specs[layer], Type::FP32) / Index(sizeof(float));
+
+        if(layer_floats > 0)
+            layer_gradient_views[layer] = TensorView(gradient + parameter_offset,
+                                                     Shape{layer_floats}, Type::FP32, device);
+
+        parameter_offset += layer_floats;
+    }
+}
+
 void BackPropagation::setup_gradient(
     Buffer* external_gradient,
     Buffer* external_arena,
@@ -333,6 +353,8 @@ void BackPropagation::setup_gradient(
                         Type::FP32, device),
              0});
     }
+
+    view_layer_gradients(parameter_specs, gradient.as<float>(), device, layer_gradient_views);
 
     memory_debug::record(share ? "backward.aliased" : "backward",
                          "BackPropagation::gradient", share ? 0 : gradient_bytes,

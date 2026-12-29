@@ -63,6 +63,12 @@ public:
 
     void set_shuffle(bool enabled) { shuffle_samples = enabled; }
 
+    // In a data-parallel launch (opennn/core/distributed.h) train() gives each
+    // process an equal share of every batch and averages their gradients, so
+    // all of them keep the same parameters. Off, each process trains on its own.
+    void set_data_parallel(bool enabled) noexcept { data_parallel = enabled; }
+    bool get_data_parallel() const noexcept { return data_parallel; }
+
     // Eager CUDA slots, including the batch in use; graph slots are independent.
     void set_device_batch_pool_size(int size) { device_batch_pool_size = max(1, size); }
 
@@ -248,6 +254,31 @@ protected:
 
     static void clip_gradient_norm(BackPropagation&, float);
 
+    // The batches of one train() call: the global training batch, this
+    // process's share of it, and the validation batch.
+    struct BatchSizes
+    {
+        Index training = 0;
+        Index local = 0;
+        Index validation = 0;
+    };
+
+    BatchSizes plan_batch_sizes(Index processes, Index training_samples, Index validation_samples) const;
+
+    // Data-parallel steps; each does nothing unless train() runs data parallel.
+    Index begin_data_parallel_run(bool on_gpu);
+    void prepare_data_parallel_run(Network&, BackPropagation&);
+    unsigned next_shuffle_seed(Index epoch) const;
+    void average_training_evaluation(Loss::EvaluationResult&, BackPropagation&) const;
+    void keep_training_shard(vector<vector<Index>>&) const;
+    optional<unsigned> training_shuffle_seed(Index epoch) const;
+    void average_gradient(BackPropagation&) const;
+    void attach_gradient_buckets(BackPropagation&) const;
+    Index smallest_across_processes(Index) const;
+    bool all_processes_agree(bool) const;
+    void average_evaluation(Loss::EvaluationResult&, bool samples_split) const;
+    optional<StoppingCondition> agree_on_stopping(optional<StoppingCondition>) const;
+
     bool should_display(Index epoch) const noexcept { return display && epoch % display_period == 0; }
 
     void display_epoch_results(Index epoch, float training_error, float training_accuracy,
@@ -387,6 +418,12 @@ protected:
     bool display = true;
 
     bool shuffle_samples = true;
+
+    bool data_parallel = true;
+
+    // Set while train() runs data parallel, with the shuffle seed every process shares.
+    bool data_parallel_run = false;
+    unsigned data_parallel_seed = 0;
 
     int device_batch_pool_size = TrainingSession::prefetch_slots_count;
 

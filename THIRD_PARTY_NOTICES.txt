@@ -68,6 +68,10 @@ oneTBB (system; optional) - Apache-2.0
 NVIDIA CUDA Toolkit, cuBLAS, cuDNN, NVML (system; CUDA builds) - NVIDIA software license agreements
   GPU execution; linked (NVML loaded at run time), not redistributed.
 
+NVIDIA NCCL (system; optional, OpenNN_ENABLE_NCCL CUDA builds) - BSD-3-Clause
+  https://github.com/NVIDIA/nccl
+  Gradient averaging across GPUs in data-parallel training; linked, not redistributed.
+
 OpenMP runtime, libgomp or libomp (system) - GPL-3.0 with runtime exception / Apache-2.0 with LLVM exceptions
   CPU threading.
 

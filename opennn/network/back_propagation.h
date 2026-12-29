@@ -51,6 +51,19 @@ struct BackPropagation
         return gradient_slices;
     }
 
+    // One layer's FP32 parameter gradient; empty for a layer without parameters.
+    const TensorView& get_layer_gradient(size_t layer) const
+    {
+        return layer_gradient_views[layer];
+    }
+
+    // Optional observers of the backward pass, which a data-parallel optimizer
+    // sets to average gradients while it runs: layer_gradient_ready after each
+    // layer's backward, and gradient_ready once the last layer is done, before
+    // the regularization gradient is added.
+    function<void(size_t layer)> layer_gradient_ready;
+    function<void()> gradient_ready;
+
     void link_parameter_gradients();
 
     void accumulate_output_deltas(size_t);

@@ -192,6 +192,12 @@ prompt. OpenMP is required. Dependency versions/licences are in
   `OpenNN_MKL_ROOT`, `OpenNN_ONEDNN_ROOT`, `CMAKE_CUDA_COMPILER`,
   `CMAKE_CUDA_ARCHITECTURES`, `CUDNN_INCLUDE_DIR` and `CUDNN_LIBRARY`.
   CUDA/cuDNN runtime libraries must be on the runtime search path.
+- `OpenNN_ENABLE_NCCL=ON` (CUDA builds, opt-in; `OpenNN_NCCL_ROOT` for a
+  nonstandard prefix) links NCCL for data-parallel training: one process per
+  GPU, started by `tools/launch_data_parallel.sh`, with `batch_size` as the
+  global batch. Without it, or with one process, training is unchanged.
+  Gradients are averaged in `OPENNN_DP_BUCKET_KB` buckets (default 4096; 0
+  waits for the whole gradient) while the backward pass runs.
 - `OpenNN_CUTLASS_INCLUDE_DIR` points a CUDA build at a CUTLASS checkout's
   `include` directory; benchmark builds set it. Left empty, the CUTLASS kernels
   compile to stubs and cuBLASLt and cuDNN run every shape. They need compute
