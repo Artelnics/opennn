@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 
+#include "opennn/core/device_backend.h"
 #include "opennn/core/tensor_types.h"
 
 namespace opennn_test
@@ -28,6 +29,21 @@ private:
     std::string name;
     std::string original;
     bool had_original = false;
+};
+
+// IEEE fp32 on the GPU while in scope, for comparisons with a CPU reference at
+// a tolerance TF32's 10-bit mantissa cannot meet.
+class Fp32Guard
+{
+public:
+    Fp32Guard() : original(opennn::device::allow_tf32()) { opennn::device::set_allow_tf32(false); }
+    ~Fp32Guard() { opennn::device::set_allow_tf32(original); }
+
+    Fp32Guard(const Fp32Guard&) = delete;
+    Fp32Guard& operator=(const Fp32Guard&) = delete;
+
+private:
+    bool original;
 };
 
 inline bool logical_parameters_are_approx(

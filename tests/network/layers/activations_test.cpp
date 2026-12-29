@@ -3,6 +3,7 @@
 
 #include "tests/common/pch.h"
 #include "tests/common/numerical_derivatives.h"
+#include "tests/common/test_helpers.h"
 
 #include <cmath>
 
@@ -285,11 +286,7 @@ TEST(ActivationsTest, DenseFanoutFoldedResidualGradientGPU)
 {
     // The numerical gradient is checked to 1e-3, about TF32's 10-bit mantissa,
     // so whether it passed depended on the GEMM engine picked; run IEEE fp32.
-    struct Fp32Guard
-    {
-        Fp32Guard()  { opennn::device::set_allow_tf32(false); }
-        ~Fp32Guard() { opennn::device::set_allow_tf32(true); }
-    } fp32_guard;
+    const opennn_test::Fp32Guard fp32_guard;
 
     expect_dense_fanout_gradient(Device::CUDA);
 }

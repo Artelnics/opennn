@@ -818,6 +818,7 @@ TEST_F(GpuComparison, CutlassFoldedConvolutionMatchesReference)
         for (int variant = 0; variant < cutlass_convolution_variant_count(); ++variant)
         {
             ASSERT_EQ(cudaMemset(device_output.as<float>(), 0xff, output_size * sizeof(float)), cudaSuccess);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
             ASSERT_TRUE(cutlass_convolution_forward(variant, d, device_input.as<float>(), device_weights.as<float>(),
                                                     device_pairs.as<float>(),
                                                     test_case.residual ? device_residual.as<float>() : nullptr,
@@ -984,11 +985,7 @@ TEST_F(GpuComparison, ProjectionResidualGradient)
 {
     // The comparison is CPU fp32 against GPU fp32 at a tolerance TF32's 10-bit
     // mantissa cannot meet, so the GPU runs IEEE fp32 for this test.
-    struct Fp32Guard
-    {
-        Fp32Guard()  { opennn::device::set_allow_tf32(false); }
-        ~Fp32Guard() { opennn::device::set_allow_tf32(true); }
-    } fp32_guard;
+    const opennn_test::Fp32Guard fp32_guard;
     // Batch 4 over a 2x2 extent normalizes each channel over only 16 values, and the
     // three-term batch-norm backward cancels badly at that N in fp32 - both devices then
     // sit ~1.5% from the true gradient, so their mutual difference exceeds any sane
@@ -2957,7 +2954,9 @@ TEST_F(GpuComparison, WidenedImageChannelsInferenceMatchesCpu)
 // on either axis, uneven kernels and every channel count the layout takes are
 // checked against a double-precision reference, with the batch normalization
 // scale applied by the graph and, in bf16, carried by the weights; and the
-// scaling layer's kernel must write the layout the copy writes.
+// scaling layer's kernel must write the layout the copy writes. The raw CUDA
+// copies and fills below run on the default stream, which the nonblocking
+// compute stream does not wait for, so each is synchronized before its use.
 TEST_F(GpuComparison, SpaceToDepthConvolutionMatchesReference)
 {
     if (!device::has_cuda_device()) GTEST_SKIP() << "CUDA device unavailable.";
@@ -2986,6 +2985,7 @@ TEST_F(GpuComparison, SpaceToDepthConvolutionMatchesReference)
         }
         else
             ASSERT_EQ(cudaMemcpy(buffer.data(), host.data(), host.size() * 4, cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     };
     const auto download = [](const Buffer& buffer, size_t size, Type type)
     {
@@ -3095,6 +3095,7 @@ TEST_F(GpuComparison, SpaceToDepthConvolutionMatchesReference)
                     scaled_weights.resize_bytes(Index(blocked_weight_size) * 2, Device::CUDA);
                     ASSERT_EQ(cudaMemcpy(scaled_weights.data(), blocked_weights.data(), blocked_weight_size * 2,
                                          cudaMemcpyDeviceToDevice), cudaSuccess);
+                    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
                     batchnorm_scale_weights_cuda(kernels, Index(blocked_weight_size) / kernels,
                                                  device_scale.as<float>(), scaled_weights.as<__nv_bfloat16>());
                     weights_data = scaled_weights.data();
@@ -3124,6 +3125,7 @@ TEST_F(GpuComparison, SpaceToDepthConvolutionMatchesReference)
                 TensorView output_view(output.data(), Shape{c.batch, output_height, output_width, kernels}, type, Device::CUDA);
 
                 ASSERT_EQ(cudaMemset(output.data(), 0xff, output_size * type_bytes(type)), cudaSuccess);
+                ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
                 convolution.apply_gpu_folded(blocked_view, scale_in_weights ? nullptr : &scale_view, shift_view,
                                              true, output_view);
                 ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
@@ -3166,6 +3168,7 @@ TEST_F(GpuComparison, SpaceToDepthConvolutionMatchesReference)
             via_copy.resize_bytes(Index(blocked_size) * type_bytes(type), Device::CUDA);
             direct.resize_bytes(Index(blocked_size) * type_bytes(type), Device::CUDA);
             ASSERT_EQ(cudaMemset(direct.data(), 0xff, blocked_size * type_bytes(type)), cudaSuccess);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
             const FeatureScalers feature_scalers{
                 .minimums = device_minimums.as<float>(), .maximums = device_maximums.as<float>(),
