@@ -818,9 +818,11 @@ bool Loss::evaluate_gradient(const Batch& batch, ForwardPropagation& forward, Ba
         backward.logit_output_delta = logits && (error == Error::Yolo
             ? dynamic_cast<const DetectionHeadEndpoint*>(layer.get()) != nullptr : i == last);
         layer->back_propagate(forward, backward, index);
+        if (backward.layer_gradient_ready) backward.layer_gradient_ready(index);
     }
 
     backward.logit_output_delta = false;
+    if (backward.gradient_ready) backward.gradient_ready();
     backward.clear_inactive_gradients();
     add_regularization_gradient(backward);
     return true;

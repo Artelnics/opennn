@@ -156,7 +156,10 @@ namespace
     public:
         using Optimizer::Optimizer;
 
-        Index capacity(Index available_bytes) const { return fit_batch_size(available_bytes); }
+        Index capacity(Index available_bytes, Index processes = 1) const
+        {
+            return fit_batch_size(available_bytes, processes);
+        }
 
         bool supports_cuda_graph() const noexcept override { return true; }
     };
@@ -184,14 +187,14 @@ namespace
     // The capacity for budgets from 4 KiB to 64 MiB in 10 % steps; -1 where
     // not even one sample fits. Fitting budgets must follow the failing ones,
     // and the capacity can only grow with the budget.
-    vector<Index> capacities(const BatchCapacityProbe& probe)
+    vector<Index> capacities(const BatchCapacityProbe& probe, Index processes = 1)
     {
         vector<Index> result;
         for (double bytes = 4096.0; bytes < 64.0 * 1024.0 * 1024.0; bytes *= 1.1)
         {
             try
             {
-                result.push_back(probe.capacity(Index(bytes)));
+                result.push_back(probe.capacity(Index(bytes), processes));
             }
             catch (const exception&)
             {
@@ -1666,6 +1669,16 @@ TEST_F(AdamTest, AutomaticBatchSizeGrowsWithMemoryAndCountsValidationCPU)
     const BatchCapacityProbe partial_probe(&partial.loss);
     EXPECT_LT(partial_probe.capacity(budget), batch);
     EXPECT_EQ(partial_probe.capacity(budget + 5 * row_bytes / 4), batch);
+}
+
+TEST_F(AdamTest, AutomaticBatchSizeCountsLocalTrainingRowsAndAllValidationRows)
+{
+    CapacityProblem problem(13, SampleRole::Validation);
+    const BatchCapacityProbe probe(&problem.loss);
+    const auto parallel = capacities(probe, 2);
+    for (Index i = 60; i < 120; ++i) problem.dataset.set_sample_role(i, SampleRole::None);
+    EXPECT_EQ(parallel, capacities(probe));
+    EXPECT_EQ(parallel.back(), 60);
 }
 
 TEST_F(AdamTest, AutomaticBatchSizeCountsDeviceSlotsAndValidationPoolGPU)

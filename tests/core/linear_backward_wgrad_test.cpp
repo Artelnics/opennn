@@ -43,17 +43,20 @@ vector<float> bf16_pattern(Index count, Index stride, Index period, float scale,
 }
 
 // The stored result is rounded once to BF16 on the staged route, so compare
-// against the largest reference magnitude rather than element by element.
+// against the largest reference magnitude rather than element by element. The
+// tuner may also keep a cuBLASLt kernel that rounds partial sums to BF16, whose
+// error follows the sum of the terms' magnitudes: 1.3e-4 of it on an RTX 5070
+// Ti, over 1% of an input delta whose terms cancel.
 void expect_close(const vector<float>& measured, const vector<float>& expected,
-                  const string& what, const string& shape)
+                  const vector<float>& magnitudes, const string& what, const string& shape)
 {
     float largest = 1.0f;
     for (const float value : expected) largest = max(largest, fabs(value));
 
-    const float tolerance = 1.0e-2f * largest;
     Index reported = 0;
     for (size_t i = 0; i < expected.size() && reported < 5; ++i)
-        if (!(fabs(measured[i] - expected[i]) <= tolerance))
+        if (const float tolerance = max(1.0e-2f * largest, 3.0e-4f * magnitudes[i]);
+            !(fabs(measured[i] - expected[i]) <= tolerance))
         {
             ++reported;
             EXPECT_NEAR(measured[i], expected[i], tolerance) << what << ' ' << shape << ", element " << i;
@@ -85,29 +88,38 @@ void check_backward(Index rows, Index inputs, Index outputs, bool with_bias)
     vector<float> expected_weight_gradient(static_cast<size_t>(inputs * outputs), 0.0f);
     vector<float> expected_bias_gradient(static_cast<size_t>(outputs), 0.0f);
     vector<float> expected_input_delta(static_cast<size_t>(rows * inputs), 0.0f);
+    vector<float> weight_magnitudes(expected_weight_gradient.size(), 0.0f);
+    vector<float> bias_magnitudes(expected_bias_gradient.size(), 0.0f);
+    vector<float> input_magnitudes(expected_input_delta.size(), 0.0f);
 
     for (Index row = 0; row < rows; ++row)
         for (Index output = 0; output < outputs; ++output)
         {
             const float delta = delta_host[static_cast<size_t>(row * outputs + output)];
             expected_bias_gradient[static_cast<size_t>(output)] += delta;
+            bias_magnitudes[static_cast<size_t>(output)] += fabs(delta);
 
             for (Index feature = 0; feature < inputs; ++feature)
             {
                 const size_t weight_index = static_cast<size_t>(feature * outputs + output);
-                expected_weight_gradient[weight_index] += input_host[static_cast<size_t>(row * inputs + feature)] * delta;
-                expected_input_delta[static_cast<size_t>(row * inputs + feature)] += delta * weight_host[weight_index];
+                const size_t input_index = static_cast<size_t>(row * inputs + feature);
+                const float weight_term = input_host[input_index] * delta;
+                const float input_term = delta * weight_host[weight_index];
+                expected_weight_gradient[weight_index] += weight_term;
+                weight_magnitudes[weight_index] += fabs(weight_term);
+                expected_input_delta[input_index] += input_term;
+                input_magnitudes[input_index] += fabs(input_term);
             }
         }
 
     const string shape = "rows " + to_string(rows) + ", inputs " + to_string(inputs)
                        + ", outputs " + to_string(outputs) + (with_bias ? ", bias" : ", no bias");
 
-    expect_close(weight_gradient.download(), expected_weight_gradient, "weight gradient", shape);
-    expect_close(input_delta.download(), expected_input_delta, "input delta", shape);
+    expect_close(weight_gradient.download(), expected_weight_gradient, weight_magnitudes, "weight gradient", shape);
+    expect_close(input_delta.download(), expected_input_delta, input_magnitudes, "input delta", shape);
 
     if (with_bias)
-        expect_close(bias_gradient.download(), expected_bias_gradient, "bias gradient", shape);
+        expect_close(bias_gradient.download(), expected_bias_gradient, bias_magnitudes, "bias gradient", shape);
 }
 
 #endif

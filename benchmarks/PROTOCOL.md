@@ -12,7 +12,8 @@ substitute for measuring them again.
 
 Procedures: [standard families](#9-standard-family-procedure),
 [startup and deployment](#12-application-startup-and-deployment),
-[prediction quality](#13-prediction-quality).
+[prediction quality](#13-prediction-quality),
+[several GPUs](#14-data-parallel-training-on-several-gpus).
 
 ## 1. What is being compared
 
@@ -552,3 +553,43 @@ python benchmarks/run.py --family quality --manifest "$OPENNN_BENCH_DATA/quality
 
 Smoke fixtures use small topologies and synthetic data. Their numbers are
 functional checks, not benchmark results.
+
+## 14. Data-parallel training on several GPUs
+
+`run.py --gpus N` measures a CUDA training cell data parallel on the first N
+GPUs in PCI bus order, one process per GPU, for every family, with the OpenNN
+and PyTorch engines.
+
+```bash
+python benchmarks/run.py --family dense --mode train --device cuda \
+  --precision bf16 --batch 16384 --gpus 2 --rounds 3
+```
+
+- OpenNN runs under `tools/launch_data_parallel.sh`, from a benchmark build
+  with `OpenNN_ENABLE_NCCL=ON`; PyTorch runs under `torchrun --standalone`
+  with `DistributedDataParallel` (`tools/torch_data_parallel.py`). Each
+  averages gradients with its own NCCL, and the artifact records both (`nccl`)
+  and the GPU topology.
+- `--batch` is the global batch and must split evenly over the GPUs. Every
+  process takes the same contiguous share of each batch, so the engines train
+  the same samples per step, and the shape gate compares global samples per
+  epoch. Throughput is global samples per second, timed on rank 0, which the
+  gradient averaging keeps in step with the others.
+- Each engine keeps its own communication defaults: OpenNN averages in 4 MiB
+  buckets during the backward pass, DDP in its own buckets, and torchrun gives
+  each PyTorch process one OpenMP thread. Batch-normalization statistics are
+  not averaged: each OpenNN process keeps its own, while DDP copies rank 0's
+  to the others before every forward pass. The CNN loader runs `PT_WORKERS`
+  worker processes per GPU.
+- Every OpenNN CNN process reads the same image cache, so build it first with
+  the one-GPU cell at the same `--image-size`; `run.py` refuses otherwise.
+- Memory is the sum over the GPUs of each card's peak minus its own idle
+  reading, and energy the sum of the boards' energies over the timed window.
+  Telemetry keeps the worst card, and each card's readings stay in the
+  launch's `instruments.gpus`. Clocks must be locked on every card used, and
+  the idle wait covers all of them.
+- A scaling figure compares a cell with its one-GPU counterpart from the same
+  session, at the same precision. Say which kind it is: the same global batch
+  (strong scaling) or the same batch per GPU (weak scaling).
+- Whether the GPUs reach each other directly (P2P, NVLink) or through host
+  memory bounds the scaling; report it with the result.

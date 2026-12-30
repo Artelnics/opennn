@@ -3,6 +3,7 @@
 
 #include "opennn/training/training.h"
 
+#include "opennn/core/distributed.h"
 #include "opennn/core/text_tokenizer.h"
 #include "opennn/dataset/dataset.h"
 #include "opennn/network/layers/scaling_layer.h"
@@ -70,6 +71,10 @@ void Optimizer::prepare_training_artifacts()
 
 void Optimizer::prepare_full_batch_training(FullBatchContext& context, const char* banner)
 {
+    throw_if(data_parallel && distributed::is_enabled(),
+             "{} does not train data parallel; call set_data_parallel(false) to train each "
+             "process on its own.", get_display_name());
+
     if (display) logging::info() << banner << "\n";
 
     Dataset* dataset = loss->get_dataset();

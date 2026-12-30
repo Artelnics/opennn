@@ -36,6 +36,8 @@ set(OpenNN_ONEDNN_ROOT "" CACHE PATH "oneDNN prefix (for example /usr or an extr
 option(OpenNN_FETCH_ONEDNN "Download and build oneDNN when no installation is found" ON)
 option(OpenNN_DISABLE_CUDA "Disable CUDA even if the toolkit is found" OFF)
 option(OpenNN_REQUIRE_CUDA "Fail configuration unless CUDA is enabled" OFF)
+option(OpenNN_ENABLE_NCCL "Link NCCL for data-parallel training on several GPUs (CUDA builds)" OFF)
+set(OpenNN_NCCL_ROOT "" CACHE PATH "NCCL prefix holding include/nccl.h (empty: system and CUDA paths)")
 
 list(PREPEND CMAKE_MODULE_PATH
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake"
@@ -99,6 +101,10 @@ endif()
 
 if(OpenNN_REQUIRE_CUDA AND NOT OPENNN_HAS_CUDA)
     message(FATAL_ERROR "OpenNN_REQUIRE_CUDA requires a CUDA compiler and OpenNN_DISABLE_CUDA=OFF")
+endif()
+
+if(OpenNN_ENABLE_NCCL AND NOT OPENNN_HAS_CUDA)
+    message(FATAL_ERROR "OpenNN_ENABLE_NCCL requires a CUDA build")
 endif()
 
 FetchContent_Declare(
@@ -506,6 +512,27 @@ if(OPENNN_HAS_CUDA)
         endif()
     else()
         message(STATUS "OpenNN: CUTLASS kernels disabled (set OpenNN_CUTLASS_INCLUDE_DIR to enable them)")
+    endif()
+
+    # NCCL is optional. Without it a data-parallel launch (OPENNN_WORLD_SIZE
+    # above 1) stops with a message, and single-process training is unchanged.
+    if(OpenNN_ENABLE_NCCL)
+        find_path(NCCL_INCLUDE_DIR nccl.h
+            HINTS ${OpenNN_NCCL_ROOT} ${CUDAToolkit_INCLUDE_DIRS}
+            PATH_SUFFIXES include)
+        find_library(NCCL_LIBRARY nccl
+            HINTS ${OpenNN_NCCL_ROOT} ${CUDAToolkit_LIBRARY_DIR}
+            PATH_SUFFIXES lib lib64)
+        if(NOT NCCL_INCLUDE_DIR OR NOT NCCL_LIBRARY)
+            message(FATAL_ERROR
+                "OpenNN_ENABLE_NCCL=ON but NCCL was not found: install it (libnccl-dev) "
+                "or set OpenNN_NCCL_ROOT.")
+        endif()
+        target_include_directories(opennn SYSTEM PRIVATE ${NCCL_INCLUDE_DIR})
+        target_link_libraries(opennn PRIVATE ${NCCL_LIBRARY})
+        set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/core/distributed.cpp
+                     APPEND PROPERTY COMPILE_DEFINITIONS OPENNN_HAS_NCCL)
+        message(STATUS "OpenNN: NCCL enabled (${NCCL_LIBRARY})")
     endif()
 
     set_property(

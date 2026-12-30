@@ -71,6 +71,11 @@ public:
 
     void set_shuffle(bool enabled) { shuffle_samples = enabled; }
 
+    // When launched with several processes, split each batch across their GPUs.
+    // Disable this to train an independent model in each process.
+    void set_data_parallel(bool enabled) noexcept { data_parallel = enabled; }
+    bool get_data_parallel() const noexcept { return data_parallel; }
+
     // Eager CUDA slots, including the batch in use; graph slots are independent.
     void set_device_batch_pool_size(int size) { device_batch_pool_size = max(1, size); }
 
@@ -203,7 +208,7 @@ protected:
 
     // The largest batch whose training memory fits in available_bytes, as
     // get_maximum_batch_size counts it. Needs the loss, dataset and network.
-    Index fit_batch_size(Index available_bytes) const;
+    Index fit_batch_size(Index available_bytes, Index processes = 1) const;
 
     static constexpr int graph_pipelines = 2;
     static constexpr Index graph_group_size(Index batch) { return batch <= 64 ? 1 : 2; }
@@ -324,6 +329,10 @@ protected:
 
     bool shuffle_samples = true;
 
+    bool data_parallel = true;
+    bool data_parallel_run = false;
+    unsigned data_parallel_seed = 0;
+
     int device_batch_pool_size = 3;
 
     // Workers prepare batches concurrently: two, unless OPENNN_BATCH_WORKERS
@@ -340,6 +349,11 @@ private:
 
     struct BatchGraph;
     struct TrainingEpochContext;
+
+    Index begin_data_parallel_run(bool on_gpu);
+    void prepare_data_parallel_run(Network&, BackPropagation&);
+    void attach_gradient_buckets(BackPropagation&) const;
+    static void average_gradient(BackPropagation&);
 
     bool finish_epoch(TrainingResult&, Index, EpochReport&, bool has_validation, bool fresh);
 };

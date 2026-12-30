@@ -5,11 +5,14 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <numeric>
 #include <utility>
 
 #include "opennn/core/device_backend.h"
+#include "opennn/core/distributed.h"
 #include "opennn/core/io_utilities.h"
 #include "opennn/core/profiler.h"
+#include "opennn/core/random_utilities.h"
 #include "opennn/core/string_utilities.h"
 #include "opennn/core/variable.h"
 #include "opennn/dataset/batch.h"
@@ -159,12 +162,13 @@ Index Optimizer::get_maximum_batch_size() const
         : Index(available_host_memory()));
 }
 
-Index Optimizer::fit_batch_size(const Index available_bytes) const
+Index Optimizer::fit_batch_size(const Index available_bytes, Index processes) const
 {
     const Dataset* dataset = loss->get_dataset();
     const Network* network = loss->get_network();
 
-    const Index training = dataset->get_augmented_samples_number();
+    // Each process keeps an equal shard, including the tail. Validation runs in full.
+    const Index training = dataset->get_augmented_samples_number() / processes;
     if (training <= 0) return 0;
 
     const Index validation = dataset->get_samples_number(SampleRole::Validation);
@@ -268,7 +272,16 @@ bool Optimizer::finish_epoch(TrainingResult& results, Index epoch, EpochReport& 
         results.stopping_condition = StoppingCondition::MaximumTime;
     else if (epoch + 1 >= min(get_epoch_budget(), results.get_epochs_number()))
         results.stopping_condition = StoppingCondition::MaximumEpochsNumber;
-    else return false;
+    // Only rank zero's clock decides whether the next epoch runs. Every rank
+    // must join the broadcast, including those with no local stopping reason.
+    if (data_parallel_run)
+    {
+        array<double, 1> code{results.stopping_condition ? double(int(*results.stopping_condition)) : -1.0};
+        distributed::broadcast(code);
+        results.stopping_condition.reset();
+        if (code[0] >= 0.0) results.stopping_condition = static_cast<StoppingCondition>(int(code[0]));
+    }
+    if (!results.stopping_condition) return false;
 
     results.finish(epoch + 1, has_validation, report.seconds);
     return true;
@@ -393,6 +406,111 @@ void Optimizer::read_common_json(const Json* root_element)
     set_restore_best(read_json_bool(root_element, "RestoreBest", restore_best));
     set_refit_scaling(read_json_bool(root_element, "RefitScaling", refit_scaling));
     set_shuffle(read_json_bool(root_element, "Shuffle", shuffle_samples));
+}
+
+Index Optimizer::begin_data_parallel_run(bool on_gpu)
+{
+    if (!data_parallel || !distributed::is_enabled()) return 1;
+    throw_if(!on_gpu, "Data-parallel training needs the network on a GPU. "
+             "Call set_data_parallel(false) to train each process on its own.");
+
+    // Establish the communicator before measuring available GPU memory.
+    array<double, 1> ready{};
+    distributed::sum(ready);
+    data_parallel_run = true;
+    if (distributed::rank() != 0) display = false;
+    const Index processes = distributed::world_size();
+    if (display) logging::info() << "Data-parallel training on " << processes << " GPUs\n";
+    return processes;
+}
+
+void Optimizer::prepare_data_parallel_run(Network& network, BackPropagation& backward)
+{
+    if (!data_parallel_run) return;
+    distributed::broadcast(network.get_parameters_data(), network.get_parameters_buffer_size());
+    distributed::broadcast(network.get_states_data(), network.get_states_buffer_size());
+    network.cast_parameters_to_bf16();
+
+    array<double, 1> seed{double(random_integer(0, numeric_limits<int>::max()))};
+    distributed::broadcast(seed);
+    data_parallel_seed = unsigned(seed[0]);
+
+    // The eager warmup runs the first reduction before graph capture. The
+    // joint arena does not contain gradients until that backward pass.
+    attach_gradient_buckets(backward);
+}
+
+void Optimizer::average_gradient(BackPropagation& backward)
+{
+    if (backward.gradient.size_in_floats())
+        return distributed::average(backward.gradient.as<float>(), backward.gradient.size_in_floats());
+
+    for (const auto& slice : backward.get_gradient_slices())
+        distributed::average(slice.values.as<float>(), slice.values.size());
+}
+
+void Optimizer::attach_gradient_buckets(BackPropagation& backward) const
+{
+    if (!data_parallel_run) return;
+    const Index bucket_bytes = Index(env_int_or("OPENNN_DP_BUCKET_KB", 4096)) * 1024;
+    if (bucket_bytes <= 0) return;
+
+    const Network& network = *backward.get_network();
+    const auto& layers = network.get_layers();
+    const auto [first, last] = network.get_trainable_range();
+    // Backward visits layers in descending order. A tied weight waits for
+    // the last layer writing it, even when that layer owns no parameters.
+    vector<size_t> ready_after(layers.size());
+    iota(ready_after.begin(), ready_after.end(), size_t(0));
+    for (Index i = last; i >= first && i >= 0; --i)
+    {
+        const Layer* source = layers[size_t(i)]->get_tied_weight().source;
+        if (!source) continue;
+        for (size_t j = 0; j < layers.size(); ++j)
+            if (layers[j].get() == source)
+                ready_after[j] = min(ready_after[j], size_t(i));
+    }
+
+    vector<vector<span<float>>> ready(layers.size());
+    for (Index i = last; i >= first && i >= 0; --i)
+    {
+        const size_t layer = size_t(i);
+        const auto& gradient = backward.get_layer_gradient(layer);
+        if (!layers[layer]->get_is_trainable() || gradient.empty()) continue;
+        auto& ranges = ready[ready_after[layer]];
+        float* const base = gradient.as<float>();
+        if (!backward.has_joint_gradient_arena())
+        {
+            ranges.emplace_back(base, size_t(gradient.size()));
+            continue;
+        }
+
+        // Gaps in the joint arena may still hold activations. Send only the
+        // parameters, coalescing those with no alignment gap between them.
+        Index begin = 0, offset = 0;
+        for (const auto& parameter : as_const(*layers[layer]).get_parameter_views())
+        {
+            const Index end = offset + parameter.size();
+            offset += get_aligned_size(parameter.size());
+            if (offset == end && offset < gradient.size()) continue;
+            if (end > begin) ranges.emplace_back(base + begin, size_t(end - begin));
+            begin = offset;
+        }
+    }
+
+    vector<span<float>> ranges;
+    vector<size_t> counts(layers.size());
+    for (size_t i = layers.size(); i-- > 0;)
+    {
+        ranges.insert(ranges.end(), ready[i].begin(), ready[i].end());
+        counts[i] = ranges.size();
+    }
+    auto buckets = make_shared<distributed::GradientBuckets>(std::move(ranges), bucket_bytes);
+    backward.layer_gradient_ready = [buckets, counts = std::move(counts)](size_t layer)
+    {
+        buckets->mark_ready(counts[layer]);
+    };
+    backward.gradient_ready = [buckets] { buckets->finish(); };
 }
 
 void Optimizer::setup_device_training()

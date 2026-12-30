@@ -4,6 +4,7 @@
 #include "tests/common/pch.h"
 #include "opennn/core/random_utilities.h"
 #include "tests/common/numerical_derivatives.h"
+#include "tests/common/test_helpers.h"
 
 #include "opennn/core/tensor_types.h"
 #include "opennn/core/configuration.h"
@@ -62,12 +63,14 @@ TEST(MinkowskiErrorTest, BackPropagate)
 
 // Minkowski was the only error without a CUDA implementation. The same network
 // must give the same error and gradient on the GPU as on the CPU for each power
-// in use, p = 1 included, where the gradient is the sign of the residual.
+// in use, p = 1 included, where the gradient is the sign of the residual. The
+// 1e-5 tolerance is below TF32's 10-bit mantissa, so the GPU runs IEEE fp32.
 TEST(MinkowskiErrorTest, GpuMatchesCpu)
 {
     if (!device::has_cuda_device())
         GTEST_SKIP() << "No CUDA device.";
 
+    const opennn_test::Fp32Guard fp32_guard;
     const ScopeExit reset_configuration([] { Configuration::instance().set(Device::CPU, Type::FP32); });
 
     constexpr Index samples_number = 6;

@@ -184,13 +184,14 @@ void BackPropagation::setup_gradient(
 
     // set() can reuse the same addresses for a different arrangement of views.
     network.linked_gradients = nullptr;
-    layer_gradient_views.clear();
+    joint_gradient_arena = !gradient_arena_offsets.empty();
+    layer_gradient_views.assign(planned_trainability.size(), TensorView{});
     gradient_slices.clear();
     inactive_gradient_segments.clear();
     gradient_padding.clear();
     fuse_gradient_padding = false;
 
-    if (!gradient_arena_offsets.empty())
+    if (joint_gradient_arena)
     {
         throw_if(!external_arena, "BackPropagation: joint gradient offsets require an arena.");
         return bind_joint_gradient(*external_arena, gradient_arena_offsets);
@@ -232,7 +233,6 @@ void BackPropagation::bind_joint_gradient(const Buffer& external_arena, span<con
     const Device device = network.get_device();
     const auto& layers = network.get_layers();
     const Index first = network.get_first_trainable_layer_index();
-    layer_gradient_views.resize(layers.size());
 
     throw_if(external_arena.get_device() != device,
              "BackPropagation::setup_gradient: joint gradient arena is on "
@@ -317,10 +317,9 @@ void BackPropagation::clear_inactive_gradients()
 }
 
 static void bind_gradient_views(const Network& network, Buffer& gradient,
-                                span<const TensorView> views, Index gradient_bytes)
+                                span<TensorView> views, Index gradient_bytes, bool joint)
 {
     const auto& layers = network.get_layers();
-    const bool joint = !views.empty();
     throw_if(gradient_bytes != gradient_storage_bytes(network) || (!joint && gradient.byte_size() != gradient_bytes),
              "BackPropagation: the gradient size changed; set it again.");
     const Device device = joint ? network.get_device() : gradient.get_device();
@@ -329,7 +328,10 @@ static void bind_gradient_views(const Network& network, Buffer& gradient,
     {
         float* const begin = joint ? static_cast<float*>(views[i].get_data()) : next;
         next = layers[i]->link_gradients(begin, device);
-        if (joint && begin)
+        // The contiguous layout is defined by the slots just linked.
+        if (!joint)
+            views[i] = next == begin ? TensorView{} : TensorView(begin, Shape{Index(next - begin)}, Type::FP32, device);
+        else if (begin)
             throw_if(next != begin + views[i].size(),
                      "BackPropagation: unexpected gradient extent for layer {}.", i);
     }
@@ -371,7 +373,7 @@ void BackPropagation::link_parameter_gradients()
     if (layout == network.linked_gradients && layout) return;
 
     network.linked_gradients = nullptr;
-    bind_gradient_views(network, gradient, layer_gradient_views, gradient_bytes);
+    bind_gradient_views(network, gradient, layer_gradient_views, gradient_bytes, joint_gradient_arena);
     network.linked_gradients = layout;
 }
 

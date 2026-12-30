@@ -3,6 +3,7 @@
 
 #include "tests/common/pch.h"
 #include "tests/common/numerical_derivatives.h"
+#include "tests/common/test_helpers.h"
 
 #include "opennn/network/layers/c2psa_layer.h"
 #include "opennn/network/layers/flatten_layer.h"
@@ -258,6 +259,7 @@ TEST(C2PSA, CpuAndGpuForwardOutputsMatch)
 
     Batch batch_gpu(batch_size, &cpu_net.dataset, gpu_net.network.get_config());
     batch_gpu.fill(training_idx, FeatureSelection{input_idx, {}, {}});
+    batch_gpu.upload_to_device_batch_async(batch_gpu, device::get_compute_stream());
     ForwardPropagation fp_gpu(batch_size, &gpu_net.network);
     gpu_net.network.forward_propagate(batch_gpu.get_inputs(), fp_gpu, ForwardPropagationMode::Inference);
     const TensorView out_gpu = fp_gpu.get_outputs();
@@ -318,11 +320,7 @@ TEST(C2PSA, CpuAndGpuGradientsMatch)
 
     // The comparison is CPU fp32 against GPU fp32 at a tolerance TF32's 10-bit
     // mantissa cannot meet, so the GPU runs IEEE fp32 for this test.
-    struct Fp32Guard
-    {
-        Fp32Guard()  { opennn::device::set_allow_tf32(false); }
-        ~Fp32Guard() { opennn::device::set_allow_tf32(true); }
-    } fp32_guard;
+    const opennn_test::Fp32Guard fp32_guard;
 
     Configuration::instance().set(Device::CPU, Type::FP32);
 

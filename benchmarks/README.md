@@ -56,6 +56,80 @@ python benchmarks/run.py --family dense --mode train --device cpu --precision fp
 The run prints throughput, peak memory and energy for each engine and writes a
 JSON file with every launch. Change `OPENNN_BIN` when you switch family.
 
+### Additional data sources
+
+For ImageNet, `prepare.py cnn` reads local Hugging Face validation shards if
+available, or the ImageNet validation archive and devkit otherwise. It checks
+the crops against the committed manifest. The Parquet route requires PyArrow,
+Pillow and access to the gated dataset. After accepting its terms and signing
+in with `hf auth login`, download the validation split:
+
+```sh
+hf download ILSVRC/imagenet-1k --repo-type dataset \
+  --include "data/validation-*" --local-dir "$OPENNN_BENCH_DATA/imagenet-1k"
+```
+
+For `cnn-full` download the training shards with `--include "data/train-*"`.
+The larger sets `cnn-full`, `transformer-full` (WMT14 English-German) and
+`lstm-electricity` (UCI ElectricityLoadDiagrams20112014) are opt-in. Use
+`run.py --train-data` to point a cell at a prepared set.
+
+## CPU, one GPU and two GPUs
+
+[scaling.py](scaling.py) plans four models, two batch series and four device
+configurations. Its default action prints the plan without starting training.
+The wrapper uses `PYTHON` (default `python3`) and tries to inhibit sleep during
+a run. Use Linux with two NVIDIA GPUs, a Release benchmark build with
+`-DOpenNN_ENABLE_NCCL=ON`, and an environment with NumPy, pandas, CUDA PyTorch
+and torchvision. The runner honors `OPENNN_BENCH_DATA` and `OPENNN_BENCH_RESULTS`.
+
+```sh
+benchmarks/tools/launch_scaling.sh plan
+python -B benchmarks/tools/check_scaling.py
+```
+
+The check uses synthetic results and no training. Prepare the inputs outside
+the checkout once, then start the session manually on an idle machine:
+
+```sh
+python benchmarks/prepare.py dense lstm-electricity cnn transformer
+benchmarks/tools/launch_scaling.sh prepare
+benchmarks/tools/launch_scaling.sh run --bin-dir ../opennn-bench-build/bin
+```
+
+Use `--subsets DIR` for an existing subset directory, or give the same directory
+to both prepare and run. Select a subset of the matrix with `--family dense`,
+`--series fixed|max` or `--engine opennn|pytorch`. Defaults are both engines,
+24 CPU threads and a 48 GiB systemd user scope with no swap per cell. Adjust
+`--threads` and `--memory-gib` for the host. A zero memory limit omits the scope.
+
+| Family | Input per epoch | Fixed B | Initial max B |
+|---|---:|---:|---:|
+| Dense 4 × 4096 | 524,288 HIGGS rows | 16,384 | 262,144 |
+| LSTM 512, window 24 | 131,072 Electricity windows | 4,096 | 16,384 |
+| ResNet-50 | 1,024 ImageNet images across 1,000 classes | 128 | 256 |
+| Transformer 512, 6 layers | 4,096 WMT14 pairs | 64 | 256 |
+
+CPU and one GPU each use B. Two GPUs use B globally for strong scaling and
+2B for weak scaling. Fixed uses FP32 throughout. Max uses BF16 on GPU and
+FP32 on CPU, so CPU speedups in that series also reflect precision. The
+initial BF16 values are OpenNN candidates, not certified memory limits.
+PyTorch probes one and two GPUs at the same local batch, doubling up to the
+data limit or halving on a confirmed allocation failure. Other errors stop the
+search. A joint run caps B at the smaller of the OpenNN candidate and the
+largest successful PyTorch probe. A PyTorch-only run uses its own result.
+Probe rates never contribute to speedups.
+
+The session alternates engines over three rounds after a separate warm-up.
+Read `results.md`, `comparison.csv`, `scaling.csv` and `resources.csv` in the
+session directory. The report links raw JSON files, including diagnostic
+cells. Check the [protocol](PROTOCOL.md) before citing results. Short runs,
+unlocked clocks and a dirty tree can make results diagnostic. For other
+single-session labels, use `python benchmarks/tools/scaling_tables.py LABEL
+--engine pytorch --session SESSION`. The separate `tools/dense_control.sh`
+prints the HIGGS regression controls by default and accepts `run` to execute
+them with the Dense binary selected as in the quick start.
+
 ## Main options
 
 | Option | Values |
@@ -68,6 +142,7 @@ JSON file with every launch. Change `OPENNN_BIN` when you switch family.
 | `--engines` | `opennn,pytorch` (default), `opennn,pytorch,tensorflow`, or add `onnxruntime` to dense infer cells |
 | `--epochs`, `--repeats` | timed epochs (train) or passes (infer) per launch; raise them until the timed window lasts seconds |
 | `--train-data` | a training file in place of the family default, read by every engine (e.g. the full `higgs/higgs_train.csv` for GPU dense) |
+| `--gpus` | `2` trains data parallel on the first two GPUs, one process each, with `--batch` as the global batch: train mode, OpenNN built with `OpenNN_ENABLE_NCCL=ON` and PyTorch under torchrun ([§14](PROTOCOL.md#14-data-parallel-training-on-several-gpus)) |
 
 Run `python benchmarks/run.py --help` for the rest. `startup`, `deployment` and
 `quality` have their own procedures in [PROTOCOL.md](PROTOCOL.md).

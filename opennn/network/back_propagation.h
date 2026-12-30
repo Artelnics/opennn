@@ -38,7 +38,7 @@ struct BackPropagation
 
     bool has_joint_gradient_arena() const noexcept
     {
-        return !layer_gradient_views.empty();
+        return joint_gradient_arena;
     }
 
     Index gradient_logical_bytes() const noexcept
@@ -50,6 +50,18 @@ struct BackPropagation
     {
         return gradient_slices;
     }
+
+    // FP32 gradient storage, including alignment gaps. Empty when this
+    // layer has no parameters or the joint arena needs no gradient for it.
+    const TensorView& get_layer_gradient(size_t layer) const
+    {
+        return layer_gradient_views[layer];
+    }
+
+    // Data-parallel training can start averaging as each layer finishes.
+    // The final notification precedes the regularization gradient.
+    function<void(size_t layer)> layer_gradient_ready;
+    function<void()> gradient_ready;
 
     const Network& check_trainability();
     void link_parameter_gradients();
@@ -144,6 +156,7 @@ private:
     vector<TensorView> layer_gradient_views;
     vector<TensorView> inactive_gradient_segments;
     vector<GradientPadding> gradient_padding;
+    bool joint_gradient_arena = false;
     bool fuse_gradient_padding = false;
     // Each layer's get_is_trainable() when this BackPropagation was set.
     const Network* validated_network = nullptr;

@@ -8,6 +8,7 @@
 #include <future>
 #include <utility>
 
+#include "opennn/core/distributed.h"
 #include "opennn/core/io_utilities.h"
 #include "opennn/core/profiler.h"
 #include "opennn/core/random_utilities.h"
@@ -93,7 +94,7 @@ struct EpochSums
 
     bool on_device() const { return device_errors || device_tokens; }
 
-    bool add(const Batch& batch, ForwardPropagation& forward, BackPropagation* backward)
+    bool add(const Batch& batch, ForwardPropagation& forward, BackPropagation* backward, bool data_parallel)
     {
         const bool tail = batch.get_batch_size() == tail_size;
         if (on_device())
@@ -105,7 +106,15 @@ struct EpochSums
         }
 
         const auto result = backward ? loss.back_propagate(batch, forward, *backward) : loss.evaluate(batch, forward);
-        if (backward && std::isnan(result.error))
+        bool rejected = backward && std::isnan(result.error);
+        if (backward && data_parallel)
+        {
+            // All ranks must either skip this update or enter its collectives.
+            array<double, 1> rejected_ranks{rejected ? 1.0 : 0.0};
+            distributed::sum(rejected_ranks);
+            rejected = rejected_ranks[0] != 0.0;
+        }
+        if (rejected)
         {
             if (tail) tail_size = 0;
             else --counted;
@@ -121,7 +130,7 @@ struct EpochSums
         return true;
     }
 
-    Loss::EvaluationResult average(Index batch_size)
+    Loss::EvaluationResult average(Index batch_size, bool data_parallel, bool training)
     {
         const auto download = [](auto& values, const auto* source)
         {
@@ -139,6 +148,24 @@ struct EpochSums
 
         // Skipping every batch must not trigger LossGoal. All-padding batches are valid.
         if (!counted && !tail_size) return {QUIET_NAN};
+        if (data_parallel)
+        {
+            // Each process trains on an equal number of samples but may have
+            // a different number of valid tokens. Validation repeats all samples.
+            if (by_token)
+            {
+                array<double, 3> totals{tokens.error, tokens.accuracy, double(tokens.active_tokens_count)};
+                distributed::sum(totals);
+                if (!totals[2]) return {};
+                return {float(totals[0] / totals[2]), float(totals[1] / totals[2]),
+                        training ? Index(totals[2]) : tokens.active_tokens_count};
+            }
+            array<double, 2> totals{errors[0], errors[1]};
+            distributed::sum(totals);
+            const double processes = distributed::world_size();
+            errors[0] = float(totals[0] / processes);
+            errors[1] = float(totals[1] / processes);
+        }
         if (by_token)
         {
             const Index n = tokens.active_tokens_count;
@@ -400,6 +427,7 @@ struct Optimizer::TrainingEpochContext
     TrainingContext& main_context;
     const FeatureSelection& features;
     OptimizerData& optimizer_data;
+    const Index processes;
     BatchPools training_pool{}, validation_pool{};
     Buffer device_metrics{Device::CUDA};
 
@@ -424,7 +452,7 @@ struct Optimizer::TrainingEpochContext
     void prepare_batches(Index training_count, Index validation_count, Index validation_size)
     {
         const Index size = main_context.forward.batch_size;
-        const Index complete = size ? training_count / size : 0;
+        const Index complete = size ? training_count / (size * processes) : 0;
         const Index validation_complete = validation_size ? validation_count / validation_size : 0;
         const Index pool_size = optimizer.get_batch_pool_size(*network);
         const auto prepare = [&](BatchPools& pool, Index batch_size, Index count)
@@ -462,7 +490,8 @@ struct Optimizer::TrainingEpochContext
     {
         if (backward && fuse_padding)
             backward->set_fuse_gradient_padding(optimizer.gradient_clip_norm <= 0.0f
-                                                && !optimizer.loss->has_regularization());
+                                                && !optimizer.loss->has_regularization()
+                                                && (!optimizer.data_parallel_run || backward->gradient_ready));
         {
             PROFILE_SCOPE(backward ? "step:fwd_total" : "");
             network->forward_propagate(batch.get_inputs(), forward, backward
@@ -471,12 +500,14 @@ struct Optimizer::TrainingEpochContext
         bool accepted;
         {
             PROFILE_SCOPE(backward ? "step:bwd_total" : "");
-            accepted = sums.add(batch, forward, backward);
+            accepted = sums.add(batch, forward, backward, optimizer.data_parallel_run);
         }
         if (!backward) return;
         if (accepted)
         {
             PROFILE_SCOPE("step:optim_total");
+            if (optimizer.data_parallel_run && !backward->gradient_ready)
+                average_gradient(*backward);
             optimizer.update_parameters(*backward, optimizer_data, mode);
         }
         // A captured step notifies the callback on replay, outside the graph.
@@ -518,7 +549,10 @@ struct Optimizer::TrainingEpochContext
             const bool pre_scaled = forward.get_execution_start_layer() != 0;
             slot.emplace(size, data, batch_config);
             if (training)
+            {
                 tail_context = make_unique<TrainingContext>(size, *optimizer.loss, pre_scaled, &main_context);
+                optimizer.attach_gradient_buckets(tail_context->backward);
+            }
             else if (size == forward.batch_size)
                 slot->pack_image_input = on_gpu;
             else
@@ -596,7 +630,7 @@ struct Optimizer::TrainingEpochContext
         // Queue the partial batch before joining the prefetch workers.
         if (batches.tail) run_tail(*batches.tail, forward, mode, sums);
         session.reset();
-        return sums.average(forward.batch_size);
+        return sums.average(forward.batch_size, optimizer.data_parallel_run, training);
     }
 
     void train_epoch(const EpochBatches& batches, EpochReport& report)
@@ -672,7 +706,16 @@ struct Optimizer::TrainingEpochContext
         const Index size = main_context.forward.batch_size;
         const bool shuffle = optimizer.shuffle_samples;
         vector<vector<Index>> training, validation_batches, next;
-        if (on_gpu || !shuffle) data->get_batches(training_indices, size, Shuffle::No, training);
+        // All ranks shuffle the same global batches before taking their share.
+        // The global batch size is divisible by the number of ranks. A partial
+        // batch contributes only its complete groups of that many samples.
+        const auto make_batches = [&](auto& batches, Shuffle order, optional<unsigned> seed = {})
+        {
+            data->get_batches(training_indices, size * processes, order, batches, seed);
+            if (optimizer.data_parallel_run)
+                distributed::keep_shard(batches, distributed::rank(), distributed::world_size());
+        };
+        if (on_gpu || !shuffle) make_batches(training, Shuffle::No);
         if (validation)
             data->get_batches(validation_indices, validation->batch_size, Shuffle::No, validation_batches);
 
@@ -690,7 +733,14 @@ struct Optimizer::TrainingEpochContext
 
         epoch_report.start = chrono::steady_clock::now();
         device::CudaAllocationGrowthGuard steady_state_guard(warmup);
+        const auto seed_for = [&](Index epoch)
+        {
+            return optimizer.data_parallel_run
+                ? unsigned(derive_random_seed(optimizer.data_parallel_seed, uint64_t(epoch)))
+                : unsigned(random_integer(0, numeric_limits<int>::max()));
+        };
         optional<unsigned> seed;
+        if (optimizer.data_parallel_run) seed = seed_for(0);
         future<void> ready;
         const auto train = [&](Index epoch, EpochReport& report)
         {
@@ -701,17 +751,17 @@ struct Optimizer::TrainingEpochContext
                 training.swap(next);
             }
             else if (shuffle)
-                data->get_batches(training_indices, size, Shuffle::Yes, training, seed);
+                make_batches(training, Shuffle::Yes, seed);
 
             if (on_gpu && epoch + 1 < results.training_error_history.size())
             {
                 // Preserve the seeded CUDA sequence even with fixed-order batches.
-                seed = unsigned(random_integer(0, numeric_limits<int>::max()));
+                seed = seed_for(epoch + 1);
                 if (shuffle && training.size() > 1)
                     ready = async(launch::async, [&, seed]
                     {
                         omp_set_num_threads(1);
-                        data->get_batches(training_indices, size, Shuffle::Yes, next, seed);
+                        make_batches(next, Shuffle::Yes, seed);
                     });
             }
 
@@ -738,6 +788,13 @@ TrainingResult Optimizer::train()
 
     const bool on_gpu = network->is_gpu();
 
+    ScopeExit restore_display([this, requested = display]
+    {
+        display = requested;
+        data_parallel_run = false;
+    });
+    const Index processes = begin_data_parallel_run(on_gpu);
+
     if (display)
         logging::info() << "Starting " << get_display_name() << " training"
                         << (on_gpu ? " on CUDA" : "") << "\n";
@@ -761,10 +818,26 @@ TrainingResult Optimizer::train()
     const vector<Index> validation_sample_indices = data->get_sample_indices(SampleRole::Validation);
     const bool has_validation = !validation_sample_indices.empty();
 
-    const Index limit = batch_size > 0 ? batch_size : get_maximum_batch_size();
-    const auto batch_size_for = [limit](Index samples) { return limit > 0 ? min(limit, samples) : samples; };
-    const Index training_batch_size = batch_size_for(ssize(training_sample_indices));
-    const Index validation_batch_size = batch_size_for(ssize(validation_sample_indices));
+    // A configured batch is global. An automatic one is limited by the GPU
+    // that can fit the fewest samples, then expanded across all processes.
+    Index limit = batch_size;
+    if (limit <= 0 && data_parallel_run)
+    {
+        // Agree on the budget before a single rank can reject it and leave its peers waiting.
+        array<double, 1> available{double(device::available_memory())};
+        distributed::minimum(available);
+        limit = fit_batch_size(Index(available[0]), processes) * processes;
+    }
+    else if (limit <= 0) limit = get_maximum_batch_size();
+    const Index samples = ssize(training_sample_indices);
+    Index global_batch_size = limit > 0 ? min(limit, samples) : samples;
+    if (batch_size <= 0) global_batch_size -= global_batch_size % processes;
+    throw_if(data_parallel_run && (!global_batch_size || global_batch_size % processes != 0),
+             "Data-parallel training: the batch of {} samples must be a multiple of the {} processes.",
+             global_batch_size, processes);
+    const Index training_batch_size = global_batch_size / processes;
+    const Index validation_samples = ssize(validation_sample_indices);
+    const Index validation_batch_size = limit > 0 ? min(limit / processes, validation_samples) : validation_samples;
 
     TrainingContext training_context(training_batch_size, *loss, inputs_pre_scaled,
                                      nullptr, uses_joint_gradient_arena());
@@ -777,7 +850,7 @@ TrainingResult Optimizer::train()
                                  inputs_pre_scaled, loss->get_last_read_layer_index());
 
     OptimizerData optimizer_data;
-    TrainingEpochContext batches{*this, training_context, features, optimizer_data};
+    TrainingEpochContext batches{*this, training_context, features, optimizer_data, processes};
     batches.prepare_batches(ssize(training_sample_indices), ssize(validation_sample_indices), validation_batch_size);
 
     setup_device_training();
@@ -788,6 +861,7 @@ TrainingResult Optimizer::train()
         teardown_device_training();
     });
 
+    prepare_data_parallel_run(*network, training_context.backward);
     setup_optimizer_data(optimizer_data, network->get_parameters_buffer_size(), network->get_device());
     EpochReport report;
     batches.run(results, report, training_sample_indices, validation_sample_indices, validation);

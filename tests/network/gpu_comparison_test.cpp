@@ -882,11 +882,7 @@ TEST_F(GpuComparison, ProjectionResidualGradient)
 {
     // The comparison is CPU fp32 against GPU fp32 at a tolerance TF32's 10-bit
     // mantissa cannot meet, so the GPU runs IEEE fp32 for this test.
-    struct Fp32Guard
-    {
-        Fp32Guard()  { opennn::device::set_allow_tf32(false); }
-        ~Fp32Guard() { opennn::device::set_allow_tf32(true); }
-    } fp32_guard;
+    const opennn_test::Fp32Guard fp32_guard;
     // Batch 4 over a 2x2 extent normalizes each channel over only 16 values, and the
     // three-term batch-norm backward cancels badly at that N in fp32 - both devices then
     // sit ~1.5% from the true gradient, so their mutual difference exceeds any sane
