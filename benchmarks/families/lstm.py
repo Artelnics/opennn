@@ -22,6 +22,9 @@ both sides. Training, quality, and capacity retain OpenNN's full
 ForecastingNetwork with LSTM cells. OpenNN has one LSTM bias, while PyTorch exposes two
 whose sum is used; the second PyTorch bias is therefore fixed at zero so the
 effective trainable parameterization is identical.
+
+Started by torchrun with several processes, train runs data parallel with
+DistributedDataParallel, one process per GPU (tools/torch_data_parallel.py).
 """
 
 from __future__ import annotations
@@ -41,6 +44,7 @@ from torch import nn
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from common import report_anonymous_baseline  # noqa: E402
+from torch_data_parallel import DataParallel  # noqa: E402
 
 SEED = 42
 
@@ -175,6 +179,7 @@ def train_like(argv: list[str], mode: str) -> int:
     epochs = int(argv[4]) if len(argv) > 4 else 1
     batches = batches_of(argv[5] if len(argv) > 5 else "256")
     opts = parse_opts(argv, 6)
+    parallel = DataParallel(opts["device"])
 
     print(f"baseline_rss_mib={resident_mib():.1f}")
     report_anonymous_baseline()
@@ -187,9 +192,11 @@ def train_like(argv: list[str], mode: str) -> int:
     warmup = 2 if mode == "train" else 0
 
     for batch in batches:
+        parallel.share(batch)  # stops a global batch that does not split evenly
         model = build(x.shape[2], opts)
         if batch == batches[0]:
             describe(x.shape[0], x.shape[2], model, opts)
+        trained = parallel.wrap(model)
 
         loss_fn = nn.MSELoss()
         optimizer = torch.optim.Adam(model.parameters())
@@ -198,7 +205,7 @@ def train_like(argv: list[str], mode: str) -> int:
         def step(xb, yb):
             optimizer.zero_grad(set_to_none=True)
             with ctx:
-                loss = loss_fn(model(xb), yb)
+                loss = loss_fn(trained(xb), yb)
             loss.backward()
             optimizer.step()
 
@@ -206,9 +213,10 @@ def train_like(argv: list[str], mode: str) -> int:
         starts = range(0, x.shape[0] - batch + 1, batch)
 
         def run_epoch():
-            model.train()
+            trained.train()
             for start in starts:
-                step_fn(x[start:start + batch], y[start:start + batch])
+                part = parallel.part(start, batch)
+                step_fn(x[part], y[part])
             sync(opts)
 
         for _ in range(warmup):
@@ -229,6 +237,7 @@ def train_like(argv: list[str], mode: str) -> int:
               f" median_epoch_s={median:.6g}")
         print(f"batch_{batch}_mode={how}", flush=True)
 
+    parallel.close()
     print("RESULT=OK")
     return 0
 

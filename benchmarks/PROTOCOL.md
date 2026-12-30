@@ -557,8 +557,8 @@ functional checks, not benchmark results.
 ## 14. Data-parallel training on several GPUs
 
 `run.py --gpus N` measures a CUDA training cell data parallel on the first N
-GPUs in PCI bus order, one process per GPU. Only the dense family has drivers
-for it, with the OpenNN and PyTorch engines.
+GPUs in PCI bus order, one process per GPU, for every family, with the OpenNN
+and PyTorch engines.
 
 ```bash
 python benchmarks/run.py --family dense --mode train --device cuda \
@@ -567,8 +567,9 @@ python benchmarks/run.py --family dense --mode train --device cuda \
 
 - OpenNN runs under `tools/launch_data_parallel.sh`, from a benchmark build
   with `OpenNN_ENABLE_NCCL=ON`; PyTorch runs under `torchrun --standalone`
-  with `DistributedDataParallel`. Each averages gradients with its own NCCL,
-  and the artifact records both (`nccl`) and the GPU topology.
+  with `DistributedDataParallel` (`tools/torch_data_parallel.py`). Each
+  averages gradients with its own NCCL, and the artifact records both (`nccl`)
+  and the GPU topology.
 - `--batch` is the global batch and must split evenly over the GPUs. Every
   process takes the same contiguous share of each batch, so the engines train
   the same samples per step, and the shape gate compares global samples per
@@ -576,7 +577,12 @@ python benchmarks/run.py --family dense --mode train --device cuda \
   gradient averaging keeps in step with the others.
 - Each engine keeps its own communication defaults: OpenNN averages in 4 MiB
   buckets during the backward pass, DDP in its own buckets, and torchrun gives
-  each PyTorch process one OpenMP thread.
+  each PyTorch process one OpenMP thread. Batch-normalization statistics are
+  not averaged: each OpenNN process keeps its own, while DDP copies rank 0's
+  to the others before every forward pass. The CNN loader runs `PT_WORKERS`
+  worker processes per GPU.
+- Every OpenNN CNN process reads the same image cache, so build it first with
+  the one-GPU cell at the same `--image-size`; `run.py` refuses otherwise.
 - Memory is the sum over the GPUs of each card's peak minus its own idle
   reading, and energy the sum of the boards' energies over the timed window.
   Telemetry keeps the worst card, and each card's readings stay in the

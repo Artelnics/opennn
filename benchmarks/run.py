@@ -27,6 +27,7 @@ from common import (  # noqa: E402
     BENCHMARKS,
     clocks_locked,
     combine_gpu_summaries,
+    tree_anonymous_rss_mib,
     core_layout,
     cpu_state,
     physical_cores,
@@ -92,7 +93,7 @@ def engine_python(engine: str) -> str:
 # PyTorch through torchrun. Only these drivers train data parallel.
 DATA_PARALLEL_LAUNCHER = BENCHMARKS.parent / "tools" / "launch_data_parallel.sh"
 DATA_PARALLEL_ENGINES = {"opennn", "pytorch"}
-DATA_PARALLEL_FAMILIES = {"dense"}
+DATA_PARALLEL_FAMILIES = set(FAMILIES)
 
 def engine_command(family: str, engine: str, gpus: int = 1) -> list[str]:
     """OpenNN is a compiled program, PyTorch and TensorFlow scripts; all take the same tail."""
@@ -326,27 +327,31 @@ def launch(command: list[str], quiet_wait: bool, device: str = "cuda",
         monitor = monitors[0]
         started = time.perf_counter()
 
-        # Popen rather than run(), so a CPU launch can be watched for its peak
+        # Popen rather than run(), so a launch can be watched for its peak
         # resident set while it is alive -- there is nothing to read once it
-        # has exited.
+        # has exited. A CPU launch is the driver alone, read every 20 ms; a
+        # CUDA launch is read every 100 ms as a whole process tree, since a
+        # data-parallel one keeps a copy of the data in each GPU's process.
         process = subprocess.Popen(prefix + command, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True,
                                    env=environment)
+        host_peak_mib = 0.0
         with ForeignActivity(process.pid, watched_cores) as foreign:
             try:
                 while True:
                     if device != "cuda":
                         monitor.watch_rss(process.pid)
+                    else:
+                        host_peak_mib = max(host_peak_mib, tree_anonymous_rss_mib(process.pid))
                     remaining = 14400 - (time.perf_counter() - started)
                     if remaining <= 0:
                         raise subprocess.TimeoutExpired(command, 14400)
                     try:
-                        stdout, stderr = process.communicate(timeout=min(0.02, remaining)
-                                                             if device != "cuda" else remaining)
+                        stdout, stderr = process.communicate(
+                            timeout=min(0.02 if device != "cuda" else 0.1, remaining))
                         break
                     except subprocess.TimeoutExpired:
-                        if device == "cuda":
-                            raise
+                        pass
                 wall = time.perf_counter() - started
             except subprocess.TimeoutExpired:
                 process.kill()
@@ -366,6 +371,9 @@ def launch(command: list[str], quiet_wait: bool, device: str = "cuda",
     start, end = mark("TIMED_START_UNIX"), mark("TIMED_END_UNIX")
 
     instruments = combine_gpu_summaries([item.summary(start, end) for item in monitors])
+    if device == "cuda":
+        # The host's share of a GPU launch, for machines whose RAM bounds the data.
+        instruments["host_peak_anonymous_rss_mib"] = round(host_peak_mib, 1)
 
     # OpenNN's other ranks write only to their logs; keep the end of each.
     other_ranks = {}
@@ -517,7 +525,7 @@ def main() -> int:
     parser.add_argument("--rounds", type=int, default=3, help="launches per engine, order rotated")
     parser.add_argument("--gpus", type=int, default=1,
                         help="CUDA training data parallel on the first N GPUs, one process "
-                             "each; --batch is the global batch (dense, opennn and pytorch)")
+                             "each; --batch is the global batch (opennn and pytorch)")
     parser.add_argument("--warmup-rounds", type=int, default=0,
                         help="untimed launches per engine first, at one epoch or pass, so "
                              "on-disk plan and compile caches are filled before round 1; "
@@ -562,10 +570,16 @@ def main() -> int:
         if (args.device != "cuda" or args.mode != "train" or to_oom
                 or args.family not in DATA_PARALLEL_FAMILIES
                 or not set(engines) <= DATA_PARALLEL_ENGINES):
-            parser.error("--gpus above 1 measures CUDA training throughput of the dense "
-                         "family, with the opennn and pytorch engines")
+            parser.error("--gpus above 1 measures CUDA training throughput, "
+                         "with the opennn and pytorch engines")
         if any(batch % args.gpus for batch in start_batch):
             parser.error(f"every batch must split evenly over the {args.gpus} GPUs")
+        # Every OpenNN process opens the same image cache; two that build it at
+        # once would write the same file.
+        if (args.family == "cnn" and "opennn" in engines
+                and not (Path(data["train"]) / ".cache" / "images.bin").exists()):
+            parser.error("build OpenNN's image cache first: run this cnn cell on one GPU, "
+                         "with the same --image-size")
         available = len(subprocess.run(["nvidia-smi", "--list-gpus"], capture_output=True,
                                        text=True).stdout.splitlines())
         if available < args.gpus:
@@ -656,10 +670,12 @@ def main() -> int:
 
                     instruments = outcome["instruments"]
                     status = "OK" if outcome["returncode"] == 0 else f"rc={outcome['returncode']}"
+                    host = instruments.get("host_peak_anonymous_rss_mib")
                     print(f"    {engine:<8} b{batch:<7} "
                           f"{outcome['samples_per_sec']:>12,}/s  "
                           f"{instruments.get('workload_mib', instruments['peak_mib']):>7.0f} MiB  "
-                          f"{watt_hours(instruments):>9}  {status}")
+                          f"{watt_hours(instruments):>9}  {status}"
+                          + (f"  host {host:,.0f} MiB" if host is not None else ""))
                     note_activity(outcome)
 
     summary: dict = {}
@@ -681,6 +697,10 @@ def main() -> int:
             "energy_wh": median_energy(ok),
             "launches": len(ok),
         }
+        hosts = [l["instruments"]["host_peak_anonymous_rss_mib"] for l in ok
+                 if "host_peak_anonymous_rss_mib" in l["instruments"]]
+        if hosts:
+            entry["host_peak_anonymous_rss_mib"] = max(hosts)
         if to_oom:
             entry.update(capacity_summary([l for l in launches if l["engine"] == engine]))
         summary[engine] = entry

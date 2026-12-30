@@ -15,6 +15,9 @@ projection to the vocabulary, which is what transformer.cpp builds.
 
 The corpus loader reproduces TextDataset's independent source and target
 vocabularies, padding and shifted decoder inputs on the prepared WMT pairs.
+
+Started by torchrun with several processes, train runs data parallel with
+DistributedDataParallel, one process per GPU (tools/torch_data_parallel.py).
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ from torch import nn
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from common import report_anonymous_baseline  # noqa: E402
+from torch_data_parallel import DataParallel  # noqa: E402
 from translation_corpus import load_corpus  # noqa: E402
 
 SEED = 42
@@ -158,6 +162,28 @@ def sync(opts: dict) -> None:
     if opts["device"] == "cuda":
         torch.cuda.synchronize()
 
+def place(corpus, opts: dict) -> tuple[list[torch.Tensor], str]:
+    """The token arrays where training reads them, and which place that is.
+
+    On the GPU when they take at most a quarter of its free memory; a larger
+    corpus stays in pinned host memory as int32 and each batch is copied over,
+    as OpenNN's TextDataset feeds its batches.
+    """
+    arrays = (corpus.source, corpus.decoder, corpus.target)
+    if opts["device"] != "cuda" or sum(a.size for a in arrays) * 8 <= torch.cuda.mem_get_info()[0] // 4:
+        return [torch.from_numpy(a).long().to(opts["device"]) for a in arrays], opts["device"]
+    # Straight into pinned buffers: a contiguous copy first would hold the
+    # corpus twice, for each process.
+    pinned = [torch.empty(a.shape, dtype=torch.int32, pin_memory=True) for a in arrays]
+    for buffer, a in zip(pinned, arrays):
+        buffer.copy_(torch.from_numpy(a))
+    return pinned, "host"
+
+def on_device(rows: torch.Tensor, opts: dict) -> torch.Tensor:
+    if rows.device.type == opts["device"]:
+        return rows
+    return rows.to(opts["device"], non_blocking=True).long()
+
 def report(batch: int, seconds: list[float], sequences: int, tokens_per_sequence: int) -> None:
     seconds = sorted(seconds)
     median = seconds[len(seconds) // 2]
@@ -170,22 +196,25 @@ def train_like(argv: list[str], mode: str) -> int:
     epochs = int(argv[4]) if len(argv) > 4 else 1
     batches = batches_of(argv[5] if len(argv) > 5 else "32")
     opts = parse_opts(argv, 6)
+    parallel = DataParallel(opts["device"])
 
     print(f"baseline_rss_mib={resident_mib():.1f}")
     report_anonymous_baseline()
     print(f"engine=pytorch\nmode={mode}\ndevice={opts['device']}")
     report_blas()
     corpus = load_corpus(argv[2])
-    source, decoder, target = (torch.from_numpy(a).long().to(opts["device"])
-                               for a in (corpus.source, corpus.decoder, corpus.target))
-    sequence = source.shape[1]
+    tokens, corpus_on = place(corpus, opts)
+    print(f"corpus_on={corpus_on}")
+    sequence = tokens[0].shape[1]
     vocab = corpus.target_vocabulary
     warmup = 1 if mode == "train" else 0
 
     for batch in batches:
+        parallel.share(batch)  # stops a global batch that does not split evenly
         model = build(corpus, opts)
         if batch == batches[0]:
             print(f"parameters={sum(p.numel() for p in model.parameters())}", flush=True)
+        trained = parallel.wrap(model)
         loss_fn = nn.CrossEntropyLoss(ignore_index=0)
         optimizer = torch.optim.Adam(model.parameters(), lr=1.0e-4)
         ctx = autocast_ctx(opts)
@@ -193,18 +222,19 @@ def train_like(argv: list[str], mode: str) -> int:
         def step(s, d, t):
             optimizer.zero_grad(set_to_none=True)
             with ctx:
-                logits = model(s, d)
+                logits = trained(s, d)
                 loss = loss_fn(logits.reshape(-1, vocab), t.reshape(-1))
             loss.backward()
             optimizer.step()
 
         step_fn, how = compiled(step, opts, "max-autotune-no-cudagraphs")
-        starts = range(0, source.shape[0] - batch + 1, batch)
+        starts = range(0, tokens[0].shape[0] - batch + 1, batch)
 
         def run_epoch():
-            model.train()
+            trained.train()
             for start in starts:
-                step_fn(source[start:start + batch], decoder[start:start + batch], target[start:start + batch])
+                part = parallel.part(start, batch)
+                step_fn(*(on_device(rows[part], opts) for rows in tokens))
             sync(opts)
 
         for _ in range(warmup):
@@ -221,6 +251,7 @@ def train_like(argv: list[str], mode: str) -> int:
         print(f"batch_{batch}_mode={how}")
         report(batch, times, len(list(starts)) * batch, sequence)
 
+    parallel.close()
     print("RESULT=OK")
     return 0
 

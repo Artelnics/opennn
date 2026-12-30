@@ -26,6 +26,10 @@ split cannot be resident, so this measures convolution throughput *plus*
 input-pipeline efficiency in both engines. The two pipelines are not the same
 work -- PT_INPUT=cache feeds PyTorch from OpenNN's cache file to measure how
 much of the training margin is the decode.
+
+Started by torchrun with several processes, train runs data parallel with
+DistributedDataParallel, one process per GPU (tools/torch_data_parallel.py):
+each process's loader reads only its share of every global batch.
 """
 
 from __future__ import annotations
@@ -46,6 +50,7 @@ from torchvision.models import resnet50
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from common import report_anonymous_baseline  # noqa: E402
+from torch_data_parallel import DataParallel  # noqa: E402
 
 SEED = 42
 WORKERS = int(os.environ.get("PT_WORKERS", "8"))
@@ -161,9 +166,12 @@ class CachedImages(torch.utils.data.Dataset):
         pixels = torch.frombuffer(bytearray(raw), dtype=torch.uint8).view(self.shape)
         return pixels.permute(2, 0, 1).float().div_(255.0), self.targets[index]
 
-def loader_for(path: str, batch: int, opts: dict, shuffle: bool) -> DataLoader:
+def loader_for(path: str, batch: int, opts: dict, shuffle: bool,
+               parallel: DataParallel | None = None) -> DataLoader:
     """Class folders, decoded per batch by worker processes -- or, with
-    PT_INPUT=cache, OpenNN's pre-decoded cache read by the same workers."""
+    PT_INPUT=cache, OpenNN's pre-decoded cache read by the same workers.
+    With several processes it yields this process's share of each global
+    batch, so its length is still the number of global batches."""
     if INPUT == "cache":
         dataset = CachedImages(path, opts["size"])
     else:
@@ -172,6 +180,9 @@ def loader_for(path: str, batch: int, opts: dict, shuffle: bool) -> DataLoader:
             transforms.CenterCrop(opts["size"]),
             transforms.ToTensor(),
         ]))
+    if parallel is not None and parallel.processes > 1:
+        dataset = torch.utils.data.Subset(dataset, parallel.indices(len(dataset), batch))
+        batch = parallel.share(batch)
     return DataLoader(dataset, batch_size=batch, shuffle=shuffle,
                       num_workers=WORKERS, pin_memory=True, drop_last=True,
                       persistent_workers=WORKERS > 0)
@@ -206,6 +217,7 @@ def train_like(argv: list[str], mode: str) -> int:
     epochs = int(argv[4]) if len(argv) > 4 else 1
     batches = batches_of(argv[5] if len(argv) > 5 else "128")
     opts = parse_opts(argv, 6)
+    parallel = DataParallel(opts["device"])
 
     print(f"baseline_rss_mib={resident_mib():.1f}")
     report_anonymous_baseline()
@@ -214,12 +226,13 @@ def train_like(argv: list[str], mode: str) -> int:
     warmup = 2 if mode == "train" else 0
 
     for batch in batches:
-        loader = loader_for(argv[2], batch, opts, shuffle=False)
+        loader = loader_for(argv[2], batch, opts, shuffle=False, parallel=parallel)
         print(f"samples={len(loader) * batch}")
 
         model = build(opts)
         if batch == batches[0]:
             print(f"parameters={sum(p.numel() for p in model.parameters())}", flush=True)
+        trained = parallel.wrap(model)
         loss_fn = torch.nn.CrossEntropyLoss()
         optimizer = torch.optim.Adam(model.parameters())
         ctx = autocast_ctx(opts)
@@ -227,14 +240,14 @@ def train_like(argv: list[str], mode: str) -> int:
         def step(images, labels):
             optimizer.zero_grad(set_to_none=True)
             with ctx:
-                loss = loss_fn(model(images), labels)
+                loss = loss_fn(trained(images), labels)
             loss.backward()
             optimizer.step()
 
         step_fn, how = compiled(step, opts, "max-autotune-no-cudagraphs")
 
         def run_epoch():
-            model.train()
+            trained.train()
             for images, labels in loader:
                 step_fn(to_device(images, opts), labels.to(opts["device"], non_blocking=True))
             sync(opts)
@@ -258,6 +271,7 @@ def train_like(argv: list[str], mode: str) -> int:
         print(f"batch_{batch}_epoch_times={','.join(f'{t:.6g}' for t in times)}")
         print(f"batch_{batch}_mode={how}", flush=True)
 
+    parallel.close()
     print("RESULT=OK")
     return 0
 

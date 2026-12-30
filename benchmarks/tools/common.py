@@ -614,6 +614,30 @@ def anonymous_rss_mib() -> float | None:
         pass
     return None
 
+def tree_anonymous_rss_mib(pid: int) -> float:
+    """The anonymous resident memory of `pid` and every process under it, summed.
+
+    A data-parallel GPU launch is a launcher with one process per GPU, and each
+    holds its own copy of the data, so the host's share is their sum. Processes
+    that end while being read count as nothing.
+    """
+    total, pending, seen = 0.0, [pid], set()
+    while pending:
+        member = pending.pop()
+        if member in seen:
+            continue
+        seen.add(member)
+        try:
+            with open(f"/proc/{member}/status") as handle:
+                total += next((float(line.split()[1]) / 1024.0 for line in handle
+                               if line.startswith("RssAnon:")), 0.0)
+            for task in os.listdir(f"/proc/{member}/task"):
+                with open(f"/proc/{member}/task/{task}/children") as handle:
+                    pending.extend(int(child) for child in handle.read().split())
+        except (OSError, ValueError, IndexError):
+            pass
+    return total
+
 def report_anonymous_baseline() -> None:
     """Print HOST_BASELINE_FIELD for run.py to subtract from a CPU launch's peak.
 
