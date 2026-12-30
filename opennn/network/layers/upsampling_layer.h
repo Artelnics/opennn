@@ -4,24 +4,9 @@
 #pragma once
 
 #include "opennn/network/layers/layer.h"
-#include "opennn/network/operators/operator.h"
 
 namespace opennn
 {
-
-class UpsamplingOperator : public Operator
-{
-public:
-    Index input_height = 0;
-    Index input_width = 0;
-    Index channels = 0;
-    Index scale_factor = 2;
-
-    void set(Index, Index, Index, Index);
-
-    void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
-    void back_propagate(ForwardPropagation&, BackPropagation&, size_t) const override;
-};
 
 class Upsampling final : public Layer
 {
@@ -33,12 +18,23 @@ public:
 
     Shape get_output_shape() const override;
 
+    void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
+    void back_propagate(ForwardPropagation&, BackPropagation&, size_t) const override;
+
+    // Writes the upsampled input with output_channels values per output pixel,
+    // its own first: a whole output, or its channels of a wider one.
+    void upsample(const TensorView& input, float* output, Index output_channels) const;
+
+    // The backward sums the output delta and reads nothing else.
+    bool backward_uses_forward_output() const noexcept override { return false; }
+    bool backward_uses_input(size_t) const noexcept override { return false; }
+
     void set(const Shape&, Index, const string&);
     bool accepts_input_rank(Index rank) const override { return is_one_of(rank, 3); }
 
     void on_compute_dtype_changed() override { require_fp32_compute(); }
 
-    void apply_input_shape(const Shape& new_input_shape) override { set(new_input_shape, upsampling.scale_factor, label); }
+    void apply_input_shape(const Shape& new_input_shape) override { set(new_input_shape, scale_factor, label); }
     void set_scale_factor(Index);
 
     void read_JSON_body(const Json*) override;
@@ -46,9 +42,7 @@ public:
 
 private:
 
-    UpsamplingOperator upsampling;
-
-    void configure_operator();
+    Index scale_factor = 2;
 };
 
 }

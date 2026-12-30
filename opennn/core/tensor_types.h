@@ -260,12 +260,38 @@ private:
     size_t rank = 0;
 };
 
+// How a pass holds a forward slot in its arena. Transient slots are scratch
+// that a training pass holds only around the layer's forward and backward
+// steps. TrainingOnly slots are left out of inference passes and InferenceOnly
+// ones, which serve only an inference kernel, out of training passes.
+enum class ForwardSlotKind : uint8_t { Pooled, Transient, TrainingOnly, InferenceOnly };
+
 struct TensorSpec
 {
     Shape shape;
     Type  dtype = Type::FP32;
 
+    // How the forward planner holds a slot that get_forward_specs declares;
+    // every other spec keeps the defaults.
+    ForwardSlotKind kind = ForwardSlotKind::Pooled;
+    // Inference on the layer's device never writes the slot, so an inference
+    // pass does not hold it.
+    bool inference_elidable = false;
+    // A training pass that recomputes activations holds the slot as scratch,
+    // and the layer writes it again when it needs it in back_propagate.
+    // At most one slot of a layer.
+    bool recomputable = false;
+
     bool operator==(const TensorSpec&) const noexcept = default;
+
+    // Structured bindings take the shape and the type only.
+    template<size_t I>
+    const auto& get() const noexcept
+    {
+        static_assert(I < 2);
+        if constexpr (I == 0) return shape;
+        else return dtype;
+    }
 };
 
 inline Index get_aligned_size(const vector<TensorSpec>& specs)
@@ -750,5 +776,17 @@ void copy_device_to_host_float(const void*, Type,
                                Index, float*,
                                DeviceStream stream,
                                vector<uint16_t>& bf16_staging);
+
+}
+
+namespace std
+{
+
+template<> struct tuple_size<opennn::TensorSpec> : integral_constant<size_t, 2> {};
+
+template<size_t I> struct tuple_element<I, opennn::TensorSpec>
+{
+    using type = conditional_t<I == 0, opennn::Shape, opennn::Type>;
+};
 
 }

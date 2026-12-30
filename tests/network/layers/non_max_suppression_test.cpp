@@ -50,6 +50,30 @@ TEST(NonMaxSuppression, DefaultConstructorAndGeneralConstructor)
     EXPECT_EQ(nms.get_output_shape(), (Shape{grid * grid * B, 6}));
 }
 
+TEST(NonMaxSuppression, RejectedSettingsKeepTheConfiguredLayer)
+{
+    const Shape input_shape{2, 2, 12};
+    NonMaxSuppression nms(input_shape, 2, 0.6f, 0.3f, "nms");
+
+    const float nan = numeric_limits<float>::quiet_NaN();
+    const float infinity = numeric_limits<float>::infinity();
+    for (const float threshold : {-0.1f, 1.5f, nan, infinity})
+    {
+        EXPECT_THROW(nms.set(input_shape, 2, threshold, 0.3f, "other"), runtime_error);
+        EXPECT_THROW(nms.set(input_shape, 2, 0.6f, threshold, "other"), runtime_error);
+        EXPECT_THROW(nms.set_confidence_threshold(threshold), runtime_error);
+    }
+    EXPECT_THROW(nms.set(input_shape, 5, 0.6f, 0.3f, "other"), runtime_error);
+    EXPECT_THROW(nms.set(Shape{2, 2, 10}, 2, 0.6f, 0.3f, "other"), runtime_error);
+
+    EXPECT_FLOAT_EQ(nms.get_confidence_threshold(), 0.6f);
+    EXPECT_EQ(nms.get_label(), "nms");
+    EXPECT_EQ(nms.get_output_shape(), (Shape{2 * 2 * 2, 6}));
+
+    nms.set_confidence_threshold(0.0f);
+    EXPECT_FLOAT_EQ(nms.get_confidence_threshold(), 0.0f);
+}
+
 TEST(NonMaxSuppression, DecodesBoxCoordinatesToImageRelative)
 {
     constexpr Index batch_size = 1;
@@ -260,14 +284,13 @@ TEST(NonMaxSuppression, RejectsUnsupportedPrecisionBeforeInference)
     ForwardPropagation forward;
     forward.inputs = {{TensorView(input, {1, 1, 1, 6})}};
     forward.slots = {{TensorView{}, TensorView(output.data(), {1, 1, 6}, Type::BF16)}};
-    NonMaxSuppressionOperator op;
-    op.set({1, 1, 6}, 1, 0.5f, 0.4f);
-    EXPECT_THROW(op.forward_propagate(forward, 0, ForwardPropagationMode::Inference), runtime_error);
+    layer.set_compute_dtype(Type::FP32);
+    EXPECT_THROW(layer.forward_propagate(forward, 0, ForwardPropagationMode::Inference), runtime_error);
     EXPECT_EQ(output, vector<uint8_t>(64, 0xA5));
 
     forward.inputs[0][0] = TensorView(input, {1, 1, 1, 6}, Type::BF16);
     forward.slots[0][1] = TensorView(output.data(), {1, 1, 6});
-    EXPECT_THROW(op.forward_propagate(forward, 0, ForwardPropagationMode::Inference), runtime_error);
+    EXPECT_THROW(layer.forward_propagate(forward, 0, ForwardPropagationMode::Inference), runtime_error);
     EXPECT_EQ(output, vector<uint8_t>(64, 0xA5));
 }
 

@@ -132,7 +132,7 @@ list(FILTER HEADER_FILES EXCLUDE REGEX "/core/cuda/flash_attention_shim/")
 
 if(NOT OpenNN_BUILD_VISION)
     set(_opennn_vision_pattern
-        ".*/(convolutional_layer|pooling_layer|pooling_layer_3d|normalization_layer_3d|grouped_query_attention_layer|flatten_layer|embedding_layer|multihead_attention_layer|detection_layer|detection_v8_layer|detection_v8_operator|onnx_loader|safetensors_loader|yolo_dataset(_io)?|segmentation_dataset)\\.cpp$")
+        ".*/(convolutional_layer|pooling_layer|pooling_layer_3d|normalization_layer_3d|grouped_query_attention_layer|flatten_layer|embedding_layer|multihead_attention_layer|detection_layer|detection_v8_layer|convolution_kernel|onnx_loader|safetensors_loader|yolo_dataset(_io)?|segmentation_dataset)\\.cpp$")
     list(FILTER CPP_SOURCES EXCLUDE REGEX "${_opennn_vision_pattern}")
 endif()
 
@@ -458,12 +458,9 @@ if(OPENNN_HAS_CUDA)
     target_link_libraries(opennn PUBLIC
         CUDA::cudart CUDA::cublas CUDA::cublasLt CUDA::nvrtc CUDA::cuda_driver
         CUDNN::cudnn)
-    target_compile_options(opennn PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
-    if(MSVC)
-
-        target_compile_options(opennn PRIVATE
-            $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>)
-    endif()
+    # The flags of every CUDA source of the library, Hopper's object below included.
+    set(_opennn_cuda_flags --expt-relaxed-constexpr $<$<BOOL:${MSVC}>:-Xcompiler=/Zc:preprocessor>)
+    target_compile_options(opennn PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${_opennn_cuda_flags}>")
 
     if(NOT CUDNN_FRONTEND_INCLUDE_DIR)
         message(FATAL_ERROR
@@ -486,8 +483,7 @@ if(OPENNN_HAS_CUDA)
                 "${OpenNN_CUTLASS_INCLUDE_DIR}")
         endif()
         target_include_directories(opennn SYSTEM PRIVATE ${OpenNN_CUTLASS_INCLUDE_DIR})
-        set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/core/cuda/cutlass_narrow_gemm.cu
-                            ${CMAKE_CURRENT_SOURCE_DIR}/core/cuda/cutlass_conv.cu
+        set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/core/cuda/cutlass_conv.cu
                             ${CMAKE_CURRENT_SOURCE_DIR}/core/cuda/cutlass_linear.cu
                      APPEND PROPERTY COMPILE_DEFINITIONS OPENNN_HAS_CUTLASS)
         message(STATUS "OpenNN: CUTLASS kernels enabled (${OpenNN_CUTLASS_INCLUDE_DIR})")
@@ -498,16 +494,11 @@ if(OPENNN_HAS_CUDA)
         # cutlass_linear.cu offers them on a compute capability 9.0 device alone.
         if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0)
             add_library(opennn_hopper OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/core/cuda/cutlass_relu_head_sm90.cu)
-            set_target_properties(opennn_hopper PROPERTIES
-                CUDA_ARCHITECTURES 90a
-                CUDA_SEPARABLE_COMPILATION OFF)
+            set_target_properties(opennn_hopper PROPERTIES CUDA_ARCHITECTURES 90a)
             target_compile_features(opennn_hopper PRIVATE cuda_std_20)
             target_include_directories(opennn_hopper PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
             target_include_directories(opennn_hopper SYSTEM PRIVATE ${OpenNN_CUTLASS_INCLUDE_DIR})
-            target_compile_options(opennn_hopper PRIVATE
-                --expt-relaxed-constexpr
-                $<$<BOOL:${MSVC}>:-Xcompiler=/Zc:preprocessor>)
-            target_link_libraries(opennn_hopper PRIVATE CUDA::cudart)
+            target_compile_options(opennn_hopper PRIVATE ${_opennn_cuda_flags})
             target_sources(opennn PRIVATE $<TARGET_OBJECTS:opennn_hopper>)
             set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/core/cuda/cutlass_linear.cu
                          APPEND PROPERTY COMPILE_DEFINITIONS OPENNN_HAS_HOPPER_KERNELS)
@@ -518,7 +509,7 @@ if(OPENNN_HAS_CUDA)
     endif()
 
     set_property(
-        SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/network/operators/attention_operator.cpp
+        SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/network/layers/multihead_attention_layer.cpp
         APPEND PROPERTY COMPILE_DEFINITIONS HAVE_CUDNN_FRONTEND)
 
     if(TARGET opennn_flash_attention)
@@ -531,7 +522,7 @@ endif()
 if(MSVC)
     target_compile_options(opennn PRIVATE
         # The cudnn-frontend graph API instantiates enough templates in one
-        # translation unit to pass COFF's section limit: attention_operator.cpp
+        # translation unit to pass COFF's section limit: multihead_attention_layer.cpp
         # stopped fitting at frontend v1.27.0 with "fatal error C1128". The
         # limit is an object file format detail, not a sign of anything wrong
         # with the code, and raising it costs nothing.
@@ -582,9 +573,9 @@ target_precompile_headers(opennn PRIVATE
 
 if(MSVC AND OPENNN_HAS_CUDA)
     set_source_files_properties(
-        ${CMAKE_CURRENT_SOURCE_DIR}/network/operators/attention_operator.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/network/operators/batch_norm_operator.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/network/operators/convolution_operator.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/network/layers/multihead_attention_layer.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/network/layers/batch_norm.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/network/layers/convolution_kernel.cpp
         PROPERTIES SKIP_PRECOMPILE_HEADERS ON
     )
 endif()

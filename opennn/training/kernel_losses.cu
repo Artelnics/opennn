@@ -7,7 +7,7 @@
 template<typename T>
 __global__ void minkowski_error_kernel(const int n, float* __restrict__ term_results, const float* __restrict__ targets, const T* __restrict__ outputs, const float power)
 {
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += Index(blockDim.x) * gridDim.x)
+    for (const Index i : grid_stride(n))
         term_results[i] = powf(fabsf(static_cast<float>(outputs[i]) - targets[i]), power);
 }
 
@@ -18,34 +18,34 @@ void minkowski_error_cuda(const Index n, float* term_results, const float* targe
 }
 
 // Derivative of |d|^p / p: sign(d) |d|^(p-1), and zero at a zero residual.
-__device__ __forceinline__ float minkowski_slope(const float difference, const float power)
+__device__ static __forceinline__ float minkowski_slope(const float difference, const float power)
 {
     const float sign = difference > 0.0f ? 1.0f : (difference < 0.0f ? -1.0f : 0.0f);
     return sign * powf(fabsf(difference), power - 1.0f);
 }
 
-template<typename T>
-__global__ void minkowski_error_gradient_kernel(const int n, T* __restrict__ deltas, const float* __restrict__ targets, const T* __restrict__ outputs, const float power, const float scale)
+template<typename TIn, typename TOut>
+__global__ void minkowski_error_gradient_kernel(const int n, TOut* __restrict__ deltas, const float* __restrict__ targets, const TIn* __restrict__ outputs, const float power, const float scale)
 {
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += Index(blockDim.x) * gridDim.x)
-        deltas[i] = static_cast<T>(scale * minkowski_slope(static_cast<float>(outputs[i]) - targets[i], power));
+    for (const Index i : grid_stride(n))
+        deltas[i] = static_cast<TOut>(scale * minkowski_slope(static_cast<float>(outputs[i]) - targets[i], power));
 }
 
-template<typename T>
+template<typename TIn, typename TOut>
 void minkowski_error_gradient_cuda(const Index n,
-                                   T* deltas,
+                                   TOut* deltas,
                                    const float* targets,
-                                   const T* outputs,
+                                   const TIn* outputs,
                                    const float power,
                                    const float scale)
 {
-    launch_elementwise(n, minkowski_error_gradient_kernel<T>, deltas, targets, outputs, power, scale);
+    launch_elementwise(n, minkowski_error_gradient_kernel<TIn, TOut>, deltas, targets, outputs, power, scale);
 }
 
 template<typename T>
 __global__ void binary_cross_entropy_kernel(const int n, float* __restrict__ term_results, const float* __restrict__ targets, const T* __restrict__ outputs, const float epsilon)
 {
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += Index(blockDim.x) * gridDim.x)
+    for (const Index i : grid_stride(n))
     {
         const float out = static_cast<float>(outputs[i]);
         const float tgt = targets[i];
@@ -63,15 +63,28 @@ void binary_cross_entropy_cuda(const Index n, float* term_results, const float* 
     launch_elementwise(n, binary_cross_entropy_kernel<T>, term_results, targets, outputs, epsilon);
 }
 
+// Binary cross-entropy of target t from logit x, stable for any x.
+__device__ static __forceinline__ float binary_logit_term(float x, float t, float exponential)
+{
+    return fmaxf(x, 0.0f) - x * t + log1pf(exponential);
+}
+
+// Keep small derivatives even when the sigmoid rounds to one.
+__device__ static __forceinline__ float binary_logit_residual(float x, float y, float exponential)
+{
+    return x >= 0.0f ? ((1.0f - y) - y * exponential) / (1.0f + exponential)
+                     : ((1.0f - y) * exponential - y) / (1.0f + exponential);
+}
+
 template<typename T>
 __global__ void binary_cross_entropy_logits_kernel(const int n, float* __restrict__ terms,
                                                    const float* __restrict__ targets,
                                                    const T* __restrict__ logits)
 {
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += Index(blockDim.x) * gridDim.x)
+    for (const Index i : grid_stride(n))
     {
         const float x = static_cast<float>(logits[i]);
-        terms[i] = fmaxf(x, 0.0f) - x * targets[i] + log1pf(expf(-fabsf(x)));
+        terms[i] = binary_logit_term(x, targets[i], expf(-fabsf(x)));
     }
 }
 
@@ -89,7 +102,7 @@ __global__ void binary_cross_entropy_gradient_kernel(
     const T* __restrict__ outputs,
     const float epsilon, const float scaling_factor)
 {
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += Index(blockDim.x) * gridDim.x)
+    for (const Index i : grid_stride(n))
     {
         const float out = static_cast<float>(outputs[i]);
         const float tgt = targets[i];
@@ -108,7 +121,7 @@ template<typename T>
 __global__ void categorical_cross_entropy_kernel(const int n, float* __restrict__ term_results, const float* __restrict__ targets, const T* __restrict__ outputs, const float epsilon,
                                                  const float* __restrict__ class_weights, const int classes)
 {
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += Index(blockDim.x) * gridDim.x)
+    for (const Index i : grid_stride(n))
     {
         const float tgt = class_weights ? class_weights[i % classes] * targets[i] : targets[i];
         term_results[i] = (tgt > 0.0f) ? tgt * logf(static_cast<float>(outputs[i]) + epsilon) : 0.0f;
@@ -130,7 +143,7 @@ __global__ void categorical_cross_entropy_gradient_kernel(
     const T* __restrict__ outputs,
     const float scaling_factor)
 {
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += Index(blockDim.x) * gridDim.x)
+    for (const Index i : grid_stride(n))
         deltas[i] = static_cast<T>((static_cast<float>(outputs[i]) - targets[i]) * scaling_factor);
 }
 
@@ -151,7 +164,7 @@ __global__ void weighted_cross_entropy_gradient_kernel(
     const int classes,
     const float scaling_factor)
 {
-    for (Index row = Index(blockIdx.x) * blockDim.x + threadIdx.x; row < rows; row += Index(blockDim.x) * gridDim.x)
+    for (const Index row : grid_stride(rows))
     {
         const Index offset = row * classes;
 
@@ -172,48 +185,27 @@ void weighted_cross_entropy_gradient_cuda(const Index rows, T* deltas, const flo
     launch_elementwise(rows, weighted_cross_entropy_gradient_kernel<T>, deltas, targets, outputs, class_weights, classes, scaling_factor);
 }
 
-template<typename T>
-__global__ void weighted_squared_error_kernel(const int n, float* __restrict__ term_results, const float* __restrict__ targets, const T* __restrict__ outputs, const float positives_weight, const float negatives_weight)
+template<typename TIn, typename TOut>
+__global__ void weighted_squared_error_kernel(const int n, float* __restrict__ terms,
+                                               const float* __restrict__ targets, const TIn* __restrict__ outputs,
+                                               float positives, float negatives, TOut* __restrict__ delta, float scale)
 {
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += Index(blockDim.x) * gridDim.x)
+    for (const Index i : grid_stride(n))
     {
-        const float tgt = targets[i];
-        const float diff = static_cast<float>(outputs[i]) - tgt;
-        const float weight = (tgt >= 0.5f) ? positives_weight : negatives_weight;
-
-        term_results[i] = diff * diff * weight;
+        const float target = targets[i];
+        const float diff = static_cast<float>(outputs[i]) - target;
+        const float weight = target >= 0.5f ? positives : negatives;
+        if (terms) terms[i] = diff * diff * weight;
+        if (delta) delta[i] = static_cast<TOut>(diff * weight * scale);
     }
 }
 
-template<typename T>
-void weighted_squared_error_cuda(const Index n, float* term_results, const float* targets, const T* outputs, const float positives_weight, const float negatives_weight)
+template<typename TIn, typename TOut>
+void weighted_squared_error_cuda(Index n, float* terms, const float* targets, const TIn* outputs,
+                                 float positives, float negatives, TOut* delta, float scale)
 {
-    launch_elementwise(n, weighted_squared_error_kernel<T>, term_results, targets, outputs, positives_weight, negatives_weight);
-}
-
-template<typename T>
-__global__ void weighted_squared_error_gradient_kernel(
-    const int n,
-    T* __restrict__ deltas,
-    const float* __restrict__ targets,
-    const T* __restrict__ outputs,
-    const float positives_weight,
-    const float negatives_weight,
-    const float scaling_factor)
-{
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += Index(blockDim.x) * gridDim.x)
-    {
-        const float tgt = targets[i];
-        const float diff = static_cast<float>(outputs[i]) - tgt;
-        const float weight = (tgt >= 0.5f) ? positives_weight : negatives_weight;
-        deltas[i] = static_cast<T>(diff * weight * scaling_factor);
-    }
-}
-
-template<typename T>
-void weighted_squared_error_gradient_cuda(const Index n, T* deltas, const float* targets, const T* outputs, const float positives_weight, const float negatives_weight, const float scaling_factor)
-{
-    launch_elementwise(n, weighted_squared_error_gradient_kernel<T>, deltas, targets, outputs, positives_weight, negatives_weight, scaling_factor);
+    launch_elementwise(n, weighted_squared_error_kernel<TIn, TOut>, terms, targets, outputs,
+                       positives, negatives, delta, scale);
 }
 
 template<typename T>
@@ -259,9 +251,7 @@ __global__ void cross_entropy_3d_metrics_kernel(const int total_tokens, const in
         float sum_exp = 0.0f;
         for (int k = lane; k < vocab_size; k += 32)
             sum_exp += __expf(static_cast<float>(row[k]) - row_max);
-        #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1)
-            sum_exp += __shfl_down_sync(0xffffffffu, sum_exp, offset);
+        sum_exp = warp_reduce_sum(sum_exp);
 
         if (lane == 0)
         {
@@ -351,18 +341,12 @@ __global__ void cross_entropy_3d_multiple_backward_kernel(const int total_tokens
         float row_max = -INFINITY;
         for (int k = lane; k < vocab_size; k += 32)
             row_max = fmaxf(row_max, static_cast<float>(row[k]));
-        #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1)
-            row_max = fmaxf(row_max, __shfl_down_sync(0xffffffffu, row_max, offset));
-        row_max = __shfl_sync(0xffffffffu, row_max, 0);
+        row_max = __shfl_sync(0xffffffffu, warp_reduce_max(row_max), 0);
 
         float sum_exp = 0.0f;
         for (int k = lane; k < vocab_size; k += 32)
             sum_exp += __expf(static_cast<float>(row[k]) - row_max);
-        #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1)
-            sum_exp += __shfl_down_sync(0xffffffffu, sum_exp, offset);
-        sum_exp = __shfl_sync(0xffffffffu, sum_exp, 0);
+        sum_exp = __shfl_sync(0xffffffffu, warp_reduce_sum(sum_exp), 0);
 
         const float normalization = scale_factor / sum_exp;
 
@@ -410,6 +394,7 @@ void accumulate_scaled_metric_cuda(const float* value, float scale, float* error
 }
 
 constexpr int metric_terms_threads = 1024;
+constexpr Index metric_terms_most = Index(1) << 17;
 
 // The terms a metric adds: |x| or x^2 of a stored per-element term, or binary
 // cross-entropy straight from the logits, which leaves out the kernel that
@@ -428,23 +413,29 @@ struct StoredTerms
     }
 };
 
-template<typename T>
+template<typename TIn, typename TOut>
 struct BinaryLogitTerms
 {
-    const T* logits;
+    const TIn* logits;
     const float* targets;
+    TOut* delta;
+    float scale;
 
-    __device__ static float value(const float x, const float t)
+    __device__ float value(int i, float x, float y) const
     {
-        return fabsf(fmaxf(x, 0.0f) - x * t + log1pf(expf(-fabsf(x))));
+        const float exponential = expf(-fabsf(x));
+        if constexpr (!std::is_void_v<TOut>)
+            delta[i] = static_cast<TOut>(binary_logit_residual(x, y, exponential) * scale);
+        return fabsf(binary_logit_term(x, y, exponential));
     }
-    __device__ float one(const int i) const { return value(element_to_float(logits[i]), targets[i]); }
-    __device__ float four(const int v) const
+    __device__ float one(int i) const { return value(i, element_to_float(logits[i]), targets[i]); }
+    __device__ float four(int v) const
     {
+        const int i = 4 * v;
         float x[4];
-        VecIO<T, 4>::load_float(logits + size_t(v) * 4, x);
+        VecIO<TIn, 4>::load_float(logits + i, x);
         const float4 t = reinterpret_cast<const float4*>(targets)[v];
-        return value(x[0], t.x) + value(x[1], t.y) + value(x[2], t.z) + value(x[3], t.w);
+        return value(i, x[0], t.x) + value(i+1, x[1], t.y) + value(i+2, x[2], t.z) + value(i+3, x[3], t.w);
     }
 };
 
@@ -456,8 +447,6 @@ __global__ void accumulate_metric_terms_kernel(const int n, const bool vectorize
                                                const float scale, float* __restrict__ error_sum)
 {
     constexpr int unroll = 4;
-    __shared__ float warp_sums[metric_terms_threads / 32];
-
     const int vectors = vectorized ? n / 4 : 0;
 
     float sum = 0.0f;
@@ -476,17 +465,7 @@ __global__ void accumulate_metric_terms_kernel(const int n, const bool vectorize
     for (int i = vectors * 4 + int(threadIdx.x); i < n; i += metric_terms_threads)
         sum += terms.one(i);
 
-    for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, offset);
-
-    const int lane = int(threadIdx.x & 31);
-    const int warp = int(threadIdx.x >> 5);
-    if (lane == 0) warp_sums[warp] = sum;
-    __syncthreads();
-    if (warp != 0) return;
-
-    sum = warp_sums[lane];
-    for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, offset);
-    if (lane == 0) error_sum[0] += sum * scale;
+    if (block_reduce_sum(sum)) error_sum[0] += sum * scale;
 }
 
 // A batch's terms in one launch instead of cuBLAS's two passes and the
@@ -496,8 +475,7 @@ template<typename Terms>
 static bool launch_metric_terms(const Index n, const bool vectorized, const Terms& terms, const float scale,
                                 float* error_sum)
 {
-    constexpr Index most_terms = Index(1) << 17;
-    if (n <= 0 || n > most_terms) return false;
+    if (n <= 0 || n > metric_terms_most) return false;
 
     OPENNN_CUDA_LAUNCH((accumulate_metric_terms_kernel<Terms><<<1, metric_terms_threads, 0,
                         opennn::device::get_compute_stream()>>>(int(n), vectorized, terms, scale, error_sum)));
@@ -512,38 +490,47 @@ bool accumulate_metric_terms_cuda(const float* terms, const Index n, const bool 
                    : launch_metric_terms(n, vectorized, StoredTerms<false>{terms}, scale, error_sum);
 }
 
-template<typename T>
-bool accumulate_binary_cross_entropy_logits_cuda(const Index n, const float* targets, const T* logits,
-                                                 const float scale, float* error_sum)
+template<typename TIn, typename TOut>
+bool accumulate_binary_cross_entropy_logits_cuda(Index n, const float* targets, const TIn* logits,
+                                                 float scale, float* error_sum, TOut* delta)
 {
-    const bool vectorized = is_aligned<16>(targets) && is_aligned<4 * sizeof(T)>(logits);
-    return launch_metric_terms(n, vectorized, BinaryLogitTerms<T>{logits, targets}, scale, error_sum);
+    const bool vectorized = is_aligned<16>(targets) && is_aligned<4 * sizeof(TIn)>(logits);
+    // Fuse up to one vector per thread. Beyond that a separate grid writes
+    // gradients faster than the single block doing the reduction.
+    if (delta && n <= 4 * metric_terms_threads)
+        return launch_metric_terms(n, vectorized, BinaryLogitTerms<TIn, TOut>{logits, targets, delta, scale},
+                                   scale, error_sum);
+
+    const BinaryLogitTerms<TIn, void> terms{logits, targets, nullptr, scale};
+    if (!launch_metric_terms(n, vectorized, terms, scale, error_sum)) return false;
+    if (delta) binary_cross_entropy_logits_gradient_cuda(n, logits, targets, scale, delta);
+    return true;
 }
 
-__global__ void accumulate_cross_entropy_3d_metrics_kernel(const float* __restrict__ values,
-                                                           float* __restrict__ error_sum,
-                                                           float* __restrict__ accuracy_sum)
+// One thread on the compute stream. Epoch totals keep the token count exact
+// beyond 2^24, while the public batch API accumulates individual means.
+__global__ void accumulate_cross_entropy_3d_metrics_kernel(const float* values, float* error_sum,
+                                                           float* accuracy_sum, double* token_sums)
 {
-    const float loss_sum = values[0];
-    const float active_count = values[1];
-    const float correct_count = values[2];
-
-    if (active_count > 0.0f)
+    if (token_sums)
     {
-        error_sum[0] += loss_sum / active_count;
-        if (accuracy_sum) accuracy_sum[0] += correct_count / active_count;
+        for (int i = 0; i < 3; ++i) token_sums[i] += values[i];
+    }
+    else if (values[1] > 0.0f)
+    {
+        error_sum[0] += values[0] / values[1];
+        if (accuracy_sum) accuracy_sum[0] += values[2] / values[1];
     }
 }
 
-void accumulate_cross_entropy_3d_metrics_cuda(const float* values,
-                                              float* error_sum,
-                                              float* accuracy_sum)
+void accumulate_cross_entropy_3d_metrics_cuda(const float* values, float* error_sum,
+                                              float* accuracy_sum, double* token_sums)
 {
-    launch_single(nullptr, accumulate_cross_entropy_3d_metrics_kernel, values, error_sum, accuracy_sum);
+    launch_single(nullptr, accumulate_cross_entropy_3d_metrics_kernel, values, error_sum, accuracy_sum, token_sums);
 }
 
 template<typename T>
-__device__ __forceinline__ void l1_gradient_one(T& d, T p, float weight)
+__device__ static __forceinline__ void l1_gradient_one(T& d, T p, float weight)
 {
     const float pf = static_cast<float>(p);
     const float s = (pf > 0.0f) ? 1.0f : ((pf < 0.0f) ? -1.0f : 0.0f);
@@ -614,7 +601,7 @@ __global__ void yolo_loss_forward_kernel(
 {
     float thread_loss = 0.0f;
 
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < n_boxes; i += Index(blockDim.x) * gridDim.x)
+    for (const Index i : grid_stride(n_boxes))
     {
         const float* out = output + i * values_per_box;
         const float* tgt = target + i * values_per_box;
@@ -662,7 +649,7 @@ __global__ void yolo_loss_gradient_kernel(
     const int boxes_per_cell,
     const opennn::YoloLambdas lambdas)
 {
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < n_boxes; i += Index(blockDim.x) * gridDim.x)
+    for (const Index i : grid_stride(n_boxes))
     {
         const float* out = output + i * values_per_box;
         const float* tgt = target + i * values_per_box;
@@ -693,7 +680,7 @@ __global__ void yolo_assemble_head_target_kernel(
     const int head_offset,
     const int head_floats)
 {
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += Index(blockDim.x) * gridDim.x)
+    for (const Index i : grid_stride(n))
     {
         const Index sample = i / head_floats;
         const Index j = i - sample * head_floats;
@@ -737,20 +724,154 @@ void yolo_gradient_cuda(const float* output, const float* target, float* delta,
                        grid, boxes_per_cell, lambdas);
 }
 
+namespace
+{
+
+// The terms of launch_metric_terms as they are: a cell's loss can lie just below zero.
+struct SignedTerms
+{
+    const float* terms;
+
+    __device__ float one(const int i) const { return terms[i]; }
+    __device__ float four(const int v) const
+    {
+        const float4 x = reinterpret_cast<const float4*>(terms)[v];
+        return x.x + x.y + x.z + x.w;
+    }
+};
+
+// Byte offsets into the workspace of yolo_v8_loss_cuda, each a multiple of 16: the error, then
+// the owner keys, the predicted boxes and the 256-cell block partials of every head in turn.
+struct YoloV8Scratch
+{
+    Index keys = 16;
+    Index boxes = 0;
+    Index partials = 0;
+    Index end = 0;
+};
+
+}
+
+static YoloV8Scratch yolo_v8_scratch(const opennn::YoloV8Head* heads, const int count)
+{
+    Index cells = 0;
+    Index blocks = 0;
+    for (int h = 0; h < count; ++h)
+    {
+        const Index head_cells = Index(heads[h].batch) * heads[h].cells();
+        cells += head_cells;
+        blocks += ceil_div(head_cells, Index(block_size));
+    }
+
+    YoloV8Scratch scratch;
+    scratch.boxes = ceil_div(scratch.keys + cells * Index(sizeof(unsigned long long)), Index(16)) * 16;
+    scratch.partials = scratch.boxes + cells * Index(sizeof(opennn::DflBox));
+    scratch.end = ceil_div(scratch.partials + blocks * Index(sizeof(float)), Index(16)) * 16;
+    return scratch;
+}
+
+Index yolo_v8_workspace_bytes(const opennn::YoloV8Head* heads, const int count)
+{
+    return yolo_v8_scratch(heads, count).end;
+}
+
+static __global__ void yolo_v8_decode_kernel(const int n, const opennn::YoloV8Head head,
+                                             const float* __restrict__ output,
+                                             opennn::DflBox* __restrict__ boxes)
+{
+    for (const Index i : grid_stride(n))
+    {
+        const int cell = int(i % head.cells());
+        boxes[i] = opennn::dfl_cell_box(output + i * head.channels(), head.bins, cell % head.grid,
+                                        cell / head.grid, head.grid);
+    }
+}
+
+// A thread a target slot: its best candidates, each offered to its cell's owner key by a 64-bit
+// maximum, which leaves every key what the CPU's slot order leaves it.
+static __global__ void yolo_v8_assign_kernel(const int n, const opennn::YoloV8Head head,
+                                             const float* __restrict__ targets,
+                                             const opennn::DflBox* __restrict__ boxes,
+                                             unsigned long long* __restrict__ owners)
+{
+    for (const Index i : grid_stride(n))
+    {
+        const Index image_cells = (i / head.slots) * head.cells();
+        const int slot = int(i % head.slots);
+        const opennn::YoloTalTop top = opennn::yolo_tal_top(head, boxes + image_cells, targets + i * 5);
+        for (int k = 0; k < top.count; ++k)
+            atomicMax(owners + image_cells + opennn::yolo_tal_key_index(top.key[k]),
+                      opennn::yolo_tal_key(opennn::yolo_tal_key_iou(top.key[k]), slot));
+    }
+}
+
+// A thread a cell, every thread of the block in the reduction: the block's 256 cells add their
+// losses in a fixed order into its partial.
+static __global__ void yolo_v8_cell_kernel(const int n, const opennn::YoloV8Head head,
+                                           const float* __restrict__ output,
+                                           const float* __restrict__ targets,
+                                           const opennn::DflBox* __restrict__ boxes,
+                                           const unsigned long long* __restrict__ owners,
+                                           const opennn::YoloLambdas lambdas, const float inv_batch,
+                                           float* __restrict__ delta, float* __restrict__ partials)
+{
+    const int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    float loss = 0.0f;
+    if (i < n)
+    {
+        const Index offset = Index(i) * head.channels();
+        loss = opennn::yolo_v8_cell_loss(head, output + offset, boxes[i],
+                                         targets + Index(i / head.cells()) * head.slots * 5, owners[i],
+                                         i % head.cells(), lambdas, inv_batch, delta ? delta + offset : nullptr);
+    }
+
+    if (block_reduce_sum(loss)) partials[blockIdx.x] = loss;
+}
+
+void yolo_v8_loss_cuda(const opennn::YoloV8Head* heads, const float* const* outputs, float* const* deltas,
+                       const int count, const float* targets, void* workspace,
+                       const opennn::YoloLambdas& lambdas, float* error_sum)
+{
+    const YoloV8Scratch scratch = yolo_v8_scratch(heads, count);
+    char* const bytes = static_cast<char*>(workspace);
+    auto* owners = reinterpret_cast<unsigned long long*>(bytes + scratch.keys);
+    auto* boxes = reinterpret_cast<opennn::DflBox*>(bytes + scratch.boxes);
+    float* const partials = reinterpret_cast<float*>(bytes + scratch.partials);
+    const float inv_batch = 1.0f / float(heads[0].batch);
+
+    // The error and every owner key start at zero, the key of no owner.
+    opennn::device::set_zero_async(workspace, scratch.boxes, opennn::device::get_compute_stream());
+
+    Index blocks = 0;
+    for (int h = 0; h < count; ++h)
+    {
+        const opennn::YoloV8Head& head = heads[h];
+        const Index cells = Index(head.batch) * head.cells();
+        launch_elementwise(cells, yolo_v8_decode_kernel, head, outputs[h], boxes);
+        launch_elementwise(Index(head.batch) * head.slots, yolo_v8_assign_kernel, head, targets, boxes, owners);
+        launch_elementwise(cells, yolo_v8_cell_kernel, head, outputs[h], targets, boxes, owners, lambdas,
+                           inv_batch, deltas ? deltas[h] : nullptr, partials + blocks);
+        owners += cells;
+        boxes += cells;
+        blocks += ceil_div(cells, Index(block_size));
+    }
+
+    // A launch adds at most metric_terms_most partials, in stream order, so every run adds the same.
+    for (Index first = 0; first < blocks; first += metric_terms_most)
+        launch_metric_terms(blocks - first < metric_terms_most ? blocks - first : metric_terms_most,
+                            is_aligned<16>(partials), SignedTerms{partials + first}, inv_batch, error_sum);
+}
+
 #define INSTANTIATE(T) \
     template void binary_cross_entropy_cuda<T>(const Index, float*, const float*, const T*, const float); \
     template void binary_cross_entropy_logits_cuda<T>(const Index, float*, const float*, const T*); \
-    template bool accumulate_binary_cross_entropy_logits_cuda<T>(const Index, const float*, const T*, const float, float*); \
     template void binary_cross_entropy_gradient_cuda<T>(const Index, T*, const float*, const T*, const float, const float); \
     template void categorical_cross_entropy_cuda<T>(const Index, float*, const float*, const T*, const float, const float*, const int); \
     template void categorical_cross_entropy_gradient_cuda<T>(const Index, T*, const float*, const T*, const float); \
     template void weighted_cross_entropy_gradient_cuda<T>(const Index, T*, const float*, const T*, const float*, const int, const float); \
-    template void weighted_squared_error_cuda<T>(const Index, float*, const float*, const T*, const float, const float); \
-    template void weighted_squared_error_gradient_cuda<T>(const Index, T*, const float*, const T*, const float, const float, const float); \
     template void cross_entropy_3d_metrics_cuda<T>(const Index, const int, const T*, const float*, float*); \
     template void cross_entropy_3d_multiple_backward_cuda<T>(const Index, const int, const T*, const float*, T*, const float, const float*); \
-    template void minkowski_error_cuda<T>(const Index, float*, const float*, const T*, const float); \
-    template void minkowski_error_gradient_cuda<T>(const Index, T*, const float*, const T*, const float, const float);
+    template void minkowski_error_cuda<T>(const Index, float*, const float*, const T*, const float);
 
 OPENNN_INSTANTIATE_FLOAT_BF16(INSTANTIATE)
 #undef INSTANTIATE
@@ -762,12 +883,14 @@ __global__ void scaled_diff_kernel(const int n,
                                    const TIn* __restrict__ input,
                                    const float* __restrict__ target,
                                    const float scale,
-                                   TOut* __restrict__ output)
+                                   TOut* __restrict__ output,
+                                   float* __restrict__ residual)
 {
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += Index(blockDim.x) * gridDim.x)
+    for (const Index i : grid_stride(n))
     {
         const float d = static_cast<float>(input[i]) - target[i];
         output[i] = static_cast<TOut>(scale * d);
+        if (residual) residual[i] = d;
     }
 }
 
@@ -778,15 +901,10 @@ __global__ void binary_cross_entropy_logits_gradient_kernel(const int n,
                                                             const float scale,
                                                             TOut* __restrict__ delta)
 {
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += Index(blockDim.x) * gridDim.x)
+    for (const Index i : grid_stride(n))
     {
         const float x = static_cast<float>(logits[i]);
-        const float exponential = expf(-fabsf(x));
-        const float y = targets[i];
-        // Preserve small derivatives even when the sigmoid rounds to one.
-        const float residual = x >= 0.0f
-            ? ((1.0f - y) - y * exponential) / (1.0f + exponential)
-            : ((1.0f - y) * exponential - y) / (1.0f + exponential);
+        const float residual = binary_logit_residual(x, targets[i], expf(-fabsf(x)));
         delta[i] = static_cast<TOut>(residual * scale);
     }
 }
@@ -801,9 +919,9 @@ void binary_cross_entropy_logits_gradient_cuda(const Index n, const TIn* logits,
 
 template<typename TIn, typename TOut>
 void scaled_diff_cuda_typed(const Index n, const TIn* input, const float* target,
-                            const float scale, TOut* output)
+                            const float scale, TOut* output, float* residual)
 {
-    launch_elementwise_strided(n, scaled_diff_kernel<TIn, TOut>, input, target, scale, output);
+    launch_elementwise_strided(n, scaled_diff_kernel<TIn, TOut>, input, target, scale, output, residual);
 }
 
 template<typename TIn, typename TOut>
@@ -817,9 +935,7 @@ __global__ void mean_squared_error_metrics_gradient_kernel(
     const float inverse_batch = 1.0f / float(batch);
     float squared_sum = 0.0f;
 
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < n;
-         i += Index(blockDim.x) * gridDim.x)
+    for (const Index i : grid_stride(n))
     {
         const float difference = static_cast<float>(input[i]) - target[i];
         delta[i] = static_cast<TOut>(difference * inverse_batch);
@@ -846,8 +962,11 @@ void mean_squared_error_metrics_gradient_cuda(
 
 #define INSTANTIATE2(TIn, TOut) \
     template void binary_cross_entropy_logits_gradient_cuda<TIn, TOut>(const Index, const TIn*, const float*, float, TOut*); \
-    template void scaled_diff_cuda_typed<TIn, TOut>(const Index, const TIn*, const float*, float, TOut*); \
-    template void mean_squared_error_metrics_gradient_cuda<TIn, TOut>(const Index, const Index, const TIn*, const float*, TOut*, float*);
+    template void scaled_diff_cuda_typed<TIn, TOut>(const Index, const TIn*, const float*, float, TOut*, float*); \
+    template void mean_squared_error_metrics_gradient_cuda<TIn, TOut>(const Index, const Index, const TIn*, const float*, TOut*, float*); \
+    template void minkowski_error_gradient_cuda<TIn, TOut>(const Index, TOut*, const float*, const TIn*, const float, const float); \
+    template bool accumulate_binary_cross_entropy_logits_cuda<TIn, TOut>(Index, const float*, const TIn*, float, float*, TOut*); \
+    template void weighted_squared_error_cuda<TIn, TOut>(Index, float*, const float*, const TIn*, float, float, TOut*, float);
 
 OPENNN_INSTANTIATE_FLOAT_BF16_2(INSTANTIATE2)
 #undef INSTANTIATE2

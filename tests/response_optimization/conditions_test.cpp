@@ -3,9 +3,9 @@
 
 #include "tests/common/pch.h"
 
+#include "tests/common/test_helpers.h"
 #include "tests/response_optimization/synthetic_fixture.h"
 
-#include "opennn/core/profiler.h"
 #include "opennn/response_optimization/domain_contraction.h"
 #include "opennn/response_optimization/feasibility_repair_system.h"
 #include "opennn/response_optimization/genetic_response.h"
@@ -29,16 +29,7 @@ string driver_name(const testing::TestParamInfo<Driver>& info)
 }
 
 
-long count_network_passes(const function<void()>& run)
-{
-    const bool profiling_enabled = profiler::is_enabled();
-    profiler::set_enabled(true);
-    const long previous_calls = profiler::stats().call_count("fp:set");
-    run();
-    const long calls = profiler::stats().call_count("fp:set") - previous_calls;
-    profiler::set_enabled(profiling_enabled);
-    return calls;
-}
+using opennn_test::count_forward_passes;
 
 
 string capture_warnings(const function<void()>& run)
@@ -583,15 +574,8 @@ TEST_P(ResponseDriver, SamplingBudgetsLimitFailedRepairs)
     const auto expect_attempts = [&](const long expected)
     {
         SCOPED_TRACE(expected);
-        const bool profiling_enabled = profiler::is_enabled();
-        profiler::set_enabled(true);
-        const long previous_calls = profiler::stats().call_count("fp:set");
-
-        EXPECT_THROW(optimization->perform_response_optimization(), runtime_error);
-
-        const long calls = profiler::stats().call_count("fp:set") - previous_calls;
-        profiler::set_enabled(profiling_enabled);
-        EXPECT_EQ(calls, expected);
+        EXPECT_EQ(count_forward_passes([&] { EXPECT_THROW(optimization->perform_response_optimization(), runtime_error); }),
+                  expected);
     };
 
     expect_attempts(6);
@@ -985,17 +969,9 @@ TEST(Feasibility, InputOnlyRepairAvoidsIntermediateNetworkCalls)
         SCOPED_TRACE(succeeds);
         probe.set_feasibility_evaluations(succeeds ? 50 : 1);
 
-        const bool profiling_enabled = profiler::is_enabled();
-        profiler::set_enabled(true);
-        const long previous_calls = profiler::stats().call_count("fp:set");
-
         pair<VectorR, VectorR> result;
-        EXPECT_NO_THROW(result = probe.get_feasible_points(VectorR::Constant(1, 4.0f)));
-
-        const long calls = profiler::stats().call_count("fp:set") - previous_calls;
-        profiler::set_enabled(profiling_enabled);
-
-        EXPECT_EQ(calls, succeeds ? 1 : 0);
+        EXPECT_EQ(count_forward_passes([&] { EXPECT_NO_THROW(result = probe.get_feasible_points(VectorR::Constant(1, 4.0f))); }),
+                  succeeds ? 1 : 0);
         ASSERT_EQ(result.first.size(), succeeds ? 1 : 0);
         ASSERT_EQ(result.second.size(), succeeds ? 1 : 0);
 
@@ -1088,15 +1064,9 @@ TEST(Feasibility, RepeatedRoundedCycleStopsBeforeTheRoundBudget)
     {
         SCOPED_TRACE(rounds);
         probe.set_feasibility_rounds(rounds);
-        const bool profiling_enabled = profiler::is_enabled();
-        profiler::set_enabled(true);
-        const long previous_calls = profiler::stats().call_count("fp:set");
 
         pair<VectorR, VectorR> result;
-        EXPECT_NO_THROW(result = probe.get_feasible_points(VectorR::Zero(1)));
-
-        calls.push_back(profiler::stats().call_count("fp:set") - previous_calls);
-        profiler::set_enabled(profiling_enabled);
+        calls.push_back(count_forward_passes([&] { EXPECT_NO_THROW(result = probe.get_feasible_points(VectorR::Zero(1))); }));
         EXPECT_EQ(result.first.size(), 0);
         EXPECT_EQ(result.second.size(), 0);
     }
@@ -1674,15 +1644,17 @@ TEST(ResponseOptimizationSetup, RejectsNonFiniteSettingsAndInvalidInputBounds)
         EXPECT_THROW(optimization.set_contraction_factor(value), runtime_error);
     }
 
-    RepairProbe probe(setup.network.get());
+    auto* scaling = static_cast<Scaling*>(setup.network->get_first("Scaling"));
     for (const auto& [lower, upper] : vector<pair<float, float>>{
              {numeric_limits<float>::quiet_NaN(), 1.0f},
              {0.0f, numeric_limits<float>::infinity()}, {2.0f, 1.0f}})
-    {
-        static_cast<Scaling*>(setup.network->get_first("Scaling"))
-            ->set_descriptives(make_descriptives(1, lower, upper));
-        EXPECT_THROW(probe.calculate_domain(), runtime_error);
-    }
+        EXPECT_THROW(scaling->set_descriptives({Descriptives(lower, upper, 0.0f, 1.0f)}), runtime_error);
+
+    // Finite endpoints can still produce a non-finite width at domain construction.
+    constexpr float extreme = numeric_limits<float>::max();
+    scaling->set_descriptives({Descriptives(-extreme, extreme, 0.0f, 1.0f)});
+    RepairProbe probe(setup.network.get());
+    EXPECT_THROW(probe.calculate_domain(), runtime_error);
 }
 
 
@@ -2230,7 +2202,7 @@ bool find_generation(const Index budget_multiplier, const Index failures, const 
         set_seed(seed);
         generation.warnings = capture_warnings([&]
         {
-            generation.passes = count_network_passes([&]
+            generation.passes = count_forward_passes([&]
                 { generation.results = optimization.perform_response_optimization(); });
         });
 
@@ -2314,7 +2286,7 @@ TEST(GeneticResponse, RequiresAFeasibleInitialPopulation)
     long passes = 0;
     capture_warnings([&]
     {
-        passes = count_network_passes([&]
+        passes = count_forward_passes([&]
             { EXPECT_THROW(optimization.perform_response_optimization(), runtime_error); });
     });
     EXPECT_EQ(passes, 1);
@@ -2336,7 +2308,7 @@ TEST(GeneticResponse, EvaluatesOffspringOncePerGeneration)
         optimization.set_iterations_number(4);
 
         MatrixR results;
-        EXPECT_EQ(count_network_passes([&] { results = optimization.perform_response_optimization(); }), 5*points);
+        EXPECT_EQ(count_forward_passes([&] { results = optimization.perform_response_optimization(); }), 5*points);
         ASSERT_EQ(results.rows(), 1);
         EXPECT_TRUE(results.allFinite());
         EXPECT_GE(results(0, 0), 0.0f);
@@ -2357,7 +2329,7 @@ TEST(GeneticResponse, EvaluatesOffspringOnceWhenExtendingTheParetoFront)
     optimization.set_iterations_number(3);
 
     MatrixR results;
-    EXPECT_EQ(count_network_passes([&] { results = optimization.perform_response_optimization(); }), 49);
+    EXPECT_EQ(count_forward_passes([&] { results = optimization.perform_response_optimization(); }), 49);
     EXPECT_GT(results.rows(), 1);
     EXPECT_TRUE(results.allFinite());
     EXPECT_TRUE((results.col(0).array() >= 0.0f).all());

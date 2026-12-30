@@ -4,10 +4,12 @@
 #pragma once
 
 #include "opennn/network/layers/layer.h"
-#include "opennn/network/operators/pool3d_operator.h"
+#include "opennn/network/layers/pooling_method.h"
 
 namespace opennn
 {
+
+void average_pooling_3d_backward(const TensorView&, const TensorView&, TensorView&, SequenceLengths);
 
 class Pooling3d final : public Layer
 {
@@ -17,15 +19,22 @@ public:
               const PoolingMethod& = PoolingMethod::MaxPooling,
               const string& = "sequence_pooling_layer");
 
-    Shape get_input_shape() const noexcept override { return {sequence_length, input_features}; }
-    Shape get_output_shape() const override;
+    Shape get_output_shape() const override { return {get_input_features()}; }
 
-    Index get_sequence_length() const { return sequence_length; }
-    Index get_input_features() const { return input_features; }
+    Index get_sequence_length() const { return input_shape[0]; }
+    Index get_input_features() const { return input_shape[1]; }
 
-    PoolingMethod get_pooling_method() const { return pool3d.method; }
+    PoolingMethod get_pooling_method() const { return method; }
 
     vector<TensorSpec> get_forward_specs(Index) const override;
+
+    // Max and first-token pooling send each delta to the step they selected;
+    // only an average without exported lengths reads its input again.
+    bool backward_uses_forward_output() const noexcept override { return false; }
+    bool backward_uses_input(size_t) const noexcept override { return method == PoolingMethod::AveragePooling; }
+
+    void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
+    void back_propagate(ForwardPropagation&, BackPropagation&, size_t) const override;
 
     void set(const Shape&, const PoolingMethod&, const string&);
 
@@ -33,7 +42,7 @@ public:
 
     void apply_input_shape(const Shape& new_input_shape) override
     {
-        set(new_input_shape, pool3d.method, get_label());
+        set(new_input_shape, method, get_label());
     }
 
     void set_pooling_method(PoolingMethod);
@@ -44,10 +53,7 @@ public:
 
 private:
 
-    Index sequence_length = 0;
-    Index input_features = 0;
-
-    Pool3dOperator pool3d;
+    PoolingMethod method = PoolingMethod::MaxPooling;
 
     enum Forward { Input, MaximalIndices, Output };
 };

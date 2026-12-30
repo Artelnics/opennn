@@ -9,6 +9,8 @@
 #include "opennn/core/tensor_types.h"
 #include "opennn/dataset/image_processing.h"
 
+#include <unordered_map>
+
 namespace opennn
 {
 
@@ -34,32 +36,14 @@ static void load_mask(const filesystem::path& path,
     #pragma omp parallel for
     for (Index y = 0; y < height; ++y)
     {
-        const Index source_y = min(mask_height - 1,
-                                   static_cast<Index>(Index(y) * mask_height / height));
+        const Index source_y = y * mask_height / height;
 
         for (Index x = 0; x < width; ++x)
         {
-            const Index source_x = min(mask_width - 1,
-                                       static_cast<Index>(Index(x) * mask_width / width));
-
+            const Index source_x = x * mask_width / width;
             dst[y * width + x] = src[source_y * mask_width + source_x];
         }
     }
-}
-
-
-// A mask file is paired with its image by stem, so the two directories may use
-// different extensions: Oxford Pets ships .jpg images beside .png trimaps.
-static filesystem::path find_mask(const filesystem::path& image_path,
-                                  const vector<filesystem::path>& mask_files)
-{
-    const string stem = image_path.stem().string();
-
-    for (const filesystem::path& mask : mask_files)
-        if (mask.stem().string() == stem)
-            return mask;
-
-    return filesystem::path();
 }
 
 SegmentationDataset::SegmentationDataset(const filesystem::path& new_images_directory,
@@ -84,70 +68,49 @@ void SegmentationDataset::read_images()
     throw_if(data_path.empty(),
              "SegmentationDataset: no images directory was given.");
 
-    const vector<filesystem::path> mask_files =
-        list_files(masks_directory, is_supported_image_file);
+    // list_files is sorted. Keep the first mask for each stem even when
+    // several files with different extensions match the same image.
+    unordered_map<filesystem::path, filesystem::path> masks_by_stem;
+    for (auto& mask : list_files(masks_directory, is_supported_image_file))
+        masks_by_stem.try_emplace(mask.stem(), std::move(mask));
 
     image_paths = list_files(data_path, is_supported_image_file);
-    ranges::sort(image_paths);
 
     throw_if(image_paths.empty(),
              "SegmentationDataset: no images in folder {}.",
              data_path.string());
 
-    for (const filesystem::path& image_path : image_paths)
+    mask_paths.reserve(image_paths.size());
+    for (const auto& image_path : image_paths)
     {
-        const filesystem::path mask_path = find_mask(image_path, mask_files);
-
-        throw_if(mask_path.empty(),
+        const auto mask = masks_by_stem.find(image_path.stem());
+        throw_if(mask == masks_by_stem.end(),
                  "SegmentationDataset: no mask found for image {}.",
                  image_path.string());
 
-        mask_paths.push_back(mask_path);
+        mask_paths.push_back(mask->second);
     }
 
-    Index height   = 0;
-    Index width    = 0;
-    Index channels = 0;
-
-    if (requested_input_shape.get_rank() == 3)
-    {
-        height   = requested_input_shape[0];
-        width    = requested_input_shape[1];
-        channels = requested_input_shape[2];
-    }
-    else
+    Shape shape = requested_input_shape;
+    if (shape.get_rank() != 3)
     {
         const Tensor3 first_image = load_image(image_paths.front());
-
-        height   = first_image.dimension(0);
-        width    = first_image.dimension(1);
-        channels = first_image.dimension(2);
+        shape = {first_image.dimension(0), first_image.dimension(1), first_image.dimension(2)};
     }
 
+    const Index height = shape[0], width = shape[1], channels = shape[2];
     throw_if(height <= 0 || width <= 0 || channels <= 0,
              "SegmentationDataset: image dimensions must be positive.");
 
     const Index samples_number = ssize(image_paths);
-    const Index image_pixels = height * width * channels;
-    const Index mask_pixels  = height * width;
-
-    input_shape  = { height, width, channels };
+    input_shape = shape;
     target_shape = { height, width, 1 };
+    const Index image_pixels = input_shape.size();
+    const Index mask_pixels = target_shape.size();
 
-    variables.assign(2, Variable());
-
-    Variable& image_variable = variables[0];
-    image_variable.name = "image";
-    image_variable.type = VariableType::Numeric;
-    image_variable.role = VariableRole::Input;
-    image_variable.features = image_pixels;
-
-    Variable& mask_variable = variables[1];
-    mask_variable.name = "mask";
-    mask_variable.type = VariableType::Binary;
-    mask_variable.role = VariableRole::Target;
-    mask_variable.features = mask_pixels;
-    mask_variable.scaler = ScalerMethod::None;
+    variables = {{"image", "Input"}, {"mask", "Target", VariableType::Binary, "None"}};
+    variables[0].features = image_pixels;
+    variables[1].features = mask_pixels;
 
     data.resize(samples_number, image_pixels + mask_pixels);
     sample_roles.assign(size_t(samples_number), SampleRole::Training);
@@ -195,37 +158,16 @@ void SegmentationDataset::read_images()
              << " samples of " << height << "x" << width << "x" << channels << " loaded.\n";
 }
 
-void SegmentationDataset::fill_inputs(const vector<Index>& sample_indices,
-                                      const vector<Index>& input_indices,
-                                      float* input_data,
-                                      FillMode,
-                                      ColumnContiguity column_contiguity) const
-{
-    fill_tensor_data(data, sample_indices, input_indices,
-                     span<float>(input_data, size_t(input_indices.size() * ssize(sample_indices))),
-                     column_contiguity);
-}
-
-void SegmentationDataset::fill_targets(const vector<Index>& sample_indices,
-                                       const vector<Index>& target_indices,
-                                       float* target_data,
-                                       FillMode,
-                                       ColumnContiguity column_contiguity) const
-{
-    fill_tensor_data(data, sample_indices, target_indices,
-                     span<float>(target_data, size_t(target_indices.size() * ssize(sample_indices))),
-                     column_contiguity);
-}
-
 // Accumulate per-channel min/max/mean/std over `samples` rows of `mat`.
 // Layout: each row has H*W*C image values (HWC order) followed by mask values
 // (which are ignored here). Returns C descriptives.
 static FeatureScaling channel_stats(const MatrixR& mat,
                                     const vector<Index>& samples,
-                                    Index H, Index W, Index C,
-                                    const FeatureScaling& reference)
+                                    const Shape& shape,
+                                    FeatureScaling fs)
 {
-    const Index pixels = H * W;
+    const Index pixels = shape[0] * shape[1];
+    const Index C = shape[2];
     const Index n      = ssize(samples) * pixels;
 
     vector<double> sum(size_t(C), 0.0), sum_sq(size_t(C), 0.0);
@@ -246,11 +188,7 @@ static FeatureScaling channel_stats(const MatrixR& mat,
             }
     }
 
-    FeatureScaling fs;
     fs.descriptives.resize(size_t(C));
-    fs.scalers      = reference.scalers;
-    fs.min_range    = reference.min_range;
-    fs.max_range    = reference.max_range;
 
     for (Index c = 0; c < C; ++c)
     {
@@ -293,7 +231,7 @@ FeatureScaling SegmentationDataset::prepare_training_scaling(
 
     vector<Index> samples = get_sample_indices(SampleRole::Training);
     if (samples.empty()) samples = get_used_sample_indices();
-    return channel_stats(data, samples, input_shape[0], input_shape[1], input_shape[2], effective);
+    return channel_stats(data, samples, input_shape, std::move(effective));
 }
 
 FeatureScaling SegmentationDataset::calculate_used_feature_scaling(VariableRole role) const
@@ -314,9 +252,7 @@ FeatureScaling SegmentationDataset::calculate_used_feature_scaling(VariableRole 
     reference.scalers.assign(size_t(input_shape[2]),
                              variables.empty() ? ScalerMethod::None
                                                : variables[0].get_scaler_type());
-    return channel_stats(data, samples,
-                         input_shape[0], input_shape[1], input_shape[2],
-                         reference);
+    return channel_stats(data, samples, input_shape, std::move(reference));
 }
 
 void SegmentationDataset::to_JSON(Json& json) const

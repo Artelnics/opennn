@@ -24,45 +24,46 @@ TEST(BatchTest, FreshCpuBatchUsesConfiguredDevice)
     EXPECT_EQ(batch.input.buffer.byte_size(), 2 * 3 * Index(sizeof(float)));
 }
 
-TEST(BatchTest, ValidationQueueIsDerivedFromPoolOwnership)
+TEST(BatchTest, ReusingBatchRespectsReorderedColumns)
 {
-    BatchPools pools;
+    TabularDataset dataset(2, {3}, {1});
+    MatrixR data(2, 4);
+    data << 10, 11, 12, 13, 20, 21, 22, 23;
+    dataset.set_data(data);
+    Batch batch(2, &dataset, {Device::CPU, Type::FP32, 0});
+    FeatureSelection features = dataset.get_feature_selection();
+    batch.fill({1, 0}, features);
+    std::swap(features.inputs[1], features.inputs[2]);
+    batch.fill({1, 0}, features);
 
-    EXPECT_EQ(&pools.validation_queue(), &pools.training_empty_queue);
+    MatrixR expected(2, 3);
+    expected << 20, 22, 21, 10, 12, 11;
+    EXPECT_EQ(batch.get_inputs().front().as_matrix(), expected);
 
-    pools.validation_pool.emplace_back();
-    EXPECT_EQ(&pools.validation_queue(), &pools.validation_empty_queue);
+    features.inputs.push_back(1);
+    EXPECT_THROW(batch.fill({1, 0}, features), runtime_error);
 }
 
-TEST(BatchTest, PrefetchSessionPublishesBatchesWithoutPointerSentinels)
+TEST(BatchTest, ReconfiguringBatchRemovesThePreviousDecoder)
 {
     TabularDataset dataset(2, {3}, {1});
     const EffectiveConfig config{Device::CPU, Type::FP32, 0};
+    dataset.set_shape(VariableRole::Decoder, {2});
     Batch batch(2, &dataset, config);
-    ThreadSafeQueue<Batch*> queue;
-    BatchPrefetchSession session(queue, 1);
+    ASSERT_EQ(batch.get_inputs().size(), 2u);
+    EXPECT_EQ(batch.get_inputs().front().get_shape(), (Shape{2, 2}));
 
-    EXPECT_TRUE(session.publish(0, &batch));
+    dataset.set_shape(VariableRole::Decoder, {});
+    batch.set(1, &dataset, config);
+    ASSERT_EQ(batch.get_inputs().size(), 1u);
+    EXPECT_EQ(batch.get_inputs().front().get_shape(), (Shape{1, 3}));
+    EXPECT_EQ(batch.get_targets().get_shape(), (Shape{1, 1}));
+    EXPECT_FALSE(batch.decoder.has_data());
 
-    EXPECT_EQ(session.wait(0), &batch);
-}
-
-TEST(BatchTest, PrefetchSessionWakesWaitersWithTheWorkerError)
-{
-    ThreadSafeQueue<Batch*> queue;
-    BatchPrefetchSession session(queue, 1);
-
-    try
-    {
-        throw runtime_error("prefetch failed");
-    }
-    catch (...)
-    {
-        session.capture_current_exception();
-    }
-
-    EXPECT_FALSE(session.publish(0, nullptr));
-    EXPECT_THROW(session.wait(0), runtime_error);
+    dataset.set_shape(VariableRole::Decoder, {1, 1, 1, 1});
+    EXPECT_THROW(batch.set(2, &dataset, config), runtime_error);
+    EXPECT_TRUE(batch.get_inputs().empty());
+    EXPECT_TRUE(batch.get_targets().get_shape().empty());
 }
 
 namespace
@@ -75,43 +76,91 @@ public:
     void fill_batch(Batch& batch, const vector<Index>& indices,
                     const FeatureSelection& features, FillMode mode) const override
     {
+        fill_thread = this_thread::get_id();
         threads_seen = omp_get_max_threads();
         if (fail) throw runtime_error("test fill failure");
         TabularDataset::fill_batch(batch, indices, features, mode);
     }
+    mutable thread::id fill_thread;
     mutable int threads_seen = 0;
     bool fail = false;
 };
 
 }
 
-TEST(BatchTest, PrefetchReturnsBatchToQueueWhenFillThrows)
+TEST(BatchTest, SingleBatchFillsOnCallerAndSharesStorageWithPrefetch)
 {
     ThreadRecordingDataset dataset;
-    dataset.fail = true;
     const auto features = dataset.get_feature_selection();
-    const vector<vector<Index>> batches{{0, 1}};
-    Batch batch(2, &dataset, {Device::CPU, Type::FP32, 0});
-    ThreadSafeQueue<Batch*> queue;
-    queue.push(&batch);
+    const vector<vector<Index>> batches{{0}, {1}};
+    const auto first = span<const vector<Index>>(batches).first(1);
+    BatchPools pool;
+    pool.host.push_back(make_unique<Batch>(1, &dataset, EffectiveConfig{Device::CPU, Type::FP32, 0}));
+    for (const FillMode mode : {FillMode::Training, FillMode::Validation})
     {
-        BatchPrefetchSession session(queue, batches, features, FillMode::Training, 1);
-        try
         {
-            session.wait(0);
-            FAIL() << "Expected the fill error from the prefetch worker";
+            BatchPrefetchSession session(pool, first, features, mode, 2);
+            Batch* batch = session.wait(0);
+            EXPECT_EQ(batch, pool.host.front().get());
+            EXPECT_EQ(dataset.fill_thread, this_thread::get_id());
+            session.release(batch);
         }
-        catch (const runtime_error& error)
         {
-            EXPECT_STREQ(error.what(), "test fill failure");
+            BatchPrefetchSession session(pool, batches, features, mode, 1);
+            for (Index i = 0; i < 2; ++i)
+            {
+                Batch* batch = session.wait(i);
+                EXPECT_EQ(batch, pool.host.front().get());
+                EXPECT_NE(dataset.fill_thread, this_thread::get_id());
+                session.release(batch);
+            }
         }
     }
+}
 
-    queue.close();
-    Batch* returned = nullptr;
-    ASSERT_TRUE(queue.wait_pop(returned));
-    EXPECT_EQ(returned, &batch);
-    EXPECT_FALSE(queue.wait_pop(returned));
+TEST(BatchTest, PrefetchSessionWakesWaitersWithTheWorkerError)
+{
+    ThreadRecordingDataset dataset;
+    const auto features = dataset.get_feature_selection();
+    const vector<vector<Index>> batches{{0}, {1}};
+    BatchPools pool;
+    pool.host.push_back(make_unique<Batch>(1, &dataset, EffectiveConfig{Device::CPU, Type::FP32, 0}));
+    dataset.fail = true;
+    {
+        BatchPrefetchSession session(pool, batches, features, FillMode::Training, 1);
+        // A failure in batch zero must also wake a consumer waiting for a later batch.
+        for (Index i : {1, 0})
+        {
+            try
+            {
+                session.wait(i);
+                FAIL() << "Expected the fill error from the prefetch worker";
+            }
+            catch (const runtime_error& error)
+            {
+                EXPECT_STREQ(error.what(), "test fill failure");
+            }
+        }
+    }
+    EXPECT_EQ(pool.host.front()->input.column_contiguity, ColumnContiguity::Unknown);
+    const auto first = span<const vector<Index>>(batches).first(1);
+    EXPECT_THROW(BatchPrefetchSession(pool, first, features, FillMode::Training, 0), runtime_error);
+    dataset.fail = false;
+    BatchPrefetchSession retry(pool, batches, features, FillMode::Training, 1);
+    EXPECT_EQ(retry.wait(0), pool.host.front().get());
+    // An early return must also stop the worker waiting for the only buffer.
+}
+
+TEST(BatchTest, PrefetchReportsTimingFailureBeforePublishing)
+{
+    ThreadRecordingDataset dataset;
+    const auto features = dataset.get_feature_selection();
+    const vector<vector<Index>> batches{{0}, {1}};
+    BatchPools pool;
+    pool.host.push_back(make_unique<Batch>(1, &dataset, EffectiveConfig{Device::CPU, Type::FP32, 0}));
+    BatchPrefetchSession session(pool, batches, features, FillMode::Training, 1,
+                                 [](auto, auto) { throw runtime_error("timing failed"); });
+    EXPECT_THROW(session.wait(0), runtime_error);
 }
 
 TEST(BatchTest, PrefetchWorkersDeliverBatchesInIterationOrder)
@@ -123,20 +172,19 @@ TEST(BatchTest, PrefetchWorkersDeliverBatchesInIterationOrder)
     const auto features = dataset.get_feature_selection();
     const vector<vector<Index>> batches{{3}, {1}, {0}, {2}};
     const EffectiveConfig config{Device::CPU, Type::FP32, 0};
-    Batch first(1, &dataset, config), second(1, &dataset, config);
-    ThreadSafeQueue<Batch*> queue;
-    queue.push(&first);
-    queue.push(&second);
+    BatchPools pool;
+    for (int i = 0; i < 2; ++i) pool.host.push_back(make_unique<Batch>(1, &dataset, config));
     atomic<int> fills{0};
     {
-        BatchPrefetchSession session(queue, batches, features, FillMode::Validation, 2,
+        BatchPrefetchSession session(pool, batches, features, FillMode::Validation, 2,
                                      [&](auto, auto) { ++fills; });
         for (Index i = 0; i < Index(batches.size()); ++i)
         {
             Batch* batch = session.wait(i);
             ASSERT_NE(batch, nullptr);
+            EXPECT_EQ(batch->input.column_contiguity, ColumnContiguity::Unknown);
             EXPECT_EQ(*batch->get_inputs().front().as<float>(), data(batches[size_t(i)][0], 0));
-            queue.push(batch);
+            session.release(batch);
         }
     }
     EXPECT_EQ(fills.load(), 4);
@@ -192,8 +240,17 @@ TEST(BatchTest, DatasetMutationsRefreshCudaBatches)
     MatrixR first(2, 2);
     first << 1.0f, 10.0f, 2.0f, 20.0f;
     dataset.set_data(first);
+    Batch staged(2, &dataset, {Device::CUDA, Type::FP32, 0}, true);
     dataset.enable_device_residency();
     ASSERT_TRUE(dataset.is_device_resident());
+    staged.fill({1, 0}, dataset.get_feature_selection());
+    EXPECT_FALSE(staged.device_gather);
+    EXPECT_EQ(staged.input.host.as<float>()[0], 2.0f);
+    EXPECT_EQ(staged.target.host.as<float>()[0], 20.0f);
+    Batch resident(2, &dataset, {Device::CUDA, Type::FP32, 0}, true);
+    auto invalid = dataset.get_feature_selection();
+    invalid.inputs[0] = 2;
+    EXPECT_THROW(resident.fill({0, 1}, invalid), runtime_error);
 
     const MatrixR replacement = 100.0f * first;
     dataset.set_data(replacement);
@@ -310,6 +367,9 @@ TEST(BatchTest, CudaDeviceOnlyBatchReceivesUploadsWithoutHostStaging)
                            device::CopyKind::DeviceToHost, stream);
         device::synchronize(stream);
         EXPECT_EQ(values, (std::array<float, 4>{1.0f, 2.0f, 10.0f, 20.0f}));
+        staged.set(2, &dataset, config, BatchStorage::DeviceOnly);
+        EXPECT_FALSE(staged.input.host || staged.target.host || staged.input_host_bf16);
+        EXPECT_THROW(staged.fill({0, 1}, features), runtime_error);
     }
 }
 

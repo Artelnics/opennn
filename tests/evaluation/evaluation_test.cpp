@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
 #include "tests/common/pch.h"
+#include "tests/common/test_helpers.h"
 #include "gtest/gtest.h"
 #include <array>
 
@@ -111,6 +112,60 @@ TEST(Evaluation, BatchedInferenceReadsTargetsOnceAndPreservesSampleOrderAndShape
         EXPECT_LE((outputs - expected_outputs).cwiseAbs().maxCoeff(), precision == Type::BF16 ? 0.03f : 1.0e-5f);
         EXPECT_EQ(dataset.target_batches, (vector<vector<Index>>{{0, 2, 3}, {4, 6, 7}, {8}}));
         EXPECT_EQ(dataset.target_modes, (vector<FillMode>(3, FillMode::Inference)));
+    }
+}
+
+TEST(Evaluation, BinaryAnalysisSharesOneInferencePassAcrossMetricsAndCurves)
+{
+    const vector<Index> selected{0, 2, 3, 5, 6};
+    MatrixR data(7, 2);
+    data << 0.75f, 1, 0, 0, 0.75f, 0, 0.625f, 1,
+            1, 1, 0.375f, 0.625f, 0.125f, 0;
+    const MatrixR scores = data(selected, Eigen::seqN(0, 1));
+    const MatrixR targets = data(selected, Eigen::seqN(1, 1));
+    // Classification uses the supplied threshold. Ranking still counts targets >= 0.5.
+    constexpr float threshold = 0.75f;
+
+    for (Device backend : {Device::CPU, Device::CUDA})
+    {
+        if (backend == Device::CUDA && !device::has_cuda_device()) continue;
+        SCOPED_TRACE(backend == Device::CPU ? "CPU" : "CUDA");
+        CountingEvaluationDataset dataset(7, {1}, {1});
+        dataset.set_data(data);
+        dataset.set_sample_roles(SampleRole::None);
+        dataset.set_sample_roles(selected, "Testing");
+        Network network;
+        auto identity = make_unique<opennn::Dense>(Shape{1}, Shape{1}, "Identity");
+        identity->set_use_bias(false);
+        network.add_layer(std::move(identity));
+        network.compile(backend);
+        network.get_parameters_map().setOnes();
+        if (network.is_gpu()) network.copy_parameters_device();
+        Evaluation evaluation(&network, &dataset);
+        evaluation.set_batch_size(2);
+
+        // A CUDA build without a device can run CPU inference but cannot profile GPU events.
+        optional<opennn_test::ScopedProfiler> profile;
+        if (!device::is_cuda_build() || device::has_cuda_device()) profile.emplace();
+        const string key = "fwd:" + network.get_layer(0)->get_name();
+        const long before = profiler::stats().call_count(key);
+        const auto report = evaluation.perform_binary_classification_analysis(threshold);
+        if (profile) EXPECT_EQ(profiler::stats().call_count(key) - before, 3);
+        EXPECT_EQ(dataset.target_batches, (vector<vector<Index>>{{0, 2}, {3, 5}, {6}}));
+        EXPECT_EQ(dataset.target_modes, (vector<FillMode>(3, FillMode::Inference)));
+
+        EXPECT_EQ(report.confusion, evaluation.calculate_confusion(targets, scores, threshold));
+        EXPECT_EQ(report.metrics, evaluation.calculate_binary_classification_tests(targets, scores, threshold));
+        EXPECT_FLOAT_EQ(report.metrics(Evaluation::Accuracy), 0.6f);
+        const MatrixR roc = evaluation.calculate_roc_curve(targets, scores);
+        EXPECT_EQ(report.roc_curve, roc);
+        EXPECT_FLOAT_EQ(report.area_under_curve, evaluation.calculate_area_under_curve(roc));
+        EXPECT_FLOAT_EQ(report.confidence_limit, evaluation.calculate_area_under_curve_confidence_limit(targets, scores));
+        EXPECT_FLOAT_EQ(report.optimal_threshold, evaluation.calculate_optimal_threshold(roc));
+        const MatrixR gain = evaluation.calculate_cumulative_gain(targets, scores);
+        EXPECT_EQ(report.cumulative_gain, gain);
+        EXPECT_FLOAT_EQ(report.cumulative_gain(4, 1), 1.0f / 3);
+        EXPECT_EQ(report.lift_chart, evaluation.calculate_lift_chart(gain));
     }
 }
 
@@ -426,6 +481,45 @@ TEST(Evaluation, AnomalyThresholdRejectsInvalidNumbers)
     EXPECT_THROW(evaluation.calculate_anomaly_threshold(statistics, 2.0f), runtime_error);
 }
 
+TEST(Evaluation, ClassificationErrorsFollowOutputWidthAndUseTrainingClassWeights)
+{
+    for (const Index width : {1, 2})
+    {
+        SCOPED_TRACE(width);
+        TabularDataset dataset(5, {width}, {width});
+        MatrixR data(5, 2 * width);
+        if (width == 1)
+            data << 0, 0, 0, 0, 1, 1, 0.25f, 0, 0.75f, 1;
+        else
+            data << 0, 1, 0, 1, 0, 1, 0, 1, 1, 0, 1, 0,
+                    0.25f, 0.75f, 0, 1, 0.75f, 0.25f, 1, 0;
+        dataset.set_data(data);
+        dataset.set_sample_roles(SampleRole::Training);
+        dataset.set_sample_roles({3, 4}, SampleRole::Testing);
+
+        Network network;
+        auto identity = make_unique<opennn::Dense>(Shape{width}, Shape{width}, "Identity");
+        identity->set_use_bias(false);
+        network.add_layer(std::move(identity));
+        network.compile(Device::CPU);
+        network.get_parameters_map().setZero();
+        network.get_parameters_map()(0) = 1.0f;
+        if (width == 2) network.get_parameters_map()(3) = 1.0f;
+
+        Evaluation evaluation(&network, &dataset);
+        const VectorR errors = evaluation.calculate_classification_errors("Testing");
+        const VectorR regression = evaluation.calculate_errors("Testing");
+        ASSERT_EQ(errors.size(), width == 1 ? 6 : 5);
+        EXPECT_EQ(width == 1 ? evaluation.calculate_binary_classification_errors("Testing")
+                             : evaluation.calculate_multiple_classification_errors("Testing"), errors);
+        EXPECT_EQ(errors.head(4), regression.head(4));
+        EXPECT_FLOAT_EQ(errors(0), float(width) * 0.125f);
+        EXPECT_FLOAT_EQ(regression(4), float(width) * 0.125f);
+        EXPECT_NEAR(errors(4), -log(0.75f + EPSILON), 1.0e-6f);
+        if (width == 1) EXPECT_FLOAT_EQ(errors(5), 0.09375f);
+    }
+}
+
 TEST(Evaluation, BinaryClassificationTestsFromData)
 {
     MatrixR targets(4, 1);
@@ -437,11 +531,11 @@ TEST(Evaluation, BinaryClassificationTestsFromData)
     Evaluation evaluation;
     const VectorR tests = evaluation.calculate_binary_classification_tests(targets, predictions);
 
-    EXPECT_FLOAT_EQ(tests(0), 0.5f);
-    EXPECT_FLOAT_EQ(tests(2), 0.5f);
-    EXPECT_FLOAT_EQ(tests(3), 0.5f);
-    EXPECT_FLOAT_EQ(tests(4), 0.5f);
-    EXPECT_FLOAT_EQ(tests(7), 0.5f);
+    EXPECT_FLOAT_EQ(tests(Evaluation::Accuracy), 0.5f);
+    EXPECT_FLOAT_EQ(tests(Evaluation::Sensitivity), 0.5f);
+    EXPECT_FLOAT_EQ(tests(Evaluation::Specificity), 0.5f);
+    EXPECT_FLOAT_EQ(tests(Evaluation::Precision), 0.5f);
+    EXPECT_FLOAT_EQ(tests(Evaluation::F1Score), 0.5f);
 }
 
 TEST(Evaluation, BinaryMetricsPreserveAllFieldsAndDegenerateConventions)
@@ -473,6 +567,10 @@ TEST(Evaluation, BinaryMetricsPreserveAllFieldsAndDegenerateConventions)
                 outputs(row, 0) = cell < 2 ? 1.0f : 0.0f;
             }
         const VectorR actual = evaluation.calculate_binary_classification_tests(targets, outputs);
+        const MatrixI confusion = evaluation.calculate_confusion(targets, outputs);
+        EXPECT_EQ(evaluation.calculate_binary_classification_tests(confusion), actual);
+        const MatrixI counts = confusion.topLeftCorner(2, 2);
+        EXPECT_EQ(evaluation.calculate_binary_classification_tests(counts), actual);
         ASSERT_EQ(actual.size(), 15);
         for (Index metric = 0; metric < actual.size(); ++metric)
             EXPECT_NEAR(actual(metric), test.expected[size_t(metric)], 1.0e-6f) << "metric " << metric;
@@ -486,8 +584,8 @@ TEST(Evaluation, BinaryMetricsIgnoreOrderingAndReplicationAtCustomThreshold)
     outputs << 0.3f, 0.3f, 0.3f, 0.3f, 0.3f, 0, 0, 0, 0, 0;
     Evaluation evaluation;
     const VectorR expected = evaluation.calculate_binary_classification_tests(targets, outputs, 0.3f);
-    EXPECT_FLOAT_EQ(expected(0), 0.7f);
-    EXPECT_NEAR(expected(6), 0.375f, 1.0e-6f);
+    EXPECT_FLOAT_EQ(expected(Evaluation::Accuracy), 0.7f);
+    EXPECT_NEAR(expected(Evaluation::NegativeLikelihoodRatio), 0.375f, 1.0e-6f);
 
     MatrixR repeated_targets(30, 1), repeated_outputs(30, 1);
     for (Index row = 0; row < 30; ++row)
@@ -535,7 +633,10 @@ TEST(Evaluation, ClassificationRejectsMismatchedShapesAndSampleIndices)
     EXPECT_THROW(evaluation.calculate_confusion(binary, MatrixR::Zero(1, 1)), runtime_error);
     EXPECT_THROW(evaluation.calculate_confusion(binary, MatrixR::Zero(2, 2)), runtime_error);
     EXPECT_THROW(evaluation.calculate_confusion(MatrixR(2, 0), MatrixR(2, 0)), runtime_error);
-    EXPECT_THROW(evaluation.calculate_true_positive_samples(binary, binary, {1}, 0.5f), runtime_error);
+    EXPECT_THROW(evaluation.calculate_binary_classification_rates(binary, binary, {1}, 0.5f), runtime_error);
+    EXPECT_THROW(evaluation.calculate_binary_classification_tests(MatrixI::Zero(1, 1)), runtime_error);
+    EXPECT_THROW(evaluation.calculate_binary_classification_tests(MatrixI::Constant(2, 2, -1)), runtime_error);
+    EXPECT_THROW(evaluation.perform_binary_classification_analysis(binary, MatrixR::Zero(1, 1)), runtime_error);
     EXPECT_THROW(evaluation.calculate_multiple_classification_rates(MatrixR::Zero(2, 2),
                  MatrixR::Zero(2, 2), {1}), runtime_error);
     EXPECT_THROW(evaluation.calculate_multiple_classification_rates(MatrixR::Zero(2, 2),
@@ -583,6 +684,56 @@ TEST(Evaluation, GainAndLiftKeepStableTiesAndTwentyBuckets)
     EXPECT_FLOAT_EQ(reordered_gain(8, 1), 1.0f / 3);
     EXPECT_THROW(evaluation.calculate_cumulative_gain(MatrixR::Zero(5, 1), scores), runtime_error);
     EXPECT_FLOAT_EQ(evaluation.calculate_cumulative_gain(MatrixR::Ones(5, 1), scores)(20, 1), 1.0f);
+
+    // Finite ties keep their original order, followed by NaNs in source order.
+    targets << 1, 0, 1, 0, 1;
+    scores << QUIET_NAN, 0.5f, 0.5f, QUIET_NAN, 0.1f;
+    const MatrixR nan_gain = evaluation.calculate_cumulative_gain(targets, scores);
+    EXPECT_FLOAT_EQ(nan_gain(4, 1), 0.0f);
+    EXPECT_FLOAT_EQ(nan_gain(8, 1), 1.0f / 3);
+    EXPECT_FLOAT_EQ(nan_gain(12, 1), 2.0f / 3);
+    EXPECT_FLOAT_EQ(nan_gain(16, 1), 1.0f);
+}
+
+TEST(Evaluation, NeuralDesignerRocAndLiftNamesAnalyzeTheTestingSamples)
+{
+    // The identity network scores each sample with its input. Samples 0, 2 and 4 are positive.
+    TabularDataset dataset(6, {1}, {1});
+    MatrixR data(6, 2);
+    data << 0.9f, 1, 0.2f, 0, 0.6f, 1, 0.7f, 0, 0.6f, 1, 0.1f, 0;
+    dataset.set_data(data);
+    dataset.set_sample_roles(SampleRole::Testing);
+    Network network;
+    auto identity = make_unique<opennn::Dense>(Shape{1}, Shape{1}, "Identity");
+    identity->set_use_bias(false);
+    network.add_layer(std::move(identity));
+    network.compile(Device::CPU);
+    network.get_parameters_map().setOnes();
+    Evaluation evaluation(&network, &dataset);
+
+    const auto [targets, scores] = evaluation.get_targets_and_outputs("Testing");
+    const Evaluation::RocAnalysis roc = evaluation.perform_roc_analysis();
+    const MatrixR curve = evaluation.calculate_roc_curve(targets, scores);
+    EXPECT_EQ(roc.roc_curve, curve);
+    EXPECT_NEAR(roc.area_under_curve, 7.0f / 9, 1.0e-6f);
+    EXPECT_FLOAT_EQ(roc.area_under_curve, evaluation.calculate_area_under_curve(curve));
+    EXPECT_FLOAT_EQ(roc.confidence_limit, evaluation.calculate_area_under_curve_confidence_limit(targets, scores));
+    EXPECT_FLOAT_EQ(roc.optimal_threshold, evaluation.calculate_optimal_threshold(curve));
+    EXPECT_EQ(evaluation.perform_lift_chart_analysis(),
+              evaluation.calculate_lift_chart(evaluation.calculate_cumulative_gain(targets, scores)));
+
+    // Positive testing samples alone have a lift chart but no ROC curve.
+    dataset.set_sample_roles(SampleRole::Training);
+    dataset.set_sample_roles({0, 2, 4}, SampleRole::Testing);
+    EXPECT_THROW(evaluation.perform_roc_analysis(), runtime_error);
+    const auto [positive_targets, positive_scores] = evaluation.get_targets_and_outputs("Testing");
+    const MatrixR lift = evaluation.perform_lift_chart_analysis();
+    EXPECT_EQ(lift, evaluation.calculate_lift_chart(
+        evaluation.calculate_cumulative_gain(positive_targets, positive_scores)));
+    ASSERT_EQ(lift.rows(), 21);
+    EXPECT_FLOAT_EQ(lift(6, 1), 0.0f);
+    EXPECT_FLOAT_EQ(lift(7, 1), (1.0f / 3) / 0.35f);
+    EXPECT_FLOAT_EQ(lift(20, 1), 1.0f);
 }
 
 TEST(Evaluation, Confusion)
@@ -718,6 +869,9 @@ TEST(Evaluation, RocExactScoresAndTies)
     {
         scores.col(0) = values;
         const MatrixR curve = evaluation.calculate_roc_curve(targets, scores);
+        const auto report = evaluation.perform_binary_classification_analysis(targets, scores);
+        EXPECT_EQ(report.roc_curve, curve);
+        EXPECT_EQ(report.cumulative_gain, evaluation.calculate_cumulative_gain(targets, scores));
         double wins = 0;
         for(Index p = 2; p < 4; ++p)
             for(Index n = 0; n < 2; ++n)
@@ -754,8 +908,10 @@ TEST(Evaluation, RocRejectsInvalidData)
     EXPECT_THROW(evaluation.calculate_roc_curve(targets, MatrixR::Zero(3, 1)), runtime_error);
     EXPECT_THROW(evaluation.calculate_roc_curve(targets, MatrixR::Zero(2, 2)), runtime_error);
     EXPECT_THROW(evaluation.calculate_roc_curve(MatrixR::Zero(2, 1), scores), runtime_error);
+    EXPECT_THROW(evaluation.perform_binary_classification_analysis(MatrixR::Zero(2, 1), scores), runtime_error);
     scores(0, 0) = numeric_limits<float>::quiet_NaN();
     EXPECT_THROW(evaluation.calculate_roc_curve(targets, scores), runtime_error);
+    EXPECT_THROW(evaluation.perform_binary_classification_analysis(targets, scores), runtime_error);
     scores(0, 0) = numeric_limits<float>::infinity();
     EXPECT_THROW(evaluation.calculate_roc_curve(targets, scores), runtime_error);
 }
@@ -933,11 +1089,9 @@ TEST(Evaluation, BinarySampleGroupsPreserveThresholdAndSourceIndices)
     vector<Index> sample_indices{42, 7, 101, 13, 88, 6};
     const auto groups = [&]
     {
-        return std::array<vector<Index>, 4>{
-            evaluation.calculate_true_positive_samples(targets, outputs, sample_indices, 0.5f),
-            evaluation.calculate_false_positive_samples(targets, outputs, sample_indices, 0.5f),
-            evaluation.calculate_false_negative_samples(targets, outputs, sample_indices, 0.5f),
-            evaluation.calculate_true_negative_samples(targets, outputs, sample_indices, 0.5f)};
+        const auto rates = evaluation.calculate_binary_classification_rates(targets, outputs, sample_indices, 0.5f);
+        return std::array{rates.true_positives_indices, rates.false_positives_indices,
+                          rates.false_negatives_indices, rates.true_negatives_indices};
     };
     const auto actual = groups();
     EXPECT_EQ(actual[0], (vector<Index>{42}));

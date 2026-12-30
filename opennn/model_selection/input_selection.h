@@ -91,7 +91,8 @@ struct InputSelectionResult
 
     void print() const;
 
-    VectorR optimal_parameters;
+    VectorR optimal_parameters, optimal_states;
+    Index refit_epochs = 0;
 
     VectorR training_error_history;
 

@@ -2,18 +2,16 @@
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
 #include "opennn/network/layers/addition_layer.h"
+#include "opennn/core/json.h"
 #include "opennn/network/layers/layer_registry.h"
-#include "opennn/core/tensor_operations.h"
-#include "opennn/network/forward_propagation.h"
-#include "opennn/network/back_propagation.h"
 
 namespace opennn
 {
 
-void AdditionOperator::forward_propagate(ForwardPropagation& forward_propagation, size_t layer, ForwardPropagationMode)
+void Addition::forward_propagate(ForwardPropagation& fp, size_t layer, ForwardPropagationMode)
 {
-    const vector<TensorView>& inputs = get_inputs(forward_propagation, layer);
-    TensorView& output               = get_output(forward_propagation, layer);
+    const vector<TensorView>& inputs = fp.inputs[layer];
+    TensorView& output = fp.slots[layer][Output];
 
     add(inputs[0], inputs[1], output);
 
@@ -21,23 +19,23 @@ void AdditionOperator::forward_propagate(ForwardPropagation& forward_propagation
         add(output, inputs[i], output);
 }
 
-void AdditionOperator::back_propagate(ForwardPropagation&, BackPropagation& back_propagation, size_t layer) const
+void Addition::back_propagate(ForwardPropagation&, BackPropagation& bp, size_t layer) const
 {
-    const TensorView& output_delta = get_output_delta(back_propagation, layer);
+    const TensorView& output_delta = bp.output_deltas[layer];
+    const void* written = nullptr;
 
-    for (size_t i = 0; i < input_delta_slots.size(); ++i)
-    {
-        TensorView& input_delta = get_input_delta(back_propagation, layer, i);
-        if (!input_delta.empty())
+    // Two inputs given one delta take a single copy.
+    for (TensorView& input_delta : span(bp.slots[layer]).subspan(InputDelta))
+        if (!input_delta.empty() && input_delta.get_data() != written)
+        {
             copy(output_delta, input_delta);
-    }
+            written = input_delta.get_data();
+        }
 }
 
 Addition::Addition(const Shape& new_input_shape, const string& new_name, Index new_inputs_number)
     : Layer(LayerType::Addition)
 {
-    operators = {&add};
-
     set(new_input_shape, new_name, new_inputs_number);
 }
 
@@ -48,25 +46,17 @@ vector<TensorSpec> Addition::get_backward_specs(Index batch_size) const
 
 void Addition::set(const Shape& new_input_shape, const string& new_label, Index new_inputs_number)
 {
-    check_input_rank(new_input_shape);
-
     throw_if(new_inputs_number < 2, "Addition: inputs_number must be >= 2.");
 
-    input_shape = new_input_shape;
+    set_input_shape(new_input_shape);
     inputs_number = new_inputs_number;
-
-    add.input_delta_slots.resize(size_t(inputs_number));
-    iota(add.input_delta_slots.begin(), add.input_delta_slots.end(), size_t(1));
 
     set_label(new_label);
 }
 
 void Addition::read_JSON_body(const Json* addition_layer_element)
 {
-    const Index new_inputs_number = read_json_index(addition_layer_element, "InputsNumber");
-
-    if (new_inputs_number >= 2)
-        set(input_shape, label, new_inputs_number);
+    set(input_shape, label, read_json_index(addition_layer_element, "InputsNumber", inputs_number));
 }
 
 void Addition::write_JSON_body(Json& json) const

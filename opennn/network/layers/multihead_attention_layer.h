@@ -4,15 +4,34 @@
 #pragma once
 
 #include "opennn/network/layers/layer.h"
-#include "opennn/network/operators/attention_operator.h"
-#include "opennn/network/operators/combination_operator.h"
-#include "opennn/network/operators/multihead_projection_operator.h"
+#include "opennn/network/layers/dropout.h"
+#include "opennn/network/layers/linear_projection.h"
 
 namespace opennn
 {
 
+enum class CausalMask { No, Yes };
+
+void split_heads(const TensorView&, TensorView&);
+void concatenate_heads(const TensorView&, TensorView&);
+
 class MultiHeadAttention final : public Layer
 {
+    enum Forward {Input, Query, Key, AttentionWeights, AttentionWeightsDropped,
+                  ConcatenatedAttentionOutputs, Value, TransposeScratch, SdpaQkvPack,
+                  SdpaStats, SdpaQueryLengths, SdpaSourceLengths, SdpaDropoutState,
+                  DropoutMask, ProjectionPack, Output};
+    enum Backward {
+        OutputDelta,
+        InputQueryDelta,
+        InputSourceDelta,
+        AttentionWeightDelta,
+        ValueHeadDelta,
+        ConcatenatedOutputDelta,
+        QueryHeadDelta,
+        KeyHeadDelta
+    };
+
 public:
 
     MultiHeadAttention(const Shape& = Shape({0, 0}),
@@ -24,6 +43,8 @@ public:
                        Index = 0,
                        const string& = {});
 
+    ~MultiHeadAttention() override;
+
     Shape get_input_shape() const noexcept override;
     Shape get_output_shape() const override { return get_input_shape(); }
 
@@ -31,25 +52,18 @@ public:
     Index get_source_sequence_length() const noexcept { return source_sequence_length; }
     Index get_embedding_dimension() const noexcept { return embedding_dimension; }
     Index get_heads_number() const noexcept { return heads_number; }
-    Index get_head_dimension() const noexcept
-    {
-        return (heads_number == 0) ? 0 : Index(embedding_dimension / heads_number);
-    }
+    Index get_head_dimension() const noexcept { return head_dimension; }
     Index get_sources_number() const noexcept override { return cross_attention ? 2 : 1; }
+
+    vector<ParameterSlot> parameter_slots() override;
+    vector<LinearProjection*> get_projections() override;
+    void set_parameters_random() override;
+    void set_parameters_glorot() override;
+    void set_parameters_pytorch() override;
+
     vector<TensorSpec> get_forward_specs(Index) const override;
     vector<TensorSpec> get_backward_specs(Index) const override;
 
-    ForwardSlotKind get_forward_slot_kind(size_t slot) const override
-    {
-        if (slot == TransposeScratch || slot == SdpaQkvPack)
-            return ForwardSlotKind::Transient;
-        if (slot == AttentionWeightsDropped
-            || slot == SdpaStats
-            || slot == SdpaDropoutState
-            || slot == DropoutMask)
-            return ForwardSlotKind::TrainingOnly;
-        return ForwardSlotKind::Pooled;
-    }
     bool backward_uses_forward_output() const noexcept override { return false; }
     bool preserves_output_delta_during_backward() const noexcept override { return true; }
     bool folds_input_delta_addend(size_t input) const noexcept override
@@ -70,8 +84,12 @@ public:
     void on_compute_dtype_changed() override;
 
     void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
+    void back_propagate(ForwardPropagation&, BackPropagation&, size_t) const override;
 
-    void set_dropout_rate(float new_dropout_rate) { attention.dropout.set_rate(new_dropout_rate); }
+    static constexpr size_t dropout_mask_slot = DropoutMask;
+    bool has_active_dropout() const noexcept override { return dropout.active(); }
+    float get_dropout_rate() const noexcept { return dropout.rate; }
+    void set_dropout_rate(float new_dropout_rate) { dropout.set_rate(new_dropout_rate); }
 
     void set_zero_padded_queries(bool new_zero_padded_queries);
 
@@ -79,19 +97,44 @@ public:
     // benchmark runs (max_tokens caps them at 128), so attention ran as three
     // kernels -- QK^T, a softmax pass, then PV -- while PyTorch's
     // TransformerEncoderLayer dispatches to fused scaled_dot_product_attention
-    // by default. OPENNN_SDPA_MIN_SEQUENCE overrides it so the threshold is
-    // measurable rather than assumed.
-    static const Index default_sdpa_min_sequence_length;
+    // by default.
+    static constexpr Index default_sdpa_min_sequence_length = 192;
 
     void set_sdpa_auto(bool new_sdpa_auto);
     void set_sdpa_min_sequence_length(Index);
 
+    static bool sdpa_supported(Type, Device);
     bool should_use_sdpa() const;
-
-    void apply_sdpa_choice();
 
     void read_JSON_body(const Json*) override;
     void write_JSON_body(Json&) const override;
+
+    struct SdpaBf16Pack
+    {
+        Index query_elements = 0;
+        Index source_elements = 0;
+
+        static Index slot_elements(Index elements)
+        {
+            return get_aligned_bytes(elements * Index(sizeof(bfloat16))) / Index(sizeof(bfloat16));
+        }
+
+        Index total_elements() const
+        {
+            return 2 * slot_elements(query_elements) + 2 * slot_elements(source_elements);
+        }
+
+        struct Pointers { bfloat16* query; bfloat16* key; bfloat16* value; bfloat16* output; };
+
+        Pointers over(bfloat16* base) const
+        {
+            bfloat16* const key   = base + slot_elements(query_elements);
+            bfloat16* const value = key  + slot_elements(source_elements);
+            return {base, key, value, value + slot_elements(source_elements)};
+        }
+    };
+
+    struct SDPACache;
 
 private:
 
@@ -99,11 +142,12 @@ private:
     void reconfigure(Index query_length, Index source_length, Index embedding)
     {
         set(query_length, source_length, embedding, heads_number,
-            attention.use_causal_mask ? CausalMask::Yes : CausalMask::No, label);
+            use_causal_mask ? CausalMask::Yes : CausalMask::No, label);
     }
 
     Index embedding_dimension = 0;
     Index heads_number = 0;
+    Index head_dimension = 0;
     Index query_sequence_length = 0;
     Index source_sequence_length = 0;
 
@@ -111,44 +155,47 @@ private:
     Index sdpa_min_sequence_length = default_sdpa_min_sequence_length;
     bool  cross_attention = false;
 
-    MultiHeadProjectionOperator query_projection;
-    MultiHeadProjectionOperator key_projection;
-    MultiHeadProjectionOperator value_projection;
-    CombinationOperator         output_projection;
-    AttentionOperator           attention;
+    LinearProjection query_projection;
+    LinearProjection key_projection;
+    LinearProjection value_projection;
+    LinearProjection output_projection;
 
-    // The projections that read the same input -- value, key and, in
-    // self-attention, query -- land side by side in one block, so that one
-    // launch can write all of them when the heads stay interleaved; the Value,
-    // Key and Query slots view into it. 0 when the block is not planned.
-    // Whether the one launch beats the projections in turn is timed per shape.
-    Index packed_projections_number() const noexcept;
-    void bind_projection_pack(ForwardPropagation&, size_t) const;
-    bool project_packed(ForwardPropagation&, size_t) const;
-    bool packing_pays(ForwardPropagation&, size_t, const function<void()>& project_separately) const;
+    bool use_causal_mask = false;
+    bool zero_padded_queries = false;
+    Dropout dropout;
 
-    enum Forward {Input, Query, Key, AttentionWeights, AttentionWeightsDropped,
-                  ConcatenatedAttentionOutputs, Value, TransposeScratch, SdpaQkvPack,
-                  SdpaStats, SdpaQueryLengths, SdpaSourceLengths, SdpaDropoutState,
-                  DropoutMask, ProjectionPack, Output};
-    enum Backward {
-        OutputDelta,
-        InputQueryDelta,
-        InputSourceDelta,
-        AttentionWeightDelta,
-        ValueHeadDelta,
-        ConcatenatedOutputDelta,
-        QueryHeadDelta,
-        KeyHeadDelta,
-        SdpaOutputGradBF16,
-        SdpaQueryGradBF16,
-        SdpaKeyGradBF16,
-        SdpaValueGradBF16,
-        SdpaQueryRematBF16,
-        SdpaKeyRematBF16,
-        SdpaValueRematBF16,
-        SdpaOutputRematBF16
-    };
+    Index source_projections_number() const noexcept { return cross_attention ? 2 : 3; }
+    void bind_projection_pack(vector<TensorView>& slots) const;
+    void project_source(const TensorView&, vector<TensorView>& slots, bool interleaved) const;
+
+    Shape attention_scores_shape(Index batch_size, bool sdpa) const;
+
+    // Both training and inference reserve sequence lengths exactly when SDPA
+    // replaces the score matrix. Use that allocation for both passes.
+    static bool planned_sdpa(const vector<TensorView>& slots) { return !slots[SdpaQueryLengths].empty(); }
+    void attention_backward(ForwardPropagation&, BackPropagation&, size_t, bool sdpa) const;
+
+    // The attention between the projections, on the layer's forward and
+    // backward slots. `output` takes the heads, interleaved or not.
+    void apply_unfused(vector<TensorView>& slots, const TensorView& source_input, TensorView& output,
+                       bool is_training, bool interleaved, SequenceLengths) const;
+
+    void apply_delta_without_sdpa(const vector<TensorView>& slots, vector<TensorView>& deltas,
+                                  const TensorView& output_delta, const vector<Index>* valid_lengths) const;
+
+#ifdef OPENNN_HAS_CUDA
+    void trace_attention(const TensorView&, bool training, string_view route) const;
+    static pair<SdpaBf16Pack::Pointers, SdpaBf16Pack::Pointers>
+    prepare_sdpa(const vector<TensorView>& slots, span<const TensorView> deltas = {});
+
+    bool apply_sdpa_forward(const vector<TensorView>& slots, bool is_training, const int* lengths);
+
+    void apply_sdpa_backward(const vector<TensorView>& slots, vector<TensorView>& deltas, const int* lengths) const;
+
+    unique_ptr<SDPACache> sdpa_cache;
+    static constexpr uint64_t sdpa_dropout_seed = 0x9E3779B97F4A7C15ULL;
+    uint64_t sdpa_dropout_offset = 0;
+#endif
 };
 
 }

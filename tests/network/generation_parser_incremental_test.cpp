@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
 #include "opennn/network/chat.h"
-#include "opennn/network/operators/tokenizer_operator.h"
+#include "opennn/core/text_tokenizer.h"
 
 #include <gtest/gtest.h>
 

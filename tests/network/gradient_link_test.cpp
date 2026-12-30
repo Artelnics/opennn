@@ -19,6 +19,7 @@
 #include "opennn/network/back_propagation.h"
 #include "opennn/network/forward_propagation.h"
 #include "opennn/network/network.h"
+#include "opennn/network/layers/dense_layer.h"
 #include "opennn/models/models.h"
 #include "opennn/training/loss.h"
 #include "opennn/core/configuration.h"
@@ -94,4 +95,19 @@ TEST(GradientLink, BackPropagateWritesTheContextItIsGiven)
     loss.back_propagate(batch, forward_propagation, second);
 
     EXPECT_GT(gradient_magnitude(second), 0.0f);
+}
+
+TEST(GradientLink, RecompilingWithMoreWeightsRequiresNewGradientStorage)
+{
+    Network network;
+    network.add_layer(make_unique<opennn::Dense>(Shape{4}, Shape{2}, "Identity"));
+    network.compile(Device::CPU);
+    Loss loss(&network);
+    BackPropagation backward(4, loss);
+
+    network.get_layer(0)->set_output_shape({64});
+    network.compile(Device::CPU);
+    EXPECT_THROW(backward.link_parameter_gradients(), runtime_error);
+    backward.set(4, loss);
+    EXPECT_EQ(backward.gradient.size_in_floats(), network.get_parameters_buffer_size());
 }

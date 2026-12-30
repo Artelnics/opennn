@@ -81,12 +81,7 @@ static vector<Index> share_budget(span<const Index> lengths, Index budget)
     return taken;
 }
 
-static Index framed_multi_column_length(span<const Index> lengths)
-{
-    return accumulate(lengths.begin(), lengths.end(), Index(2 + ssize(lengths)));
-}
-
-static void fit_corpus_tokenizer(TokenizerOperator& tokenizer, const vector<string_view>& tokens,
+static void fit_corpus_tokenizer(TextTokenizer& tokenizer, const vector<string_view>& tokens,
                                  Index maximum_vocabulary_size, Index minimum_token_frequency)
 {
     unordered_map<string_view, size_t> counts;
@@ -138,7 +133,7 @@ VariableRole TextDataset::token_role() const noexcept
         ? VariableRole::Decoder : VariableRole::Input;
 }
 
-const TokenizerOperator* TextDataset::get_tokenizer(VariableRole role) const noexcept
+const TextTokenizer* TextDataset::get_tokenizer(VariableRole role) const noexcept
 {
     if (role == token_role() || (role == VariableRole::Target && options.task == Task::NextToken))
         return tokenizer.get();
@@ -150,7 +145,7 @@ const TokenizerOperator* TextDataset::get_tokenizer(VariableRole role) const noe
 const vector<string>& TextDataset::get_vocabulary(VariableRole role) const noexcept
 {
     if (role == VariableRole::Target && options.task == Task::Classification) return labels;
-    const TokenizerOperator* selected = get_tokenizer(role);
+    const TextTokenizer* selected = get_tokenizer(role);
     static const vector<string> empty;
     return selected ? selected->get_vocabulary() : empty;
 }
@@ -171,8 +166,7 @@ vector<string> TextDataset::get_text_column_markers() const
 
 void TextDataset::set_columns(vector<Column> new_columns)
 {
-    const Index targets = Index(ranges::count_if(new_columns,
-        [](const Column& column) { return column.role == VariableRole::Target; }));
+    const Index targets = ranges::count(new_columns, VariableRole::Target, &Column::role);
     throw_if(targets > 1, "TextDataset: only one target column is supported, {} were given.", targets);
     columns = std::move(new_columns);
 }
@@ -196,9 +190,8 @@ vector<TextDataset::Column> TextDataset::columns_from_JSON(const Json* root)
     return new_columns;
 }
 
-void TextDataset::prepare_tokenizer()
+void TextDataset::prepare_tokenizer(span<const string> markers)
 {
-    const vector<string> markers = get_text_column_markers();
     if (fixed_vocabulary || tokenizer->get_kind() != "WordLevel")
     {
         for (const string& marker : markers)
@@ -215,13 +208,18 @@ void TextDataset::prepare_tokenizer()
     if (current != reserved) tokenizer = make_unique<WordLevelTokenizer>(std::move(reserved));
 }
 
-vector<Index> TextDataset::encode_input(span<const string> tokens, span<const Index> lengths, Index length) const
+static void append_text_column(const TextTokenizer& tokenizer, string_view text,
+                               vector<string>& tokens, vector<Index>& lengths)
 {
-    if (lengths.size() <= 1)
-        return tokenizer->encode_sequence(vector<string>(tokens.begin(), tokens.end()), length);
-    const vector<string> markers = get_text_column_markers();
-    throw_if(markers.size() != lengths.size(), "TextDataset: expected {} texts, got {}.",
-             markers.size(), lengths.size());
+    vector<string> column = tokenizer.tokenize(text);
+    lengths.push_back(ssize(column));
+    tokens.insert(tokens.end(), make_move_iterator(column.begin()), make_move_iterator(column.end()));
+}
+
+static vector<Index> encode_input(const TextTokenizer& tokenizer, const vector<string>& tokens,
+                                  span<const Index> lengths, span<const string> markers, Index length)
+{
+    if (markers.empty()) return tokenizer.encode_sequence(tokens, length);
     const vector<Index> taken = share_budget(lengths, max<Index>(0, length - 2 - ssize(lengths)));
     vector<string> framed;
     framed.reserve(size_t(accumulate(taken.begin(), taken.end(), ssize(lengths))));
@@ -232,52 +230,44 @@ vector<Index> TextDataset::encode_input(span<const string> tokens, span<const In
         framed.insert(framed.end(), tokens.begin() + offset, tokens.begin() + offset + taken[k]);
         offset += lengths[k];
     }
-    return tokenizer->encode_sequence(framed, length);
+    return tokenizer.encode_sequence(framed, length);
 }
 
 vector<Index> TextDataset::encode_text(span<const string> texts) const
 {
     throw_if(options.task != Task::Classification || options.input_layout != InputLayout::Tokens,
              "TextDataset: encode_text supports token classification datasets only.");
-    const size_t inputs = max<size_t>(1, get_text_columns().size());
+    const vector<string> markers = get_text_column_markers();
+    const size_t inputs = max<size_t>(1, markers.size());
     throw_if(texts.size() != inputs, "TextDataset: expected {} texts, got {}.", inputs, texts.size());
     vector<string> tokens;
     vector<Index> lengths;
-    for (const string& text : texts)
-    {
-        vector<string> column = tokenizer->tokenize(text);
-        lengths.push_back(ssize(column));
-        tokens.insert(tokens.end(), make_move_iterator(column.begin()), make_move_iterator(column.end()));
-    }
-    vector<Index> ids = encode_input(tokens, lengths, get_sequence_length(VariableRole::Input));
+    if (markers.empty()) tokens = tokenizer->tokenize(texts.front());
+    else for (const string& text : texts) append_text_column(*tokenizer, text, tokens, lengths);
+    vector<Index> ids = encode_input(*tokenizer, tokens, lengths, markers, get_sequence_length());
     map_token_ids(get_training_vocabulary(VariableRole::Input).ids, span(ids));
     return ids;
 }
 
-void TextDataset::set_tokenizer(unique_ptr<TokenizerOperator> replacement, VariableRole role)
+void TextDataset::reset_records()
 {
-    throw_if(!replacement, "TextDataset: tokenizer must not be null.");
-    const bool primary = role == token_role()
-        || (options.task == Task::NextToken && role == VariableRole::Target);
-    throw_if(!primary && !(options.task == Task::SequenceToSequence
-                          && is_one_of(role, VariableRole::Decoder, VariableRole::Target)),
-             "TextDataset: this role does not contain tokens.");
     invalidate_data();
     cache_reader.close();
     data.resize(0, 0);
     sample_roles.clear();
-    if (primary)
-    {
-        fixed_vocabulary = replacement->get_vocabulary_size() > 0;
-        tokenizer_identity = format("{:016x}", replacement->fingerprint());
-        tokenizer = std::move(replacement);
-    }
-    else
-    {
-        fixed_target_vocabulary = replacement->get_vocabulary_size() > 0;
-        target_tokenizer_identity = format("{:016x}", replacement->fingerprint());
-        target_tokenizer = std::move(replacement);
-    }
+    sample_ids.clear();
+}
+
+void TextDataset::set_tokenizer(unique_ptr<TextTokenizer> replacement, VariableRole role)
+{
+    throw_if(!replacement, "TextDataset: tokenizer must not be null.");
+    const TextTokenizer* current = get_tokenizer(role);
+    throw_if(!current, "TextDataset: this role does not contain tokens.");
+    const bool primary = current == tokenizer.get();
+    reset_records();
+    (primary ? fixed_vocabulary : fixed_target_vocabulary) = replacement->get_vocabulary_size() > 0;
+    (primary ? tokenizer_identity : target_tokenizer_identity) = format("{:016x}", replacement->fingerprint());
+    (primary ? tokenizer : target_tokenizer) = std::move(replacement);
 }
 
 void TextDataset::set_storage_mode(StorageMode new_mode)
@@ -295,39 +285,50 @@ void TextDataset::enable_device_residency()
     if (!device::is_cuda_build() || data.size() == 0 || is_device_resident()
         || options.task == Task::SequenceToSequence) return;
 
-    MatrixR staged = data;
+    MatrixR staged;
     Index column = 0;
     for (const Segment& segment : segments)
     {
         const vector<Index>& ids = get_training_vocabulary(segment.role).ids;
-        for (Index row = 0; row < staged.rows(); ++row)
-            map_token_ids(ids, span(staged.row(row).data() + column, size_t(segment.length)));
+        if (!ids.empty())
+        {
+            if (staged.size() == 0) staged = data;
+            for (Index row = 0; row < staged.rows(); ++row)
+                map_token_ids(ids, span(staged.row(row).data() + column, size_t(segment.length)));
+        }
         column += segment.length;
     }
-    upload_device_matrix(staged);
+    upload_device_matrix(staged.size() == 0 ? data : staged);
+}
+
+// A next-token record stores the overlapping input and target windows once.
+static Index record_width(const TextDataset::Options& options, Index input_length, Index target_length)
+{
+    throw_if(input_length <= 0 || target_length <= 0, "TextDataset: invalid sequence dimensions.");
+    if (options.task == TextDataset::Task::NextToken)
+    {
+        throw_if(input_length != target_length, "TextDataset: next-token windows must have the same length.");
+        return detail::checked_index_add(input_length, 1, "TextDataset next-token record");
+    }
+    if (options.input_layout == TextDataset::InputLayout::TokensAndMask)
+        input_length = detail::checked_index_add(input_length, input_length, "TextDataset mask record");
+    return detail::checked_index_add(input_length, target_length, "TextDataset record");
 }
 
 void TextDataset::configure(Index samples, Index input_length, Index target_length)
 {
-    throw_if(samples < 0 || input_length <= 0 || target_length <= 0,
-             "TextDataset: invalid sample count or sequence dimensions.");
+    throw_if(samples < 0, "TextDataset: invalid sample count.");
+    record_tokens = record_width(options, input_length, target_length);
     segments = {{token_role(), input_length, 0}};
-    record_tokens = detail::checked_index_add(input_length, target_length, "TextDataset record");
     if (options.input_layout == InputLayout::TokensAndMask)
-    {
         segments.push_back({VariableRole::Input, input_length, input_length});
-        record_tokens = detail::checked_index_add(record_tokens, input_length, "TextDataset mask record");
-    }
     else if (options.task == Task::SequenceToSequence)
     {
         const auto framing = target_tokenizer->encode_sequence(vector<string>{}, 2);
         throw_if(framing.size() != 2, "TextDataset: decoder tokenizer must provide start and end tokens.");
         segments.push_back({VariableRole::Decoder, target_length, input_length, framing.front()});
     }
-    const Index target_offset = options.task == Task::NextToken ? 1 : record_tokens - target_length;
-    if (options.task == Task::NextToken)
-        record_tokens = detail::checked_index_add(input_length, 1, "TextDataset next-token record");
-    segments.push_back({VariableRole::Target, target_length, target_offset});
+    segments.push_back({VariableRole::Target, target_length, record_tokens - target_length});
 
     variables.clear();
     input_shape.clear();
@@ -368,9 +369,7 @@ static string source_identity(const filesystem::path& path)
 
 void TextDataset::read_txt(const filesystem::path& path)
 {
-    invalidate_data();
-    cache_reader.close();
-    data.resize(0, 0);
+    reset_records();
     data_path = path;
     throw_if(options.sequence_length < 0
              || (options.task == Task::NextToken && options.sequence_length == 0),
@@ -430,9 +429,10 @@ constexpr size_t no_field = numeric_limits<size_t>::max();
 struct RecordLayout
 {
     size_t first = 0;
-    size_t fields_number = 0;
+    size_t fields_number = 2;
     char separator = '\t';
     bool has_quotes = false;
+    bool masked = false;
     vector<TextDataset::Column> columns;
     size_t id_field = no_field;
     vector<size_t> input_fields;
@@ -457,15 +457,64 @@ void resolve_roles(RecordLayout& layout, bool has_ids)
         }
 }
 
-RecordLayout scan_record_layout(const CsvFile& source, char separator,
-                                bool has_header, bool has_ids,
-                                const vector<TextDataset::Column>& declared)
+char record_separator(const TextDataset& dataset)
+{
+    const string delimiter = dataset.get_separator_string();
+    return delimiter.empty() ? '\t' : delimiter.front();
+}
+
+void resolve_column_names(span<Column> columns, span<const string_view> header)
+{
+    for (size_t field = 0; field < columns.size(); ++field)
+    {
+        const string_view name = header.empty() ? string_view{} : trim_view(header[field]);
+        if (!name.empty()) columns[field].name = name;
+        else if (columns[field].name.empty()) columns[field].name = format("variable_{}", field + 1);
+    }
+}
+
+bool cached_columns_match(const TextDataset& dataset, const vector<Column>& cached)
+{
+    const auto& declared = dataset.get_columns();
+    if (declared.size() != cached.size() || declared == cached
+        || dataset.get_options().input_layout == TextDataset::InputLayout::TokensAndMask) return true;
+
+    // The key carries roles only. Read just the header when it may override a
+    // changed declaration. Blank header fields still use the declared names.
+    string line, scratch;
+    vector<string_view> header;
+    if (dataset.get_header_line())
+    {
+        ifstream file(dataset.get_data_path(), ios::binary);
+        if (!getline(file, line)) return false;
+        if (line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
+        while (trim_view(line).empty())
+            if (!getline(file, line)) return false;
+        get_token_views_maybe_quoted(line, record_separator(dataset), true, scratch, header);
+        if (header.size() != cached.size()) return false;
+    }
+    vector<Column> expected = declared;
+    resolve_column_names(expected, header);
+    return ranges::equal(expected, cached, {}, &Column::name, &Column::name);
+}
+
+RecordLayout scan_record_layout(const CsvFile& source, const TextDataset& dataset)
 {
     RecordLayout layout;
+    layout.first = dataset.get_header_line() && !source.lines.empty() ? 1 : 0;
+    layout.masked = dataset.get_options().input_layout == TextDataset::InputLayout::TokensAndMask;
+    if (layout.masked)
+    {
+        layout.columns = {{"variable_1", VariableRole::Input}, {"variable_2", VariableRole::Target}};
+        resolve_roles(layout, false);
+        return layout;
+    }
+
+    const char separator = record_separator(dataset);
+    const bool has_ids = dataset.get_has_sample_ids();
+    const auto& declared = dataset.get_columns();
     layout.separator = separator;
     layout.has_quotes = source.has_quotes;
-    layout.first = has_header && !source.lines.empty() ? 1 : 0;
-    layout.fields_number = 2;
 
     const Index rows = Index(source.lines.size() - layout.first);
 
@@ -500,37 +549,30 @@ RecordLayout scan_record_layout(const CsvFile& source, char separator,
 
     // The roles come from the editor when it has described every field; otherwise
     // the positional default applies: identifier first, target last, rest inputs.
-    const bool declared_layout = declared.size() == layout.fields_number;
-    layout.columns.resize(layout.fields_number);
-    for (size_t field = 0; field < layout.fields_number; ++field)
+    if (declared.size() == layout.fields_number)
+        layout.columns = declared;
+    else
     {
-        const string_view header_name = field < header.size() ? trim_view(header[field]) : string_view{};
-        Column& column = layout.columns[field];
-        column.name = !header_name.empty() ? string(header_name)
-                    : declared_layout && !declared[field].name.empty() ? declared[field].name
-                    : format("variable_{}", field + 1);
-        column.role = declared_layout ? declared[field].role
-                    : field + 1 == layout.fields_number ? VariableRole::Target
-                    : VariableRole::Input;
+        layout.columns.resize(layout.fields_number);
+        layout.columns.back().role = VariableRole::Target;
     }
+    resolve_column_names(layout.columns, header);
     resolve_roles(layout, has_ids);
     return layout;
 }
 
 bool split_record(string_view line, const RecordLayout& layout, string& scratch, vector<string_view>& fields)
 {
+    if (layout.masked)
+    {
+        // WordPiece input may itself contain tabs. Only the last one separates the label.
+        const size_t tab = line.rfind('\t');
+        if (tab == string_view::npos) return false;
+        fields = {trim_view(line.substr(0, tab)), trim_view(line.substr(tab + 1))};
+        return !fields[0].empty() && !fields[1].empty();
+    }
     get_token_views_maybe_quoted(line, layout.separator, layout.has_quotes, scratch, fields);
     return fields.size() == layout.fields_number;
-}
-
-RecordLayout masked_record_layout(const CsvFile& source, bool has_header)
-{
-    RecordLayout layout;
-    layout.first = has_header && !source.lines.empty() ? 1 : 0;
-    layout.fields_number = 2;
-    layout.columns = {{"variable_1", VariableRole::Input}, {"variable_2", VariableRole::Target}};
-    resolve_roles(layout, false);
-    return layout;
 }
 
 }
@@ -538,13 +580,7 @@ RecordLayout masked_record_layout(const CsvFile& source, bool has_header)
 void TextDataset::load_documents(Documents& documents) const
 {
     const CsvFile source = CsvFile::load(data_path);
-    const bool masked = options.input_layout == InputLayout::TokensAndMask;
-    const string delimiter = get_separator_string();
-    const char separator_char = delimiter.empty() ? '\t' : delimiter[0];
-
-    const RecordLayout layout = masked
-        ? masked_record_layout(source, has_header)
-        : scan_record_layout(source, separator_char, has_header, has_sample_ids, columns);
+    const RecordLayout layout = scan_record_layout(source, *this);
 
     throw_if(layout.text_fields() == 0, "TextDataset: each line needs {}text and target fields.",
              layout.id_fields() ? "an identifier, " : "");
@@ -572,14 +608,7 @@ void TextDataset::load_documents(Documents& documents) const
         for (Index row = 0; row < rows; ++row)
         {
             const string_view line = source.lines[first + size_t(row)];
-            if (masked)
-            {
-                const size_t tab = line.rfind('\t');
-                if (tab == string_view::npos) { valid[size_t(row)] = 0; continue; }
-                fields = {trim_view(line.substr(0, tab)), trim_view(line.substr(tab + 1))};
-                if (fields[0].empty() || fields[1].empty()) { valid[size_t(row)] = 0; continue; }
-            }
-            else if (!split_record(line, layout, scratch, fields))
+            if (!split_record(line, layout, scratch, fields))
             {
                 valid[size_t(row)] = 0;
                 continue;
@@ -590,40 +619,30 @@ void TextDataset::load_documents(Documents& documents) const
                 input = tokenizer->tokenize(fields[layout.input_fields.front()]);
             else
                 for (const size_t field : layout.input_fields)
-                {
-                    vector<string> column = tokenizer->tokenize(fields[field]);
-                    documents.input_lengths[size_t(row)].push_back(ssize(column));
-                    input.insert(input.end(), make_move_iterator(column.begin()), make_move_iterator(column.end()));
-                }
+                    append_text_column(*tokenizer, fields[field], input, documents.input_lengths[size_t(row)]);
             const string_view target = fields[layout.target_field];
             if (options.task == Task::Classification)
-                documents.target[size_t(row)] = {masked ? string(target) : ascii_lowercase(trim_view(target))};
+                documents.target[size_t(row)] = {layout.masked ? string(target) : ascii_lowercase(trim_view(target))};
             else
                 documents.target[size_t(row)] = target_tokenizer->tokenize(target);
         }
     }
     const auto invalid = ranges::find(valid, uint8_t(0));
-    throw_if(!masked && invalid != valid.end(), "Line {} must contain exactly {} fields: {}{} and target.",
+    if (invalid == valid.end()) return;
+    throw_if(!layout.masked, "Line {} must contain exactly {} fields: {}{} and target.",
              first + size_t(distance(valid.begin(), invalid)) + 1, layout.fields_number,
              id_fields ? "identifier, " : "", text_fields == 1 ? "input" : format("{} text inputs", text_fields));
-    size_t retained = 0;
-    for (size_t row = 0; row < valid.size(); ++row)
+    // Only the two-column masked format skips malformed rows.
+    size_t retained = size_t(distance(valid.begin(), invalid));
+    for (size_t row = retained + 1; row < valid.size(); ++row)
         if (valid[row])
         {
-            if (retained != row)
-            {
-                documents.input[retained] = std::move(documents.input[row]);
-                documents.target[retained] = std::move(documents.target[row]);
-                if (!documents.input_lengths.empty())
-                    documents.input_lengths[retained] = std::move(documents.input_lengths[row]);
-                if (!documents.ids.empty()) documents.ids[retained] = std::move(documents.ids[row]);
-            }
+            documents.input[retained] = std::move(documents.input[row]);
+            documents.target[retained] = std::move(documents.target[row]);
             ++retained;
         }
     documents.input.resize(retained);
     documents.target.resize(retained);
-    if (!documents.input_lengths.empty()) documents.input_lengths.resize(retained);
-    if (!documents.ids.empty()) documents.ids.resize(retained);
 }
 
 void TextDataset::for_each_record(const function<bool(Index, const Record&)>& visit) const
@@ -631,16 +650,14 @@ void TextDataset::for_each_record(const function<bool(Index, const Record&)>& vi
     if (data_path.empty() || !filesystem::exists(data_path)) return;
 
     const CsvFile source = CsvFile::load(data_path);
-    const string delimiter = get_separator_string();
-    const char separator_char = delimiter.empty() ? '\t' : delimiter[0];
-    const RecordLayout layout = scan_record_layout(source, separator_char, has_header,
-                                                   has_sample_ids, columns);
+    const RecordLayout layout = scan_record_layout(source, *this);
 
     if (layout.text_fields() == 0 || layout.target_field == no_field) return;
 
     string scratch;
     vector<string_view> fields;
     Record record;
+    Index sample = 0;
 
     for (size_t line = layout.first; line < source.lines.size(); ++line)
     {
@@ -655,10 +672,11 @@ void TextDataset::for_each_record(const function<bool(Index, const Record&)>& vi
                 record.texts.emplace_back(trim_view(fields[field]));
             record.target = string(trim_view(fields[layout.target_field]));
         }
+        else if (layout.masked) continue;
         else
             record.texts.emplace_back(trim_view(source.lines[line]));
 
-        if (!visit(Index(line - layout.first), record)) return;
+        if (!visit(sample++, record)) return;
     }
 }
 
@@ -675,12 +693,9 @@ optional<TextDataset::Record> TextDataset::split_line(string_view line, bool wit
         return record;
     }
 
-    const string delimiter = get_separator_string();
-
     string scratch;
     vector<string_view> fields;
-    get_token_views_maybe_quoted(line, delimiter.empty() ? '\t' : delimiter[0],
-                                 line.find('"') != string_view::npos, scratch, fields);
+    get_token_views_maybe_quoted(line, record_separator(*this), true, scratch, fields);
 
     if (fields.size() != id_fields + text_fields) return nullopt;
 
@@ -720,9 +735,7 @@ void TextDataset::build_labels(const vector<vector<string>>& targets)
         // Classes are not vocabulary: the word limits must not drop any of them.
         labels = make_vocabulary(counts, {}, numeric_limits<Index>::max(), 1);
     // A binary target is the label's index, so a positive word goes second.
-    if (labels.size() == 2
-        && (contains(positive_words, labels[0]) || contains(negative_words, labels[1])))
-        swap(labels[0], labels[1]);
+    order_binary_categories(labels);
     throw_if(labels.empty(), "TextDataset: no target classes found.");
 }
 
@@ -735,21 +748,17 @@ void TextDataset::read_rows()
     throw_if(input_documents.empty(), "TextDataset: no text rows found.");
     columns = std::move(documents.columns);
     sample_ids = std::move(documents.ids);
-    prepare_tokenizer();
+    const vector<string> markers = get_text_column_markers();
+    prepare_tokenizer(markers);
     if (!fixed_vocabulary)
         tokenizer->build_vocabulary(input_documents, options.maximum_vocabulary_size, options.minimum_token_frequency);
     const vector<vector<Index>>& input_lengths = documents.input_lengths;
-    Index input_length = 0;
-    if (input_lengths.empty())
-        input_length = detail::checked_index_add(maximum_length(input_documents), 2, "TextDataset input length");
-    else
-        for (const vector<Index>& lengths : input_lengths)
-            input_length = max(input_length, framed_multi_column_length(lengths));
-    const Index text_columns_number = ssize(get_text_columns());
-    const Index minimum_length = input_lengths.empty() ? 2 : 2 + 2 * text_columns_number;
-    throw_if(!input_lengths.empty() && options.sequence_length > 0 && options.sequence_length < minimum_length,
+    Index input_length = detail::checked_index_add(maximum_length(input_documents), 2 + ssize(markers),
+                                                   "TextDataset input length");
+    const Index minimum_length = 2 + 2 * ssize(markers);
+    throw_if(!markers.empty() && options.sequence_length > 0 && options.sequence_length < minimum_length,
              "TextDataset: a sequence length of at least {} is needed for {} text columns.",
-             minimum_length, text_columns_number);
+             minimum_length, markers.size());
     if (options.sequence_length > 0)
         input_length = options.input_layout == InputLayout::TokensAndMask
             ? options.sequence_length : min(input_length, options.sequence_length);
@@ -772,46 +781,39 @@ void TextDataset::read_rows()
     const Index samples = ssize(input_documents);
     configure(samples, input_length, target_length);
     vector<vector<Index>> inputs(static_cast<size_t>(samples));
-    vector<vector<Index>> targets(static_cast<size_t>(samples));
+    vector<vector<Index>> targets;
+    if (options.task == Task::SequenceToSequence) targets.resize(size_t(samples));
+    const Index framed_length = targets.empty() ? 0
+        : detail::checked_index_add(target_length, 1, "TextDataset framed target");
     #pragma omp parallel for
     for (Index sample = 0; sample < samples; ++sample)
-        inputs[size_t(sample)] = input_lengths.empty()
-            ? tokenizer->encode_sequence(input_documents[size_t(sample)], input_length)
-            : encode_input(input_documents[size_t(sample)], input_lengths[size_t(sample)], input_length);
+    {
+        const size_t row = size_t(sample);
+        const span<const Index> lengths = input_lengths.empty() ? span<const Index>{} : span(input_lengths[row]);
+        inputs[row] = encode_input(*tokenizer, input_documents[row], lengths, markers, input_length);
+        if (!targets.empty()) targets[row] = target_tokenizer->encode_sequence(target_documents[row], framed_length);
+    }
 
-    if (options.task == Task::SequenceToSequence)
-    {
-        #pragma omp parallel for
-        for (Index sample = 0; sample < samples; ++sample)
-        {
-            auto framed = target_tokenizer->encode_sequence(target_documents[size_t(sample)],
-                detail::checked_index_add(target_length, 1, "TextDataset framed target"));
-            targets[size_t(sample)].assign(framed.begin() + 1, framed.end());
-        }
-    }
-    else
-    {
-        for (Index sample = 0; sample < samples; ++sample)
-        {
-            const string& label = target_documents[size_t(sample)][0];
-            const auto found = label_indices.find(label);
-            throw_if(found == label_indices.end(), "TextDataset: unknown target label {}.", label);
-            targets[size_t(sample)].assign(size_t(target_length), 0);
-            if (labels.size() != 2)
-                targets[size_t(sample)][size_t(found->second)] = 1;
-            else
-                targets[size_t(sample)][0] = found->second;
-        }
-    }
     write_records(samples, [&](Index sample, span<int32_t> record)
     {
-        const auto& input = inputs[size_t(sample)];
-        ranges::transform(input, record.begin(), [](Index token) { return int32_t(token); });
-        const auto& target = targets[size_t(sample)];
-        ranges::transform(target, record.begin() + (record_tokens - target_length),
-                           [](Index token) { return int32_t(token); });
+        const size_t row = size_t(sample);
+        const auto as_int32 = [](Index id) { return int32_t(id); };
+        ranges::transform(inputs[row], record.begin(), as_int32);
         if (options.input_layout == InputLayout::TokensAndMask)
-            fill_n(record.begin() + input_length, input.size(), int32_t(1));
+            fill_n(record.begin() + input_length, inputs[row].size(), int32_t(1));
+
+        auto target = record.last(size_t(target_length));
+        if (!targets.empty())
+            ranges::transform(targets[row] | views::drop(1), target.begin(), as_int32);
+        else
+        {
+            // The record is already zeroed. Write just the class index or the active bit.
+            const string& label = target_documents[row].front();
+            const auto found = label_indices.find(label);
+            throw_if(found == label_indices.end(), "TextDataset: unknown target label {}.", label);
+            if (labels.size() == 2) target[0] = as_int32(found->second);
+            else target[size_t(found->second)] = 1;
+        }
     });
 }
 
@@ -831,7 +833,7 @@ void TextDataset::read_corpus()
         for (Index i = 0; i < ssize(tokens); ++i)
             ids[size_t(i)] = tokenizer->token_to_id(tokens[size_t(i)]);
     }
-    const Index block_size = detail::checked_index_add(options.sequence_length, 1, "TextDataset corpus block");
+    const Index block_size = record_width(options, options.sequence_length, options.sequence_length);
     const Index samples = ssize(ids) / block_size;
     throw_if(samples == 0, "TextDataset: corpus has {} tokens; at least {} are required.", ids.size(), block_size);
     labels.clear();
@@ -912,9 +914,10 @@ void TextDataset::read_sequences(VariableRole role, const vector<Index>& samples
         throw_if(sample < 0 || sample >= get_samples_number(), "TextDataset: sample index is out of range.");
     // A switch to GPUPersistantData after a BinaryFile read leaves the records in the cache.
     if (data.size() > 0)
-        return fill_tensor_data(data, samples, features, output, contiguity);
+        return fill_matrix(samples, features, destination, contiguity);
     const Index shift = segment.prefix >= 0 ? 1 : 0;
-    if (width == segment.length && features.front() == first_feature && is_contiguous(features))
+    if (width == segment.length && features.front() == first_feature
+        && resolve_column_contiguity(contiguity, features))
     {
         if (shift)
             for (Index i = 0; i < ssize(samples); ++i)
@@ -948,14 +951,15 @@ void TextDataset::fill_batch(Batch& batch, const vector<Index>& samples,
 {
     const Index inputs = get_sequence_length(VariableRole::Input);
     const Index targets = get_sequence_length(VariableRole::Target);
-    const auto complete = [](const vector<Index>& indices, Index offset, Index count)
+    const auto complete = [](const BatchSlot& slot, const vector<Index>& indices, Index offset, Index count)
     {
         return ssize(indices) == count && !indices.empty()
-            && indices.front() == offset && is_contiguous(indices);
+            && indices.front() == offset && resolve_column_contiguity(slot.column_contiguity, indices);
     };
     if (!batch.uses_cuda() || storage_mode != StorageMode::BinaryFile
         || options.task != Task::Classification || options.input_layout != InputLayout::Tokens
-        || !complete(features.inputs, 0, inputs) || !complete(features.targets, inputs, targets))
+        || !complete(batch.input, features.inputs, 0, inputs)
+        || !complete(batch.target, features.targets, inputs, targets))
         return Dataset::fill_batch(batch, samples, features, mode);
 
     throw_if(ssize(samples) != batch.batch_size, "fill_batch sample count does not match the batch size.");
@@ -1001,7 +1005,7 @@ void TextDataset::on_sample_roles_changed() noexcept
 // Like training scaling, this looks only at the Training samples, or at every used
 // sample when there are none. The vocabulary, and so its size, still comes from all
 // of them: this decides only which of its words the model may see.
-TextDataset::TrainingVocabulary TextDataset::fit_training_vocabulary(const TokenizerOperator& source,
+TextDataset::TrainingVocabulary TextDataset::fit_training_vocabulary(const TextTokenizer& source,
                                                                      VariableRole role) const
 {
     vector<Index> samples = get_sample_indices(SampleRole::Training);
@@ -1050,7 +1054,7 @@ TextDataset::TrainingVocabulary TextDataset::fit_training_vocabulary(const Token
 const TextDataset::TrainingVocabulary& TextDataset::get_training_vocabulary(VariableRole role) const
 {
     static const TrainingVocabulary unchanged;
-    const TokenizerOperator* selected = get_tokenizer(role);
+    const TextTokenizer* selected = get_tokenizer(role);
     if (!selected) return unchanged;
 
     const std::lock_guard lock(training_vocabulary_mutex);
@@ -1065,9 +1069,9 @@ const TextDataset::TrainingVocabulary& TextDataset::get_training_vocabulary(Vari
     return selected == tokenizer.get() ? input_training_vocabulary : target_training_vocabulary;
 }
 
-const TokenizerOperator* TextDataset::get_training_tokenizer(VariableRole role) const
+const TextTokenizer* TextDataset::get_training_tokenizer(VariableRole role) const
 {
-    const TokenizerOperator* selected = get_tokenizer(role);
+    const TextTokenizer* selected = get_tokenizer(role);
     const TrainingVocabulary& fitted = get_training_vocabulary(role);
     return fitted.tokenizer ? fitted.tokenizer.get() : selected;
 }
@@ -1103,7 +1107,7 @@ void TextDataset::write_configuration(Json& json) const
     });
     json.set("Labels", json_array(labels));
     json.set("TextColumns", columns_to_JSON(columns));
-    const auto write_tokenizer = [&](const char* name, const TokenizerOperator* value, bool fixed, const string& identity)
+    const auto write_tokenizer = [&](const char* name, const TextTokenizer* value, bool fixed, const string& identity)
     {
         if (!value) return;
         Json& tokenizer_json = json.append_object(name);
@@ -1123,14 +1127,14 @@ void TextDataset::read_configuration(const Json* root)
     options.minimum_token_frequency = read_json_index(root, "MinimumTokenFrequency");
     labels = read_json_strings(root, "Labels");
     columns = columns_from_JSON(root);
-    const auto read_tokenizer = [&](const char* name, unique_ptr<TokenizerOperator>& value, bool& fixed, string& identity)
+    const auto read_tokenizer = [&](const char* name, unique_ptr<TextTokenizer>& value, bool& fixed, string& identity)
     {
         value.reset();
         fixed = false;
         identity.clear();
         if (const Json* element = root->find(name))
         {
-            value = make_tokenizer_operator(read_json_string(element, "Kind"));
+            value = make_text_tokenizer(read_json_string(element, "Kind"));
             value->from_JSON(element);
             fixed = read_json_bool(element, "FixedVocabulary");
             identity = read_json_string(element, "Identity");
@@ -1165,13 +1169,16 @@ bool TextDataset::load_cache(const filesystem::path& metadata_path, const string
             || (fixed_vocabulary && cached.tokenizer->fingerprint() != tokenizer->fingerprint())
             || (fixed_target_vocabulary && cached.target_tokenizer->fingerprint() != target_tokenizer->fingerprint()))
             return false;
+        if (!cached_columns_match(*this, cached.columns)) return false;
+
         const Index samples = read_json_index(root, "SamplesNumber");
-        if (samples <= 0
-            || (has_sample_ids && ssize(read_json_strings(root, "SampleIds")) != samples)) return false;
-        cached.configure(samples, read_json_index(root, "InputSequenceLength"),
-                          read_json_index(root, "TargetSequenceLength"));
+        vector<string> ids = read_json_strings(root, "SampleIds");
+        if (samples <= 0 || (has_sample_ids && ssize(ids) != samples)) return false;
+        const Index input_length = read_json_index(root, "InputSequenceLength");
+        const Index target_length = read_json_index(root, "TargetSequenceLength");
+        const Index width = record_width(options, input_length, target_length);
         const Index bytes = detail::checked_index_multiply(
-            detail::checked_index_multiply(samples, cached.record_tokens, "TextDataset cache"),
+            detail::checked_index_multiply(samples, width, "TextDataset cache"),
             Index(sizeof(int32_t)), "TextDataset cache bytes");
         error_code error;
         if (filesystem::file_size(cache_path, error) != uintmax_t(bytes) || error) return false;
@@ -1179,9 +1186,8 @@ bool TextDataset::load_cache(const filesystem::path& metadata_path, const string
         target_tokenizer = std::move(cached.target_tokenizer);
         labels = std::move(cached.labels);
         columns = std::move(cached.columns);
-        sample_ids = read_json_strings(root, "SampleIds");
-        configure(samples, cached.get_sequence_length(cached.token_role()),
-                   cached.get_sequence_length(VariableRole::Target));
+        sample_ids = std::move(ids);
+        configure(samples, input_length, target_length);
         cache_reader.open(cache_path);
         if (storage_mode != StorageMode::BinaryFile)
         {
@@ -1230,10 +1236,7 @@ void TextDataset::to_JSON(Json& json) const
 
 void TextDataset::from_JSON(const Json& document)
 {
-    invalidate_data();
-    cache_reader.close();
-    data.resize(0, 0);
-    sample_roles.clear();
+    reset_records();
     const Json* root = get_json_root(document, "Dataset");
     read_configuration(root);
     const Json* source = require_json_field(root, "DataSource");

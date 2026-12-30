@@ -13,6 +13,9 @@
 #include "opennn/network/network.h"
 #include "opennn/training/loss.h"
 #include "opennn/core/json.h"
+#include "opennn/core/device_backend.h"
+
+#include <limits>
 
 using namespace opennn;
 
@@ -388,3 +391,80 @@ TEST(PoolingLayerTest, FirstTokenIsSequenceSpecific)
     sequence.apply_input_shape({6, 3});
     EXPECT_EQ(sequence.get_pooling_method(), PoolingMethod::FirstToken);
 }
+
+// A 4x4 image with NaN at the first, second, third and fourth position of its
+// four 2x2 windows, and the max of what each window holds besides.
+static Tensor4 image_with_nan_in_every_window()
+{
+    const type nan = numeric_limits<type>::quiet_NaN();
+    Tensor4 image(1, 4, 4, 1);
+    image.setValues({{{{nan}, {1}, {2}, {nan}},
+                      {{3}, {2}, {1}, {0}},
+                      {{5}, {4}, {7}, {8}},
+                      {{nan}, {6}, {9}, {nan}}}});
+    return image;
+}
+
+static const vector<float> max_of_windows_without_nan = {3, 2, 6, 9};
+
+static vector<float> max_pool_image(Tensor4& image, ForwardPropagationMode mode)
+{
+    Network network;
+    network.add_layer(make_unique<Pooling>(Shape{4, 4, 1}, Shape{2, 2}, Shape{2, 2}, Shape{0, 0},
+                                           PoolingMethod::MaxPooling, "nan_pool"));
+    network.compile();
+
+    ForwardPropagation forward_propagation(1, &network, mode);
+    const vector<TensorView> input_views = {TensorView(image.data(), {1, 4, 4, 1})};
+    network.forward_propagate(input_views, forward_propagation, mode);
+
+    const TensorView outputs = forward_propagation.get_outputs();
+    if (!outputs.is_cuda())
+        return vector<float>(outputs.as<float>(), outputs.as<float>() + outputs.size());
+
+    vector<float> pooled(size_t(outputs.size()));
+    device::copy_async(pooled.data(), outputs.get_data(), outputs.size() * Index(sizeof(float)),
+                       device::CopyKind::DeviceToHost);
+    device::synchronize();
+    return pooled;
+}
+
+// NaN never compares greater, so a max window skips it wherever it sits.
+TEST(PoolingLayerTest, MaxPoolingSkipsNaN)
+{
+    Tensor4 image = image_with_nan_in_every_window();
+
+    EXPECT_EQ(max_pool_image(image, ForwardPropagationMode::Inference), max_of_windows_without_nan);
+    EXPECT_EQ(max_pool_image(image, ForwardPropagationMode::Training), max_of_windows_without_nan);
+}
+
+#ifdef OPENNN_HAS_CUDA
+
+// cuDNN, which serves inference, drops NaN as the CPU loop and the own kernel
+// do, so the max of a window does not depend on which of them runs.
+TEST(PoolingLayerTest, MaxPoolingSkipsNaNOnEveryGpuRung)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+
+    struct RestoreRung
+    {
+        ~RestoreRung() { device::set_rung(device::MaxPoolingRung::Auto); }
+    } restore;
+
+    Tensor4 image = image_with_nan_in_every_window();
+
+    for (const device::MaxPoolingRung rung : {device::MaxPoolingRung::Auto,
+                                              device::MaxPoolingRung::Cudnn,
+                                              device::MaxPoolingRung::OwnKernel})
+    {
+        device::set_rung(rung);
+        Configuration::instance().set(Device::CUDA, Type::FP32);
+
+        EXPECT_EQ(max_pool_image(image, ForwardPropagationMode::Inference), max_of_windows_without_nan)
+            << "inference, rung " << int(rung);
+        EXPECT_EQ(max_pool_image(image, ForwardPropagationMode::Training), max_of_windows_without_nan)
+            << "training, rung " << int(rung);
+    }
+}
+
+#endif

@@ -12,7 +12,7 @@ class Network;
 #ifndef OPENNN_NO_VISION
 class TextGenerationNetwork;
 #endif
-class TokenizerOperator;
+class TextTokenizer;
 #ifndef OPENNN_NO_VISION
 class Transformer;
 #endif
@@ -107,8 +107,8 @@ struct GenerationParserSpec
 class ChatTemplate final
 {
 public:
-    using RenderPrompt = function<vector<Index>(const vector<ChatMessage>&, ReasoningMode, const TokenizerOperator&)>;
-    using MakeParserSpec = function<GenerationParserSpec(ReasoningMode, const TokenizerOperator&)>;
+    using RenderPrompt = function<vector<Index>(const vector<ChatMessage>&, ReasoningMode, const TextTokenizer&)>;
+    using MakeParserSpec = function<GenerationParserSpec(ReasoningMode, const TextTokenizer&)>;
 
     // Both callbacks receive a resolved mode. A reasoning profile enables reasoning support.
     ChatTemplate(RenderPrompt, MakeParserSpec, SamplingConfig direct = {},
@@ -121,11 +121,11 @@ public:
     ReasoningMode resolve_reasoning_mode(ReasoningMode) const;
     SamplingConfig default_sampling(ReasoningMode) const;
     vector<Index> render(const vector<ChatMessage>& messages, ReasoningMode mode,
-                         const TokenizerOperator& tokenizer) const
+                         const TextTokenizer& tokenizer) const
     {
         return render_prompt(messages, resolve_reasoning_mode(mode), tokenizer);
     }
-    GenerationParserSpec parser_spec(ReasoningMode mode, const TokenizerOperator& tokenizer) const
+    GenerationParserSpec parser_spec(ReasoningMode mode, const TextTokenizer& tokenizer) const
     {
         return make_parser_spec(resolve_reasoning_mode(mode), tokenizer);
     }
@@ -141,7 +141,7 @@ private:
 class GenerationParser
 {
 public:
-    GenerationParser(const TokenizerOperator&,
+    GenerationParser(const TextTokenizer&,
                      const GenerationParserSpec&);
 
     bool push(Index, const ChatCallback& = {});
@@ -167,7 +167,7 @@ private:
     void emit_stable_delta(GenerationChannel, const ChatCallback&);
     ChannelState& channel_state(GenerationChannel) noexcept;
 
-    const TokenizerOperator* tokenizer = nullptr;
+    const TextTokenizer* tokenizer = nullptr;
     GenerationParserSpec spec;
     GenerationChannel channel = GenerationChannel::Content;
     bool incremental = false;
@@ -193,7 +193,7 @@ public:
 #endif
 
     ChatSession(Network&,
-                const TokenizerOperator&,
+                const TextTokenizer&,
                 ChatTemplate,
                 unsigned long long seed = 0);
     ~ChatSession();

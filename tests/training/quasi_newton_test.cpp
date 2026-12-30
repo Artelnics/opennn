@@ -326,18 +326,13 @@ TEST_F(QuasiNewtonTest, RepeatedTrainingResetsState)
 }
 
 
-// Loss::back_propagate deliberately leaves metrics.regularization at zero: on
-// GPU the penalty is a cuBLAS reduction with a host result pointer, so paying
-// it per batch costs a full sync, and the mini-batch optimizers overwrite it
-// once per epoch anyway. Full-batch QuasiNewton reads loss_value on every
-// line-search step, so it adds the term itself. Both halves are pinned here
-// because every other test in the suite runs with regularization switched off.
-TEST_F(QuasiNewtonTest, BackPropagateLeavesRegularizationToTheOptimizer)
+TEST_F(QuasiNewtonTest, HistoryUsesInitialErrorAndLossUsesAcceptedPoint)
 {
     set_seed(1);
 
     TabularDataset dataset(16, {2}, {1});
     dataset.set_data_random();
+    dataset.set_variable_scalers("None");
     dataset.set_sample_roles("Training");
 
     ApproximationNetwork network({2}, {6}, {1});
@@ -352,8 +347,8 @@ TEST_F(QuasiNewtonTest, BackPropagateLeavesRegularizationToTheOptimizer)
                                 Type::FP32,
                                 network.get_device());
 
-    // The configuration is not degenerate: there is a penalty to be had.
-    EXPECT_GT(loss.calculate_regularization(parameters), 0.0f);
+    const float penalty = loss.calculate_regularization(parameters);
+    ASSERT_GT(penalty, 0.0f);
 
     const Index samples_number = dataset.get_samples_number("Training");
 
@@ -365,8 +360,19 @@ TEST_F(QuasiNewtonTest, BackPropagateLeavesRegularizationToTheOptimizer)
     BackPropagation back_propagation(samples_number, loss);
 
     network.forward_propagate(batch.get_inputs(), forward_propagation, ForwardPropagationMode::Training);
-    loss.back_propagate(batch, forward_propagation, back_propagation);
+    const float initial_error = loss.evaluate(batch, forward_propagation).error;
+    const auto measured = loss.back_propagate(batch, forward_propagation, back_propagation);
+    EXPECT_FLOAT_EQ(measured.error, initial_error);
+    EXPECT_FLOAT_EQ(loss.regularized_loss(measured.error), initial_error + penalty);
 
-    EXPECT_FLOAT_EQ(back_propagation.metrics.regularization, 0.0f);
-    EXPECT_FLOAT_EQ(back_propagation.metrics.loss_value, back_propagation.metrics.error);
+    QuasiNewton optimizer(&loss);
+    optimizer.set_maximum_epochs(1);
+    optimizer.set_display(false);
+    const auto result = optimizer.train();
+    EXPECT_FLOAT_EQ(result.get_training_error(), initial_error);
+
+    network.forward_propagate(batch.get_inputs(), forward_propagation, ForwardPropagationMode::Training);
+    const float accepted_error = loss.evaluate(batch, forward_propagation).error;
+    EXPECT_LT(result.loss, initial_error + penalty);
+    EXPECT_NEAR(result.loss, loss.regularized_loss(accepted_error), 1.0e-5f);
 }

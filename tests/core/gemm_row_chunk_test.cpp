@@ -18,6 +18,7 @@
 // third chunk for the cost of 82 MFLOP.
 
 #include "tests/common/pch.h"
+#include "tests/common/device_test_helpers.h"
 
 #include "opennn/core/configuration.h"
 #include "opennn/core/device_backend.h"
@@ -127,3 +128,38 @@ TEST(GemmRowChunk, TallDenseForwardMatchesTheDefinitionBf16)
 
     check_tall_dense_forward(Type::BF16, 3e-2f);
 }
+
+#ifdef OPENNN_HAS_CUDA
+TEST(GemmStridedBatched, AccumulationSurvivesOverwriteTuningAndGraphCapture)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+
+    constexpr int width = 8, stride = width * width, batch = 2;
+    constexpr int count = stride * batch;
+    const opennn_test::DeviceBlock a(count, Type::FP32, 1.0f);
+    const opennn_test::DeviceBlock b(count, Type::FP32, 2.0f);
+    const opennn_test::DeviceBlock c(count, Type::FP32, 4.0f);
+    const auto multiply = [&](float beta)
+    {
+        // Every element becomes 4 + beta * C.
+        gemm_strided_batched_cuda(CUBLAS_OP_N, CUBLAS_OP_N, width, width, width,
+                                  a.data, CUDA_R_32F, width, stride,
+                                  b.data, CUDA_R_32F, width, stride,
+                                  c.data, CUDA_R_32F, width, stride, batch, 0.25f, beta);
+    };
+
+    multiply(0.5f);
+    EXPECT_EQ(c.download(), vector<float>(count, 6.0f));
+    multiply(0.0f);
+    multiply(0.5f);
+    EXPECT_EQ(c.download(), vector<float>(count, 6.0f));
+
+    const auto stream = device::get_compute_stream();
+    device::GraphExecHandle graph;
+    device::StreamCapture capture(stream);
+    multiply(0.5f);
+    capture.end(graph);
+    device::launch_graph(graph, stream);
+    EXPECT_EQ(c.download(), vector<float>(count, 7.0f));
+}
+#endif

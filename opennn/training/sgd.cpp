@@ -17,137 +17,72 @@ SGD::SGD(Loss* new_loss)
     : Optimizer(new_loss)
 {
     name = "SGD";
+    supports_gradient_padding = true;
     maximum_time = 3600.0f;
     maximum_epochs = 1000;
     display_period = 100;
 }
 
-void SGD::update_parameters(BackPropagation& back_propagation,
-                                                  OptimizerData& optimizer_data,
-                                                  UpdateMode mode)
+void SGD::update_parameters(BackPropagation& backward, OptimizerData& data, UpdateMode mode)
 {
-    Network* network = loss->get_network();
-    const vector<BackPropagation::GradientSlice>& gradient_slices =
-        back_propagation.get_gradient_slices();
-
-#ifdef OPENNN_HAS_CUDA
-    const auto update_gpu = [&](bool capturable)
-    {
-        float* const velocity_ptr = momentum > 0.0f
-            ? optimizer_data.views[Velocity].as<float>()
-            : nullptr;
-        float* const parameters = network->get_parameters_data();
-        bfloat16* const mirror = network->get_parameters_bf16_mirror_data();
-        const DeviceStream stream = capturable ? device::get_compute_stream() : nullptr;
-
-        PROFILE_SCOPE(capturable ? "" : "optim:sgd_update_cuda");
-
-        for (const BackPropagation::GradientSlice& slice : gradient_slices)
-        {
-            const Index offset = slice.parameter_offset;
-            float* const velocity = velocity_ptr ? velocity_ptr + offset : nullptr;
-            bfloat16* const slice_mirror = mirror ? mirror + offset : nullptr;
-            if (capturable)
-                sgd_update_capturable_cuda(
-                    slice.values.size(), parameters + offset, velocity, slice.values.as<float>(),
-                    optimizer_data.views[GraphLearningRate].as<float>(),
-                    momentum, nesterov, slice_mirror, stream);
-            else
-                sgd_update_cuda(
-                    slice.values.size(), parameters + offset, velocity, slice.values.as<float>(),
-                    current_learning_rate, momentum, nesterov, slice_mirror);
-        }
-    };
-#endif
-
-    if (mode == UpdateMode::Capturable)
-    {
-#ifdef OPENNN_HAS_CUDA
-        clip_gradient_norm(back_propagation, gradient_clip_norm);
-        update_gpu(true);
-        return;
-#else
-        throw runtime_error("Capturable SGD parameter updates require CUDA support.");
-#endif
-    }
-
-    if (current_learning_rate == 0.0f)
-        return;
-
-    throw_if(momentum > 0.0f && optimizer_data.views.empty(),
+    // A replay must read the learning rate of its epoch, even if it was zero at capture.
+    const bool capturable = mode == UpdateMode::Capturable;
+    if (!capturable && current_learning_rate == 0.0f) return;
+    throw_if(momentum > 0.0f && (data.views.empty() || data.views[Velocity].empty()),
              "SGD::update_parameters: velocity buffer is not initialized.");
 
-    clip_gradient_norm(back_propagation, gradient_clip_norm);
-
-    if (network->is_gpu())
-    {
+    [[maybe_unused]] const float* device_rate = prepare_update(backward, data, mode, GraphLearningRate, 1);
+    float* velocity = momentum > 0.0f ? data.views[Velocity].as<float>() : nullptr;
 #ifdef OPENNN_HAS_CUDA
-        update_gpu(false);
-        return;
-#else
-        throw runtime_error("SGD parameter updates on GPU require CUDA support.");
-#endif
-    }
-
-    VectorMap parameters = network->get_parameters_map();
-
-    float* const velocity = momentum > 0.0f
-        ? optimizer_data.views[Velocity].as<float>()
-        : nullptr;
-
-    for (const BackPropagation::GradientSlice& slice : gradient_slices)
+    if (loss->get_network()->is_gpu())
     {
-        const Index offset = slice.parameter_offset;
-        const VectorMap gradient = slice.values.as_vector();
-        const Index range_size = gradient.size();
-
-        if (momentum <= 0.0f)
-        {
-            #pragma omp parallel for if(range_size > 65536)
-            for (Index i = 0; i < range_size; ++i)
-                parameters(offset + i) -= current_learning_rate * gradient(i);
-        }
-        else
-        {
-            #pragma omp parallel for if(range_size > 65536)
-            for (Index i = 0; i < range_size; ++i)
+        PROFILE_SCOPE(capturable ? "" : "optim:sgd_update_cuda");
+        return update_slices<Device::CUDA>(backward,
+            [&](Index n, Index offset, float* parameters, const float* gradient, bfloat16* mirror, GradientPadding padding)
             {
-                const Index parameter = offset + i;
-                const float learning_rate_gradient =
-                    current_learning_rate * gradient(i);
-                const float new_velocity =
-                    momentum * velocity[parameter] - learning_rate_gradient;
-                velocity[parameter] = new_velocity;
-                parameters(parameter) += nesterov
-                    ? momentum * new_velocity - learning_rate_gradient
-                    : new_velocity;
-            }
-        }
+                sgd_update_cuda(n, parameters, velocity ? velocity + offset : nullptr, gradient, mirror,
+                                current_learning_rate, capturable ? device_rate : nullptr, momentum, nesterov, padding);
+            });
     }
+#endif
+
+    update_slices<Device::CPU>(backward, [&](Index n, Index offset, float* parameters, const float* gradient)
+    {
+        if (!velocity)
+        {
+            #pragma omp parallel for if(n > 65536)
+            for (Index i = 0; i < n; ++i)
+                parameters[i] -= current_learning_rate * gradient[i];
+            return;
+        }
+
+        float* v = velocity + offset;
+        #pragma omp parallel for if(n > 65536)
+        for (Index i = 0; i < n; ++i)
+        {
+            const float step = current_learning_rate * gradient[i];
+            v[i] = momentum * v[i] - step;
+            parameters[i] += nesterov ? momentum * v[i] - step : v[i];
+        }
+    });
 }
 
-void SGD::setup_optimizer_data(OptimizerData& optimizer_data,
-                                                     Index parameters_number,
-                                                     Device device)
+void SGD::setup_optimizer_data(OptimizerData& data, Index parameters_number, Device device)
 {
-    const bool use_graph = can_use_cuda_graph();
+    const bool use_graph = device == Device::CUDA && can_use_cuda_graph();
     if (momentum > 0.0f || use_graph)
-        optimizer_data.set({momentum > 0.0f ? Shape{parameters_number} : Shape{},
-                            use_graph ? Shape{1} : Shape{}}, device);
-
+        data.set({momentum > 0.0f ? Shape{parameters_number} : Shape{}, use_graph ? Shape{1} : Shape{}}, device);
     current_learning_rate = initial_learning_rate;
-
 }
 
-void SGD::on_epoch_begin(Index epoch, OptimizerData& optimizer_data)
+void SGD::on_epoch_begin(Index epoch, OptimizerData& data)
 {
     current_learning_rate = initial_learning_rate / (1.0f + float(epoch) * initial_decay);
-
 #ifdef OPENNN_HAS_CUDA
-    if (can_use_cuda_graph())
-        set_scalar_device_cuda(optimizer_data.views[GraphLearningRate].as<float>(),
-                               current_learning_rate,
-                               device::get_compute_stream());
+    if (float* rate = data.device_scalars(GraphLearningRate, 1))
+        set_scalar_device_cuda(rate, current_learning_rate, device::get_compute_stream());
+#else
+    (void)data;
 #endif
 }
 

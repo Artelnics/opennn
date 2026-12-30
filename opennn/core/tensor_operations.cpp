@@ -4,7 +4,6 @@
 #include "opennn/core/tensor_operations.h"
 #include "opennn/core/device_backend.h"
 #include "opennn/core/cuda/cutlass_linear.cuh"
-#include "opennn/core/cuda/cutlass_narrow_gemm.cuh"
 #include "opennn/core/profiler.h"
 #include "opennn/core/string_utilities.h"
 #include "opennn/core/cuda/kernel_activation.cuh"
@@ -12,7 +11,7 @@
 #include "opennn/core/cuda/kernel_cast.cuh"
 #include "opennn/core/cuda/kernel_quantization.cuh"
 #include "opennn/core/cuda/kernel_tensor.cuh"
-#include "opennn/core/cuda/kernel_small_k_linear.cuh"
+#include "opennn/core/cuda/kernel_linear.cuh"
 
 #include <atomic>
 #include <omp.h>
@@ -50,7 +49,7 @@ static void add_bias_rows(float* y, const float* b, Index first, Index last, Ind
     else      add_bias_span<false>(y, b, first, last, columns);
 }
 
-static Index gemm_block_rows(Index rows, Index threads)
+static auto gemm_row_blocks(Index rows)
 {
     // What matters is the block *count*, not the block height. Sweeping both
     // across batch 1024 to 8192, the optimum sits at two blocks per thread
@@ -61,13 +60,14 @@ static Index gemm_block_rows(Index rows, Index threads)
     // Powers of two on purpose. Batch sizes are powers of two, so these divide
     // the batch evenly, and a ragged final block costs far more than the
     // imbalance it saves: 192 rows on a 4096-row batch loses 20% against 128.
-    const Index wanted = max<Index>(8, rows / max<Index>(1, threads * 2));
-
+    const Index threads = get_threads_number();
+    const Index wanted = rows / max<Index>(1, threads * 2);
     Index height = 8;
-
     while (height * 2 <= wanted) height *= 2;
 
-    return max<Index>(8, min(height, rows));
+    const Index blocks = (rows + height - 1) / height;
+    const Index workers = max<Index>(1, min<Index>(threads, blocks / 2));
+    return tuple{height, blocks, workers};
 }
 
 #ifdef EIGEN_USE_MKL_ALL
@@ -79,17 +79,10 @@ static bool mkl_dispatch_enabled()
     return Configuration::instance().get_blas() == Blas::Mkl;
 }
 
-static bool try_activation_forward(TensorView& output, ActivationFunction function)
+static bool try_activation_forward(const TensorView& input, TensorView& output, ActivationFunction function)
 {
-    if (!mkl_dispatch_enabled()) return false;
-
-    if (function != ActivationFunction::Tanh || !output.is_fp32()) return false;
-
-    float* values = output.as<float>();
-    const int size = to_int(output.size());
-
-    vsTanh(size, values, values);
-
+    if (function != ActivationFunction::Tanh || !mkl_dispatch_enabled()) return false;
+    vsTanh(to_int(output.size()), input.as<float>(), output.as<float>());
     return true;
 }
 
@@ -127,7 +120,12 @@ static void parallel_workers(Index workers, Body&& body)
 {
     #pragma omp parallel
     {
-        if (Index(omp_get_thread_num()) < workers) body();
+        if (Index(omp_get_thread_num()) < workers)
+        {
+            const int previous = mkl_set_num_threads_local(1);
+            body();
+            mkl_set_num_threads_local(previous);
+        }
     }
 }
 
@@ -141,13 +139,9 @@ static void share_items(Index workers, Index count, const Work& work)
 
     parallel_workers(workers, [&]
     {
-        mkl_set_num_threads_local(1);
-
         for (Index item = next++; item < count; item = next++)
             work(item);
     });
-
-    mkl_set_num_threads_local(0);
 }
 
 static void sgemm_rows(int m, int n, int k, const float* a, const float* b, float* c)
@@ -156,28 +150,7 @@ static void sgemm_rows(int m, int n, int k, const float* a, const float* b, floa
                 m, n, k, 1.0f, a, k, b, n, 0.0f, c, n);
 }
 
-template<typename Work>
-static bool blocked_rows(Index rows, double work_flops, Work&& work)
-{
-    const Index threads = get_threads_number();
-    const Index block_rows = gemm_block_rows(rows, threads);
-    const Index blocks = (rows + block_rows - 1) / block_rows;
-
-    const Index workers = max<Index>(1, min<Index>(threads, blocks / 2));
-
-    if (workers < 2 || omp_in_parallel() || work_flops < gemm_min_flops) return false;
-
-    share_items(workers, blocks, [&](Index block)
-    {
-        const Index first = block * block_rows;
-
-        work(first, min<Index>(block_rows, rows - first));
-    });
-
-    return true;
-}
-
-static bool backward_input_delta(int rows, int in_features, int out_features,
+static void backward_input_delta(int rows, int in_features, int out_features,
                                  const float* delta, const float* weights, float* input_delta,
                                  float beta)
 {
@@ -194,14 +167,20 @@ static bool backward_input_delta(int rows, int in_features, int out_features,
 
     const double flops = double(rows) * double(in_features) * double(out_features);
 
-    if (blocked_rows(Index(rows), flops, slice)) return true;
+    if (flops < gemm_min_flops || omp_in_parallel()) return slice(0, rows);
 
-    slice(0, Index(rows));
+    const auto row_blocks = gemm_row_blocks(rows);
+    const Index height = get<0>(row_blocks), blocks = get<1>(row_blocks), workers = get<2>(row_blocks);
+    if (workers < 2) return slice(0, rows);
 
-    return true;
+    share_items(workers, blocks, [&](Index block)
+    {
+        const Index first = block * height;
+        slice(first, min<Index>(height, rows - first));
+    });
 }
 
-static bool backward_weight_gradient(int rows, int in_features, int out_features,
+static void backward_weight_gradient(int rows, int in_features, int out_features,
                                      const float* input, const float* delta, float* weight_gradient)
 {
     PROFILE_SCOPE_HOST("cpu:bwd_weight_gradient");
@@ -216,6 +195,8 @@ static bool backward_weight_gradient(int rows, int in_features, int out_features
     };
 
     const double flops = double(rows) * double(in_features) * double(out_features);
+    if (flops < gemm_min_flops || omp_in_parallel()) return tile(0, in_features, 0, out_features);
+
     const Index workers = max<Index>(1, get_threads_number());
 
     // The batch is this product's reduction axis, so unlike the forward GEMM
@@ -226,7 +207,7 @@ static bool backward_weight_gradient(int rows, int in_features, int out_features
     // 1024x1024 gradient over a 4096-row batch, an 8x4 grid touches 201 MiB
     // where 32x1 touched 554 MiB.
     constexpr Index smallest_tile = 32;
-    const Index tiles_wanted = max<Index>(1, workers * 2);
+    const Index tiles_wanted = workers * 2;
 
     Index m_blocks = 1;
     Index n_blocks = 1;
@@ -243,12 +224,7 @@ static bool backward_weight_gradient(int rows, int in_features, int out_features
 
     const Index tiles = m_blocks * n_blocks;
 
-    if (omp_in_parallel() || tiles < 2 || flops < gemm_min_flops)
-    {
-        tile(0, Index(in_features), 0, Index(out_features));
-
-        return true;
-    }
+    if (tiles < 2) return tile(0, in_features, 0, out_features);
 
     const Index m_block = (Index(in_features) + m_blocks - 1) / m_blocks;
     const Index n_block = (Index(out_features) + n_blocks - 1) / n_blocks;
@@ -263,8 +239,6 @@ static bool backward_weight_gradient(int rows, int in_features, int out_features
         tile(m_first, min<Index>(m_block, Index(in_features) - m_first),
              n_first, min<Index>(n_block, Index(out_features) - n_first));
     });
-
-    return true;
 }
 
 // a * b plus the bias, through a ReLU with fuse_relu. try_linear_forward hands
@@ -273,27 +247,21 @@ static bool backward_weight_gradient(int rows, int in_features, int out_features
 static void blocked_linear_forward(int m, int n, int k, const float* a, const float* b, float* c,
                                    const float* bias, bool fuse_relu)
 {
-    const Index threads = get_threads_number();
-    const Index block_rows = gemm_block_rows(Index(m), threads);
-    const Index blocks = (Index(m) + block_rows - 1) / block_rows;
-
-    const Index workers = max<Index>(1, min<Index>(threads, blocks / 2));
-
     const auto run_rows = [&](Index first, Index rows)
     {
         sgemm_rows(to_int(rows), n, k, a + first * Index(k), b, c + first * Index(n));
         add_bias_rows(c, bias, first, first + rows, n, fuse_relu);
     };
 
-    if (workers < 2 || omp_in_parallel() || Index(m) * Index(n) < gemm_min_output)
-        return run_rows(0, Index(m));
+    if (Index(m) * Index(n) < gemm_min_output || omp_in_parallel()) return run_rows(0, m);
+
+    const Index workers = get<2>(gemm_row_blocks(m));
+    if (workers < 2) return run_rows(0, m);
 
     atomic<Index> next_row{0};
 
     parallel_workers(workers, [&]
     {
-        mkl_set_num_threads_local(1);
-
         for (;;)
         {
             Index first = next_row.load(memory_order_relaxed);
@@ -310,8 +278,6 @@ static void blocked_linear_forward(int m, int n, int k, const float* a, const fl
             run_rows(first, rows);
         }
     });
-
-    mkl_set_num_threads_local(0);
 }
 
 static bool try_linear_forward(const TensorView& input, const TensorView& weights,
@@ -344,8 +310,9 @@ static bool try_linear_backward(const TensorView& output_delta, const TensorView
 
     const float* delta = output_delta.as<float>();
 
-    backward_weight_gradient(rows, in_features, out_features,
-                             input.as<float>(), delta, weight_gradient.as<float>());
+    if (!weight_gradient.empty())
+        backward_weight_gradient(rows, in_features, out_features,
+                                 input.as<float>(), delta, weight_gradient.as<float>());
 
     if (!input_delta.empty())
         backward_input_delta(rows, in_features, out_features,
@@ -357,7 +324,7 @@ static bool try_linear_backward(const TensorView& output_delta, const TensorView
 
 #else
 
-static bool try_activation_forward(TensorView&, ActivationFunction)  { return false; }
+static bool try_activation_forward(const TensorView&, TensorView&, ActivationFunction) { return false; }
 static bool try_linear_forward(const TensorView&, const TensorView&,
                                const TensorView&, TensorView&, bool) { return false; }
 static bool try_linear_backward(const TensorView&, const TensorView&, const TensorView&,
@@ -412,17 +379,23 @@ ActivationFunction activation_function_from_string(const string& name)
     return activation_function_map().from_string(name);
 }
 
+namespace
+{
+struct ProductShape
+{
+    Index rows, columns, inner, batches;
+};
+}
+
 #define OPENNN_GPU_OPS(X) \
     X(copy_gpu, (const TensorView&, TensorView&)) \
     X(add_gpu, (const TensorView&, const TensorView&, TensorView&)) \
-    X(multiply_gpu, (const TensorView&, bool, const TensorView&, bool, TensorView&, float, float)) \
-    X(softmax_gpu, (TensorView&)) \
-    X(softmax_backward_gpu, (const TensorView&, TensorView&, float)) \
-    X(activation_forward_gpu, (TensorView&, ActivationFunction)) \
-    X(activation_forward_into_gpu, (const TensorView&, TensorView&, ActivationFunction)) \
-    X(activation_backward_gpu, (const TensorView&, TensorView&, ActivationFunction)) \
-    X(linear_forward_gpu, (const TensorView&, const TensorView&, const TensorView&, TensorView&, LinearEpilogue, TensorView*, const TensorView&, ActivationFunction)) \
-    X(linear_forward_transposed_gpu, (const TensorView&, const TensorView&, const TensorView&, TensorView&, LinearEpilogue)) \
+    X(multiply_gpu, (const TensorView&, bool, const TensorView&, bool, TensorView&, ProductShape, float, float)) \
+    X(softmax_gpu, (const TensorView&, TensorView&)) \
+    X(softmax_backward_gpu, (const TensorView&, const TensorView&, TensorView&, float)) \
+    X(activation_forward_gpu, (const TensorView*, TensorView&, ActivationFunction)) \
+    X(activation_backward_gpu, (const TensorView&, const TensorView*, TensorView&, ActivationFunction)) \
+    X(linear_forward_gpu, (const TensorView&, const TensorView&, const TensorView&, TensorView&, LinearEpilogue, TensorView*, const TensorView&, ActivationFunction, bool)) \
     X(linear_backward_gpu, (const TensorView&, const TensorView&, const TensorView&, const TensorView&, const TensorView&, TensorView&, bool, const LinearBackwardOptions&))
 
 #define OPENNN_DECLARE_GPU_OP(name, sig) static void name sig;
@@ -433,8 +406,6 @@ static void require_tensor(const TensorView& tensor, string_view operation, stri
 {
     const Shape& shape = tensor.get_shape();
     throw_if(shape.empty(), "{}: {} must have a shape.", operation, role);
-    throw_if(any_of(shape.begin(), shape.end(), [](Index dim) { return dim < 0; }),
-             "{}: {} has a negative dimension.", operation, role);
     throw_if(tensor.get_device() == Device::Auto, "{}: {} has unresolved device metadata.", operation, role);
     throw_if(tensor.get_type() == Type::Auto, "{}: {} has unresolved dtype metadata.", operation, role);
     throw_if(tensor.size() > 0 && !tensor.get_data(), "{}: {} has no storage.", operation, role);
@@ -483,45 +454,16 @@ static void require_fp32_or_bf16(const TensorView& tensor, string_view operation
              "{}: {} must use FP32 or BF16 storage.", operation, role);
 }
 
-// The optional per-output-feature scale, which INT8 weights must have.
-static void validate_weight_scale(const TensorView& input, const TensorView& weights, const TensorView& output,
-                                  const TensorView& weight_scale, string_view operation)
-{
-    require_optional_tensor(input, weight_scale, operation, "weight scale");
-    if (!weights.is_int8()) return;
-
-    throw_if(!input.is_cuda() || !input.is_bf16() || !output.is_bf16(),
-             "{}: INT8 weights require CUDA BF16 activations.", operation);
-    throw_if(weight_scale.empty() || !weight_scale.is_fp32()
-             || weight_scale.get_shape().get_rank() != 1
-             || weight_scale.size() != output.get_shape().back(),
-             "{}: INT8 weights require one FP32 scale per output feature.", operation);
-}
-
 static void require_cpu_fp32(const TensorView& tensor, string_view operation, string_view role)
 {
     throw_if(tensor.get_device() != Device::CPU || !tensor.is_fp32(),
              "{}: CPU {} must use FP32 storage.", operation, role);
 }
 
-static Index matrix_count(const TensorView& tensor)
+static void require_float_storage(const TensorView& tensor, string_view operation, string_view role)
 {
-    const Shape& shape = tensor.get_shape();
-    const size_t rank = shape.get_rank();
-    return tensor.size() / (shape[rank - 2] * shape[rank - 1]);
-}
-
-static void require_matching_linear_prefix(const TensorView& input, const TensorView& output,
-                                           string_view operation)
-{
-    const Shape& input_shape = input.get_shape();
-    const Shape& output_shape = output.get_shape();
-
-    throw_if(input_shape.get_rank() != output_shape.get_rank(),
-             "{}: input and output ranks do not match.", operation);
-    for (size_t i = 0; i + 1 < input_shape.get_rank(); ++i)
-        throw_if(input_shape[i] != output_shape[i],
-                 "{}: input and output leading dimensions do not match.", operation);
+    if (tensor.is_cuda()) require_fp32_or_bf16(tensor, operation, role);
+    else                  require_cpu_fp32(tensor, operation, role);
 }
 
 static void validate_linear_io(const TensorView& input, const TensorView& weights,
@@ -534,40 +476,69 @@ static void validate_linear_io(const TensorView& input, const TensorView& weight
     require_same_device(input, weights, operation);
     require_same_device(input, output, operation);
 
-    const Shape& input_shape = input.get_shape();
-    const Shape& weights_shape = weights.get_shape();
-    const Shape& output_shape = output.get_shape();
+    require_float_storage(input, operation, "input");
+    require_float_storage(output, operation, "output");
+    if (!weights.is_int8()) require_same_type(weights, output, operation);
 
-    throw_if(input_shape.get_rank() < 1, "{}: input rank must be at least one.", operation);
-    throw_if(weights_shape.get_rank() != 2, "{}: weights must be a matrix.", operation);
-    throw_if(output_shape.get_rank() < 1, "{}: output rank must be at least one.", operation);
-
-    const Index input_features  = input_shape.back();
-    const Index weight_inputs   = transposed_weights ? weights_shape[1] : weights_shape[0];
-    const Index output_features = transposed_weights ? weights_shape[0] : weights_shape[1];
-    throw_if(input_features <= 0 || output_features <= 0,
-             "{}: feature dimensions must be positive.", operation);
-    throw_if(weight_inputs != input_features,
+    const Shape& x = input.get_shape();
+    const Shape& w = weights.get_shape();
+    const Shape& y = output.get_shape();
+    throw_if(w.get_rank() != 2, "{}: weights must be a matrix.", operation);
+    throw_if(x.back() <= 0 || y.back() <= 0, "{}: feature dimensions must be positive.", operation);
+    throw_if(w[transposed_weights ? 1 : 0] != x.back(),
              "{}: input and weight feature dimensions do not match.", operation);
-    throw_if(output_shape.back() != output_features,
+    throw_if(w[transposed_weights ? 0 : 1] != y.back(),
              "{}: output feature dimension does not match the weights.", operation);
-    require_matching_linear_prefix(input, output, operation);
+    throw_if(x.get_rank() != y.get_rank() || !equal(x.begin(), x.end() - 1, y.begin()),
+             "{}: input and output leading dimensions do not match.", operation);
 }
 
-static void validate_linear_types(const TensorView& input, const TensorView& weights,
-                                  const TensorView& output, string_view operation)
+static bool epilogue_adds_bias(LinearEpilogue epilogue)
 {
-    if (!input.is_cuda())
-    {
-        require_cpu_fp32(input, operation, "input");
-        require_cpu_fp32(weights, operation, "weights");
-        return require_cpu_fp32(output, operation, "output");
-    }
+    using enum LinearEpilogue;
+    return is_one_of(epilogue, Bias, ReluBias, ReluAuxBias, GeluAuxBias);
+}
 
-    require_fp32_or_bf16(input, operation, "input");
-    require_fp32_or_bf16(output, operation, "output");
-    throw_if(!weights.is_int8() && weights.get_type() != output.get_type(),
-             "{}: non-quantized weights and output must use the same dtype.", operation);
+static bool epilogue_applies_relu(LinearEpilogue epilogue)
+{
+    return is_one_of(epilogue, LinearEpilogue::Relu, LinearEpilogue::ReluBias, LinearEpilogue::ReluAuxBias);
+}
+
+static void require_relu_mask(const TensorView& output, const TensorView& mask, string_view operation)
+{
+    require_tensor(mask, operation, "ReLU mask");
+    require_same_device(output, mask, operation);
+    const Shape& shape = mask.get_shape();
+    throw_if(!mask.is_int8() || shape.get_rank() != 2 || shape[0] != output.flat_rows()
+             || shape[1] * 8 != output.flat_columns(),
+             "{}: ReLU mask shape or dtype is incompatible with the output.", operation);
+}
+
+static void validate_linear_epilogue(LinearEpilogue epilogue, const TensorView& bias,
+                                     const TensorView& output, const TensorView* auxiliary, string_view operation)
+{
+    // CPU adds any bias it receives. CUDA reads it only for a bias epilogue.
+    throw_if(epilogue == LinearEpilogue::BiasGradient, "{}: BiasGradient is a backward epilogue.", operation);
+    const bool needs_auxiliary = is_one_of(epilogue, LinearEpilogue::ReluAuxBias, LinearEpilogue::GeluAuxBias);
+    const bool needs_bias = epilogue_adds_bias(epilogue);
+    throw_if(needs_bias && bias.empty(), "{}: a bias epilogue needs a bias.", operation);
+    throw_if(!needs_bias && !bias.empty(), "{}: a bias needs a bias epilogue.", operation);
+    throw_if(needs_auxiliary && !output.is_cuda(), "{}: the auxiliary epilogues are CUDA-only.", operation);
+    throw_if(needs_auxiliary && !auxiliary, "{}: an auxiliary epilogue needs an auxiliary output.", operation);
+    throw_if(!needs_auxiliary && auxiliary, "{}: auxiliary output requires an auxiliary epilogue.", operation);
+
+    if (bias.empty()) return;
+    require_tensor(bias, operation, "bias");
+    require_same_device(output, bias, operation);
+    throw_if(bias.get_rank() != 1 || bias.size() != output.flat_columns(),
+             "{}: bias shape does not match the output features.", operation);
+    throw_if(bias.get_type() != output.get_type() && !(output.is_bf16() && bias.is_fp32()),
+             "{}: bias dtype is incompatible with the output.", operation);
+
+    if (!auxiliary) return;
+    if (epilogue == LinearEpilogue::ReluAuxBias) return require_relu_mask(output, *auxiliary, operation);
+    require_tensor(*auxiliary, operation, "GELU input");
+    require_like(output, *auxiliary, operation);
 }
 
 void copy(const TensorView& source, TensorView& destination)
@@ -595,169 +566,181 @@ void add(const TensorView& input_1,
     output.as_vector().noalias() = input_1.as_vector() + input_2.as_vector();
 }
 
-static void multiply_cpu(const TensorView& input_a, bool transpose_a,
-                  const TensorView& input_b, bool transpose_b,
-                  TensorView& output,
-                  float alpha, float beta)
+// Whether the batches run one by one, each product threaded by Eigen across
+// the team, rather than one per thread. That takes at most a quarter of the
+// team in batches and products giving every thread `batches` times Eigen's
+// least share, 50,000 multiply-adds. Eigen gives each thread at least four
+// rows of a row-major result, so the result needs four rows per thread too:
+// a smaller team would shrink libgomp's pool. Eigen threads no product inside
+// an active parallel region, and under an inactive one libgomp starts new
+// threads for every product it threads, so these run outside any region.
+static bool thread_each_product(Index batches, Index rows, Index multiply_adds)
 {
-    const Index batch_count = matrix_count(input_a);
+    const Index threads = get_threads_number();
+    return 4 * batches <= threads && rows >= 4 * threads && multiply_adds >= batches * threads * 50000;
+}
 
-    const bool parallel = output.size() >= 65536;
-
-    #pragma omp parallel for schedule(static) if(parallel)
-    for (Index batch_index = 0; batch_index < batch_count; ++batch_index)
+static void multiply_cpu(const TensorView& input_a, bool transpose_a,
+                         const TensorView& input_b, bool transpose_b,
+                         TensorView& output, ProductShape shape, float alpha, float beta)
+{
+    const Index m = shape.rows, n = shape.columns, k = shape.inner, batches = shape.batches;
+    const auto product = [&](Index batch)
     {
-        const MatrixMap matrix_a = input_a.as_matrix(batch_index);
-        const MatrixMap matrix_b = input_b.as_matrix(batch_index);
-        MatrixMap matrix_output = output.as_matrix(batch_index);
-
-        auto gemm_like = [&](auto A, auto B)
+        // Only the start of the buffer is guaranteed to be aligned.
+        const Map<const MatrixR> a(input_a.as<float>() + batch * m * k, transpose_a ? k : m, transpose_a ? m : k);
+        const Map<const MatrixR> b(input_b.as<float>() + batch * k * n, transpose_b ? n : k, transpose_b ? k : n);
+        Map<MatrixR> result(output.as<float>() + batch * m * n, m, n);
+        // Scaling the result and accumulating into it needs no temporary; Eigen
+        // would build one for `alpha * (left * right) + beta * result`.
+        const auto gemm = [&](const auto& left, const auto& right)
         {
-            if (beta == 0.0f)
-                matrix_output.noalias() = alpha * (A * B);
+            if (beta == 0.0f) result.noalias() = alpha * (left * right);
             else
-                matrix_output.noalias() = alpha * (A * B) + beta * matrix_output;
+            {
+                if (beta != 1.0f) result *= beta;
+                result.noalias() += alpha * (left * right);
+            }
         };
 
-        if (!transpose_a && !transpose_b)       gemm_like(matrix_a,             matrix_b);
-        else if (transpose_a && !transpose_b)   gemm_like(matrix_a.transpose(), matrix_b);
-        else if (!transpose_a && transpose_b)   gemm_like(matrix_a,             matrix_b.transpose());
-        else                                    gemm_like(matrix_a.transpose(), matrix_b.transpose());
+        if (transpose_a && transpose_b) gemm(a.transpose(), b.transpose());
+        else if (transpose_a)           gemm(a.transpose(), b);
+        else if (transpose_b)           gemm(a, b.transpose());
+        else                            gemm(a, b);
+    };
+
+    if (batches == 1) return product(0);
+
+    if (output.size() < 65536 || thread_each_product(batches, m, m * n * k))
+    {
+        for (Index batch = 0; batch < batches; ++batch) product(batch);
+        return;
     }
+
+    #pragma omp parallel for schedule(static)
+    for (Index batch = 0; batch < batches; ++batch) product(batch);
 }
 
 void multiply(const TensorView& input_a, Transpose transpose_a,
               const TensorView& input_b, Transpose transpose_b,
               TensorView& output, float alpha, float beta)
 {
-    constexpr string_view operation = "multiply";
-
     const bool ta = transpose_a == Transpose::Yes;
     const bool tb = transpose_b == Transpose::Yes;
-
-    const auto validate_matrix = [&](const TensorView& tensor, string_view role, bool transpose = false)
+    const auto dimensions = [](const TensorView& tensor, string_view role, bool transpose)
     {
-        require_tensor(tensor, operation, role);
-
-        if (tensor.is_cuda()) require_fp32_or_bf16(tensor, operation, role);
-        else                  require_cpu_fp32(tensor, operation, role);
-
-        const Shape& shape = tensor.get_shape();
-
-        throw_if(shape.get_rank() < 2, "multiply: all tensors must have rank two or greater.");
-
-        const Index rows = shape[shape.get_rank() - 2];
-        const Index cols = shape.back();
-
+        require_tensor(tensor, "multiply", role);
+        require_float_storage(tensor, "multiply", role);
+        throw_if(tensor.get_rank() < 2, "multiply: all tensors must have rank two or greater.");
+        const Index rows = tensor.get_shape()[tensor.get_rank() - 2];
+        const Index cols = tensor.flat_columns();
         throw_if(rows <= 0 || cols <= 0, "multiply: matrix dimensions must be positive.");
-
         return transpose ? pair{cols, rows} : pair{rows, cols};
     };
 
-    const auto [m, k_a] = validate_matrix(input_a, "first input", ta);
-    const auto [k_b, n] = validate_matrix(input_b, "second input", tb);
-    const auto [rows, cols] = validate_matrix(output, "output");
-
-    require_same_device(input_a, input_b, operation);
-    require_same_device(input_a, output, operation);
-
-    throw_if(k_a != k_b, "multiply: inner matrix dimensions do not match.");
+    const auto [m, k] = dimensions(input_a, "first input", ta);
+    const auto [inner, n] = dimensions(input_b, "second input", tb);
+    const auto [rows, cols] = dimensions(output, "output", false);
+    require_same_device(input_a, input_b, "multiply");
+    require_same_device(input_a, output, "multiply");
+    throw_if(k != inner, "multiply: inner matrix dimensions do not match.");
 
     const Index rank = input_a.get_rank();
-
+    ProductShape shape{m, n, k, 1};
     if (input_a.is_cuda() && rank > 2 && input_b.get_rank() == 2)
     {
         throw_if(ta, "multiply: a flattened CUDA left operand cannot be transposed.");
-        throw_if(cols != n || output.size() != input_a.flat_rows() * n,
+        shape.rows = input_a.flat_rows();
+        throw_if(cols != n || output.flat_rows() != shape.rows,
                  "multiply: output shape does not match the flattened matrix product.");
     }
     else
     {
         throw_if(rank != input_b.get_rank() || rank != output.get_rank(),
                  "multiply: batched operands and output must have matching ranks.");
-
         for (Index i = 0; i < rank - 2; ++i)
-            throw_if(input_a.get_shape()[i] != input_b.get_shape()[i]
-                     || input_a.get_shape()[i] != output.get_shape()[i],
+        {
+            const Index extent = input_a.get_shape()[i];
+            throw_if(extent != input_b.get_shape()[i] || extent != output.get_shape()[i],
                      "multiply: batch dimensions do not match.");
-
-        const Index batches = matrix_count(input_a);
-
-        throw_if(batches != matrix_count(input_b) || batches != matrix_count(output),
-                 "multiply: matrix batch counts do not match.");
-
+            shape.batches *= extent;
+        }
         throw_if(rows != m || cols != n,
                  "multiply: output matrix dimensions do not match the product.");
     }
 
-    if (input_a.is_cuda()) return multiply_gpu(input_a, ta, input_b, tb, output, alpha, beta);
-
-    multiply_cpu(input_a, ta, input_b, tb, output, alpha, beta);
+    if (shape.batches == 0 || shape.rows == 0) return;
+    if (input_a.is_cuda()) return multiply_gpu(input_a, ta, input_b, tb, output, shape, alpha, beta);
+    multiply_cpu(input_a, ta, input_b, tb, output, shape, alpha, beta);
 }
 
-
-static void softmax_cpu(TensorView& output)
+static void softmax_cpu(const TensorView& input, TensorView& output)
 {
-    MatrixMap output_matrix = output.as_flat_matrix();
-    const Index rows = output_matrix.rows();
-
+    const Index rows = output.flat_rows(), columns = output.flat_columns();
+    if (rows == 0) return;
+    const Map<const MatrixR> source(input.as<float>(), rows, columns);
+    Map<MatrixR> output_matrix(output.as<float>(), rows, columns);
     const bool parallel = output_matrix.size() >= 65536;
 
     #pragma omp parallel for schedule(static) if(parallel)
     for (Index i = 0; i < rows; ++i)
     {
-        const float max_val = output_matrix.row(i).maxCoeff();
-        output_matrix.row(i).array() = (output_matrix.row(i).array() - max_val).exp();
+        const float max_val = source.row(i).maxCoeff();
+        output_matrix.row(i).array() = (source.row(i).array() - max_val).exp();
         output_matrix.row(i) /= output_matrix.row(i).sum();
     }
+}
+
+static void softmax_forward(const TensorView& input, TensorView& output)
+{
+    throw_if(output.flat_columns() <= 0, "softmax: the channel dimension must be positive.");
+    if (output.is_cuda()) return softmax_gpu(input, output);
+    softmax_cpu(input, output);
 }
 
 void softmax(TensorView& output)
 {
     if (output.empty()) return;
-
     require_tensor(output, "softmax", "output");
-    throw_if(output.get_shape().back() <= 0, "softmax: the channel dimension must be positive.");
-    require_fp32_or_bf16(output, "softmax", "output");
-    if (output.is_cuda()) return softmax_gpu(output);
-
-    require_cpu_fp32(output, "softmax", "output");
-    softmax_cpu(output);
+    require_float_storage(output, "softmax", "output");
+    softmax_forward(output, output);
 }
 
-static void softmax_backward_cpu(const TensorView& outputs, TensorView& delta, float alpha)
+static void run_softmax_backward(const TensorView& outputs, const TensorView& output_delta,
+                                 TensorView& input_delta, float alpha)
 {
-    const MatrixMap output_matrix = outputs.as_flat_matrix();
-    MatrixMap delta_matrix = delta.as_flat_matrix();
-    const Index rows = delta_matrix.rows();
+    const Index rows = input_delta.flat_rows(), columns = input_delta.flat_columns();
+    throw_if(columns <= 0, "softmax_backward: the channel dimension must be positive.");
+    if (rows == 0) return;
+    if (input_delta.is_cuda()) return softmax_backward_gpu(outputs, output_delta, input_delta, alpha);
 
-    const bool parallel = delta_matrix.size() >= 65536;
+    const Map<const MatrixR> y(outputs.as<float>(), rows, columns);
+    const Map<const MatrixR> dy(output_delta.as<float>(), rows, columns);
+    Map<MatrixR> dx(input_delta.as<float>(), rows, columns);
 
-    #pragma omp parallel for schedule(static) if(parallel)
+    #pragma omp parallel for schedule(static) if(dx.size() >= 65536)
     for (Index i = 0; i < rows; ++i)
     {
-        const float dot = output_matrix.row(i).dot(delta_matrix.row(i));
-        delta_matrix.row(i).array() =
-            alpha * output_matrix.row(i).array() * (delta_matrix.row(i).array() - dot);
+        const auto p = y.row(i), g = dy.row(i);
+        const float dot = p.dot(g);
+        const auto centered = g.array() - dot;
+        if (alpha == 1.0f) dx.row(i).array() = p.array() * centered;
+        else dx.row(i).array() = alpha * p.array() * centered;
     }
 }
 
 void softmax_backward(const TensorView& outputs, TensorView& delta, float alpha)
 {
     if (delta.empty()) return;
-
-    require_tensor(outputs, "softmax_backward", "outputs");
-    require_tensor(delta, "softmax_backward", "delta");
-    require_same_device(outputs, delta, "softmax_backward");
-    throw_if(outputs.size() != delta.size()
-             || outputs.get_shape().back() != delta.get_shape().back(),
+    constexpr string_view operation = "softmax_backward";
+    require_tensor(outputs, operation, "outputs");
+    require_tensor(delta, operation, "delta");
+    require_same_device(outputs, delta, operation);
+    throw_if(outputs.size() != delta.size() || outputs.flat_columns() != delta.flat_columns(),
              "softmax_backward: outputs and delta must have the same shape.");
-    require_fp32_or_bf16(delta, "softmax_backward", "delta");
-    if (delta.is_cuda()) return softmax_backward_gpu(outputs, delta, alpha);
-
-    require_cpu_fp32(outputs, "softmax_backward", "outputs");
-    require_cpu_fp32(delta, "softmax_backward", "delta");
-    softmax_backward_cpu(outputs, delta, alpha);
+    require_float_storage(outputs, operation, "outputs");
+    require_float_storage(delta, operation, "delta");
+    run_softmax_backward(outputs, delta, delta, alpha);
 }
 
 template <typename Apply>
@@ -782,20 +765,15 @@ static void for_each_activation_chunk(Index size, Apply apply)
     }
 }
 
-static void activation_forward_cpu(TensorView& output, ActivationFunction function)
+static void activation_forward_cpu(const TensorView& input, TensorView& output, ActivationFunction function)
 {
-    if (try_activation_forward(output, function)) return;
-
+    const Index size = output.size();
+    if (size == 0 || try_activation_forward(input, output, function)) return;
     using enum ActivationFunction;
-
-    if (function == Identity || function == Softmax) return;
-
-    VectorMap flat = output.as_vector();
-    float* const data = flat.data();
-
-    for_each_activation_chunk(flat.size(), [data, function](Index begin, Index count)
+    for_each_activation_chunk(size, [&](Index begin, Index count)
     {
-        auto a = Map<ArrayXf>(data + begin, count);
+        const Map<const ArrayXf> a(input.as<float>() + begin, count);
+        Map<ArrayXf> result(output.as<float>() + begin, count);
 
         switch (function)
         {
@@ -803,46 +781,45 @@ static void activation_forward_cpu(TensorView& output, ActivationFunction functi
         case Softmax:
             return;
         case Sigmoid:
-            a = (1.0f + (-a).exp()).inverse();
+            result = (1.0f + (-a).exp()).inverse();
             return;
         case Tanh:
-            a = a.tanh();
+            result = a.tanh();
             return;
         case ReLU:
-            a = a.cwiseMax(0.0f);
+            result = a.cwiseMax(0.0f);
             return;
         case LeakyReLU:
-            a = (a >= 0.0f).select(a, a * LEAKY_RELU_SLOPE);
+            result = (a >= 0.0f).select(a, a * LEAKY_RELU_SLOPE);
             return;
         case GELU:
-            a = a.unaryExpr([](float x) { return gelu_value(x); });
+            result = a.unaryExpr([](float x) { return gelu_value(x); });
             return;
         case GELUTanh:
-            a = 0.5f * a * (1.0f + (SQRT_2_OVER_PI * (a + GELU_TANH_CUBIC * a * a * a)).tanh());
+            result = 0.5f * a * (1.0f + (SQRT_2_OVER_PI * (a + GELU_TANH_CUBIC * a * a * a)).tanh());
             return;
         case SiLU:
-            a = a / (1.0f + (-a).exp());
+            result = a / (1.0f + (-a).exp());
             return;
         }
     });
 }
 
-static void activation_backward_cpu(const TensorView& outputs, TensorView& delta, ActivationFunction function)
+// Element by element, so the two deltas may be one buffer.
+static void activation_backward_cpu(const TensorView& outputs, const TensorView& output_delta,
+                                    TensorView& input_delta, ActivationFunction function)
 {
     using enum ActivationFunction;
 
-    if (function == Identity || function == Softmax) return;
+    const float* const outputs_data = outputs.as<float>();
+    const float* const output_delta_data = output_delta.as<float>();
+    float* const input_delta_data = input_delta.as<float>();
 
-    auto outputs_flat = outputs.as_vector();
-    VectorMap delta_flat = delta.as_vector();
-
-    const float* const outputs_data = outputs_flat.data();
-    float* const delta_data = delta_flat.data();
-
-    for_each_activation_chunk(delta_flat.size(), [outputs_data, delta_data, function](Index begin, Index count)
+    for_each_activation_chunk(input_delta.size(), [=](Index begin, Index count)
     {
-        const auto y = Map<const ArrayXf>(outputs_data + begin, count);
-        auto d = Map<ArrayXf>(delta_data + begin, count);
+        const Map<const ArrayXf> y(outputs_data + begin, count);
+        const Map<const ArrayXf> d(output_delta_data + begin, count);
+        Map<ArrayXf> result(input_delta_data + begin, count);
 
         switch (function)
         {
@@ -850,25 +827,25 @@ static void activation_backward_cpu(const TensorView& outputs, TensorView& delta
         case Softmax:
             return;
         case Sigmoid:
-            d *= y * (1.0f - y);
+            result = d * (y * (1.0f - y));
             return;
         case Tanh:
-            d *= (1.0f - y.square());
+            result = d * (1.0f - y.square());
             return;
         case ReLU:
-            d = (y > 0.0f).select(d, 0.0f);
+            result = (y > 0.0f).select(d, 0.0f);
             return;
         case LeakyReLU:
-            d = (y >= 0.0f).select(d, d * LEAKY_RELU_SLOPE);
+            result = (y >= 0.0f).select(d, d * LEAKY_RELU_SLOPE);
             return;
         case GELU:
-            d *= y.unaryExpr([](float x) { return gelu_derivative(x); });
+            result = d * y.unaryExpr([](float x) { return gelu_derivative(x); });
             return;
         case GELUTanh:
-            d *= y.unaryExpr([](float x) { return gelu_tanh_derivative(x); });
+            result = d * y.unaryExpr([](float x) { return gelu_tanh_derivative(x); });
             return;
         case SiLU:
-            d *= y.unaryExpr([](float x) { return silu_derivative(x); });
+            result = d * y.unaryExpr([](float x) { return silu_derivative(x); });
             return;
         }
     });
@@ -876,90 +853,89 @@ static void activation_backward_cpu(const TensorView& outputs, TensorView& delta
 
 void activation_forward(TensorView& output, ActivationFunction function)
 {
-    if (function == ActivationFunction::Identity || output.empty()) return;
-    if (function == ActivationFunction::Softmax) return softmax(output);
-
-    require_tensor(output, "activation_forward", "output");
-    require_fp32_or_bf16(output, "activation_forward", "output");
-    if (output.is_cuda()) return activation_forward_gpu(output, function);
-
-    require_cpu_fp32(output, "activation_forward", "output");
-    activation_forward_cpu(output, function);
+    activation_forward(output, output, function);
 }
 
 void activation_forward(const TensorView& input, TensorView& output, ActivationFunction function)
 {
-    const bool one_pass = input.get_data() != output.get_data() && output.is_cuda() && input.is_cuda()
-        && input.get_type() == output.get_type() && input.size() == output.size()
-        && !is_one_of(function, ActivationFunction::Identity, ActivationFunction::Softmax);
+    const bool separate = input.get_data() != output.get_data();
+    if (!separate && (function == ActivationFunction::Identity || output.empty())) return;
 
-    if (!one_pass)
+    PROFILE_SCOPE_NAMED(timer, "op:activation_fwd");
+    if (profiler::is_enabled()) timer.set_bytes(2.0 * double(output.byte_size()));
+    if (function == ActivationFunction::Identity) return copy(input, output);
+
+    constexpr string_view operation = "activation_forward";
+    if (separate)
     {
-        if (input.get_data() != output.get_data()) copy(input, output);
-        return activation_forward(output, function);
+        require_tensor(input, operation, "input");
+        require_like(input, output, operation);
     }
+    require_tensor(output, operation, "output");
+    require_float_storage(output, operation, "output");
 
-    require_fp32_or_bf16(output, "activation_forward", "output");
-    activation_forward_into_gpu(input, output, function);
+    const TensorView& source = separate ? input : output;
+    if (function == ActivationFunction::Softmax) return softmax_forward(source, output);
+    if (output.is_cuda()) return activation_forward_gpu(separate ? &input : nullptr, output, function);
+    activation_forward_cpu(source, output, function);
 }
 
 void activation_backward(const TensorView& outputs, TensorView& delta, ActivationFunction function)
 {
-    if (is_one_of(function, ActivationFunction::Identity, ActivationFunction::Softmax)
-        || outputs.empty()) return;
-
-    require_tensor(outputs, "activation_backward", "outputs");
-    require_tensor(delta, "activation_backward", "delta");
-    require_like(outputs, delta, "activation_backward");
-    require_fp32_or_bf16(outputs, "activation_backward", "outputs");
-    if (outputs.is_cuda()) return activation_backward_gpu(outputs, delta, function);
-
-    require_cpu_fp32(outputs, "activation_backward", "outputs");
-    activation_backward_cpu(outputs, delta, function);
+    activation_backward(outputs, delta, delta, function);
 }
 
-static bool epilogue_applies_relu(LinearEpilogue epilogue)
+void activation_backward(const TensorView& outputs, const TensorView& output_delta,
+                         TensorView& input_delta, ActivationFunction function)
 {
-    return epilogue == LinearEpilogue::Relu || epilogue == LinearEpilogue::ReluBias;
-}
+    const bool separate = output_delta.get_data() != input_delta.get_data();
 
-static bool epilogue_adds_bias(LinearEpilogue epilogue)
-{
-    return epilogue == LinearEpilogue::Bias || epilogue == LinearEpilogue::ReluBias;
-}
-
-static void linear_forward_cpu(const TensorView& input, const TensorView& weights, const TensorView& bias,
-                        TensorView& output, LinearEpilogue epilogue)
-{
-    PROFILE_SCOPE_HOST("cpu:linear_fwd");
-
-    const bool fuse_relu = epilogue_applies_relu(epilogue);
-
-    if (try_linear_forward(input, weights, bias, output, fuse_relu)) return;
-
-    auto output_matrix = output.as_flat_matrix();
-
+    if (function == ActivationFunction::Identity)
     {
-        PROFILE_SCOPE_HOST("cpu:eigen_gemm");
-        output_matrix.noalias() = input.as_flat_matrix() * weights.as_matrix();
-    }
-
-    const bool has_bias = !bias.empty();
-
-    if (!has_bias && !fuse_relu) return;
-
-    PROFILE_SCOPE_HOST("cpu:eigen_epilogue");
-
-    if (!has_bias)
-    {
-        output.as_vector().array() = output.as_vector().array().cwiseMax(0.0f);
+        if (separate) copy(output_delta, input_delta);
         return;
     }
 
-    add_bias_rows(output.as<float>(), bias.as<float>(), 0, output_matrix.rows(), output_matrix.cols(),
-                  fuse_relu);
+    PROFILE_SCOPE("op:activation_bwd");
+    constexpr string_view operation = "activation_backward";
+    require_tensor(outputs, operation, "outputs");
+    require_tensor(input_delta, operation, "delta");
+    require_like(outputs, input_delta, operation);
+    if (separate)
+    {
+        require_tensor(output_delta, operation, "output delta");
+        require_like(outputs, output_delta, operation);
+    }
+    require_float_storage(outputs, operation, "outputs");
+    if (function == ActivationFunction::Softmax)
+        return run_softmax_backward(outputs, separate ? output_delta : input_delta, input_delta, 1.0f);
+    if (outputs.is_cuda())
+        return activation_backward_gpu(outputs, separate ? &output_delta : nullptr, input_delta, function);
+
+    activation_backward_cpu(outputs, output_delta, input_delta, function);
 }
 
+static void linear_forward_cpu(const TensorView& input, const TensorView& weights, const TensorView& bias,
+                               TensorView& output, LinearEpilogue epilogue, bool transposed)
+{
+    PROFILE_SCOPE_HOST("cpu:linear_fwd");
+    const bool relu = epilogue_applies_relu(epilogue);
+    if (!transposed && try_linear_forward(input, weights, bias, output, relu)) return;
+
+    auto result = output.as_flat_matrix();
+    {
+        PROFILE_SCOPE_HOST("cpu:eigen_gemm");
+        const auto x = input.as_flat_matrix();
+        const auto w = weights.as_matrix();
+        if (transposed) result.noalias() = x * w.transpose();
+        else            result.noalias() = x * w;
+    }
+    if (bias.empty() && !relu) return;
+
+    PROFILE_SCOPE_HOST("cpu:eigen_epilogue");
+    if (bias.empty()) result.array() = result.array().cwiseMax(0.0f);
+    else add_bias_rows(result.data(), bias.as<float>(), 0, result.rows(), result.cols(), relu);
+}
 
 static void linear_backward_cpu(const TensorView& output_delta, const TensorView& input,
                                 const TensorView& weights, const TensorView& weight_gradient,
@@ -974,8 +950,8 @@ static void linear_backward_cpu(const TensorView& output_delta, const TensorView
 
         auto gradient = bias_gradient.as_vector();
         const Index rows = delta.rows();
-        const Index block_rows = gemm_block_rows(rows, get_threads_number());
-        const Index blocks = (rows + block_rows - 1) / block_rows;
+        const auto row_blocks = gemm_row_blocks(rows);
+        const Index block_rows = get<0>(row_blocks), blocks = get<1>(row_blocks);
 
         if (blocks < 2 || omp_in_parallel())
             gradient = delta.colwise().sum();
@@ -1009,16 +985,20 @@ static void linear_backward_cpu(const TensorView& output_delta, const TensorView
                             input_delta, accumulate, addend))
         return;
 
-    weight_gradient.as_matrix().noalias() = input.as_flat_matrix().transpose() * delta;
+    if (!weight_gradient.empty())
+        weight_gradient.as_matrix().noalias() = input.as_flat_matrix().transpose() * delta;
 
     if (!input_delta.get_data() || input_delta.empty()) return;
 
     auto dx = input_delta.as_flat_matrix();
     const auto product = delta * weights.as_matrix().transpose();
 
-    if (accumulate)  dx.noalias() += product;
-    else if (addend) dx.noalias() = product + addend->as_flat_matrix();
-    else             dx.noalias() = product;
+    // Eigen evaluates product + addend through a temporary the size of dx;
+    // copying the addend first and accumulating onto it does not.
+    if (addend) dx = addend->as_flat_matrix();
+
+    if (accumulate || addend) dx.noalias() += product;
+    else                      dx.noalias() = product;
 }
 
 bool linear_writes_free_relu_mask(Index inputs, Index outputs, Type type)
@@ -1031,55 +1011,74 @@ bool linear_writes_free_relu_mask(Index inputs, Index outputs, Type type)
 #endif
 }
 
-void linear_forward(const TensorView& input,
-                    const TensorView& weights, const TensorView& bias,
-                    TensorView& output, LinearEpilogue epilogue, TensorView* pre_activation,
-                    const TensorView& weight_scale, ActivationFunction fused_activation)
+template<Transpose WeightLayout>
+static void run_linear_forward(const TensorView& input, const TensorView& weights, const TensorView& bias,
+                               TensorView& output, LinearEpilogue epilogue,
+                               const TensorView& weight_scale, TensorView* auxiliary = nullptr,
+                               ActivationFunction activation = ActivationFunction::Identity)
 {
-    constexpr string_view operation = "linear_forward";
-    validate_linear_io(input, weights, output, false, operation);
-    validate_linear_types(input, weights, output, operation);
+    using enum LinearEpilogue;
+    constexpr bool transposed = WeightLayout == Transpose::Yes;
+    constexpr string_view operation = transposed ? "linear_forward_transposed" : "linear_forward";
+    throw_if(transposed && !is_one_of(epilogue, Default, Relu, Bias, ReluBias),
+             "linear_forward_transposed: only bias and ReLU epilogues are supported.");
 
-    require_optional_tensor(input, bias, operation, "bias");
-    if (!bias.empty())
+    validate_linear_io(input, weights, output, transposed, operation);
+    validate_linear_epilogue(epilogue, bias, output, auxiliary, operation);
+    require_optional_tensor(input, weight_scale, operation, "weight scale");
+    if (weights.is_int8())
     {
-        throw_if(bias.get_shape().get_rank() != 1 || bias.size() != output.get_shape().back(),
-                 "linear_forward: bias shape does not match the output features.");
-        throw_if(bias.get_type() != output.get_type() && !(output.is_bf16() && bias.is_fp32()),
-                 "linear_forward: bias dtype is incompatible with the output.");
+        throw_if(!input.is_cuda() || !input.is_bf16() || !output.is_bf16(),
+                 "{}: INT8 weights require CUDA BF16 activations.", operation);
+        throw_if(!weight_scale.is_fp32() || weight_scale.get_rank() != 1
+                 || weight_scale.size() != output.flat_columns(),
+                 "{}: INT8 weights require one FP32 scale per output feature.", operation);
+        throw_if(transposed && epilogue != Default, "linear_forward_transposed: INT8 weights take no epilogue.");
     }
-
-    if (pre_activation)
-    {
-        require_tensor(*pre_activation, operation, "pre-activation output");
-        require_same_device(input, *pre_activation, operation);
-        if (epilogue == LinearEpilogue::GeluAuxBias)
-            require_like(output, *pre_activation, operation);
-        else if (epilogue == LinearEpilogue::ReluAuxBias)
-        {
-            const Index rows = output.size() / output.get_shape().back();
-            throw_if(!pre_activation->is_int8() || pre_activation->get_shape().get_rank() != 2
-                     || pre_activation->get_shape()[0] != rows
-                     || pre_activation->get_shape()[1] * 8 != output.get_shape().back(),
-                     "linear_forward: ReLU mask shape or dtype is incompatible with the output.");
-        }
-        else
-            throw runtime_error("linear_forward: auxiliary output requires an auxiliary epilogue.");
-    }
-
-    validate_weight_scale(input, weights, output, weight_scale, operation);
 
     if (input.is_cuda())
-        return linear_forward_gpu(input, weights, bias, output, epilogue, pre_activation, weight_scale,
-                                  fused_activation);
+        return linear_forward_gpu(input, weights, bias, output, epilogue, auxiliary, weight_scale, activation, transposed);
 
-    throw_if(epilogue == LinearEpilogue::GeluAuxBias,
-             "linear_forward: the GELU_AUX_BIAS epilogue is CUDA-only.");
+    linear_forward_cpu(input, weights, bias, output, epilogue, transposed);
+    if (activation != ActivationFunction::Identity) activation_forward(output, activation);
+}
 
-    linear_forward_cpu(input, weights, bias, output, epilogue);
+void linear_forward(const TensorView& input, const TensorView& weights, const TensorView& bias,
+                    TensorView& output, LinearEpilogue epilogue, TensorView* auxiliary,
+                    const TensorView& weight_scale, ActivationFunction activation)
+{
+    run_linear_forward<Transpose::No>(input, weights, bias, output, epilogue, weight_scale, auxiliary, activation);
+}
 
-    if (fused_activation != ActivationFunction::Identity)
-        activation_forward(output, fused_activation);
+void linear_forward_transposed(const TensorView& input, const TensorView& weights, TensorView& output,
+                               const TensorView& weight_scale, const TensorView& bias, LinearEpilogue epilogue)
+{
+    run_linear_forward<Transpose::Yes>(input, weights, bias, output, epilogue, weight_scale);
+}
+
+// "device-timed": choices timed before device::time_on_device are not reused.
+string relu_head_choice_name(Index rows, Index inputs, Index hidden, Type type, bool weights_transposed)
+{
+    const bool bf16 = type == Type::BF16;
+#ifdef OPENNN_HAS_CUDA
+    const int variants = cutlass_relu_head_variant_count(bf16, weights_transposed);
+#else
+    const int variants = 0;
+#endif
+    return format("relu_head {}x{}x{} {}{} variants {} device-timed", rows, inputs, hidden,
+                  bf16 ? "bf16" : "fp32", weights_transposed ? " transposed" : "", variants);
+}
+
+#ifdef OPENNN_HAS_CUDA
+
+static bool aligned_for_vectors(const void* pointer)
+{
+    return reinterpret_cast<uintptr_t>(pointer) % 16 == 0;
+}
+
+static bool cuda_typed(const TensorView& view, Type type, Index elements)
+{
+    return view.is_cuda() && view.get_data() && view.get_type() == type && view.size() == elements;
 }
 
 // The element distance from each view to the next, when it is one positive
@@ -1104,10 +1103,8 @@ bool linear_forward_batched(const TensorView& input,
                             span<const TensorView> biases,
                             span<const TensorView> outputs)
 {
-    static const bool enabled = env_flag_enabled("OPENNN_BATCHED_LINEAR", true);
     const size_t count = weights.size();
-    if (!enabled || !input.is_cuda() || count < 2
-        || biases.size() != count || outputs.size() != count)
+    if (!input.is_cuda() || count < 2 || biases.size() != count || outputs.size() != count)
         return false;
 
     const Type type = input.get_type();
@@ -1117,22 +1114,19 @@ bool linear_forward_batched(const TensorView& input,
     const Index input_features = input.flat_columns();
     const Index output_features = weights[0].flat_columns();
     constexpr Index int_limit = numeric_limits<int>::max();
-    if (rows <= 0 || rows > int_limit || input_features > int_limit || output_features > int_limit)
+    if (rows <= 0 || rows > int_limit || input_features > int_limit || output_features <= 0 || output_features > int_limit)
         return false;
 
-    const auto serve = [&](span<const TensorView> views, Index elements) {
-        return all_of(views.begin(), views.end(), [&](const TensorView& view) {
-            return view.is_cuda() && view.get_type() == type && view.size() == elements
-                && reinterpret_cast<uintptr_t>(view.get_data()) % 16 == 0;
-        });
+    const auto aligned = [type](const TensorView& view, Index elements)
+    {
+        return cuda_typed(view, type, elements) && aligned_for_vectors(view.get_data());
     };
-    const bool matrices = all_of(weights.begin(), weights.end(), [&](const TensorView& view) {
-        return view.get_rank() == 2 && view.get_shape()[0] == input_features;
-    });
-    if (!matrices || !serve(span<const TensorView>(&input, 1), rows * input_features)
-        || !serve(weights, input_features * output_features) || !serve(biases, output_features)
-        || !serve(outputs, rows * output_features))
-        return false;
+    if (!aligned(input, rows * input_features)) return false;
+    for (size_t i = 0; i < count; ++i)
+        if (weights[i].get_rank() != 2 || weights[i].get_shape()[0] != input_features
+            || !aligned(weights[i], input_features * output_features)
+            || !aligned(biases[i], output_features) || !aligned(outputs[i], rows * output_features))
+            return false;
 
     const long long weight_stride = uniform_element_stride(weights, type);
     const long long bias_stride = uniform_element_stride(biases, type);
@@ -1150,7 +1144,6 @@ bool linear_forward_batched(const TensorView& input,
                                           input.cuda_dtype(), int(count));
 }
 
-#ifdef OPENNN_HAS_CUDA
 // The operand in target_type: itself, or converted into a thread workspace. A bias
 // converted for a GEMM uses its own workspace, so the input conversion stays live.
 static const void* data_for_gemm_dtype(const TensorView& input, Type target_type,
@@ -1175,6 +1168,14 @@ static const void* data_for_gemm_dtype(const TensorView& input, Type target_type
     throw runtime_error("data_for_gemm_dtype: unsupported type pair");
 }
 
+// The bias a product's epilogue reads: in a bf16 product an fp32 bias is converted.
+static const void* gemm_bias(const TensorView& bias, bool bf16_product)
+{
+    return bf16_product && bias.get_data() && bias.is_fp32()
+        ? data_for_gemm_dtype(bias, Type::BF16, device::GraphWorkspaceKind::Bf16Gradient)
+        : bias.get_data();
+}
+
 // Whether the operands have the shapes, types and placement the fused kernel reads.
 static bool relu_head_operands_serve(const TensorView& input, const TensorView& weights, const TensorView& bias,
                                      const TensorView& head_weights, const TensorView& head_bias,
@@ -1187,24 +1188,20 @@ static bool relu_head_operands_serve(const TensorView& input, const TensorView& 
     constexpr Index int_limit = numeric_limits<int>::max();
     if (rows <= 0 || rows > int_limit || inputs > int_limit || hidden > int_limit) return false;
 
-    const auto typed = [&](const TensorView& view, Index elements) {
-        return view.is_cuda() && view.get_type() == type && view.size() == elements;
-    };
     // A bias may be missing, and in bf16 it may be kept in fp32 like the layers'.
     const auto bias_serves = [&](const TensorView& view, Index elements) {
         return view.empty() || (view.is_cuda() && view.size() == elements
                                 && (view.get_type() == type || view.is_fp32()));
     };
     return weights.get_rank() == 2 && weights.get_shape()[0] == inputs
-        && typed(weights, inputs * hidden) && typed(head_weights, hidden) && typed(output, rows)
-        && bias_serves(bias, hidden) && bias_serves(head_bias, 1);
+        && cuda_typed(weights, type, inputs * hidden) && cuda_typed(head_weights, type, hidden)
+        && cuda_typed(output, type, rows) && bias_serves(bias, hidden) && bias_serves(head_bias, 1);
 }
 
 // Whether layers of this type are fused at all.
 static bool relu_head_fuses(Type type)
 {
-    static const bool enabled = env_flag_enabled("OPENNN_RELU_HEAD_FUSION", true);
-    return enabled && (type == Type::BF16 || (type == Type::FP32 && device::allow_tf32()));
+    return type == Type::BF16 || (type == Type::FP32 && device::allow_tf32());
 }
 
 // The partial sums: one float per row and 128 hidden units, the rows padded
@@ -1224,49 +1221,25 @@ static int relu_head_variants(const TensorView& input, const TensorView& weights
 
     const Index partial_bytes = relu_head_partial_bytes(input.flat_rows(), weights.flat_columns());
     if (!scratch.is_cuda() || scratch.size() * type_bytes(scratch.get_type()) < partial_bytes
-        || reinterpret_cast<uintptr_t>(scratch.get_data()) % 16 != 0)
+        || !aligned_for_vectors(scratch.get_data()))
         return 0;
 
     return cutlass_relu_head_variant_count(input.is_bf16(), weights_transposed);
 }
-#endif
 
 bool fp32_inference_weights_transposed()
 {
-#ifdef OPENNN_HAS_CUDA
     return device::cuda_compute_capability() >= 90 && device::allow_tf32();
-#else
-    return false;
-#endif
 }
 
 bool relu_head_reads_transposed_weights(Type type)
 {
-#ifdef OPENNN_HAS_CUDA
     return relu_head_fuses(type) && cutlass_relu_head_variant_count(type == Type::BF16, true) > 0;
-#else
-    (void)type;
-    return false;
-#endif
-}
-
-string relu_head_choice_name(Index rows, Index inputs, Index hidden, Type type, bool weights_transposed)
-{
-    const bool bf16 = type == Type::BF16;
-#ifdef OPENNN_HAS_CUDA
-    const int variants = cutlass_relu_head_variant_count(bf16, weights_transposed);
-#else
-    const int variants = 0;
-#endif
-    // "device-timed": choices timed before device::time_on_device are not reused.
-    return format("relu_head {}x{}x{} {}{} variants {} device-timed", rows, inputs, hidden,
-                  bf16 ? "bf16" : "fp32", weights_transposed ? " transposed" : "", variants);
 }
 
 Index relu_head_remembered_scratch_bytes(Index rows, Index inputs, Index hidden, Type type,
                                          bool weights_transposed)
 {
-#ifdef OPENNN_HAS_CUDA
     // Without a fused kernel to run there are no partials to make room for.
     if (rows <= 0 || hidden <= 0 || !relu_head_fuses(type)
         || cutlass_relu_head_variant_count(type == Type::BF16, weights_transposed) == 0)
@@ -1275,10 +1248,6 @@ Index relu_head_remembered_scratch_bytes(Index rows, Index inputs, Index hidden,
     const optional<int> verdict =
         device::remembered_choice(relu_head_choice_name(rows, inputs, hidden, type, weights_transposed));
     return verdict && *verdict >= 0 ? relu_head_partial_bytes(rows, hidden) : 0;
-#else
-    (void)rows; (void)inputs; (void)hidden; (void)type; (void)weights_transposed;
-    return 0;
-#endif
 }
 
 bool relu_head_forward(const TensorView& input, const TensorView& weights, const TensorView& bias,
@@ -1286,7 +1255,6 @@ bool relu_head_forward(const TensorView& input, const TensorView& weights, const
                        ActivationFunction head_activation, TensorView& scratch, TensorView& output,
                        const function<void()>& run_in_turn, bool weights_transposed)
 {
-#ifdef OPENNN_HAS_CUDA
     const int variants = relu_head_variants(input, weights, bias, head_weights, head_bias, scratch, output,
                                             weights_transposed);
     if (variants == 0) return false;
@@ -1295,9 +1263,7 @@ bool relu_head_forward(const TensorView& input, const TensorView& weights, const
     const int inputs = to_int(input.flat_columns());
     const int hidden = to_int(weights.flat_columns());
     const bool bf16 = input.is_bf16();
-    const void* hidden_bias = (bf16 && bias.is_fp32())
-        ? data_for_gemm_dtype(bias, Type::BF16, device::GraphWorkspaceKind::Bf16Gradient)
-        : bias.get_data();
+    const void* const hidden_bias = gemm_bias(bias, bf16);
     float* const partials = static_cast<float*>(scratch.get_data());
 
     const auto run_fused = [&](int variant)
@@ -1324,25 +1290,57 @@ bool relu_head_forward(const TensorView& input, const TensorView& weights, const
     // hidden layer only the room the partials need; with only that room the
     // fused variants are timed among themselves. The variant is timed afresh in
     // every process, so that one noisy timing does not outlive it.
+    //
+    // The trace's times are each fused variant's, Ampere's tiles and then
+    // Hopper's, and last the unfused layers'. A remembered fused verdict times
+    // the tiles against tile 0 alone: the unfused layers do not run, so their
+    // time is inf.
     static thread_local vector<pair<tuple<int, int, int, bool, bool>, int>> choices;
     const int variant = device::kept_choice(choices, tuple{rows, inputs, hidden, bf16, weights_transposed},
                                             run_in_turn ? -1 : 0, [&]
     {
-        if (!run_in_turn)
-            return device::fastest_variant([&] { run_fused(0); }, run_fused, variants, numeric_limits<float>::max());
-
+        const string problem = format("rows={} inputs={} hidden={} {}{}{}", rows, inputs, hidden,
+                                      bf16 ? "bf16" : "tf32", weights_transposed ? " transposed weights" : "",
+                                      run_in_turn ? "" : " remembered fused");
+        vector<float> milliseconds;
         constexpr float margin = 0.97f;
-        const int verdict = device::fastest_variant(run_in_turn, run_fused, variants, margin);
-        device::remember_choice(relu_head_choice_name(rows, inputs, hidden, input.get_type(), weights_transposed),
-                                verdict);
+        const int verdict = run_in_turn
+            ? device::fastest_variant(run_in_turn, run_fused, variants, margin, &milliseconds)
+            : device::fastest_variant([&] { run_fused(0); }, run_fused, variants, numeric_limits<float>::max(),
+                                      &milliseconds);
+        if (run_in_turn)
+            device::remember_choice(relu_head_choice_name(rows, inputs, hidden, input.get_type(), weights_transposed),
+                                    verdict);
+        else
+            milliseconds.back() = numeric_limits<float>::infinity();
+        device::log_kernel_choice("ReLU head", problem,
+                                  verdict >= 0 ? cutlass_relu_head_variant_name(verdict, weights_transposed)
+                                               : "unfused layers",
+                                  milliseconds);
         return verdict;
     });
     return variant >= 0 && run_fused(variant);
+}
+
 #else
-    (void)input; (void)weights; (void)bias; (void)head_weights; (void)head_bias;
-    (void)head_activation; (void)scratch; (void)output; (void)run_in_turn; (void)weights_transposed;
-    return false;
+
+bool linear_forward_batched(const TensorView&, span<const TensorView>, span<const TensorView>,
+                            span<const TensorView>) { return false; }
+bool fp32_inference_weights_transposed() { return false; }
+bool relu_head_reads_transposed_weights(Type) { return false; }
+Index relu_head_remembered_scratch_bytes(Index, Index, Index, Type, bool) { return 0; }
+bool relu_head_forward(const TensorView&, const TensorView&, const TensorView&, const TensorView&,
+                       const TensorView&, ActivationFunction, TensorView&, TensorView&,
+                       const function<void()>&, bool) { return false; }
+
 #endif
+
+static void require_bias_gradient(const TensorView& delta, const TensorView& gradient, string_view operation)
+{
+    require_tensor(gradient, operation, "bias gradient");
+    require_same_device(delta, gradient, operation);
+    throw_if(!gradient.is_fp32() || gradient.get_rank() != 1 || gradient.size() != delta.flat_columns(),
+             "{}: bias gradient must be an FP32 feature vector.", operation);
 }
 
 void linear_backward(const TensorView& output_delta, const TensorView& input, const TensorView& weights,
@@ -1351,54 +1349,29 @@ void linear_backward(const TensorView& output_delta, const TensorView& input, co
                      const LinearBackwardOptions& options)
 {
     constexpr string_view operation = "linear_backward";
-    const TensorView* drelu_mask = options.drelu_mask;
     const TensorView* addend = options.addend && !options.addend->empty() ? options.addend : nullptr;
     bool* const fused_input_relu = options.fused_input_relu;
+    if (fused_input_relu) *fused_input_relu = false;
     const TensorView* input_bias_gradient =
         fused_input_relu && options.input_bias_gradient && !options.input_bias_gradient->empty()
             ? options.input_bias_gradient : nullptr;
     validate_linear_io(input, weights, output_delta, false, operation);
-    require_fp32_or_bf16(output_delta, operation, "output delta");
-    require_fp32_or_bf16(input, operation, "input");
-    throw_if(weights.get_type() != output_delta.get_type(),
-             "linear_backward: weights and output delta must use the same dtype.");
     throw_if(weights.is_int8(), "linear_backward: INT8 weights are inference-only.");
 
-    require_tensor(weight_gradient, operation, "weight gradient");
-    require_same_device(input, weight_gradient, operation);
-    require_same_shape(weights, weight_gradient, operation);
-    throw_if(!weight_gradient.is_fp32(), "linear_backward: weight gradient must use FP32 storage.");
+    if (!weight_gradient.empty() || !bias_gradient.empty())
+    {
+        require_tensor(weight_gradient, operation, "weight gradient");
+        require_same_device(input, weight_gradient, operation);
+        require_same_shape(weights, weight_gradient, operation);
+        throw_if(!weight_gradient.is_fp32(), "linear_backward: weight gradient must use FP32 storage.");
+        if (!bias_gradient.empty()) require_bias_gradient(output_delta, bias_gradient, operation);
+    }
 
-    require_optional_tensor(input, bias_gradient, operation, "bias gradient");
-    if (!bias_gradient.empty())
-        throw_if(!bias_gradient.is_fp32() || bias_gradient.get_shape().get_rank() != 1
-                 || bias_gradient.size() != output_delta.get_shape().back(),
-                 "linear_backward: bias gradient must be an FP32 output-feature vector.");
-
-    require_optional_tensor(input, input_delta, operation, "input delta");
     if (!input_delta.empty())
+    {
+        require_tensor(input_delta, operation, "input delta");
         require_like(input, input_delta, operation);
-
-    if (!output_delta.is_cuda())
-    {
-        require_cpu_fp32(output_delta, operation, "output delta");
-        require_cpu_fp32(input, operation, "input");
-        require_cpu_fp32(weights, operation, "weights");
     }
-
-    if (drelu_mask)
-    {
-        require_tensor(*drelu_mask, operation, "DReLU mask");
-        require_same_device(output_delta, *drelu_mask, operation);
-        const Index rows = input.size() / input.get_shape().back();
-        throw_if(!drelu_mask->is_int8() || drelu_mask->get_shape().get_rank() != 2
-                 || drelu_mask->get_shape()[0] != rows
-                 || drelu_mask->get_shape()[1] * 8 != input.get_shape().back(),
-                 "linear_backward: DReLU mask shape or dtype is incompatible with the input.");
-    }
-
-    throw_if(drelu_mask && (!output_delta.is_cuda() || accumulate_input_delta),
-             "linear_backward: the DRELU fused input-delta path is CUDA, non-accumulating only.");
 
     if (addend)
     {
@@ -1408,16 +1381,12 @@ void linear_backward(const TensorView& output_delta, const TensorView& input, co
                  "linear_backward: the input delta addend needs a non-accumulating input delta.");
     }
 
-    if (input_bias_gradient)
-        throw_if(!input_bias_gradient->is_fp32()
-                 || input_bias_gradient->size() != input.get_shape().back(),
-                 "linear_backward: input bias gradient must be an FP32 input-feature vector.");
+    if (input_bias_gradient) require_bias_gradient(input, *input_bias_gradient, operation);
 
     if (output_delta.is_cuda())
         return linear_backward_gpu(output_delta, input, weights, weight_gradient, bias_gradient,
                                    input_delta, accumulate_input_delta,
-                                   {drelu_mask, addend, fused_input_relu, input_bias_gradient});
-    if (fused_input_relu) *fused_input_relu = false;
+                                   {addend, fused_input_relu, input_bias_gradient});
     linear_backward_cpu(output_delta, input, weights, weight_gradient, bias_gradient,
                         input_delta, accumulate_input_delta, addend);
 }
@@ -1425,6 +1394,17 @@ void linear_backward(const TensorView& output_delta, const TensorView& input, co
 #ifdef OPENNN_HAS_CUDA
 
 constexpr Index int8_dequant_budget_bytes = Index(32) * 1024 * 1024;
+
+TensorView dequantize_int8_weights(const TensorView& weights, const TensorView& scale,
+                                   Index rows, bool scale_by_row)
+{
+    throw_if(scale.empty(), "dequantize_int8_weights: INT8 weights need a scale vector.");
+
+    bfloat16* const dequantized = ensure_int8_dequant_workspace(weights.size());
+    w8_dequant_cuda<bfloat16>(rows, weights.size() / rows, scale_by_row,
+                              weights.as<int8_t>(), scale.as<float>(), dequantized);
+    return TensorView(dequantized, weights.get_shape(), Type::BF16, Device::CUDA);
+}
 
 static void w8a16_linear_rows(Index rows, Index in_features, Index out_features,
                               bool weights_out_major,
@@ -1438,81 +1418,6 @@ static void w8a16_linear_rows(Index rows, Index in_features, Index out_features,
                                     y + row * out_features);
 }
 
-#endif
-
-void linear_forward_transposed(const TensorView& input, const TensorView& embed_weight, TensorView& output,
-                          const TensorView& weight_scale, const TensorView& bias, LinearEpilogue epilogue)
-{
-    constexpr string_view operation = "linear_forward_transposed";
-    validate_linear_io(input, embed_weight, output, true, operation);
-    validate_linear_types(input, embed_weight, output, operation);
-    validate_weight_scale(input, embed_weight, output, weight_scale, operation);
-
-    require_optional_tensor(input, bias, operation, "bias");
-    throw_if(!bias.empty() && (bias.get_shape().get_rank() != 1 || bias.size() != output.get_shape().back()),
-             "linear_forward_transposed: bias shape does not match the output features.");
-    throw_if(epilogue != LinearEpilogue::Default && epilogue != LinearEpilogue::Relu
-             && epilogue != LinearEpilogue::Bias && epilogue != LinearEpilogue::ReluBias,
-             "linear_forward_transposed: only bias and ReLU epilogues are supported.");
-    throw_if(epilogue_adds_bias(epilogue) && bias.empty(),
-             "linear_forward_transposed: a bias epilogue needs a bias.");
-
-    // A bias or a ReLU goes in the GEMM's epilogue, as linear_forward's do.
-    if (epilogue != LinearEpilogue::Default)
-    {
-        throw_if(embed_weight.is_int8(), "linear_forward_transposed: INT8 weights take no epilogue.");
-
-        if (input.is_cuda()) return linear_forward_transposed_gpu(input, embed_weight, bias, output, epilogue);
-
-        output.as_flat_matrix().noalias() = input.as_flat_matrix() * embed_weight.as_matrix().transpose();
-        if (epilogue_adds_bias(epilogue))
-            add_bias_rows(output.as<float>(), bias.as<float>(), 0, output.flat_rows(), output.flat_columns(),
-                          epilogue_applies_relu(epilogue));
-        else
-            output.as_vector().array() = output.as_vector().array().cwiseMax(0.0f);
-        return;
-    }
-
-#ifdef OPENNN_HAS_CUDA
-    if (input.is_cuda() && embed_weight.is_int8())
-    {
-        const Index in_features  = embed_weight.get_shape().back();
-        const Index out_features = embed_weight.size() / in_features;
-        const Index rows = input.size() / in_features;
-
-        if (rows <= W8A16_MAX_M)
-            return w8a16_linear_rows(rows, in_features, out_features, true,
-                                     input.as<bfloat16>(), embed_weight.as<int8_t>(),
-                                     weight_scale.as<float>(), nullptr, output.as<bfloat16>());
-
-        const Index tile_rows = min(out_features,
-            max(Index(1), int8_dequant_budget_bytes / (in_features * Index(sizeof(bfloat16)))));
-        bfloat16* dequantized = ensure_int8_dequant_workspace(tile_rows * in_features);
-
-        for (Index j0 = 0; j0 < out_features; j0 += tile_rows)
-        {
-            const Index tile = min(tile_rows, out_features - j0);
-            w8_dequant_cuda<bfloat16>(tile, in_features, true,
-                                      embed_weight.as<int8_t>() + j0 * in_features,
-                                      weight_scale.as<float>() + j0, dequantized);
-            gemm_strided_batched_cuda(CUBLAS_OP_T, CUBLAS_OP_N,
-                                      to_int(tile), to_int(rows), to_int(in_features),
-                                      dequantized, CUDA_R_16BF, to_int(in_features), 0,
-                                      input.get_data(), CUDA_R_16BF, to_int(in_features), 0,
-                                      output.as<bfloat16>() + j0, CUDA_R_16BF, to_int(out_features), 0,
-                                      1);
-        }
-        return;
-    }
-#endif
-
-    if (input.is_cuda()) return multiply(input, Transpose::No, embed_weight, Transpose::Yes, output);
-    output.as_flat_matrix().noalias() =
-        input.as_flat_matrix() * embed_weight.as_matrix().transpose();
-}
-
-#ifdef OPENNN_HAS_CUDA
-
 static void copy_gpu(const TensorView& source, TensorView& destination)
 {
     device::copy_async(destination.get_data(), source.get_data(), source.byte_size(),
@@ -1520,58 +1425,27 @@ static void copy_gpu(const TensorView& source, TensorView& destination)
                        device::get_compute_stream());
 }
 
-static void add_gpu(const TensorView& input_1,
-             const TensorView& input_2,
-             TensorView& output)
+static void add_gpu(const TensorView& input_1, const TensorView& input_2, TensorView& output)
 {
-
-    if (input_1.is_fp32() && input_2.is_fp32() && output.is_fp32())
-        return add_relu_cuda(output.size(), input_1.as<float>(), input_2.as<float>(),
-                              false, output.as<float>());
-
-    CHECK_CUDNN(cudnnOpTensor(device::get_cudnn_handle(),
-                              device::get_op_tensor_add_descriptor(),
-                              &one, input_1.get_descriptor(), input_1.get_data(),
-                              &one, input_2.get_descriptor(), input_2.get_data(),
-                              &zero, output.get_descriptor(), output.get_data()));
+    output.dispatch([&]<typename T>()
+    {
+        add_cuda(output.size(), input_1.as<T>(), input_2.as<T>(), output.as<T>());
+    });
 }
 
 static void multiply_gpu(const TensorView& input_a, bool transpose_a,
-                  const TensorView& input_b, bool transpose_b,
-                  TensorView& output,
-                  float alpha, float beta)
+                         const TensorView& input_b, bool transpose_b,
+                         TensorView& output, ProductShape shape, float alpha, float beta)
 {
-    const size_t rank_a = input_a.get_rank();
-    const size_t rank_b = input_b.get_rank();
-
-    int rows_a = to_int(input_a.get_shape()[rank_a - 2]);
-    const int cols_a = to_int(input_a.get_shape()[rank_a - 1]);
-    const int rows_b = to_int(input_b.get_shape()[rank_b - 2]);
-    const int cols_b = to_int(input_b.get_shape()[rank_b - 1]);
-
-    if (rank_b == 2 && rank_a > 2)
-        rows_a = to_int(input_a.size() / cols_a);
-
-    const int cols_out = transpose_b ? rows_b : cols_b;
-    const int rows_out = transpose_a ? cols_a : rows_a;
-    const int inner_dim = transpose_a ? rows_a : cols_a;
-
-    const cublasOperation_t operation_b = transpose_b ? CUBLAS_OP_T : CUBLAS_OP_N;
-    const cublasOperation_t operation_a = transpose_a ? CUBLAS_OP_T : CUBLAS_OP_N;
-
-    const long long stride_a = 1LL * rows_a * cols_a;
-    const long long stride_b = 1LL * rows_b * cols_b;
-    const int batch_count = to_int(input_a.size() / stride_a);
-    const long long stride_output = output.get_shape()[output.get_rank() - 2]
-                                  * output.get_shape()[output.get_rank() - 1];
-
-    gemm_strided_batched_cuda(operation_b, operation_a,
-                              cols_out, rows_out, inner_dim,
-                              input_b.get_data(), input_b.cuda_dtype(), cols_b, stride_b,
-                              input_a.get_data(), input_a.cuda_dtype(), cols_a, stride_a,
-                              output.get_data(), output.cuda_dtype(), cols_out, stride_output,
-                              batch_count,
-                              alpha, beta);
+    const auto [m, n, k, batches] = shape;
+    // cuBLAS reads the row-major product as its column-major transpose.
+    gemm_strided_batched_cuda(transpose_b ? CUBLAS_OP_T : CUBLAS_OP_N,
+                              transpose_a ? CUBLAS_OP_T : CUBLAS_OP_N,
+                              to_int(n), to_int(m), to_int(k),
+                              input_b.get_data(), input_b.cuda_dtype(), to_int(input_b.flat_columns()), k * n,
+                              input_a.get_data(), input_a.cuda_dtype(), to_int(input_a.flat_columns()), m * k,
+                              output.get_data(), output.cuda_dtype(), to_int(n), m * n,
+                              to_int(batches), alpha, beta);
 }
 
 template<typename Apply>
@@ -1579,7 +1453,9 @@ static void for_each_softmax_chunk(const TensorView& reference, Apply apply)
 {
     const Index channels = reference.get_shape().back();
     const Index rows = reference.size() / channels;
-    const Index max_rows = Index(numeric_limits<int>::max()) / channels;
+    constexpr Index limit = numeric_limits<int>::max();
+    throw_if(channels > limit, "softmax: one row exceeds the cuDNN descriptor limit.");
+    const Index max_rows = limit / channels;
 
     for (Index row = 0; row < rows; row += max_rows)
         apply(row, min(max_rows, rows - row));
@@ -1596,63 +1472,55 @@ static TensorView softmax_chunk(const TensorView& view, Index first, Index count
                       view.get_type(), view.get_device());
 }
 
-static void softmax_gpu(TensorView& output)
+static void softmax_gpu(const TensorView& input, TensorView& output)
 {
     for_each_softmax_chunk(output, [&](Index first, Index count)
     {
         const TensorView chunk = softmax_chunk(output, first, count);
-
+        const auto descriptor = chunk.get_descriptor();
         CHECK_CUDNN(cudnnSoftmaxForward(device::get_cudnn_handle(),
-                                        CUDNN_SOFTMAX_ACCURATE,
-                                        CUDNN_SOFTMAX_MODE_CHANNEL,
-                                        &one,
-                                        chunk.get_descriptor(), chunk.get_data(),
-                                        &zero,
-                                        chunk.get_descriptor(), chunk.get_data()));
+                                        CUDNN_SOFTMAX_ACCURATE, CUDNN_SOFTMAX_MODE_CHANNEL,
+                                        &one, descriptor, softmax_chunk(input, first, count).get_data(),
+                                        &zero, descriptor, chunk.get_data()));
     });
 }
 
-static void softmax_backward_gpu(const TensorView& outputs, TensorView& delta, float alpha)
+static void softmax_backward_gpu(const TensorView& outputs, const TensorView& output_delta,
+                                 TensorView& input_delta, float alpha)
 {
-    for_each_softmax_chunk(delta, [&](Index first, Index count)
+    for_each_softmax_chunk(input_delta, [&](Index first, Index count)
     {
-        const TensorView output_chunk = softmax_chunk(outputs, first, count);
-        const TensorView delta_chunk = softmax_chunk(delta, first, count);
-
+        const TensorView y = softmax_chunk(outputs, first, count);
+        const TensorView dx = softmax_chunk(input_delta, first, count);
+        const auto descriptor = dx.get_descriptor();
         CHECK_CUDNN(cudnnSoftmaxBackward(device::get_cudnn_handle(),
-                                         CUDNN_SOFTMAX_ACCURATE,
-                                         CUDNN_SOFTMAX_MODE_CHANNEL,
-                                         &alpha,
-                                         output_chunk.get_descriptor(), output_chunk.get_data(),
-                                         delta_chunk.get_descriptor(), delta_chunk.get_data(),
-                                         &zero,
-                                         delta_chunk.get_descriptor(), delta_chunk.get_data()));
+                                         CUDNN_SOFTMAX_ACCURATE, CUDNN_SOFTMAX_MODE_CHANNEL,
+                                         &alpha, y.get_descriptor(), y.get_data(),
+                                         descriptor, softmax_chunk(output_delta, first, count).get_data(),
+                                         &zero, descriptor, dx.get_data()));
     });
 }
 
-static void activation_forward_gpu(TensorView& output, ActivationFunction function)
+// output = activation(input), or in place when there is no input.
+static void activation_forward_gpu(const TensorView* input, TensorView& output, ActivationFunction function)
 {
     output.dispatch([&]<typename T>()
     {
-        activation_forward_cuda<T>(output.size(), output.as<T>(), static_cast<int>(function));
+        const T* const source = input ? input->as<T>() : nullptr;
+        activation_forward_cuda<T>(output.size(), source, output.as<T>(), static_cast<int>(function));
     });
     device::check_last_error();
 }
 
-static void activation_forward_into_gpu(const TensorView& input, TensorView& output, ActivationFunction function)
+// A null output_delta works in place on input_delta.
+static void activation_backward_gpu(const TensorView& outputs, const TensorView* output_delta,
+                                    TensorView& input_delta, ActivationFunction function)
 {
-    output.dispatch([&]<typename T>()
+    input_delta.dispatch([&]<typename T>()
     {
-        activation_forward_cuda<T>(output.size(), input.as<T>(), output.as<T>(), static_cast<int>(function));
-    });
-    device::check_last_error();
-}
-
-static void activation_backward_gpu(const TensorView& outputs, TensorView& delta, ActivationFunction function)
-{
-    delta.dispatch([&]<typename T>()
-    {
-        activation_backward_cuda<T>(delta.size(), outputs.as<T>(), delta.as<T>(), static_cast<int>(function));
+        activation_backward_cuda<T>(input_delta.size(), outputs.as<T>(),
+                                    output_delta ? output_delta->as<T>() : nullptr,
+                                    input_delta.as<T>(), static_cast<int>(function));
     });
 
     device::check_last_error();
@@ -1660,14 +1528,13 @@ static void activation_backward_gpu(const TensorView& outputs, TensorView& delta
 
 constexpr Index gemm_row_chunk = 16384;
 
-// Splitting a tall product into gemm_row_chunk rows came out of a sweep on the
-// desktop's card, and whether it pays depends on the card as much as on the
-// shape: on an RTX 3060 Laptop the HIGGS benchmark's 65,536 x 1,024 x 1,024
-// fp32 layer ran 9.8% faster whole. Each shape is therefore timed once both
-// ways, outside capture, and kept; until then it is chunked, as it always was,
-// and so is a shape the library refuses whole. Chunking, more launches and
-// more tails, must win by a margin.
-using ProductKey = tuple<int, int, int, int, int>;
+using ProductKey = tuple<int, int, int, LinearEpilogue>;
+using ChunkKey = tuple<int, int, int, LinearEpilogue, DeviceDataType, bool>;
+
+// What a kernel-choice trace says of each LinearEpilogue, in its order.
+constexpr string_view epilogue_flags[] = {"", " relu", " bias", " bias relu", " bias relu mask",
+                                          " bias gelu aux", " bias gradient"};
+static_assert(std::size(epilogue_flags) == size_t(LinearEpilogue::BiasGradient) + 1);
 
 // An fp32 product may also run on CUTLASS's TF32 tiles (cutlass_linear.cu),
 // timed once per shape against the cuBLASLt plan. A short timing lead need not
@@ -1675,7 +1542,7 @@ using ProductKey = tuple<int, int, int, int, int>;
 // more, so a tile must save a tenth of the time. False leaves it to cuBLASLt.
 static bool cutlass_linear_forward_timed(int rows, int inputs, int outputs, const void* input, void* output,
                                          const TensorView& weights, const TensorView& bias,
-                                         LinearEpilogue epilogue, const function<void()>& run_lt)
+                                         LinearEpilogue epilogue, const auto& run_lt)
 {
     const bool bias_epilogue = epilogue_adds_bias(epilogue);
     const bool relu_epilogue = epilogue_applies_relu(epilogue);
@@ -1691,19 +1558,51 @@ static bool cutlass_linear_forward_timed(int rows, int inputs, int outputs, cons
                                       static_cast<float*>(output), relu_epilogue, device::get_compute_stream());
     };
 
+    const int variants = cutlass_linear_variant_count();
+    if (variants == 0) return false;
+
+    // The trace's times are each tile's, in cutlass_linear.cu's order, and
+    // then the cuBLASLt plan's.
     static thread_local vector<pair<ProductKey, int>> choices;
-    const int variant = device::kept_choice(choices, {rows, inputs, outputs, int(epilogue), int(CUDA_R_32F)}, -1, [&]
+    const int variant = device::kept_choice(choices, {rows, inputs, outputs, epilogue}, -1, [&]
     {
         constexpr float margin = 0.9f;
-        return device::fastest_variant(run_lt, run, cutlass_linear_variant_count(), margin);
+        vector<float> milliseconds;
+        const int chosen = device::fastest_variant(run_lt, run, variants, margin, &milliseconds);
+        device::log_kernel_choice("TF32 linear",
+                                  format("rows={} inputs={} outputs={} fp32{}", rows, inputs, outputs,
+                                         epilogue_flags[size_t(epilogue)]),
+                                  chosen >= 0 ? format("CUTLASS TF32 tile {}", chosen) : "cuBLASLt", milliseconds);
+        return chosen;
     });
     return variant >= 0 && run(variant);
 }
 
-static bool chunk_tall_product(const ProductKey& key, const function<void()>& chunked,
-                               const function<void()>& whole)
+// Splitting a tall product into gemm_row_chunk rows came out of a sweep on the
+// desktop's card, and whether it pays depends on the card as much as on the
+// shape: on an RTX 3060 Laptop the HIGGS benchmark's 65,536 x 1,024 x 1,024
+// fp32 layer ran 9.8% faster whole. Each shape is therefore timed once both
+// ways, outside capture, and kept; until then it is chunked, as it always was,
+// and so is a shape the library refuses whole. Chunking, more launches and
+// more tails, must win by a margin.
+static bool chunk_tall_product(const ChunkKey& key, const auto& chunked, const auto& whole)
 {
-    static thread_local vector<pair<ProductKey, int>> choices;
+    // The trace's times are the chunked product's and then the whole one's;
+    // a shape the library refuses whole is chunked, with no times.
+    const auto trace = [&key](int chunk, span<const float> milliseconds)
+    {
+        const auto [rows, inputs, outputs, epilogue, type, transposed] = key;
+        device::log_kernel_choice("row chunking",
+                                  format("rows={} inputs={} outputs={} {}{}{}", rows, inputs, outputs,
+                                         type == CUDA_R_16BF ? "bf16" : "fp32",
+                                         epilogue_flags[size_t(epilogue)],
+                                         transposed ? " transposed weights" : ""),
+                                  chunk ? format("{}-row chunks", gemm_row_chunk) : "whole product",
+                                  milliseconds);
+        return chunk;
+    };
+
+    static thread_local vector<pair<ChunkKey, int>> choices;
     return device::kept_choice(choices, key, 1, [&]
     {
         try
@@ -1713,39 +1612,32 @@ static bool chunk_tall_product(const ProductKey& key, const function<void()>& ch
         catch (const runtime_error&)
         {
             device::reset_last_error();
-            return 1;
+            return trace(1, {});
         }
 
         constexpr float margin = 0.97f;
-        return device::fastest_variant(whole, [&](int) { chunked(); return true; }, 1, margin) == 0 ? 1 : 0;
+        vector<float> milliseconds;
+        const bool chunk = device::fastest_variant(whole, [&](int) { chunked(); return true; }, 1, margin,
+                                                   &milliseconds) == 0;
+        return trace(chunk ? 1 : 0, milliseconds);
     }) != 0;
 }
 
 // A bf16 contraction of at most 32 is an output write, not a GEMM; the
 // small-K kernel keeps it at the write floor where cuBLASLt's align2 kernel
-// for a 28-wide input does not (kernel_small_k_linear.cu). In training it
+// for a 28-wide input does not (kernel_linear.cu). In training it
 // also writes the ReLU bitmask the layer's backward reads. Returns false when
 // the product is not one it runs.
 static bool small_k_linear_forward(const TensorView& input, const TensorView& weights, const TensorView& bias,
-                                   TensorView& output, LinearEpilogue epilogue, TensorView* pre_activation,
-                                   const void* input_for_gemm)
+                                   TensorView& output, LinearEpilogue epilogue, TensorView* auxiliary)
 {
-    const bool relu_mask_epilogue = epilogue == LinearEpilogue::ReluAuxBias && pre_activation;
-    const bool bias_epilogue = epilogue_adds_bias(epilogue) || relu_mask_epilogue;
-    const bool relu_epilogue = epilogue_applies_relu(epilogue) || relu_mask_epilogue;
-
-    if (pre_activation && !relu_mask_epilogue) return false;
-    if (epilogue != LinearEpilogue::Default && !bias_epilogue && !relu_epilogue) return false;
-    if (!input.is_bf16() || !weights.is_bf16() || !output.is_bf16()) return false;
-    if (bias_epilogue && !(bias.get_data() && (bias.is_bf16() || bias.is_fp32()))) return false;
+    if (epilogue == LinearEpilogue::GeluAuxBias) return false;
 
     return small_k_linear_forward_cuda(to_int(input.flat_rows()), to_int(input.flat_columns()),
-                                       to_int(output.get_shape().back()),
-                                       input_for_gemm, weights.get_data(),
-                                       bias_epilogue ? bias.get_data() : nullptr,
-                                       bias_epilogue && bias.is_fp32(),
-                                       output.get_data(), relu_epilogue,
-                                       relu_mask_epilogue ? pre_activation->get_data() : nullptr,
+                                       to_int(output.flat_columns()), input.get_data(), weights.get_data(),
+                                       bias.empty() ? nullptr : bias.get_data(), !bias.empty() && bias.is_fp32(),
+                                       output.get_data(), epilogue_applies_relu(epilogue),
+                                       auxiliary ? auxiliary->get_data() : nullptr,
                                        device::get_compute_stream());
 }
 
@@ -1753,41 +1645,22 @@ static bool small_k_linear_forward(const TensorView& input, const TensorView& we
 // reads them transposed; the kernels of OpenNN's own read only [inputs, outputs].
 static void linear_forward_lt_gpu(const TensorView& input, const TensorView& weights, const TensorView& bias,
                                   TensorView& output, LinearEpilogue epilogue,
-                                  TensorView* pre_activation, bool weights_transposed = false)
+                                  TensorView* auxiliary, bool weights_transposed = false)
 {
     const int input_columns  = to_int(input.flat_columns());
     const int output_columns = to_int(output.get_shape().back());
     const int total_rows     = to_int(input.flat_rows());
 
-    const void* input_for_gemm = data_for_gemm_dtype(input, weights.get_type());
-    const cudaDataType_t io_type = output.cuda_dtype();
-
-    if (!weights_transposed
-        && small_k_linear_forward(input, weights, bias, output, epilogue, pre_activation, input_for_gemm))
+    // The small-K kernel consumes BF16 directly, including an optional ReLU mask.
+    const bool native_bf16 = !weights_transposed && input.is_bf16() && weights.is_bf16();
+    if (native_bf16 && small_k_linear_forward(input, weights, bias, output, epilogue, auxiliary))
         return;
 
-    const void* bias_for_gemm = (bias.get_data() && output.is_bf16() && bias.is_fp32())
-        ? data_for_gemm_dtype(bias, Type::BF16, device::GraphWorkspaceKind::Bf16Gradient)
-        : bias.get_data();
-
-    // Everything below reaches the GPU through run_lt_matmul_cached, and that
-    // is now a choice between two kernel libraries rather than one: a large
-    // bf16 GEMM with a bias and ReLU epilogue also gets cuDNN's matmul engine
-    // set offered to it, timed against cuBLASLt's and verified against
-    // cuBLASLt's answer before it can be selected. Nothing about this function
-    // changes -- the operands, the epilogue and the layouts are the same
-    // either way, and cuDNN is declined for every shape it was not measured
-    // on. See matmul_backend.cpp's autotune_matmul_plan for the selection rule and
-    // core/cuda/matmul_cudnn.cpp for the graph.
-    const Index chunk = pre_activation ? Index(0) : gemm_row_chunk;
-
-    const bool narrow_k_applies = !weights_transposed && !pre_activation && epilogue_adds_bias(epilogue)
-        && input.is_bf16() && weights.is_bf16() && output.is_bf16()
-        && bias.get_data() && bias.is_bf16();
-
-    // The input is cast to the weights' type, so fp32 weights and output make
-    // an fp32 product.
-    const bool fp32_product = !weights_transposed && !pre_activation && weights.is_fp32() && output.is_fp32();
+    const void* input_for_gemm = data_for_gemm_dtype(input, weights.get_type());
+    const void* bias_for_gemm = gemm_bias(bias, output.is_bf16());
+    const cudaDataType_t io_type = output.cuda_dtype();
+    const bool narrow_k_applies = native_bf16 && !auxiliary && epilogue_adds_bias(epilogue) && bias.is_bf16();
+    const bool fp32_product = !weights_transposed && !auxiliary && weights.is_fp32();
 
     const auto run_rows = [&](int rows, const char* row_input, char* row_output)
     {
@@ -1805,7 +1678,7 @@ static void linear_forward_lt_gpu(const TensorView& input, const TensorView& wei
                 weights_transposed ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, epilogue,
                 weights.get_data(), row_input, row_output, bias_for_gemm,
                 io_type, io_type, io_type,
-                pre_activation ? pre_activation->get_data() : nullptr);
+                auxiliary ? auxiliary->get_data() : nullptr);
         };
 
         if (!fp32_product
@@ -1819,6 +1692,7 @@ static void linear_forward_lt_gpu(const TensorView& input, const TensorView& wei
 
     const auto run_whole = [&] { run_rows(total_rows, input_base, output_base); };
 
+    constexpr Index chunk = gemm_row_chunk;
     const auto run_chunked = [&]
     {
         const Index input_row_bytes  = Index(input_columns) * type_bytes(weights.get_type());
@@ -1831,9 +1705,9 @@ static void linear_forward_lt_gpu(const TensorView& input, const TensorView& wei
 
     try
     {
-        if (chunk > 0 && Index(total_rows) > chunk
+        if (!auxiliary && total_rows > chunk
             && chunk_tall_product({total_rows, input_columns, output_columns,
-                                   int(epilogue) + (weights_transposed ? 16 : 0), int(io_type)},
+                                   epilogue, io_type, weights_transposed},
                                   run_chunked, run_whole))
             run_chunked();
         else
@@ -1841,12 +1715,11 @@ static void linear_forward_lt_gpu(const TensorView& input, const TensorView& wei
     }
     catch (const runtime_error& e)
     {
-        if (epilogue == LinearEpilogue::GeluAuxBias && pre_activation)
+        if (epilogue == LinearEpilogue::GeluAuxBias)
         {
-            linear_forward_lt_gpu(input, weights, bias, *pre_activation,
+            linear_forward_lt_gpu(input, weights, bias, *auxiliary,
                                   LinearEpilogue::Bias, nullptr, weights_transposed);
-            copy_gpu(*pre_activation, output);
-            return activation_forward_gpu(output, ActivationFunction::GELUTanh);
+            return activation_forward_gpu(auxiliary, output, ActivationFunction::GELUTanh);
         }
 
         throw runtime_error(format("cuBLASLt GEMM {}x{}x{} ({}) failed: {}",
@@ -1855,16 +1728,10 @@ static void linear_forward_lt_gpu(const TensorView& input, const TensorView& wei
     }
 }
 
-static bool aligned_for_vectors(const void* pointer)
-{
-    return reinterpret_cast<uintptr_t>(pointer) % 16 == 0;
-}
-
 static bool single_output_layer_shape(const TensorView& input, const TensorView& weights, Index lanes)
 {
     if (weights.get_shape().back() != 1) return false;
     if (input.get_type() != weights.get_type()) return false;
-    if (!input.is_bf16() && !input.is_fp32()) return false;
 
     const Index per_vector = Index(16) / Index(type_bytes(input.get_type()));
     if (input.flat_columns() % (lanes * per_vector) != 0) return false;
@@ -1872,29 +1739,73 @@ static bool single_output_layer_shape(const TensorView& input, const TensorView&
     return aligned_for_vectors(input.get_data()) && aligned_for_vectors(weights.get_data());
 }
 
-static bool single_output_reduction_applies(const TensorView& input, const TensorView& weights,
-                                            const TensorView& bias, const TensorView& output,
-                                            LinearEpilogue epilogue, const TensorView* pre_activation)
+static void linear_forward_int8_gpu(const TensorView& input, const TensorView& weights, const TensorView& bias,
+                                    TensorView& output, LinearEpilogue epilogue, TensorView* auxiliary,
+                                    const TensorView& weight_scale, bool transposed)
 {
-    static const bool enabled = env_flag_enabled("OPENNN_LINEAR_SINGLE_OUTPUT", true);
-    if (!enabled || pre_activation) return false;
+    const Index rows = input.flat_rows();
+    const Index in_features = input.flat_columns();
+    const Index out_features = output.flat_columns();
 
-    if (epilogue != LinearEpilogue::Default && epilogue != LinearEpilogue::Bias) return false;
-    if (input.get_type() != output.get_type()) return false;
-    if (bias.get_data() && bias.get_type() != input.get_type()) return false;
+    // GEMV reads a BF16 bias or none. Large ordinary weights also use it
+    // to stay within the workspace budget. Transposed weights can be tiled.
+    const bool fp32_bias = bias.get_data() && !bias.is_bf16();
+    const bool direct = (rows <= W8A16_MAX_M || (!transposed && weights.byte_size() > int8_dequant_budget_bytes))
+                     && is_one_of(epilogue, LinearEpilogue::Default, LinearEpilogue::Bias) && !fp32_bias;
 
-    return single_output_layer_shape(input, weights, 1);
+    // Trace the first 64 shapes per layout and thread.
+    if (logging::enabled(logging::Level::Debug))
+    {
+        static thread_local std::set<tuple<Index, Index, Index, int, bool>> traced[2];
+        auto& seen = traced[transposed];
+        if (seen.size() < 64 && seen.emplace(rows, in_features, out_features, int(epilogue), fp32_bias).second)
+            device::log_kernel_choice("INT8 linear",
+                                      format("rows={} inputs={} outputs={} int8{} weights{}{}", rows, in_features,
+                                             out_features, transposed ? " transposed" : "",
+                                             epilogue_flags[size_t(epilogue)], fp32_bias ? " fp32 bias" : ""),
+                                      direct ? "W8A16 GEMV" : transposed ? "dequantized tiles and GEMM"
+                                                                          : "dequantize and GEMM");
+    }
+
+    if (direct)
+        return w8a16_linear_rows(rows, in_features, out_features, transposed,
+                                 input.as<bfloat16>(), weights.as<int8_t>(), weight_scale.as<float>(),
+                                 epilogue == LinearEpilogue::Bias ? bias.as<bfloat16>() : nullptr,
+                                 output.as<bfloat16>());
+
+    if (!transposed)
+        return linear_forward_lt_gpu(input, dequantize_int8_weights(weights, weight_scale, in_features, false),
+                                     bias, output, epilogue, auxiliary);
+
+    const Index tile_rows = min(out_features,
+        max(Index(1), int8_dequant_budget_bytes / (in_features * Index(sizeof(bfloat16)))));
+    bfloat16* dequantized = ensure_int8_dequant_workspace(tile_rows * in_features);
+
+    for (Index j0 = 0; j0 < out_features; j0 += tile_rows)
+    {
+        const Index tile = min(tile_rows, out_features - j0);
+        w8_dequant_cuda<bfloat16>(tile, in_features, true,
+                                  weights.as<int8_t>() + j0 * in_features,
+                                  weight_scale.as<float>() + j0, dequantized);
+        gemm_strided_batched_cuda(CUBLAS_OP_T, CUBLAS_OP_N,
+                                  to_int(tile), to_int(rows), to_int(in_features),
+                                  dequantized, CUDA_R_16BF, to_int(in_features), 0,
+                                  input.get_data(), CUDA_R_16BF, to_int(in_features), 0,
+                                  output.as<bfloat16>() + j0, CUDA_R_16BF, to_int(out_features), 0,
+                                  1);
+    }
 }
 
 static void linear_forward_gpu(const TensorView& input, const TensorView& weights, const TensorView& bias,
                                TensorView& output, LinearEpilogue epilogue,
-                               TensorView* pre_activation, const TensorView& weight_scale,
-                               ActivationFunction fused_activation)
+                               TensorView* auxiliary, const TensorView& weight_scale,
+                               ActivationFunction fused_activation, bool transposed)
 {
-    PROFILE_SCOPE("op:linear_fwd " + to_string(weights.flat_columns()) + "x"
+    PROFILE_SCOPE((transposed ? "op:linear_fwd_t " : "op:linear_fwd ") + to_string(output.flat_columns()) + "x"
                   + to_string(input.flat_columns()) + "x" + to_string(input.flat_rows()));
-    if (!weights.is_int8()
-        && single_output_reduction_applies(input, weights, bias, output, epilogue, pre_activation))
+
+    if (!transposed && is_one_of(epilogue, LinearEpilogue::Default, LinearEpilogue::Bias)
+        && (!bias.get_data() || bias.get_type() == input.get_type()) && single_output_layer_shape(input, weights, 1))
     {
         const Index features = input.get_shape().back();
         const Index rows = input.size() / features;
@@ -1910,89 +1821,16 @@ static void linear_forward_gpu(const TensorView& input, const TensorView& weight
         return;
     }
 
-    const auto run_fused_activation = [&]
-    {
-        if (fused_activation != ActivationFunction::Identity)
-            activation_forward_gpu(output, fused_activation);
-    };
+    if (weights.is_int8())
+        linear_forward_int8_gpu(input, weights, bias, output, epilogue, auxiliary, weight_scale, transposed);
+    else if (transposed && epilogue == LinearEpilogue::Default)
+        return multiply_gpu(input, false, weights, true, output,
+                            {input.flat_rows(), output.flat_columns(), input.flat_columns(), 1}, 1.0f, 0.0f);
+    else
+        linear_forward_lt_gpu(input, weights, bias, output, epilogue, auxiliary, transposed);
 
-    if (!weights.is_int8())
-    {
-        linear_forward_lt_gpu(input, weights, bias, output, epilogue, pre_activation);
-        run_fused_activation();
-        return;
-    }
-
-    const int input_columns  = to_int(input.flat_columns());
-    const int output_columns = to_int(weights.flat_columns());
-    const int total_rows     = to_int(input.flat_rows());
-
-    const bool gemv_path = (total_rows <= W8A16_MAX_M
-                            || weights.byte_size() > int8_dequant_budget_bytes)
-        && (epilogue == LinearEpilogue::Default || epilogue == LinearEpilogue::Bias)
-        && (!bias.get_data() || bias.is_bf16());
-
-    if (gemv_path)
-    {
-        w8a16_linear_rows(total_rows, input_columns, output_columns, false,
-                          input.as<bfloat16>(), weights.as<int8_t>(), weight_scale.as<float>(),
-                          epilogue == LinearEpilogue::Bias && bias.get_data()
-                              ? bias.as<bfloat16>() : nullptr,
-                          output.as<bfloat16>());
-        return run_fused_activation();
-    }
-
-    bfloat16* dequantized = ensure_int8_dequant_workspace(weights.size());
-    w8_dequant_cuda<bfloat16>(input_columns, output_columns, false, weights.as<int8_t>(),
-                              weight_scale.as<float>(), dequantized);
-    const TensorView dequantized_weights(dequantized, weights.get_shape(),
-                                         Type::BF16, Device::CUDA);
-    linear_forward_lt_gpu(input, dequantized_weights, bias, output, epilogue, pre_activation);
-    run_fused_activation();
-}
-
-static void linear_forward_transposed_gpu(const TensorView& input, const TensorView& weights,
-                                          const TensorView& bias, TensorView& output, LinearEpilogue epilogue)
-{
-    PROFILE_SCOPE("op:linear_fwd_t " + to_string(output.flat_columns()) + "x"
-                  + to_string(input.flat_columns()) + "x" + to_string(input.flat_rows()));
-    linear_forward_lt_gpu(input, weights, bias, output, epilogue, nullptr, true);
-}
-
-static bool single_output_backward_applies(const TensorView& output_delta, const TensorView& input,
-                                           const TensorView& weights, const TensorView& weight_gradient,
-                                           const TensorView& bias_gradient, const TensorView& input_delta,
-                                           bool accumulate_input_delta,
-                                           const LinearBackwardOptions& options)
-{
-    static const bool enabled = env_flag_enabled("OPENNN_SINGLE_OUTPUT_KERNEL", true);
-
-    if (!enabled || options.drelu_mask || options.addend || accumulate_input_delta) return false;
-    if (input.get_type() != output_delta.get_type()) return false;
-    if (!weight_gradient.is_fp32()) return false;
-    if (!bias_gradient.empty() && (!bias_gradient.is_fp32() || bias_gradient.size() != 1)) return false;
-    if (!input_delta.empty()
-        && (input_delta.get_type() != input.get_type() || !aligned_for_vectors(input_delta.get_data())))
-        return false;
-
-    return single_output_layer_shape(input, weights, 32);
-}
-
-// A declined BF16-in/FP32-out weight gradient is specific to its shape,
-// epilogue and operand type. Keep declines thread-local, like the plan cache,
-// so one unsupported product does not disable direct FP32 stores for others.
-static bool& wgrad_direct_store_declined(const ProductKey& key)
-{
-    struct Hash
-    {
-        size_t operator()(const ProductKey& key) const noexcept
-        {
-            return apply([](const auto&... values) { return hash_combine(values...); }, key);
-        }
-    };
-
-    thread_local unordered_map<ProductKey, bool, Hash> declined;
-    return declined[key];
+    if (fused_activation != ActivationFunction::Identity)
+        activation_forward_gpu(nullptr, output, fused_activation);
 }
 
 // Whether a BF16 weight gradient is stored in BF16 and cast, rather than
@@ -2015,15 +1853,6 @@ static bool stage_bf16_weight_gradient(int output_columns, int input_columns, in
         && Index(total_rows) >= 2 * (Index(output_columns) + Index(input_columns));
 }
 
-// The atomic bias reduction needs a zeroed destination: a kernel node on the
-// compute stream under capture. cuDNN's fill launched 1,024 blocks for a
-// 1,024-value vector, 1.7 us of an H100 dense step.
-static void zero_bias_gradient_async(const TensorView& bias_gradient)
-{
-    zero_floats_cuda(bias_gradient.size(), bias_gradient.as<float>());
-}
-
-
 // A staged weight gradient with a long contraction and few output tiles -- a
 // first layer over a handful of features, whose rows are not 16-byte
 // multiples -- leaves cuBLAS a narrow kernel on a few blocks: four on an H100
@@ -2033,7 +1862,7 @@ static void zero_bias_gradient_async(const TensorView& bias_gradient)
 // once per shape against the staged product, the untimed choice.
 static bool split_weight_gradient(int outputs, int inputs, int rows, DeviceDataType dtype,
                                   const void* output_delta, const void* input, float* weight_gradient,
-                                  const function<void()>& staged_product)
+                                  const auto& staged_product)
 {
     constexpr Index most_partial_bytes = Index(16) * 1024 * 1024;
     constexpr int variants = 5;
@@ -2061,11 +1890,19 @@ static bool split_weight_gradient(int outputs, int inputs, int rows, DeviceDataT
         return true;
     };
 
-    static thread_local vector<pair<ProductKey, int>> choices;
-    const int variant = device::kept_choice(choices, {outputs, inputs, rows, int(LinearEpilogue::Default), int(dtype)}, -1, [&]
+    // The trace's times are each split's, into 4, 8, 16, 32 and 64 slices, and
+    // then the staged product's.
+    static thread_local vector<pair<tuple<int, int, int, DeviceDataType>, int>> choices;
+    const int variant = device::kept_choice(choices, {outputs, inputs, rows, dtype}, -1, [&]
     {
         constexpr float margin = 0.9f;
-        return device::fastest_variant(staged_product, run_split, variants, margin);
+        vector<float> milliseconds;
+        const int chosen = device::fastest_variant(staged_product, run_split, variants, margin, &milliseconds);
+        device::log_kernel_choice("split weight gradient",
+                                  format("outputs={} inputs={} rows={} {}", outputs, inputs, rows,
+                                         dtype == CUDA_R_16BF ? "bf16" : "fp32"),
+                                  chosen >= 0 ? format("{} row slices", 4 << chosen) : "staged product", milliseconds);
+        return chosen;
     });
     return variant >= 0 && run_split(variant);
 }
@@ -2075,9 +1912,13 @@ static bool split_weight_gradient(int outputs, int inputs, int rows, DeviceDataT
 // when the kernel declines the shape.
 static bool single_output_linear_backward(const TensorView& output_delta, const TensorView& input,
                                           const TensorView& weights, const TensorView& weight_gradient,
-                                          float* bias_gradient, TensorView* input_delta,
+                                          float* bias_gradient, TensorView* input_delta, bool accumulate,
                                           const LinearBackwardOptions& options)
 {
+    if (accumulate || options.addend || !single_output_layer_shape(input, weights, 32)
+        || (input_delta && !aligned_for_vectors(input_delta->get_data())))
+        return false;
+
     PROFILE_SCOPE("op:linear_bwd_single_output");
 
     const bool fuse_relu = options.fused_input_relu && input_delta;
@@ -2101,12 +1942,11 @@ static void linear_backward_gpu(const TensorView& output_delta, const TensorView
                                 bool accumulate, const LinearBackwardOptions& options)
 {
     const bool has_dx = !input_delta.empty() && input_delta.get_data();
+    const bool has_dw = !weight_gradient.empty();
     float* const db = bias_gradient.empty() ? nullptr : bias_gradient.as<float>();
 
-    if (single_output_backward_applies(output_delta, input, weights, weight_gradient,
-                                       bias_gradient, input_delta, accumulate, options)
-        && single_output_linear_backward(output_delta, input, weights, weight_gradient, db,
-                                         has_dx ? &input_delta : nullptr, options))
+    if (has_dw && single_output_linear_backward(output_delta, input, weights, weight_gradient, db,
+                                                has_dx ? &input_delta : nullptr, accumulate, options))
         return;
 
     const int rows = to_int(input.flat_rows());
@@ -2114,40 +1954,34 @@ static void linear_backward_gpu(const TensorView& output_delta, const TensorView
     const int outputs = to_int(output_delta.flat_columns());
 
     const auto dtype = output_delta.cuda_dtype();
-    const void* x = data_for_gemm_dtype(input, weights.get_type());
-
     const auto shape = [&] { return format("{}x{}x{}", outputs, inputs, rows); };
-
-    if (options.fused_input_relu) *options.fused_input_relu = false;
 
     const auto compute_parameter_gradients = [&]
     {
-        static const bool force_staged = env_flag_enabled("OPENNN_WGRAD_STAGED", false);
-
+        const void* x = data_for_gemm_dtype(input, weights.get_type());
         const auto epilogue = db ? LinearEpilogue::BiasGradient : LinearEpilogue::Default;
 
-        bool& declined = wgrad_direct_store_declined({outputs, inputs, rows, int(epilogue), int(dtype)});
-
-        const bool staged = output_delta.is_bf16()
-            && (declined || force_staged || stage_bf16_weight_gradient(outputs, inputs, rows));
-
         PROFILE_SCOPE("op:linear_bwd_wgrad " + shape());
+        const auto direct_product = [&]
+        {
+            run_lt_matmul_cached(outputs, inputs, rows, CUBLAS_OP_N, CUBLAS_OP_T, epilogue,
+                                 output_delta.get_data(), x, weight_gradient.get_data(), db,
+                                 dtype, dtype, CUDA_R_32F);
+        };
+        if (!output_delta.is_bf16()) return direct_product();
 
-        if (!staged)
+        // Remember only BF16 products whose direct FP32 store actually failed.
+        static thread_local set<ProductKey> declined;
+        const ProductKey key{outputs, inputs, rows, epilogue};
+        if (!stage_bf16_weight_gradient(outputs, inputs, rows) && !declined.contains(key))
         {
             try
             {
-                return run_lt_matmul_cached(
-                    outputs, inputs, rows, CUBLAS_OP_N, CUBLAS_OP_T, epilogue,
-                    output_delta.get_data(), x, weight_gradient.get_data(), db,
-                    dtype, dtype, CUDA_R_32F);
+                return direct_product();
             }
             catch (const exception&)
             {
-                if (!output_delta.is_bf16()) throw;
-
-                declined = true;
-
+                declined.insert(key);
                 logging::warning() << "linear_backward: FP32 store failed for " << shape()
                                    << ". Using BF16 storage and casting to FP32.\n";
 
@@ -2172,30 +2006,29 @@ static void linear_backward_gpu(const TensorView& output_delta, const TensorView
 
         if (!db) return;
 
-        zero_bias_gradient_async(bias_gradient);
+        // The atomic bias reductions here and below need a zeroed destination:
+        // a kernel node on the compute stream under capture. cuDNN's fill
+        // launched 1,024 blocks for a 1,024-value vector, 1.7 us of an H100 dense step.
+        zero_floats_cuda(bias_gradient.size(), db);
         bias_grad_sum_cuda<bfloat16>(rows, outputs, output_delta.as<bfloat16>(), db);
     };
 
-    compute_parameter_gradients();
+    if (has_dw) compute_parameter_gradients();
 
     if (!has_dx) return;
 
     PROFILE_SCOPE("op:linear_bwd_dx " + shape());
 
-    if (accumulate)
-        return multiply(output_delta, Transpose::No, weights, Transpose::Yes,
-                        input_delta, 1.0f, 1.0f);
+    // Accumulating adds the product to input_delta in place, C read from D;
+    // the plan is tuned into a destination of its own (autotune_matmul_plan).
+    // Otherwise an addend, when there is one, is C.
+    const void* const addend = accumulate ? input_delta.get_data()
+                             : options.addend ? options.addend->get_data() : nullptr;
 
-    const auto* mask = options.drelu_mask;
-    const auto* addend = options.addend;
-
-    run_lt_matmul_cached(inputs, rows, outputs, CUBLAS_OP_T, CUBLAS_OP_N,
-                         mask ? LinearEpilogue::DRelu : LinearEpilogue::Default,
+    run_lt_matmul_cached(inputs, rows, outputs, CUBLAS_OP_T, CUBLAS_OP_N, LinearEpilogue::Default,
                          weights.get_data(), output_delta.get_data(), input_delta.get_data(),
-                         nullptr, dtype, dtype, input_delta.cuda_dtype(),
-                         mask ? mask->get_data() : nullptr,
-                         addend ? addend->get_data() : nullptr,
-                         1.0f, addend ? 1.0f : 0.0f);
+                         nullptr, dtype, dtype, input_delta.cuda_dtype(), nullptr,
+                         addend, 1.0f, addend ? 1.0f : 0.0f);
 }
 
 #else
@@ -2207,50 +2040,32 @@ OPENNN_GPU_OPS(OPENNN_STUB_GPU_OP)
 #endif
 
 bool relu_backward_bias_gradient(const TensorView& outputs, TensorView& delta,
-                                 const TensorView& bias_gradient)
+                                 const TensorView& bias_gradient, const TensorView* mask)
 {
 #ifdef OPENNN_HAS_CUDA
     if (!delta.is_cuda() || outputs.empty() || bias_gradient.empty()) return false;
 
     constexpr string_view operation = "relu_backward_bias_gradient";
+    require_tensor(delta, operation, "delta");
+    require_tensor(outputs, operation, "outputs");
     require_like(outputs, delta, operation);
     require_fp32_or_bf16(delta, operation, "delta");
-    const Index features = delta.get_shape().back();
-    throw_if(!bias_gradient.is_fp32() || bias_gradient.size() != features,
-             "relu_backward_bias_gradient: bias gradient must be an FP32 feature vector.");
+    require_bias_gradient(delta, bias_gradient, operation);
+    const bool use_mask = mask && !mask->empty() && delta.is_bf16();
+    if (use_mask) require_relu_mask(delta, *mask, operation);
 
-    zero_bias_gradient_async(bias_gradient);
+    const Index rows = delta.flat_rows(), features = delta.flat_columns();
+    float* const db = bias_gradient.as<float>();
+    zero_floats_cuda(features, db);
+    if (use_mask && relu_mask_backward_bias_grad_cuda(rows, features, mask->as<uint8_t>(), delta.as<bfloat16>(), db))
+        return true;
+
     delta.dispatch([&]<typename T>() {
-        relu_backward_bias_grad_cuda<T>(delta.size() / features, features,
-                                        outputs.as<T>(), delta.as<T>(), bias_gradient.as<float>());
+        relu_backward_bias_grad_cuda<T>(rows, features, outputs.as<T>(), delta.as<T>(), db);
     });
     return true;
 #else
-    (void)outputs; (void)delta; (void)bias_gradient;
-    return false;
-#endif
-}
-
-bool relu_mask_backward_bias_gradient(const TensorView& mask, TensorView& delta,
-                                      const TensorView& bias_gradient)
-{
-#ifdef OPENNN_HAS_CUDA
-    if (!delta.is_cuda() || !delta.is_bf16() || mask.empty() || bias_gradient.empty()) return false;
-
-    constexpr string_view operation = "relu_mask_backward_bias_gradient";
-    require_same_device(delta, mask, operation);
-    const Index features = delta.get_shape().back();
-    const Index rows = delta.size() / features;
-    throw_if(!mask.is_int8() || mask.size() * 8 != delta.size() || mask.get_shape()[0] != rows,
-             "relu_mask_backward_bias_gradient: the mask must hold a bit per delta value.");
-    throw_if(!bias_gradient.is_fp32() || bias_gradient.size() != features,
-             "relu_mask_backward_bias_gradient: bias gradient must be an FP32 feature vector.");
-
-    zero_bias_gradient_async(bias_gradient);
-    return relu_mask_backward_bias_grad_cuda(rows, features, static_cast<const uint8_t*>(mask.get_data()),
-                                             delta.as<bfloat16>(), bias_gradient.as<float>());
-#else
-    (void)mask; (void)delta; (void)bias_gradient;
+    (void)outputs; (void)delta; (void)bias_gradient; (void)mask;
     return false;
 #endif
 }

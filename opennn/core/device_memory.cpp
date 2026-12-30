@@ -5,6 +5,7 @@
 #include "opennn/core/profiler.h"
 #include "opennn/core/string_utilities.h"
 
+#include <array>
 #include <atomic>
 #include <mutex>
 
@@ -30,11 +31,6 @@ static int device_poison_mode()
     return mode;
 }
 
-static int device_poison_byte()
-{
-    return device_poison_mode() == 2 ? 0x00 : 0xFF;
-}
-
 static void fill_device_memory(void* pointer, int value, Index byte_count)
 {
     if (cudaMemset(pointer, value, size_t(byte_count)) != cudaSuccess)
@@ -44,10 +40,6 @@ static void fill_device_memory(void* pointer, int value, Index byte_count)
         cudaGetLastError();
 }
 
-static void poison_device_memory(void* pointer, Index byte_count)
-{
-    fill_device_memory(pointer, device_poison_byte(), byte_count);
-}
 #endif
 
 void* allocate_cuda(Index byte_count)
@@ -76,7 +68,7 @@ public:
 
     ~CudaBlockCache()
     {
-        cuda_resources_shutting_down.store(true, memory_order_relaxed);
+        begin_cuda_shutdown();
         flush();
         for (cudaEvent_t event : event_pool) cudaEventDestroy(event);
     }
@@ -119,10 +111,8 @@ public:
         candidates.pop_back();
         cached_bytes -= byte_count;
 
-        if (device_poison_mode() == 4)
-            fill_device_memory(pointer, 0x00, byte_count);
-        else if (poison_on_reuse)
-            poison_device_memory(pointer, byte_count);
+        if (poison_mode != 0)
+            fill_device_memory(pointer, poison_mode == 2 || poison_mode == 4 ? 0x00 : 0xFF, byte_count);
 
         return pointer;
     }
@@ -141,14 +131,13 @@ public:
 
         note("blockcache:give");
 
-        if (device_poison_mode() == 4)
+        if (poison_mode == 4)
         {
             if (cudaDeviceSynchronize() != cudaSuccess) cudaGetLastError();
             fill_device_memory(pointer, 0xFF, byte_count);
         }
 
-        CachedBlock block;
-        block.pointer = pointer;
+        CachedBlock block{pointer};
 
         bool recorded = true;
 
@@ -177,9 +166,9 @@ public:
 
         for (auto& [size_in_bytes, cached] : blocks)
         {
-            for (CachedBlock& block : cached)
+            for (const CachedBlock& block : cached)
             {
-                for (cudaEvent_t event : block.pending_events)
+                for (cudaEvent_t event : block.pending_events())
                     cudaEventSynchronize(event);
 
                 recycle_events(block);
@@ -203,13 +192,17 @@ private:
 
     struct CachedBlock
     {
-        void* pointer = nullptr;
-        vector<cudaEvent_t> pending_events;
+        void* pointer;
+        // One fence per compute lane and one for the transfer stream.
+        std::array<cudaEvent_t, MAX_LANES + 1> events{};
+        size_t count = 0;
+
+        span<const cudaEvent_t> pending_events() const noexcept { return {events.data(), count}; }
     };
 
     CudaBlockCache()
         : is_enabled(env_flag_enabled("OPENNN_DEVICE_CACHE", true)),
-          poison_on_reuse(device_poison_mode() != 0),
+          poison_mode(device_poison_mode()),
           byte_cap(read_cap_bytes())
     {
         // This cache is reached only for GPU storage. Initialize the runtime
@@ -250,13 +243,13 @@ private:
             return false;
         }
 
-        block.pending_events.push_back(event);
+        block.events[block.count++] = event;
         return true;
     }
 
     static bool is_ready(const CachedBlock& block)
     {
-        return ranges::all_of(block.pending_events,
+        return ranges::all_of(block.pending_events(),
                               [](cudaEvent_t event)
                               {
                                   const cudaError_t status = cudaEventQuery(event);
@@ -267,16 +260,14 @@ private:
                               });
     }
 
-    void recycle_events(CachedBlock& block) noexcept
+    void recycle_events(const CachedBlock& block) noexcept
     {
-        event_pool.insert(event_pool.end(),
-                          block.pending_events.begin(), block.pending_events.end());
-
-        block.pending_events.clear();
+        const auto events = block.pending_events();
+        event_pool.insert(event_pool.end(), events.begin(), events.end());
     }
 
     const bool is_enabled;
-    const bool poison_on_reuse;
+    const int poison_mode;
     const Index byte_cap;
     Index cached_bytes = 0;
     unordered_map<Index, vector<CachedBlock>> blocks;
@@ -296,33 +287,29 @@ void* allocate(Device device_type, Index byte_count)
 
     if (byte_count == 0) return nullptr;
 
-    if (device_type == Device::CUDA)
-    {
+    if (device_type != Device::CUDA)
+        return Eigen::aligned_allocator<uint8_t>{}.allocate(static_cast<size_t>(byte_count));
+
 #ifdef OPENNN_HAS_CUDA
-        if (!cuda_block_cache_bypassed)
-            if (void* recycled = CudaBlockCache::instance().take(byte_count))
-                return recycled;
+    if (!cuda_block_cache_bypassed)
+        if (void* recycled = CudaBlockCache::instance().take(byte_count))
+            return recycled;
 
-        throw_if(cuda_allocation_growth_forbidden(),
-                 "CUDA alloc of {} bytes forbidden (warmup incomplete).", byte_count);
+    throw_if(cuda_allocation_growth_forbidden(),
+             "CUDA alloc of {} bytes forbidden (warmup incomplete).", byte_count);
 
-        try
-        {
-            void* const fresh = allocate_cuda(byte_count);
-
-            if (device_poison_mode() == 3) poison_device_memory(fresh, byte_count);
-
-            return fresh;
-        }
-        catch (const runtime_error&)
-        {
-            if (!CudaBlockCache::instance().flush()) throw;
-        }
-#endif
-        return allocate_cuda(byte_count);
+    try
+    {
+        void* const fresh = allocate_cuda(byte_count);
+        if (device_poison_mode() == 3) fill_device_memory(fresh, 0xFF, byte_count);
+        return fresh;
     }
-
-    return Eigen::aligned_allocator<uint8_t>{}.allocate(static_cast<size_t>(byte_count));
+    catch (const runtime_error&)
+    {
+        if (!CudaBlockCache::instance().flush()) throw;
+    }
+#endif
+    return allocate_cuda(byte_count);
 }
 
 CudaBlockCacheBypass::CudaBlockCacheBypass() noexcept

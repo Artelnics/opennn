@@ -79,34 +79,40 @@ TEST(Transformer, EveryAttentionLayerKnowsWhereItsSourceSequenceEnds)
         TensorView(decoder_ids.data(), {batch, decoder_sequence_length}),
         TensorView(encoder_ids.data(), {batch, input_sequence_length})};
 
-    transformer.forward_propagate(inputs, forward_propagation, ForwardPropagationMode::Inference);
-
-    Index attention_layers = 0;
-
-    for (Index i = 0; i < transformer.get_layers_number(); ++i)
+    const auto check_batch = [&](const vector<Index>& encoder, const vector<Index>& decoder)
     {
-        const auto& layer = transformer.get_layer(i);
-        if (layer->get_name() != "MultiHeadAttention") continue;
+        transformer.forward_propagate(inputs, forward_propagation, ForwardPropagationMode::Inference);
 
-        ++attention_layers;
+        // The first self-attentions read directly from their embeddings.
+        const auto lengths = [&](const string& label, size_t input = 0)
+        {
+            return forward_propagation.input_sequence_lengths(transformer.get_layer_index(label), input).host;
+        };
+        const auto* encoder_source = lengths("encoder_self_attention_1");
+        const auto* decoder_source = lengths("decoder_self_attention_1");
+        ASSERT_NE(encoder_source, nullptr);
+        ASSERT_NE(decoder_source, nullptr);
+        EXPECT_EQ(*encoder_source, encoder);
+        EXPECT_EQ(*decoder_source, decoder);
 
-        const string label = layer->get_label();
-        const size_t source_ordinal = forward_propagation.inputs[size_t(i)].size() - 1;
+        for (Index i = 1; i <= layers_number; ++i)
+        {
+            const string suffix = "_" + to_string(i);
+            EXPECT_EQ(lengths("encoder_self_attention" + suffix), encoder_source);
+            EXPECT_EQ(lengths("decoder_self_attention" + suffix), decoder_source);
+            EXPECT_EQ(lengths("cross_attention" + suffix, 0), decoder_source);
+            EXPECT_EQ(lengths("cross_attention" + suffix, 1), encoder_source);
+        }
+    };
 
-        const vector<Index>* lengths =
-            forward_propagation.input_valid_lengths(size_t(i), source_ordinal);
+    check_batch(encoder_lengths, decoder_lengths);
+    swap(inputs[0], inputs[1]);
+    check_batch(decoder_lengths, encoder_lengths);
 
-        ASSERT_NE(lengths, nullptr) << label << " cannot tell padding from data";
-
-        // Cross-attention takes its keys from the encoder while its queries
-        // come from the decoder, so it is the encoder's lengths it needs.
-        const bool reads_decoder = label.starts_with("decoder_self_attention");
-
-        EXPECT_EQ(*lengths, reads_decoder ? decoder_lengths : encoder_lengths)
-            << label << " has the wrong sequence's lengths";
-    }
-
-    EXPECT_EQ(attention_layers, 3 * layers_number);
+    forward_propagation.set(batch, &transformer);
+    const Index cross = transformer.get_layer_index("cross_attention_1");
+    EXPECT_FALSE(forward_propagation.input_sequence_lengths(cross, 0));
+    EXPECT_FALSE(forward_propagation.input_sequence_lengths(cross, 1));
 }
 
 // The lengths reaching every attention layer is plumbing; this is the outcome.
@@ -289,7 +295,6 @@ TEST(Transformer, TrainingArenaReusesResidualBranchOutputs)
     Transformer transformer(4, 4, 16, 16, 8, 2, 16, 1);
 
     const auto specs = transformer.get_forward_specs(batch_size);
-    const auto& layers = transformer.get_layers();
 
     Index chronological_bytes = 0;
     Index maximum_transient_bytes = 0;
@@ -298,7 +303,7 @@ TEST(Transformer, TrainingArenaReusesResidualBranchOutputs)
         {
             if (specs[i][j].shape.empty()) continue;
             const Index bytes = get_aligned_bytes(specs[i][j]);
-            if (layers[i]->get_forward_slot_kind(j + 1) == ForwardSlotKind::Transient)
+            if (specs[i][j].kind == ForwardSlotKind::Transient)
                 maximum_transient_bytes =
                     max(maximum_transient_bytes, bytes);
             else
@@ -319,8 +324,7 @@ TEST(Transformer, TrainingArenaReusesResidualBranchOutputs)
             const TensorView& view = forward_propagation.slots[layer][spec + 1];
             if (view.empty()) continue;
 
-            if (layers[layer]->get_forward_slot_kind(spec + 1)
-                == ForwardSlotKind::Transient)
+            if (specs[layer][spec].kind == ForwardSlotKind::Transient)
                 transient_views.push_back(view);
             else
                 persistent_views.push_back(view);
@@ -371,7 +375,7 @@ void expect_training_scratch_preserves_live_deltas(Device device, Type precision
     {
         SCOPED_TRACE(joint_gradient ? "joint gradient arena" : "separate gradient arena");
         SCOPED_TRACE(fused_attention ? "fused attention eligible" : "unfused attention");
-        Transformer network(6, 6, 32, 32, 16, 1, 32, 1);
+        Transformer network(6, 4, 32, 32, 16, 1, 32, 1);
         if(device == Device::CUDA && !network.is_gpu()) GTEST_SKIP() << "CUDA unavailable";
         network.set_dropout_rate(0.0f);
         network.set_attention_sdpa_min_sequence_length(fused_attention ? 1 : 1 << 20);
@@ -380,21 +384,25 @@ void expect_training_scratch_preserves_live_deltas(Device device, Type precision
         TrainingContext context(4, loss, false, nullptr, joint_gradient);
         const auto& layers = network.get_layers();
         const auto& sources = network.get_source_layers();
+        const auto specs = network.get_forward_specs(4);
 
         for(size_t layer = 0; layer < layers.size(); ++layer)
             for(size_t slot = 1; slot < context.forward.slots[layer].size(); ++slot)
             {
-                if(layers[layer]->get_forward_slot_kind(slot) != ForwardSlotKind::Transient)
+                if(specs[layer][slot - 1].kind != ForwardSlotKind::Transient)
                     continue;
                 const TensorView& scratch = context.forward.slots[layer][slot];
                 if(scratch.empty()) continue;
                 SCOPED_TRACE(format("layer={} slot={}", layer, slot));
                 EXPECT_FALSE(overlaps(scratch, context.backward.output_deltas[layer]));
+                // SDPA rematerializes Q, K, V and O while their deltas are live.
+                for(const TensorView& delta : context.backward.slots[layer])
+                    EXPECT_FALSE(overlaps(scratch, delta));
 
                 // A branch delta stays live from its consumer's backward call
                 // through its producer's call. Attention scratch is written
                 // at this layer's backward call and must preserve that delta.
-                for(size_t consumer = layer; consumer < layers.size(); ++consumer)
+                for(size_t consumer = layer + 1; consumer < layers.size(); ++consumer)
                     for(size_t input = 0; input < sources[consumer].size(); ++input)
                     {
                         const Index producer = sources[consumer][input];
@@ -408,7 +416,7 @@ void expect_training_scratch_preserves_live_deltas(Device device, Type precision
                 // Two scratch slots in the same attention layer can be used
                 // together, including the FP32 pack in fused GPU attention.
                 for(size_t other = slot + 1; other < context.forward.slots[layer].size(); ++other)
-                    if(layers[layer]->get_forward_slot_kind(other) == ForwardSlotKind::Transient)
+                    if(specs[layer][other - 1].kind == ForwardSlotKind::Transient)
                         EXPECT_FALSE(overlaps(scratch, context.forward.slots[layer][other]));
             }
     }

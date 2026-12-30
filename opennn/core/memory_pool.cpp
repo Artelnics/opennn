@@ -6,14 +6,13 @@
 namespace opennn
 {
 
-static Index lowest_free_offset(const vector<pair<Index, Index>>& occupied, Index bytes)
+// Occupied intervals are ordered by start address, and may overlap.
+static Index lowest_free_offset(auto&& occupied, Index bytes)
 {
     Index offset = 0;
     for (const auto& [begin, end] : occupied)
     {
-        throw_if(offset > numeric_limits<Index>::max() - bytes,
-                 "memory pool: address space exhausted.");
-        if (begin >= offset + bytes) break;
+        if (begin >= offset && begin - offset >= bytes) return offset;
         offset = std::max(offset, end);
     }
 
@@ -24,6 +23,7 @@ static Index lowest_free_offset(const vector<pair<Index, Index>>& occupied, Inde
 
 static Index memory_pool_live_bytes_lower_bound(const vector<MemoryPoolEntry>& entries)
 {
+    if (entries.empty()) return 0;
     Index last_step = 0;
     for(const MemoryPoolEntry& entry : entries)
     {
@@ -77,59 +77,48 @@ static std::array<Index, 4> memory_pool_priority(const MemoryPoolEntry& entry,
     }
 }
 
-MemoryPoolPlan plan_memory_pool(const vector<MemoryPoolEntry>& entries,
-                                MemoryPoolStrategy strategy)
+static MemoryPoolPlan place_entries(const vector<MemoryPoolEntry>& entries,
+                                    MemoryPoolStrategy strategy, Index lower_bound)
 {
     MemoryPoolPlan plan;
+    plan.lower_bound_live_bytes = lower_bound;
     plan.byte_offsets.assign(entries.size(), -1);
 
-    if(entries.empty()) return plan;
-
-    plan.lower_bound_live_bytes = memory_pool_live_bytes_lower_bound(entries);
-
     vector<size_t> allocation_order(entries.size());
-    iota(allocation_order.begin(), allocation_order.end(), 0);
-
-    ranges::sort(allocation_order, [&](size_t left, size_t right) {
-        return pair{memory_pool_priority(entries[left], strategy), left}
-             < pair{memory_pool_priority(entries[right], strategy), right};
+    iota(allocation_order.begin(), allocation_order.end(), size_t{0});
+    ranges::sort(allocation_order, {}, [&](size_t i) {
+        return pair{memory_pool_priority(entries[i], strategy), i};
     });
 
-    vector<size_t> placed_entries;
-    placed_entries.reserve(entries.size());
+    // Keep the address order across placements. Only the lifetime filter
+    // changes for each request, so there is no need to sort its conflicts.
+    vector<size_t> placed;
+    placed.reserve(entries.size());
+    const auto address = [&](size_t i) { return plan.byte_offsets[i]; };
+    const auto interval = [&](size_t i) { return pair{address(i), address(i) + entries[i].bytes}; };
 
-    for(const size_t entry_index : allocation_order)
+    for (const size_t index : allocation_order)
     {
-        const MemoryPoolEntry& entry = entries[entry_index];
+        const MemoryPoolEntry& entry = entries[index];
+        if (entry.bytes == 0) continue;
 
-        if(entry.bytes == 0) continue;
-
-        vector<pair<Index, Index>> occupied_blocks;
-        occupied_blocks.reserve(placed_entries.size());
-
-        for(const size_t placed_index : placed_entries)
+        const auto overlaps = [&](size_t i)
         {
-            const MemoryPoolEntry& placed_entry = entries[placed_index];
-
-            if(entry.first_step > placed_entry.last_step ||
-               placed_entry.first_step > entry.last_step)
-                continue;
-
-            const Index begin = plan.byte_offsets[placed_index];
-            occupied_blocks.emplace_back(begin, begin + placed_entry.bytes);
-        }
-
-        ranges::sort(occupied_blocks);
-
-        const Index offset = lowest_free_offset(occupied_blocks, entry.bytes);
-
-        plan.byte_offsets[entry_index] = offset;
+            return entries[i].first_step <= entry.last_step && entry.first_step <= entries[i].last_step;
+        };
+        const Index offset = lowest_free_offset(placed | views::filter(overlaps) | views::transform(interval),
+                                                entry.bytes);
+        plan.byte_offsets[index] = offset;
         plan.peak_bytes = max(plan.peak_bytes, offset + entry.bytes);
-
-        placed_entries.push_back(entry_index);
+        placed.insert(ranges::upper_bound(placed, offset, {}, address), index);
     }
 
     return plan;
+}
+
+MemoryPoolPlan plan_memory_pool(const vector<MemoryPoolEntry>& entries, MemoryPoolStrategy strategy)
+{
+    return place_entries(entries, strategy, memory_pool_live_bytes_lower_bound(entries));
 }
 
 MemoryPoolPlan plan_memory_pool_best(const vector<MemoryPoolEntry>& entries)
@@ -146,10 +135,11 @@ MemoryPoolPlan plan_memory_pool_best(const vector<MemoryPoolEntry>& entries)
 
     MemoryPoolPlan best = plan_memory_pool(entries, strategies.front());
 
-    for(const MemoryPoolStrategy strategy : strategies | views::drop(1))
+    for (const MemoryPoolStrategy strategy : strategies | views::drop(1))
     {
-        MemoryPoolPlan candidate = plan_memory_pool(entries, strategy);
-        if(candidate.peak_bytes < best.peak_bytes)
+        if (best.fragmentation_bytes() == 0) break;
+        MemoryPoolPlan candidate = place_entries(entries, strategy, best.lower_bound_live_bytes);
+        if (candidate.peak_bytes < best.peak_bytes)
             best = std::move(candidate);
     }
 

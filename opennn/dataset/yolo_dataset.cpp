@@ -409,43 +409,12 @@ vector<YoloDetection> decode_yolo_fpn_detections(const vector<YoloFpnHead>& head
         ||  head.classes_number <= 0)
             continue;
 
-        const Index values_per_box = 5 + head.classes_number;
-        const Index channels = head.boxes_per_cell * values_per_box;
+        const Index channels = head.boxes_per_cell * (5 + head.classes_number);
         throw_if(head.data.size() < size_t(head.grid_size * head.grid_size * channels),
                  "decode_yolo_fpn_detections: head data is smaller than its shape.");
-        const float inv_grid = 1.0f / float(head.grid_size);
 
-        for (Index row = 0; row < head.grid_size; ++row)
-            for (Index col = 0; col < head.grid_size; ++col)
-            {
-                const Index cell = (row * head.grid_size + col) * channels;
-
-                for (Index box = 0; box < head.boxes_per_cell; ++box)
-                {
-                    const Index base = cell + box * values_per_box;
-
-                    Index best_class = 0;
-                    float best_probability = head.data[base + 5];
-                    for (Index c = 1; c < head.classes_number; ++c)
-                        if (head.data[base + 5 + c] > best_probability)
-                        {
-                            best_probability = head.data[base + 5 + c];
-                            best_class = c;
-                        }
-
-                    const float score = head.data[base + 4] * best_probability;
-                    if (score < confidence_threshold) continue;
-
-                    candidates.push_back({
-                        (float(col) + head.data[base + 0]) * inv_grid,
-                        (float(row) + head.data[base + 1]) * inv_grid,
-                        head.data[base + 2],
-                        head.data[base + 3],
-                        score,
-                        float(best_class)
-                    });
-                }
-            }
+        append_anchor_candidates(head.data.data(), head.grid_size, head.grid_size, head.boxes_per_cell,
+                                 head.classes_number, confidence_threshold, candidates);
     }
 
     return nms_and_unwarp(candidates, letterbox, iou_threshold);
@@ -489,7 +458,7 @@ vector<YoloDetection> decode_yolo_v8_fpn_detections(const vector<YoloFpnHead>& h
                         best_class = c;
                     }
 
-                if (best_prob < confidence_threshold) continue;
+                if (!(best_prob >= confidence_threshold)) continue;
 
                 const auto [pred_cx, pred_cy, pred_w, pred_h] =
                     dfl_decode_box(head.data.data() + base, reg_max, col, row, G);
@@ -619,62 +588,47 @@ void YoloDataset::update_target_layout()
 }
 
 
-struct MosaicParams
-{
-    Index companions[3];
-    float cx_frac;
-    float cy_frac;
-};
-
-MosaicParams derive_mosaic_params(uint64_t epoch_seed, Index augmented_index,
-                                  span<const Index> training_indices)
-{
-    // Salted re-mix keyed by the augmented copy: every copy draws its own layout,
-    // independent of the stream sample_augmentation_transform consumes.
-    RandomStream random(derive_random_seed(derive_random_seed(epoch_seed, uint64_t(augmented_index)),
-                                           0xCAFEBABEDEADBEEFull));
-
-    MosaicParams params{};
-
-    for (Index& companion : params.companions)
-        companion = training_indices[size_t(random.next() % training_indices.size())];
-
-    params.cx_frac = random.uniform(0.3f, 0.7f);
-    params.cy_frac = random.uniform(0.3f, 0.7f);
-
-    return params;
-}
-
-struct MosaicQuad
-{
-    Index si;
-    Index dst_x, dst_y, qw, qh;
-};
-
-array<MosaicQuad, 4> compute_mosaic_layout(uint64_t epoch_seed, Index augmented_index, Index source,
-                                           span<const Index> training_indices, Index height, Index width)
-{
-    const MosaicParams mp = derive_mosaic_params(epoch_seed, augmented_index, training_indices);
-    const Index cut_x = max<Index>(1, min(width - 1, Index(mp.cx_frac * float(width))));
-    const Index cut_y = max<Index>(1, min(height - 1, Index(mp.cy_frac * float(height))));
-
-    return {{
-        {source,               0,     0,         cut_x,          cut_y},
-        {mp.companions[0], cut_x,     0, width - cut_x,          cut_y},
-        {mp.companions[1],     0, cut_y,         cut_x, height - cut_y},
-        {mp.companions[2], cut_x, cut_y, width - cut_x, height - cut_y},
-    }};
-}
-
 struct YoloDataset::AugmentationBatch
 {
     AugmentationPolicy policy;
     uint64_t seed;
+    span<const Index> indices;
     span<const Index> training_indices;
     AugmentedSamples samples;
 
     // Originals (copy 0) and fills without augmentation keep their image and boxes.
-    bool augments(Index i) const { return policy.enabled && samples.copies[size_t(i)] > 0; }
+    Index source(size_t i) const { return policy.enabled ? samples.sources[i] : indices[i]; }
+    bool augments(size_t i) const { return policy.enabled && samples.copies[i] > 0; }
+
+    AugmentationTransform transform(size_t i) const
+    {
+        return sample_augmentation_transform(seed, samples.sources[i], samples.copies[i], policy);
+    }
+
+    struct MosaicQuad
+    {
+        Index si;
+        Index dst_x, dst_y, qw, qh;
+    };
+
+    array<MosaicQuad, 4> mosaic_layout(size_t i, Index height, Index width) const
+    {
+        // The layout has its own stream per copy, shared by pixels and annotations.
+        RandomStream random(derive_random_seed(derive_random_seed(seed, uint64_t(indices[i])),
+                                               0xCAFEBABEDEADBEEFull));
+        Index companions[3];
+        for (Index& companion : companions)
+            companion = training_indices[size_t(random.next() % training_indices.size())];
+
+        const Index cut_x = max<Index>(1, min(width - 1, Index(random.uniform(0.3f, 0.7f) * float(width))));
+        const Index cut_y = max<Index>(1, min(height - 1, Index(random.uniform(0.3f, 0.7f) * float(height))));
+        return {{
+            {source(i),         0,     0,         cut_x,          cut_y},
+            {companions[0], cut_x,     0, width - cut_x,          cut_y},
+            {companions[1],     0, cut_y,         cut_x, height - cut_y},
+            {companions[2], cut_x, cut_y, width - cut_x, height - cut_y},
+        }};
+    }
 };
 
 span<const Index> YoloDataset::get_mosaic_training_indices() const
@@ -694,12 +648,10 @@ YoloDataset::AugmentationBatch YoloDataset::prepare_augmentation_batch(
     AugmentationPolicy policy = augmentation_policy;
     policy.enabled = mode == FillMode::Training && policy.enabled;
     policy.mosaic = policy.enabled && policy.mosaic;
-    AugmentedSamples samples = policy.enabled
-        ? resolve_augmented_samples(sample_indices)
-        : AugmentedSamples{sample_indices, vector<Index>(sample_indices.size(), 0)};
-    return {policy, get_augmentation_seed(),
-            policy.mosaic ? get_mosaic_training_indices() : span<const Index>{},
-            std::move(samples)};
+    AugmentationBatch batch{policy, get_augmentation_seed(), sample_indices, {}, {}};
+    if (policy.enabled) batch.samples = resolve_augmented_samples(sample_indices);
+    if (policy.mosaic) batch.training_indices = get_mosaic_training_indices();
+    return batch;
 }
 
 void YoloDataset::read_image_record(Index sample, uint8_t* destination) const
@@ -760,7 +712,7 @@ void YoloDataset::fill_batch(Batch& batch, const vector<Index>& sample_indices,
     {
         auto& parameter = parameters[size_t(i)];
         const Index index = sample_indices[size_t(i)];
-        const Index sample = augmentation.samples.sources[size_t(i)];
+        const Index sample = augmentation.source(i);
         const auto regions = cutouts.subspan(size_t(i * transform.cutouts), size_t(transform.cutouts));
 
         if (!augmentation.augments(i))
@@ -773,12 +725,10 @@ void YoloDataset::fill_batch(Batch& batch, const vector<Index>& sample_indices,
             continue;
         }
 
-        parameter.crop = sample_augmentation_transform(augmentation.seed, sample,
-                                                       augmentation.samples.copies[size_t(i)], augmentation.policy);
+        parameter.crop = augmentation.transform(i);
         if (transform.mosaic)
         {
-            const auto quads = compute_mosaic_layout(augmentation.seed, index, sample, augmentation.training_indices,
-                                                     transform.height, transform.width);
+            const auto quads = augmentation.mosaic_layout(i, transform.height, transform.width);
             parameter.cut_x = quads[0].qw;
             parameter.cut_y = quads[0].qh;
             for (size_t q = 0; q < quads.size(); ++q)
@@ -798,7 +748,7 @@ void YoloDataset::fill_batch(Batch& batch, const vector<Index>& sample_indices,
     batch.image_transform->sources = ssize(sources);
     for (size_t i = 0; i < sources.size(); ++i)
         read_image_record(sources[i], batch.input.host.as<uint8_t>() + i * size_t(cache_image_record_bytes));
-    fill_targets(sample_indices, features.targets, batch.target.host.as<float>(), mode);
+    encode_targets(augmentation, batch.target.host.as<float>());
 }
 
 void YoloDataset::fill_inputs(const vector<Index>& sample_indices,
@@ -832,10 +782,6 @@ void YoloDataset::fill_inputs(const vector<Index>& sample_indices,
         {
             try
             {
-                const Index sample_index = augmentation.samples.sources[size_t(i)];
-                throw_if(sample_index < 0 || sample_index >= samples_number,
-                         "YoloDataset input sample index is out of range.");
-
                 const bool augments = augmentation.augments(i);
 
                 if (augments && policy.mosaic)
@@ -843,10 +789,7 @@ void YoloDataset::fill_inputs(const vector<Index>& sample_indices,
                     const Index H = cache_input_shape[0];
                     const Index W = cache_input_shape[1];
                     const Index C = cache_input_shape[2];
-                    const array<MosaicQuad, 4> quads = compute_mosaic_layout(
-                        augmentation.seed, sample_indices[size_t(i)], sample_index, augmentation.training_indices, H, W);
-
-                    for (const MosaicQuad& q : quads)
+                    for (const auto& q : augmentation.mosaic_layout(i, H, W))
                     {
                         read_image_record(q.si, mosaic_source.data());
 
@@ -859,13 +802,12 @@ void YoloDataset::fill_inputs(const vector<Index>& sample_indices,
                     }
                 }
                 else
-                    read_image_record(sample_index, pixels.data());
+                    read_image_record(augmentation.source(i), pixels.data());
 
                 const uint8_t* image_bytes = pixels.data();
                 if (augments)
                 {
-                    const AugmentationTransform transform = sample_augmentation_transform(
-                        augmentation.seed, sample_index, augmentation.samples.copies[size_t(i)], policy);
+                    const auto transform = augmentation.transform(i);
 
                     apply_geometric_to_image(pixels.data(), augmented.data(),
                                              cache_input_shape[0], cache_input_shape[1],
@@ -911,10 +853,12 @@ void YoloDataset::fill_targets(const vector<Index>& sample_indices,
                                FillMode mode,
                                ColumnContiguity) const
 {
-    const Index batch_size = ssize(sample_indices);
+    encode_targets(prepare_augmentation_batch(sample_indices, mode), target_data);
+}
 
-    const auto augmentation = prepare_augmentation_batch(sample_indices, mode);
-    const auto& policy = augmentation.policy;
+void YoloDataset::encode_targets(const AugmentationBatch& augmentation, float* target_data) const
+{
+    const Index batch_size = ssize(augmentation.indices);
 
     string omp_error;
 
@@ -936,7 +880,7 @@ void YoloDataset::fill_targets(const vector<Index>& sample_indices,
         {
             try
             {
-                const Index sample_index = augmentation.samples.sources[size_t(i)];
+                const Index sample_index = augmentation.source(i);
                 throw_if(sample_index < 0 || sample_index >= samples_number,
                          "YoloDataset target sample index is out of range.");
 
@@ -944,14 +888,11 @@ void YoloDataset::fill_targets(const vector<Index>& sample_indices,
                 float* const target_ptr = target_data + i * target_record_floats;
 
                 boxes.clear();
-                if (augments && policy.mosaic)
+                if (augments && augmentation.policy.mosaic)
                 {
                     const Index H = cache_input_shape[0];
                     const Index W = cache_input_shape[1];
-                    const array<MosaicQuad, 4> quads = compute_mosaic_layout(
-                        augmentation.seed, sample_indices[size_t(i)], sample_index, augmentation.training_indices, H, W);
-
-                    for (const MosaicQuad& q : quads)
+                    for (const auto& q : augmentation.mosaic_layout(i, H, W))
                         append_mosaic_boxes(sample_boxes(q.si),
                                             {float(q.dst_x) / float(W), float(q.dst_y) / float(H)},
                                             {float(q.qw) / float(W), float(q.qh) / float(H)}, boxes);
@@ -963,8 +904,7 @@ void YoloDataset::fill_targets(const vector<Index>& sample_indices,
                 }
 
                 if (augments)
-                    apply_geometric_to_boxes(boxes, sample_augmentation_transform(
-                        augmentation.seed, sample_index, augmentation.samples.copies[size_t(i)], policy));
+                    apply_geometric_to_boxes(boxes, augmentation.transform(i));
 
                 if (v8_mode)
                     make_target_v8_gtlist(boxes, classes_number, target_ptr, target_record_floats / 5);

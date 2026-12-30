@@ -2,148 +2,123 @@
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
 #include "opennn/network/layers/detection_v8_layer.h"
+#include "opennn/network/layers/detection_math.h"
 #include "opennn/network/layers/layer_registry.h"
 #include "opennn/core/json.h"
-
 #include "opennn/core/tensor_operations.h"
+
 #include "opennn/network/forward_propagation.h"
 #include "opennn/network/back_propagation.h"
 #ifdef OPENNN_HAS_CUDA
 #include "opennn/network/layers/kernel_detection.cuh"
-#include <cuda_runtime.h>
 #endif
 
 namespace opennn
 {
 
-void DetectionV8Operator::set(const Shape& input_shape, Index new_reg_max)
-{
-    throw_if(input_shape.get_rank() != 3,
-             "DetectionV8Operator: input shape must be rank 3.");
-    reg_max = max(Index(1), new_reg_max);
-    const Index box_ch = 4 * reg_max;
-    throw_if(input_shape[2] <= box_ch,
-             "DetectionV8Operator: channels must be > 4*reg_max (need at least 1 class).");
+DetectionV8::DetectionV8(const Shape& new_input_shape, const string& new_label)
+    : DetectionV8(new_input_shape, 1, new_label) {}
 
-    grid_size      = input_shape[0];
-    grid_width     = input_shape[1];
-    classes_number = input_shape[2] - box_ch;
+DetectionV8::DetectionV8(const Shape& new_input_shape, Index new_reg_max, const string& new_label)
+    : Layer(LayerType::DetectionV8)
+{
+    set(new_input_shape, new_reg_max, new_label);
 }
 
-void DetectionV8Operator::forward_propagate(ForwardPropagation& forward_propagation, size_t layer, ForwardPropagationMode)
+void DetectionV8::set(const Shape& new_input_shape, Index new_reg_max, const string& new_label)
 {
-    const TensorView& input  = get_input(forward_propagation, layer);
-    TensorView&       output = get_output(forward_propagation, layer);
+    check_input_rank(new_input_shape);
+    throw_if(new_reg_max <= 0, "DetectionV8: reg_max must be positive.");
+    const Index channels = new_input_shape.dim_or_zero(2);
+    throw_if(!new_input_shape.empty() && (channels < 5 || new_reg_max > (channels - 1) / 4),
+             "DetectionV8: channels must be > 4*reg_max (need at least 1 class).");
+
+    input_shape = new_input_shape;
+    set_label(new_label);
+    reg_max = new_reg_max;
+    classes_number = input_shape.empty() ? 0 : channels - 4 * reg_max;
+}
+
+void DetectionV8::forward_propagate(ForwardPropagation& forward_propagation, size_t layer, ForwardPropagationMode)
+{
+    const TensorView& input  = forward_propagation.inputs[layer][Input];
+    TensorView&       output = forward_propagation.slots[layer][Output];
+
+    if (reg_max == 1)
+        return activation_forward(input, output, ActivationFunction::Sigmoid);
+
+    const Index channels = input.flat_columns();
+    const Index sig_start = sigmoid_start();
 
 #ifdef OPENNN_HAS_CUDA
     if (input.is_cuda())
-        return detection_v8_forward_cuda(input.get_shape()[0], grid_size, grid_width, classes_number,
-                                         reg_max, input.as<float>(), output.as<float>());
+        return detection_v8_forward_cuda(input.size(), channels, sig_start, input.as<float>(), output.as<float>());
 #endif
 
-    const Index batch_size = input.get_shape()[0];
-    const Index box_ch     = 4 * reg_max;
-    const Index channels   = box_ch + classes_number;
-    const Index sig_start  = reg_max > 1 ? box_ch : 0;
-
+    const Index cells_count = input.flat_rows();
     const float* src = input.as<float>();
     float*       dst = output.as<float>();
-
-    const Index cells_count = batch_size * grid_size * grid_width;
 
     #pragma omp parallel for
     for (Index cell = 0; cell < cells_count; ++cell)
     {
         const Index base = cell * channels;
 
-        for (Index ch = 0; ch < sig_start; ++ch)
-            dst[base + ch] = src[base + ch];
+        copy_n(src + base, sig_start, dst + base);
         for (Index ch = sig_start; ch < channels; ++ch)
-            dst[base + ch] = 1.0f / (1.0f + expf(-src[base + ch]));
+            dst[base + ch] = detection_sigmoid(src[base + ch]);
     }
 }
 
-void DetectionV8Operator::back_propagate(ForwardPropagation& forward_propagation,
-                                          BackPropagation&    back_propagation,
-                                          size_t              layer) const
+void DetectionV8::back_propagate(ForwardPropagation& forward_propagation,
+                                 BackPropagation&    back_propagation,
+                                 size_t              layer) const
 {
-    const TensorView& output       = get_output(forward_propagation, layer);
-    const TensorView& output_delta = get_output_delta(back_propagation, layer);
-    TensorView&       input_delta  = get_input_delta(back_propagation, layer);
-
+    TensorView& input_delta = back_propagation.slots[layer][InputDelta];
     if (input_delta.empty()) return;
+
+    const TensorView& output       = forward_propagation.slots[layer][Output];
+    const TensorView& output_delta = back_propagation.output_deltas[layer];
+
+    const Index channels = output.flat_columns();
+    const Index derivative_begin = sigmoid_start();
+    // Logit deltas already hold the class sigmoids' derivatives.
+    const Index derivative_end = back_propagation.logit_output_delta ? 4 * reg_max : channels;
 
 #ifdef OPENNN_HAS_CUDA
     if (output_delta.is_cuda())
-        return detection_v8_backward_cuda(output.get_shape()[0], grid_size, grid_width, classes_number,
-                                          reg_max, output.as<float>(), output_delta.as<float>(),
-                                          input_delta.as<float>());
+        return detection_v8_backward_cuda(output.size(), channels, derivative_begin, derivative_end,
+                                          output.as<float>(), output_delta.as<float>(), input_delta.as<float>());
 #endif
 
-    const Index batch_size = output.get_shape()[0];
-    const Index box_ch     = 4 * reg_max;
-    const Index channels   = box_ch + classes_number;
-    const Index sig_start  = reg_max > 1 ? box_ch : 0;
-
+    const Index cells_count = output.flat_rows();
     const float* out      = output.as<float>();
     const float* delta    = output_delta.as<float>();
     float*       in_delta = input_delta.as<float>();
 
-    const Index cells_count = batch_size * grid_size * grid_width;
-
     #pragma omp parallel for
     for (Index cell = 0; cell < cells_count; ++cell)
     {
         const Index base = cell * channels;
 
-        for (Index ch = 0; ch < sig_start; ++ch)
-            in_delta[base + ch] = delta[base + ch];
-        for (Index ch = sig_start; ch < channels; ++ch)
-        {
-            const float s = out[base + ch];
-            in_delta[base + ch] = delta[base + ch] * s * (1.0f - s);
-        }
+        copy_n(delta + base, derivative_begin, in_delta + base);
+        for (Index ch = derivative_begin; ch < derivative_end; ++ch)
+            in_delta[base + ch] = detection_sigmoid_backward(delta[base + ch], out[base + ch]);
+        copy_n(delta + base + derivative_end, channels - derivative_end, in_delta + base + derivative_end);
     }
-}
-
-DetectionV8::DetectionV8(const Shape& new_input_shape, const string& new_label)
-    : DetectionV8(new_input_shape, 1, new_label) {}
-
-DetectionV8::DetectionV8(const Shape& new_input_shape, Index reg_max, const string& new_label)
-    : Layer(LayerType::DetectionV8)
-{
-    operators = {&detection};
-    set(new_input_shape, reg_max, new_label);
-}
-
-void DetectionV8::set(const Shape& new_input_shape, Index reg_max, const string& new_label)
-{
-    check_input_rank(new_input_shape);
-
-    input_shape = new_input_shape;
-    set_label(new_label);
-    detection.reg_max = max(Index(1), reg_max);
-    configure_operator();
-}
-
-void DetectionV8::configure_operator()
-{
-    if (input_shape.empty()) return;
-    detection.set(input_shape, detection.reg_max);
 }
 
 void DetectionV8::read_JSON_body(const Json* root)
 {
-    detection.reg_max = max(Index(1), Index(read_json_index(root, "RegMax", 1)));
-    configure_operator();
+    set(input_shape, read_json_index(root, "RegMax", 1), label);
 }
 
 void DetectionV8::write_JSON_body(Json& json) const
 {
-    json.set("ClassesNumber", to_string(detection.classes_number));
-    json.set("GridSize",      to_string(detection.grid_size));
-    json.set("GridWidth",     to_string(detection.grid_width));
-    json.set("RegMax",        to_string(detection.reg_max));
+    json.set("ClassesNumber", to_string(classes_number));
+    json.set("GridSize",      to_string(input_shape.dim_or_zero(0)));
+    json.set("GridWidth",     to_string(input_shape.dim_or_zero(1)));
+    json.set("RegMax",        to_string(reg_max));
 }
 
 }

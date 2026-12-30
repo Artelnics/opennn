@@ -8,6 +8,9 @@
 namespace opennn
 {
 
+struct CandidateEvaluation;
+struct ParameterSnapshot;
+
 class GrowingInputs final : public InputSelection
 {
 
@@ -29,6 +32,9 @@ public:
     void to_JSON(Json&) const override;
 
 private:
+
+    CandidateEvaluation evaluate_inputs(const vector<vector<Index>>& folds, InputSelectionResult&,
+                                        ParameterSnapshot&, const vector<Index>& warm_row_map) const;
 
     Index trials_number = 3;
     Index maximum_validation_failures = 100;

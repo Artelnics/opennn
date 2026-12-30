@@ -11,9 +11,15 @@
 #include "opennn/network/layers/convolutional_layer.h"
 #include "opennn/network/layers/dense_layer.h"
 #include "opennn/network/layers/flatten_layer.h"
+#include "opennn/network/layers/upsampling_layer.h"
 #include "opennn/dataset/tabular_dataset.h"
 #include "opennn/network/network.h"
 #include "opennn/training/loss.h"
+
+#ifdef OPENNN_HAS_CUDA
+#include "tests/common/device_test_helpers.h"
+#include "opennn/network/layers/kernel_concat.cuh"
+#endif
 
 using namespace opennn;
 
@@ -55,6 +61,12 @@ TEST_F(ConcatenationLayerTest, OutputChannelsAreSumOfInputChannels)
     EXPECT_EQ(output_shape[0], 4);
     EXPECT_EQ(output_shape[1], 5);
     EXPECT_EQ(output_shape[2], 9);
+}
+
+TEST_F(ConcatenationLayerTest, NonPositiveChannelCountsAreRejected)
+{
+    EXPECT_ANY_THROW(Concatenation(input_shape, vector<Index>({channels_a, 0})));
+    EXPECT_ANY_THROW(Concatenation(input_shape, vector<Index>({-1, channels_b})));
 }
 
 TEST_F(ConcatenationLayerTest, DefaultConstructorHasEmptyOutput)
@@ -285,3 +297,344 @@ TEST_F(ConcatenationLayerTest, ConcatBackwardGradientMatchesNumerical)
 
     EXPECT_LT((gradient - numerical_gradient).array().abs().maxCoeff(), type(1.0e-3));
 }
+
+TEST_F(ConcatenationLayerTest, SetStoresGeometry)
+{
+    Concatenation layer;
+    layer.set(input_shape, per_input_channels, "concat");
+
+    const auto specs = layer.get_backward_specs(1);
+    ASSERT_EQ(specs.size(), 2u);
+    EXPECT_EQ(specs[0].shape, Shape({1, height, width, channels_a}));
+    EXPECT_EQ(specs[1].shape, Shape({1, height, width, channels_b}));
+}
+
+TEST(ConcatenationPropagationTest, ForwardConcatenatesChannels)
+{
+    const Index batch_size = 2;
+    const Index height = 1;
+    const Index width = 1;
+    const vector<Index> per_input_channels = {2, 3};
+    const Index total_channels = 5;
+
+    Tensor4 input_a(batch_size, height, width, 2);
+    Tensor4 input_b(batch_size, height, width, 3);
+
+    for (Index i = 0; i < input_a.size(); ++i) input_a.data()[i] = float(i + 1);
+    for (Index i = 0; i < input_b.size(); ++i) input_b.data()[i] = float(100 + i);
+
+    Tensor4 output(batch_size, height, width, total_channels);
+    output.setConstant(-1.0f);
+
+    ForwardPropagation fp;
+    fp.inputs.resize(1);
+    fp.slots.resize(1);
+
+    fp.inputs[0] = {
+        TensorView(input_a.data(), {batch_size, height, width, 2}),
+        TensorView(input_b.data(), {batch_size, height, width, 3})
+    };
+
+    fp.slots[0].resize(2);
+    fp.slots[0][1] = TensorView(output.data(), {batch_size, height, width, total_channels});
+
+    Concatenation layer({height, width, per_input_channels.front()}, per_input_channels);
+    layer.forward_propagate(fp, 0, ForwardPropagationMode::Inference);
+
+    EXPECT_NEAR(output.data()[0], input_a.data()[0], 1e-6f);
+    EXPECT_NEAR(output.data()[1], input_a.data()[1], 1e-6f);
+    EXPECT_NEAR(output.data()[2], input_b.data()[0], 1e-6f);
+    EXPECT_NEAR(output.data()[3], input_b.data()[1], 1e-6f);
+    EXPECT_NEAR(output.data()[4], input_b.data()[2], 1e-6f);
+
+    EXPECT_NEAR(output.data()[5], input_a.data()[2], 1e-6f);
+    EXPECT_NEAR(output.data()[6], input_a.data()[3], 1e-6f);
+    EXPECT_NEAR(output.data()[7], input_b.data()[3], 1e-6f);
+    EXPECT_NEAR(output.data()[8], input_b.data()[4], 1e-6f);
+    EXPECT_NEAR(output.data()[9], input_b.data()[5], 1e-6f);
+}
+
+TEST(ConcatenationPropagationTest, ForwardSpatialLayout)
+{
+    const Index batch_size = 1;
+    const Index height = 2;
+    const Index width = 2;
+    const vector<Index> per_input_channels = {1, 1};
+    const Index total_channels = 2;
+
+    Tensor4 input_a(batch_size, height, width, 1);
+    Tensor4 input_b(batch_size, height, width, 1);
+
+    for (Index i = 0; i < input_a.size(); ++i) input_a.data()[i] = float(i);
+    for (Index i = 0; i < input_b.size(); ++i) input_b.data()[i] = float(10 + i);
+
+    Tensor4 output(batch_size, height, width, total_channels);
+    output.setConstant(-1.0f);
+
+    ForwardPropagation fp;
+    fp.inputs.resize(1);
+    fp.slots.resize(1);
+
+    fp.inputs[0] = {
+        TensorView(input_a.data(), {batch_size, height, width, 1}),
+        TensorView(input_b.data(), {batch_size, height, width, 1})
+    };
+
+    fp.slots[0].resize(2);
+    fp.slots[0][1] = TensorView(output.data(), {batch_size, height, width, total_channels});
+
+    Concatenation layer({height, width, per_input_channels.front()}, per_input_channels);
+    layer.forward_propagate(fp, 0, ForwardPropagationMode::Inference);
+
+    for (Index spatial = 0; spatial < height * width; ++spatial)
+    {
+        EXPECT_NEAR(output.data()[spatial * total_channels + 0], input_a.data()[spatial], 1e-6f);
+        EXPECT_NEAR(output.data()[spatial * total_channels + 1], input_b.data()[spatial], 1e-6f);
+    }
+}
+
+TEST(ConcatenationPropagationTest, ForwardRejectsAnInputOfTheWrongSize)
+{
+    Tensor4 input_a(1, 1, 1, 2);
+    Tensor4 input_b(1, 1, 1, 2);
+    Tensor4 output(1, 1, 1, 5);
+    input_a.setZero();
+    input_b.setZero();
+
+    ForwardPropagation fp;
+    fp.inputs = {{TensorView(input_a.data(), {1, 1, 1, 2}), TensorView(input_b.data(), {1, 1, 1, 2})}};
+    fp.slots = {{TensorView{}, TensorView(output.data(), {1, 1, 1, 5})}};
+
+    Concatenation layer({1, 1, 2}, {2, 3});
+    EXPECT_ANY_THROW(layer.forward_propagate(fp, 0, ForwardPropagationMode::Inference));
+}
+
+TEST(ConcatenationPropagationTest, BackwardSplitsDelta)
+{
+    const Index batch_size = 2;
+    const Index height = 1;
+    const Index width = 1;
+    const vector<Index> per_input_channels = {2, 3};
+    const Index total_channels = 5;
+
+    Tensor4 output_delta(batch_size, height, width, total_channels);
+    for (Index i = 0; i < output_delta.size(); ++i) output_delta.data()[i] = float(i + 1);
+
+    Tensor4 delta_a(batch_size, height, width, 2);
+    Tensor4 delta_b(batch_size, height, width, 3);
+    delta_a.setConstant(0.0f);
+    delta_b.setConstant(0.0f);
+
+    Network network;
+    network.add_layer(make_unique<Concatenation>(Shape{height, width, per_input_channels.front()}, per_input_channels),
+                      {-1, -2});
+    network.compile();
+
+    Loss loss(&network, nullptr);
+
+    BackPropagation bp(batch_size, loss);
+
+    bp.output_deltas[0] = TensorView(output_delta.data(), {batch_size, height, width, total_channels});
+
+    bp.slots[0].assign(3, TensorView());
+    bp.slots[0][1] = TensorView(delta_a.data(), {batch_size, height, width, 2});
+    bp.slots[0][2] = TensorView(delta_b.data(), {batch_size, height, width, 3});
+
+    ForwardPropagation fp;
+    network.get_layer(0)->back_propagate(fp, bp, 0);
+
+    EXPECT_NEAR(delta_a.data()[0], output_delta.data()[0], 1e-6f);
+    EXPECT_NEAR(delta_a.data()[1], output_delta.data()[1], 1e-6f);
+    EXPECT_NEAR(delta_b.data()[0], output_delta.data()[2], 1e-6f);
+    EXPECT_NEAR(delta_b.data()[1], output_delta.data()[3], 1e-6f);
+    EXPECT_NEAR(delta_b.data()[2], output_delta.data()[4], 1e-6f);
+
+    EXPECT_NEAR(delta_a.data()[2], output_delta.data()[5], 1e-6f);
+    EXPECT_NEAR(delta_a.data()[3], output_delta.data()[6], 1e-6f);
+    EXPECT_NEAR(delta_b.data()[3], output_delta.data()[7], 1e-6f);
+    EXPECT_NEAR(delta_b.data()[4], output_delta.data()[8], 1e-6f);
+    EXPECT_NEAR(delta_b.data()[5], output_delta.data()[9], 1e-6f);
+}
+
+TEST(ConcatenationPropagationTest, BackwardSkipsEmptyInputDelta)
+{
+    const Index batch_size = 1;
+    const Index height = 1;
+    const Index width = 1;
+    const vector<Index> per_input_channels = {2, 2};
+    const Index total_channels = 4;
+
+    Tensor4 output_delta(batch_size, height, width, total_channels);
+    for (Index i = 0; i < output_delta.size(); ++i) output_delta.data()[i] = float(i + 1);
+
+    Tensor4 delta_b(batch_size, height, width, 2);
+    delta_b.setConstant(0.0f);
+
+    Network network;
+    network.add_layer(make_unique<Concatenation>(Shape{height, width, per_input_channels.front()}, per_input_channels),
+                      {-1, -2});
+    network.compile();
+
+    Loss loss(&network, nullptr);
+
+    BackPropagation bp(batch_size, loss);
+
+    bp.output_deltas[0] = TensorView(output_delta.data(), {batch_size, height, width, total_channels});
+
+    bp.slots[0].assign(3, TensorView());
+    bp.slots[0][1] = TensorView();
+    bp.slots[0][2] = TensorView(delta_b.data(), {batch_size, height, width, 2});
+
+    ForwardPropagation fp;
+    network.get_layer(0)->back_propagate(fp, bp, 0);
+
+    EXPECT_NEAR(delta_b.data()[0], output_delta.data()[2], 1e-6f);
+    EXPECT_NEAR(delta_b.data()[1], output_delta.data()[3], 1e-6f);
+}
+
+// Layer 0 is an Upsampling and layer 1 joins a skip input with its output,
+// which is never written, so it holds a poison here: the joined step writes
+// the upsampled values into their channels, after the skip's, and must give
+// the bits of upsampling first and joining after. It declines, writing
+// nothing, when the Upsampling's output is not one of its inputs.
+TEST(ConcatenationPropagationTest, ForwardWithUpsamplingFillsItsChannelsDirectly)
+{
+    const Index batch_size = 2;
+    const Index height = 2;
+    const Index width = 3;
+    const Index scale = 2;
+    const Index upsampled_channels = 3;
+    const Index skip_channels = 2;
+    const Shape grid{batch_size, height * scale, width * scale};
+
+    Tensor4 lateral(batch_size, height, width, upsampled_channels);
+    Tensor4 skip(batch_size, height * scale, width * scale, skip_channels);
+    Tensor4 upsampled(batch_size, height * scale, width * scale, upsampled_channels);
+    lateral.setRandom();
+    skip.setRandom();
+    upsampled.setConstant(NAN);
+
+    const Upsampling upsampling({height, width, upsampled_channels}, scale);
+    Concatenation concatenation({height * scale, width * scale, skip_channels}, {skip_channels, upsampled_channels});
+    const TensorView skip_view(skip.data(), Shape(grid).append({skip_channels}));
+    const TensorView upsampled_view(upsampled.data(), Shape(grid).append({upsampled_channels}));
+    const Shape output_shape = Shape(grid).append({skip_channels + upsampled_channels});
+
+    vector<float> expected(size_t(output_shape.size()));
+    {
+        Tensor4 stored(batch_size, height * scale, width * scale, upsampled_channels);
+        upsampling.upsample(TensorView(lateral.data(), {batch_size, height, width, upsampled_channels}),
+                            stored.data(), upsampled_channels);
+        ForwardPropagation fp;
+        fp.inputs = {{skip_view, TensorView(stored.data(), upsampled_view.get_shape())}};
+        fp.slots = {{TensorView{}, TensorView(expected.data(), output_shape)}};
+        concatenation.forward_propagate(fp, 0, ForwardPropagationMode::Inference);
+    }
+
+    vector<float> output(expected.size(), -1.0f);
+    ForwardPropagation fp;
+    fp.inputs = {{TensorView(lateral.data(), {batch_size, height, width, upsampled_channels})},
+                 {skip_view, upsampled_view}};
+    fp.slots = {{TensorView{}, upsampled_view}, {TensorView{}, TensorView(output.data(), output_shape)}};
+    ASSERT_TRUE(concatenation.forward_propagate_with_upsampling(fp, 1, upsampling, 0));
+    EXPECT_EQ(output, expected);
+
+    ranges::fill(output, -1.0f);
+    fp.slots[0][1] = TensorView(lateral.data(), upsampled_view.get_shape());
+    EXPECT_FALSE(concatenation.forward_propagate_with_upsampling(fp, 1, upsampling, 0));
+    EXPECT_EQ(ranges::count(output, -1.0f), ssize(output));
+}
+
+#ifdef OPENNN_HAS_CUDA
+
+// A launch copies up to ConcatSlices::capacity slices, so these inputs make a
+// full launch and a remainder of three. Inputs 2 and 9, one in each group,
+// have no delta: the backward skips them while the channel offset still moves
+// past them, which leaves it a full launch with a gap and a remainder of one.
+TEST(ConcatenationPropagationTest, GpuMatchesTheHostAcrossLaunchGroups)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+
+    const Index batch_size = 2;
+    const Index height = 3;
+    const Index width = 2;
+    const Index pixels = batch_size * height * width;
+    const vector<Index> channels = {1, 6, 5, 4, 3, 2, 1, 6, 5, 4, 3};
+    const size_t inputs_number = channels.size();
+    ASSERT_EQ(inputs_number, size_t(ConcatSlices::capacity) + 3);
+    const auto has_delta = [](size_t input) { return input != 2 && input != 9; };
+
+    // Every input, and every input delta, follows the previous one in a single buffer.
+    vector<Index> starts(inputs_number + 1, 0);
+    for (size_t i = 0; i < inputs_number; ++i)
+        starts[i + 1] = starts[i] + pixels * channels[i];
+    const Shape output_shape{batch_size, height, width, starts.back() / pixels};
+
+    vector<float> inputs(size_t(starts.back()));
+    for (size_t i = 0; i < inputs_number; ++i)
+        for (Index j = starts[i]; j < starts[i + 1]; ++j)
+            inputs[size_t(j)] = float(1000 * Index(i + 1) + j - starts[i]);
+
+    vector<float> output_delta(size_t(output_shape.size()));
+    for (size_t j = 0; j < output_delta.size(); ++j) output_delta[j] = float(j);
+
+    vector<Index> sources(inputs_number);
+    for (size_t i = 0; i < inputs_number; ++i) sources[i] = -Index(i + 1);
+
+    // The network only provides the BackPropagation the backward reads its views from.
+    Network network;
+    network.add_layer(make_unique<Concatenation>(Shape{height, width, channels[0]}, channels), sources);
+    network.compile();
+    Layer& layer = *network.get_layer(0);
+    Loss loss(&network, nullptr);
+    BackPropagation bp(batch_size, loss);
+
+    const auto slices = [&](float* base, Device device, bool deltas)
+    {
+        vector<TensorView> views(inputs_number);
+        for (size_t i = 0; i < inputs_number; ++i)
+            if (!deltas || has_delta(i))
+                views[i] = TensorView(base + starts[i], {batch_size, height, width, channels[i]},
+                                      Type::FP32, device);
+        return views;
+    };
+
+    const auto propagate = [&](float* input_base, float* output, float* delta, float* input_delta_base,
+                               Device device)
+    {
+        ForwardPropagation fp;
+        fp.inputs = {slices(input_base, device, false)};
+        fp.slots = {{TensorView{}, TensorView(output, output_shape, Type::FP32, device)}};
+        layer.forward_propagate(fp, 0, ForwardPropagationMode::Inference);
+
+        bp.output_deltas[0] = TensorView(delta, output_shape, Type::FP32, device);
+        bp.slots[0] = slices(input_delta_base, device, true);
+        bp.slots[0].insert(bp.slots[0].begin(), TensorView{});
+        layer.back_propagate(fp, bp, 0);
+    };
+
+    // The host writes every output and every delta it is given, and nothing else.
+    vector<float> expected_output(size_t(output_shape.size()), -1.0f);
+    vector<float> expected_deltas(inputs.size(), -1.0f);
+    propagate(inputs.data(), expected_output.data(), output_delta.data(), expected_deltas.data(), Device::CPU);
+    ASSERT_EQ(ranges::count(expected_output, -1.0f), 0);
+    ASSERT_EQ(ranges::count(expected_deltas, -1.0f), pixels * (channels[2] + channels[9]));
+
+    const opennn_test::DeviceBlock device_inputs(inputs);
+    const opennn_test::DeviceBlock device_output(output_shape.size(), Type::FP32, -1.0f);
+    const opennn_test::DeviceBlock device_output_delta(output_delta);
+    const opennn_test::DeviceBlock device_deltas(Index(inputs.size()), Type::FP32, -1.0f);
+    propagate(device_inputs.as<float>(), device_output.as<float>(), device_output_delta.as<float>(),
+              device_deltas.as<float>(), Device::CUDA);
+
+    const vector<float> output = device_output.download();
+    const vector<float> deltas = device_deltas.download();
+    ASSERT_EQ(output.size(), expected_output.size());
+    ASSERT_EQ(deltas.size(), expected_deltas.size());
+    for (size_t i = 0; i < output.size(); ++i)
+        EXPECT_EQ(output[i], expected_output[i]) << "forward element " << i;
+    for (size_t i = 0; i < deltas.size(); ++i)
+        EXPECT_EQ(deltas[i], expected_deltas[i]) << "backward element " << i;
+}
+
+#endif

@@ -277,7 +277,7 @@ struct VisionBuilder
                    BatchNormalization batch_norm, const string& name) const
     {
         const bool needs_own_layer =
-            activation_needs_input(ActivationOperator::from_string(activation));
+            activation_needs_input(activation_function_from_string(activation));
 
         const Index convolution_index = add_layer(make_unique<Convolutional>(
                                                       get_layer(input_index)->get_output_shape(),
@@ -862,6 +862,8 @@ static void validate_yolo(const Shape& input_shape, Index classes_number,
     throw_if(backbone == Backbone::CSPDarknet53v11 && head_style != HeadStyle::FPNv8,
              "Yolo: CSPDarknet53v11 backbone only supports FPNv8 head style.");
 
+    throw_if(reg_max < 1, "Yolo: reg_max must be at least 1.");
+
     throw_if(reg_max > 1 && head_style != HeadStyle::FPNv8,
              "Yolo: reg_max applies to HeadStyle::FPNv8 only; the anchor heads ignore it.");
 
@@ -1039,7 +1041,7 @@ void Yolo::build_head(BackboneFeatures features, Index classes_number,
 
             constexpr Index box_head_ch = 64;
             constexpr Index cls_head_ch = 128;  // matches official YOLOv8s cls branch width
-            const Index box_ch = 4 * max(reg_max, Index(1));
+            const Index box_ch = 4 * reg_max;
 
             const auto cba_block = [&](Index in, const Shape& kernel, const string& label)
                                    { return builder.add_csp_v11_block(in, kernel, stride, label); };
@@ -1134,7 +1136,7 @@ void Yolo::build_head(BackboneFeatures features, Index classes_number,
 
             constexpr Index head_ch = 64;
 
-            const Index box_ch = 4 * max(reg_max, Index(1));
+            const Index box_ch = 4 * reg_max;
 
             const auto conv_block = [&](Index in, const Shape& kernel, const string& label)
                                     { return builder.add_conv(in, kernel, act, stride, BatchNormalization::Yes, label); };

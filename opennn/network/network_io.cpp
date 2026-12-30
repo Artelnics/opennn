@@ -650,8 +650,9 @@ void Network::from_JSON(const Json& document)
 
     const Index layers_number = read_json_index(layers_container, "LayersNumber");
 
+    invalidate_trainability();
     source_layers.clear();
-    linked_gradient_base = nullptr;
+    linked_gradients = nullptr;
     const Json* items_array = read_network_layers(layers_container, layers_number, layers);
     read_network_sources(layers_container, layers, source_layers);
     read_tied_weights(layers_container, layers);
@@ -915,6 +916,7 @@ void Network::load(const filesystem::path& file_name)
 
 void Network::load_parameters_binary(const filesystem::path& file_name)
 {
+    check_parameter_layout();
     mark_parameters_changed();
 
     throw_if(fp32_master_released(),
@@ -928,7 +930,7 @@ void Network::load_parameters_binary(const filesystem::path& file_name)
     if (parameter_store.master.get_device() == Device::CUDA && parameter_store.master.data())
         cast_parameters_to_bf16();
 
-    link_parameters();
+    bind_parameters();
 }
 
 void Network::load_parameters_bf16_inference_binary(
@@ -938,7 +940,7 @@ void Network::load_parameters_bf16_inference_binary(
              "Network::load_parameters_bf16_inference_binary: "
              "the network must own its compiled parameter storage.");
 
-    read_parameters_bf16_inference_binary(file_name, parameter_store.master.size_in_floats());
+    read_parameters_bf16_inference_binary(file_name);
 }
 
 void Network::compile_and_load_parameters_bf16_inference_binary(
@@ -949,16 +951,18 @@ void Network::compile_and_load_parameters_bf16_inference_binary(
              "the network has no layers.");
 
     compile(Configuration::instance().resolve(), false);
-
-    read_parameters_bf16_inference_binary(
-        file_name, get_aligned_size(get_parameter_specs()));
+    read_parameters_bf16_inference_binary(file_name);
 }
 
-void Network::read_parameters_bf16_inference_binary(
-    const filesystem::path& file_name, const Index parameters_number)
+void Network::read_parameters_bf16_inference_binary(const filesystem::path& file_name)
 {
+    if (!parameter_store.master.empty()) check_parameter_layout();
     PROFILE_SCOPE_HOST("load:bf16_inference_binary");
 
+    const auto totals = for_each_parameter_slot();
+    const Index parameters_number = totals.master;
+    throw_if(!parameter_store.master.empty() && parameters_number != get_parameters_buffer_size(),
+             "Network shapes changed since compile(); call compile() again.");
     mark_parameters_changed();
 
     ifstream file = open_binary_input(
@@ -996,7 +1000,6 @@ void Network::read_parameters_bf16_inference_binary(
                  "Network::load_parameters_bf16_inference_binary: "
                  "CUDA direct loading requires BF16 or INT8 configuration.");
 
-        const ParameterSlotTotals totals = for_each_parameter_slot({});
         allocate_compact_parameter_storage(totals);
 
         uint16_t* const mirror = parameter_store.bf16.as<uint16_t>();
@@ -1127,25 +1130,25 @@ void Network::read_parameters_bf16_inference_binary(
 
         try
         {
-            for_each_parameter_slot([&](const ParameterSlot& slot)
+            for_each_parameter_slot([&](const ParameterSlot& slot, const ParameterOffsets& pos, bool tied)
             {
-                if (slot.shape.empty()) return;
+                if (slot.spec.shape.empty()) return;
 
-                const Index size = slot.shape.size();
+                const Index size = slot.spec.shape.size();
                 const Index aligned = get_aligned_size(size);
-                if (slot.tied)
+                if (tied)
                     return skip(aligned);
 
-                if (slot.dtype == Type::INT8)
+                if (slot.spec.dtype == Type::INT8)
                     read_bf16_quantize_int8_to_device(
-                        int8_storage + slot.int8_offset,
-                        fp32_compact + slot.fp32_offset,
-                        size, slot.scale_channels, slot.scale_axis);
-                else if (slot.dtype == Type::BF16)
-                    read_bf16_to_device(mirror + slot.bf16_offset, size);
+                        int8_storage + pos.int8,
+                        fp32_compact + pos.fp32,
+                        size, slot.quantization.channels, slot.quantization.axis);
+                else if (slot.spec.dtype == Type::BF16)
+                    read_bf16_to_device(mirror + pos.bf16, size);
                 else
                     read_bf16_as_fp32_to_device(
-                        fp32_compact + slot.fp32_offset, size);
+                        fp32_compact + pos.fp32, size);
 
                 skip(aligned - size);
             });
@@ -1163,14 +1166,14 @@ void Network::read_parameters_bf16_inference_binary(
 
         device::synchronize(stream);
 
-        return use_compact_parameter_storage();
+        return use_compact_parameter_storage(parameters_number);
     }
 #endif
 
     // A network compiled without its master gets one here: every aligned float
     // of it, padding included, is overwritten by the chunks below.
     if (parameter_store.master.empty())
-        parameter_store.master.resize_bytes(parameters_number * Index(sizeof(float)), Device::CPU);
+        parameter_store.master.resize_bytes(detail::checked_index_multiply(parameters_number, sizeof(float), "FP32 parameters"), Device::CPU);
 
     float* const host_parameters = parameter_store.master.as<float>();
 
@@ -1180,7 +1183,7 @@ void Network::read_parameters_bf16_inference_binary(
                           bfloat16_to_float_host);
     });
 
-    link_parameters();
+    bind_parameters();
 }
 
 void Network::load_states_binary(const filesystem::path& file_name)

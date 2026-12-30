@@ -8,7 +8,7 @@
 #include "opennn/network/network.h"
 #include "opennn/core/random_utilities.h"
 #include "opennn/models/models.h"
-#include "opennn/network/operators/tokenizer_operator.h"
+#include "opennn/core/text_tokenizer.h"
 
 using namespace opennn;
 
@@ -187,7 +187,7 @@ TEST(ForwardPropagationRetainedOutputsTest,
 
     Tensor3 decoder_inputs(1, decoder_length, 1);
     decoder_inputs.setZero();
-    decoder_inputs(0, 0, 0) = float(TokenizerOperator::START_INDEX);
+    decoder_inputs(0, 0, 0) = float(TextTokenizer::START_INDEX);
 
     InferenceShapePolicy policy;
     policy.retained_output_layers = {layout.encoder_last};
@@ -196,7 +196,7 @@ TEST(ForwardPropagationRetainedOutputsTest,
 
     Tensor2 target(1, decoder_length);
     target.setZero();
-    target(0, 0) = float(TokenizerOperator::START_INDEX);
+    target(0, 0) = float(TextTokenizer::START_INDEX);
 
     Tensor2 source(1, input_length);
     for (Index i = 0; i < input_length; ++i)
@@ -254,17 +254,10 @@ TEST(ForwardPropagationRetainedOutputsTest,
     EXPECT_EQ(propagation.get_final_output_capacity(), 4);
 
     propagation.past_length = 3;
-    propagation.valid_lengths.assign(1, vector<Index>{2});
     propagation.set(1, &network, nullptr,
                     ForwardPropagationMode::Inference, policy);
 
     EXPECT_EQ(propagation.past_length, 0);
-
-    // Reset leaves a record per layer, every one of them empty: the lengths of
-    // the batch just processed must not be read as the next batch's.
-    EXPECT_EQ(Index(propagation.valid_lengths.size()), network.get_layers_number());
-    EXPECT_TRUE(ranges::all_of(propagation.valid_lengths,
-                               [](const vector<Index>& lengths) { return lengths.empty(); }));
 }
 
 TEST(ForwardPropagationRetainedOutputsTest, OutputWindowMatchesFullForwardForEverySample)

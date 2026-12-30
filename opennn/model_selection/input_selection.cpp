@@ -49,11 +49,10 @@ void InputSelection::install_optimal_inputs(Network* network,
     if (time_indices.size() == 1)
         dataset->set_variable_role(time_indices[0], "Time");
 
-    configure_network_inputs(network, dataset,
-                                    dataset->get_features_number(VariableRole::Input));
+    configure_network_inputs(network, dataset, dataset->get_features_number(VariableRole::Input));
 
     if (auto* endpoint = find_scaling_endpoint(*network, VariableRole::Input, dataset->get_input_source_index()))
-        apply_input_scaling(*endpoint, capture_input_scaling(dataset));
+        apply_input_scaling(*endpoint, dataset->calculate_used_feature_scaling(VariableRole::Input));
 }
 
 InputSelectionResult::InputSelectionResult(const Index maximum_epochs)

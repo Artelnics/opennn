@@ -33,28 +33,16 @@ void GeneticAlgorithm::set_default()
     original_input_indices = dataset->get_variable_indices(VariableRole::Input);
     original_target_indices = dataset->get_variable_indices(VariableRole::Target);
 
-    const Index genes_number = get_genes_number();
-
-    population.resize(individuals_number, genes_number);
+    set_individuals_number(individuals_number);
 
     minimum_inputs_number = 1;
-    maximum_inputs_number = genes_number;
+    maximum_inputs_number = get_genes_number();
 
     maximum_epochs = 100;
 
     maximum_time = 3600.0f;
 
     mutation_rate = 0.05f;
-
-    individual_parameters.resize(individuals_number);
-
-    training_errors.resize(individuals_number);
-
-    validation_errors.resize(individuals_number);
-
-    fitness = VectorR::Constant(individuals_number, -1.0f);
-
-    selected.resize(individuals_number);
 
     elitism_size = (individuals_number + 3) / 4;
 
@@ -76,7 +64,6 @@ void GeneticAlgorithm::set_individuals_number(const Index new_individuals_number
     const Index genes_number = get_genes_number();
 
     population.resize(new_individuals_number, genes_number);
-    individual_parameters.resize(new_individuals_number);
     training_errors.resize(new_individuals_number);
     validation_errors.resize(new_individuals_number);
     fitness = VectorR::Constant(new_individuals_number, -1.0f);
@@ -177,12 +164,11 @@ vector<Index> GeneticAlgorithm::genes_to_variable_indices(const VectorB& genes) 
     return activated;
 }
 
-void GeneticAlgorithm::evaluate_population()
+void GeneticAlgorithm::evaluate_population(InputSelectionResult& results,
+                                            const vector<vector<Index>>& fold_partition)
 {
-    Loss* loss = training->get_loss();
     Dataset* dataset = training->get_dataset();
-    Network* network = loss->get_network();
-    const Index individuals_number = get_individuals_number();
+    Network* network = training->get_network();
 
     Optimizer* optimizer = training->get_optimization_algorithm();
     const bool optimizer_display = optimizer->get_display();
@@ -190,9 +176,9 @@ void GeneticAlgorithm::evaluate_population()
     const ScopeExit restore_optimizer_display([optimizer, optimizer_display]
                                               { optimizer->set_display(optimizer_display); });
 
-    const auto fold_partition = selection_folds(training, folds_number);
+    const ScopeExit restore_inputs([&] { dataset->set_variable_indices(original_input_indices, original_target_indices); });
 
-    for (Index i = 0; i < individuals_number; ++i)
+    for (Index i = 0; i < get_individuals_number(); ++i)
     {
         if (display) logging::info() << "\nIndividual " << i + 1 << "\n";
 
@@ -204,35 +190,28 @@ void GeneticAlgorithm::evaluate_population()
 
         configure_network_inputs(network, dataset, input_features_number);
 
-        const CandidateEvaluation candidate_evaluation = evaluate_candidate(
-            training, network, folds_number, fold_partition, 1, false,
-            [&](Index, float training_error, float validation_error, bool)
-            {
-                individual_parameters(i) = network->get_parameters_map();
+        const CandidateEvaluation candidate = evaluate_candidate(training, fold_partition, 1);
+        training_errors(i) = candidate.training_error;
+        validation_errors(i) = candidate.validation_error;
 
-                training_errors(i) = training_error;
-                validation_errors(i) = validation_error;
-            });
-
-        if (folds_number > 1)
+        if (candidate.validation_error < results.optimum_validation_error)
         {
-            training_errors(i) = candidate_evaluation.training_error;
-            validation_errors(i) = candidate_evaluation.validation_error;
-            individual_parameters(i) = VectorR();
+            results.optimal_inputs = population.row(i);
+            results.optimal_input_variables_indices = individual_variables_indices;
+            results.optimal_input_variable_names = dataset->get_variable_names(VariableRole::Input);
+            results.optimum_training_error = candidate.training_error;
+            results.optimum_validation_error = candidate.validation_error;
+            results.refit_epochs = candidate.epochs;
+            if (fold_partition.empty())
+                capture_selected_model(*network, results.optimal_parameters, results.optimal_states);
         }
-
-        if (!isfinite(training_errors(i)))   training_errors(i)   = MAX;
-        if (!isfinite(validation_errors(i))) validation_errors(i) = MAX;
 
         if (display)
             logging::info() << "Training error: " << training_errors(i) << "\n"
                  << "Validation error: " << validation_errors(i) << "\n"
                  << "Variables number: " << input_features_number << "\n"
                  << "Inputs number: " << dataset->get_variables_number(VariableRole::Input) << "\n";
-
-        dataset->set_variable_indices(original_input_indices, original_target_indices);
     }
-
 }
 
 void GeneticAlgorithm::assign_fitness()
@@ -445,15 +424,13 @@ void GeneticAlgorithm::perform_mutation()
 InputSelectionResult GeneticAlgorithm::perform_input_selection()
 {
     validate_selection_training(training, folds_number, "GeneticAlgorithm");
-    Loss* loss = training->get_loss();
-
-    Dataset* dataset = loss->get_dataset();
+    Dataset* dataset = training->get_dataset();
 
     original_input_indices = dataset->get_variable_indices(VariableRole::Input);
     original_target_indices = dataset->get_variable_indices(VariableRole::Target);
     const vector<Index> time_variable_indices = dataset->get_variable_indices(VariableRole::Time);
 
-    InputSelectionResult input_selection_results(maximum_epochs);
+    InputSelectionResult results(maximum_epochs);
 
     if (display) logging::info() << "Performing genetic input selection...\n" << "\n";
 
@@ -462,9 +439,9 @@ InputSelectionResult GeneticAlgorithm::perform_input_selection()
     if (dataset->has_nan())
         dataset->scrub_missing_values();
 
-    Network* network = loss->get_network();
+    Network* network = training->get_network();
+    const auto fold_partition = selection_folds(training, folds_number);
 
-    float elapsed_time = 0.0f;
     Index best_generation = 0;
 
     const auto start = chrono::steady_clock::now();
@@ -473,70 +450,45 @@ InputSelectionResult GeneticAlgorithm::perform_input_selection()
     {
         if (display) logging::info() << "Generation: " << epoch + 1 << "\n";
 
-        input_selection_results.resize_history(input_selection_results.mean_training_error_history.size() + 1);
-
-        evaluate_population();
+        const float previous_best = results.optimum_validation_error;
+        evaluate_population(results, fold_partition);
+        if (results.optimum_validation_error < previous_best) best_generation = epoch;
 
         const Index optimal_individual_index = minimal_index(validation_errors);
 
         const float optimal_training_error = training_errors(optimal_individual_index);
         const float optimal_validation_error = validation_errors(optimal_individual_index);
 
-        input_selection_results.training_error_history(epoch) = optimal_training_error;
-        input_selection_results.validation_error_history(epoch) = optimal_validation_error;
-        input_selection_results.mean_validation_error_history(epoch) = validation_errors.mean();
-        input_selection_results.mean_training_error_history(epoch) = training_errors.mean();
+        results.training_error_history(epoch) = optimal_training_error;
+        results.validation_error_history(epoch) = optimal_validation_error;
+        results.mean_validation_error_history(epoch) = validation_errors.mean();
+        results.mean_training_error_history(epoch) = training_errors.mean();
 
-        dataset->set_variable_indices(original_input_indices, original_target_indices);
-
-        if (optimal_validation_error < input_selection_results.optimum_validation_error)
-        {
-            best_generation = epoch;
-
-            input_selection_results.optimal_inputs = population.row(optimal_individual_index);
-
-            const vector<Index> best_input_indices = genes_to_variable_indices(input_selection_results.optimal_inputs);
-
-            dataset->set_variable_indices(best_input_indices, original_target_indices);
-
-            input_selection_results.optimal_input_variable_names
-                = dataset->get_variable_names(VariableRole::Input);
-
-            dataset->set_variable_indices(original_input_indices, original_target_indices);
-
-            input_selection_results.optimal_parameters = individual_parameters(optimal_individual_index);
-            input_selection_results.optimum_training_error = optimal_training_error;
-            input_selection_results.optimum_validation_error = optimal_validation_error;
-        }
-
-        elapsed_time = get_elapsed_time(start);
+        const float elapsed_time = get_elapsed_time(start);
 
         if (display)
             logging::info() << "\n"
                  << "Epoch number: " << epoch << "\n"
-                 << "Generation mean training error: " << input_selection_results.mean_training_error_history(epoch) << "\n"
-                 << "Generation mean validation error: " << input_selection_results.mean_validation_error_history(epoch) << "\n"
+                 << "Generation mean training error: " << results.mean_training_error_history(epoch) << "\n"
+                 << "Generation mean validation error: " << results.mean_validation_error_history(epoch) << "\n"
                  << "Generation minimum training error: " << optimal_training_error << "\n"
                  << "Generation minimum validation error: " << optimal_validation_error << "\n"
-                 << "Best ever training error: " << input_selection_results.optimum_training_error << "\n"
-                 << "Best ever validation error: " << input_selection_results.optimum_validation_error << "\n"
+                 << "Best ever training error: " << results.optimum_training_error << "\n"
+                 << "Best ever validation error: " << results.optimum_validation_error << "\n"
                  << "Selection time: " << get_time(elapsed_time) << "\n"
                  << "Best generation by validation error: " << best_generation << "\n";
 
-        input_selection_results.stopping_condition = first_stopping_condition<StoppingCondition>(display,
+        results.stopping_condition = first_stopping_condition<StoppingCondition>(display,
         {
-            {input_selection_results.optimum_validation_error <= validation_error_goal, StoppingCondition::ValidationErrorGoal,
-             format("Epoch {}\nValidation error goal reached: {:g}\n", epoch, input_selection_results.optimum_validation_error)},
-            {elapsed_time >= maximum_time, StoppingCondition::MaximumTime,
-             format("Epoch {}\nMaximum time reached: {}\n", epoch, get_time(elapsed_time))},
-            {epoch >= maximum_epochs - 1, StoppingCondition::MaximumEpochs,
-             format("Epoch {}\nMaximum epochs number reached: {}\n", epoch, epoch + 1)}
+            {results.optimum_validation_error <= validation_error_goal, StoppingCondition::ValidationErrorGoal, "Validation error goal reached.\n"},
+            {elapsed_time >= maximum_time, StoppingCondition::MaximumTime, "Maximum time reached.\n"},
+            {epoch >= maximum_epochs - 1, StoppingCondition::MaximumEpochs, "Epoch limit reached.\n"}
         });
 
-        if (input_selection_results.stopping_condition)
+        if (results.stopping_condition)
         {
-            input_selection_results.elapsed_time = get_time(elapsed_time);
-            input_selection_results.resize_history(epoch + 1);
+            results.elapsed_time = get_time(elapsed_time);
+            results.resize_history(epoch + 1);
             break;
         }
 
@@ -549,23 +501,22 @@ InputSelectionResult GeneticAlgorithm::perform_input_selection()
         perform_mutation();
     }
 
-    throw_if(input_selection_results.optimum_validation_error == MAX,
+    throw_if(results.optimum_validation_error == MAX,
              "GeneticAlgorithm found no candidate with a finite validation error.");
 
     install_optimal_inputs(network, dataset,
-                           genes_to_variable_indices(input_selection_results.optimal_inputs),
+                           results.optimal_input_variables_indices,
                            original_target_indices, time_variable_indices);
 
-    finalize_selected_model(training, network,
-                            input_selection_results.optimal_parameters, folds_number, display, "inputs");
+    finalize_selected_model(training, results.optimal_parameters, results.optimal_states, results.refit_epochs, display);
 
     if (display)
     {
-        input_selection_results.print();
+        results.print();
         logging::info() << "Selected generation: " << best_generation << "\n";
     }
 
-    return input_selection_results;
+    return results;
 }
 
 void GeneticAlgorithm::to_JSON(Json& json) const

@@ -27,12 +27,6 @@ static constexpr int64_t uid_right  = 2;   // cuBLASLt's A operand: the weights
 static constexpr int64_t uid_bias   = 3;
 static constexpr int64_t uid_output = 4;
 
-static bool enabled()
-{
-    static const bool on = env_flag_enabled("OPENNN_CUDNN_MATMUL", true);
-    return on;
-}
-
 // The workspace cap is deliberately the same 32 MiB cuBLASLt is already
 // allowed to ask for during its own candidate search
 // (cublas_lt_workspace_search_bytes), so a cuDNN plan can never claim more
@@ -45,14 +39,8 @@ static bool enabled()
 // on a shape where it goes on to lose; and when a cuDNN engine wins,
 // run_lt_matmul_cached ensures ITS workspace on every call, which may exceed
 // the cuBLASLt algorithm's. The shared-scratch Buffer never shrinks, so both
-// are permanent for the process. Lower this knob if peak memory moves.
-static int64_t workspace_cap_bytes()
-{
-    static const int64_t bytes =
-        int64_t(clamp(env_int_or("OPENNN_CUDNN_MATMUL_WORKSPACE_MB", 32), 0LL, 4096LL))
-        * 1024 * 1024;
-    return bytes;
-}
+// are permanent for the process. Lower this cap if peak memory moves.
+static constexpr int64_t workspace_cap_bytes = 32ll * 1024 * 1024;
 
 // Below this the GEMM is not where the time is, and enumerating and building
 // sixty cuDNN engine configurations costs more warmup than the kernel can
@@ -62,31 +50,12 @@ static int64_t workspace_cap_bytes()
 // on was fitted on an L2-resident compute-bound GEMM of that size. Under a
 // few GFLOP a bf16 GEMM on this class of part is dominated by launch and
 // epilogue, where nothing here has been measured at all.
-static double minimum_gflop()
-{
-    static const double gflop =
-        double(clamp(env_int_or("OPENNN_CUDNN_MATMUL_MIN_GFLOP", 8), 0LL, 1000000LL));
-    return gflop;
-}
+static constexpr double minimum_gflop = 8.0;
+static constexpr int64_t minimum_dimension = 128;
 
-static int64_t minimum_dimension()
-{
-    static const int64_t dimension =
-        int64_t(clamp(env_int_or("OPENNN_CUDNN_MATMUL_MIN_DIM", 128), 1LL, 1000000LL));
-    return dimension;
-}
-
-// 0 builds every configuration cuDNN offers, which is what the probe did and
-// what found the winner. It is a knob because the winner's position in the
-// enumeration is a property of the cuDNN build, not something this file can
-// assume: capping the search is a way to trade warmup for the risk of missing
-// an engine, and that trade should be the operator's to make, not a constant.
-static int64_t candidate_limit()
-{
-    static const int64_t limit =
-        int64_t(clamp(env_int_or("OPENNN_CUDNN_MATMUL_CANDIDATES", 0), 0LL, 4096LL));
-    return limit;
-}
+// Every configuration cuDNN offers is built, which is what the probe did and
+// what found the winner: the winner's position in the enumeration is a
+// property of the cuDNN build, not something this file can assume.
 
 static string plan_name(fe::graph::Graph& graph, int64_t index)
 {
@@ -119,12 +88,6 @@ public:
     bool uses_bias = false;
 };
 
-bool verbose() noexcept
-{
-    static const bool on = env_flag_enabled("OPENNN_CUDNN_MATMUL_VERBOSE", false);
-    return on;
-}
-
 namespace
 {
 
@@ -136,17 +99,16 @@ struct EpilogueFeatures
 
 optional<EpilogueFeatures> supported_problem(const Problem& problem)
 {
-    if(!enabled() || house::device_sm_version() < 800)
+    if(house::device_sm_version() < 800)
         return nullopt;
     if(!problem.beta_is_zero || problem.dtype_a != CUDA_R_16BF
        || problem.dtype_b != CUDA_R_16BF || problem.out_dtype != CUDA_R_16BF)
         return nullopt;
-    if(problem.m <= 0 || problem.n <= 0 || problem.k <= 0
-       || problem.m < minimum_dimension() || problem.n < minimum_dimension()
-       || problem.k < minimum_dimension() || problem.m % 8 != 0 || problem.k % 8 != 0)
+    if(problem.m < minimum_dimension || problem.n < minimum_dimension
+       || problem.k < minimum_dimension || problem.m % 8 != 0 || problem.k % 8 != 0)
         return nullopt;
     if(2.0 * double(problem.m) * double(problem.n) * double(problem.k)
-       < minimum_gflop() * 1e9)
+       < minimum_gflop * 1e9)
         return nullopt;
 
     if(problem.epilogue == CUBLASLT_EPILOGUE_DEFAULT) return EpilogueFeatures{};
@@ -201,10 +163,7 @@ shared_ptr<fe::graph::Graph> build_graph(const MatmulLayout& layout,
                                          EpilogueFeatures epilogue,
                                          cudnnHandle_t handle)
 {
-    auto graph = make_shared<fe::graph::Graph>();
-    graph->set_io_data_type(fe::DataType_t::BFLOAT16)
-          .set_intermediate_data_type(fe::DataType_t::FLOAT)
-          .set_compute_data_type(fe::DataType_t::FLOAT);
+    auto graph = house::new_graph(Type::BF16);
 
     auto left = graph->tensor(fe::graph::Tensor_attributes()
         .set_name("input").set_dim({1, layout.n, layout.k})
@@ -243,28 +202,26 @@ shared_ptr<fe::graph::Graph> build_graph(const MatmulLayout& layout,
     if(graph->create_execution_plans({fe::HeurMode_t::A, fe::HeurMode_t::B,
                                       fe::HeurMode_t::FALLBACK}).is_bad())
         return nullptr;
-    graph->deselect_workspace_greater_than(workspace_cap_bytes());
+    graph->deselect_workspace_greater_than(workspace_cap_bytes);
     return graph;
 }
 
-void build_candidates(Plan& plan, fe::graph::Graph& graph,
-                      cudnnHandle_t handle, int64_t requested_index)
+void build_candidates(Plan& plan, cudnnHandle_t handle, int64_t requested_index)
 {
+    auto& graph = *plan.graph;
     const int64_t offered = graph.get_execution_plan_count();
+    if(requested_index >= offered) return;
     const int64_t first = requested_index < 0 ? 0 : requested_index;
-    const int64_t last = requested_index < 0 ? offered
-                                             : min(offered, requested_index + 1);
+    const int64_t last = requested_index < 0 ? offered : requested_index + 1;
+    plan.candidates.reserve(size_t(last - first));
     for(int64_t index = first; index < last; ++index)
     {
-        if(candidate_limit() > 0
-           && int64_t(plan.candidates.size()) >= candidate_limit())
-            break;
         try
         {
             if(graph.build_plan_at_index(handle, index).is_bad()) continue;
             int64_t bytes = 0;
             if(graph.get_workspace_size_plan_at_index(index, bytes).is_bad()
-               || bytes > workspace_cap_bytes())
+               || bytes > workspace_cap_bytes)
                 continue;
             plan.candidates.push_back({index, bytes, plan_name(graph, index)});
         }
@@ -275,16 +232,6 @@ void build_candidates(Plan& plan, fe::graph::Graph& graph,
     }
 }
 
-bool plan_creation_allowed()
-{
-    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-    if(cudaStreamIsCapturing(device::get_compute_stream(), &capture) == cudaSuccess
-       && capture == cudaStreamCaptureStatusNone)
-        return true;
-    device::reset_last_error();
-    return false;
-}
-
 }
 
 Plan* create(const Problem& problem, int64_t plan_index) noexcept
@@ -293,7 +240,7 @@ Plan* create(const Problem& problem, int64_t plan_index) noexcept
     {
         const optional<EpilogueFeatures> epilogue = supported_problem(problem);
         const optional<MatmulLayout> layout = epilogue ? make_layout(problem) : nullopt;
-        if(!layout || !plan_creation_allowed()) return nullptr;
+        if(!layout || device::stream_capturing(device::get_compute_stream())) return nullptr;
 
         const cudnnHandle_t handle = device::get_cudnn_handle();
         if(!handle) return nullptr;
@@ -301,28 +248,26 @@ Plan* create(const Problem& problem, int64_t plan_index) noexcept
         if(!graph) return nullptr;
 
         auto plan = make_unique<Plan>();
+        plan->graph = std::move(graph);
         plan->uses_bias = epilogue->bias;
-        build_candidates(*plan, *graph, handle, plan_index);
+        build_candidates(*plan, handle, plan_index);
         device::reset_last_error();
         if(plan->candidates.empty()) return nullptr;
 
-        const int64_t offered = graph->get_execution_plan_count();
-        plan->graph = std::move(graph);
         plan->pack = {{uid_left, nullptr}, {uid_right, nullptr}, {uid_output, nullptr}};
         if(epilogue->bias) plan->pack[uid_bias] = nullptr;
 
-        if(verbose())
-            logging::info() << format(
+        if(logging::enabled(logging::Level::Debug))
+            logging::debug() << format(
                 "cudnn matmul {}x{}x{} epilogue {}: {} of {} engine configurations built\n",
                 problem.m, problem.n, problem.k, int(problem.epilogue),
-                plan->candidates.size(), offered);
+                plan->candidates.size(), plan->graph->get_execution_plan_count());
         return plan.release();
     }
     catch(const exception& error)
     {
         device::reset_last_error();
-        if(verbose()) logging::warning() << "cudnn matmul: declined ("
-                                        << error.what() << ")\n";
+        logging::debug() << "cudnn matmul: declined (" << error.what() << ")\n";
         return nullptr;
     }
     catch(...)

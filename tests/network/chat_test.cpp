@@ -11,7 +11,7 @@
 #include "opennn/network/network.h"
 #include "opennn/core/random_utilities.h"
 #include "opennn/models/models.h"
-#include "opennn/network/operators/tokenizer_operator.h"
+#include "opennn/core/text_tokenizer.h"
 #include "tests/network/llm_test_helpers.h"
 #ifdef OPENNN_HAS_CUDA
 #include "opennn/core/device_backend.h"
@@ -22,7 +22,7 @@ using namespace opennn;
 namespace
 {
 
-class TemplateTokenizer final : public TokenizerOperator
+class TemplateTokenizer final : public TextTokenizer
 {
 public:
     TemplateTokenizer()
@@ -86,7 +86,7 @@ public:
         return result;
     }
 
-    unique_ptr<TokenizerOperator> clone() const override
+    unique_ptr<TextTokenizer> clone() const override
     {
         return make_unique<TemplateTokenizer>(*this);
     }
@@ -104,12 +104,12 @@ public:
 
 ChatTemplate make_plain_template(Index maximum_tokens = 1, optional<Index> stop_token = nullopt)
 {
-    const auto render = [](const vector<ChatMessage>& messages, ReasoningMode mode, const TokenizerOperator&)
+    const auto render = [](const vector<ChatMessage>& messages, ReasoningMode mode, const TextTokenizer&)
     {
         EXPECT_EQ(mode, ReasoningMode::Disabled);
         return vector<Index>(messages.size() + 1, Index(2));
     };
-    const auto parser = [stop_token](ReasoningMode mode, const TokenizerOperator&)
+    const auto parser = [stop_token](ReasoningMode mode, const TextTokenizer&)
     {
         EXPECT_EQ(mode, ReasoningMode::Disabled);
         GenerationParserSpec spec;
@@ -144,7 +144,7 @@ void make_tiny_decoder(Network& network,
 // with one more <|im_start|>; no stop sequences, so replies run to their limit.
 ChatTemplate make_text_template()
 {
-    const auto render = [](const vector<ChatMessage>& messages, ReasoningMode, const TokenizerOperator& tokenizer)
+    const auto render = [](const vector<ChatMessage>& messages, ReasoningMode, const TextTokenizer& tokenizer)
     {
         vector<Index> ids;
         for (const ChatMessage& message : messages)
@@ -155,7 +155,7 @@ ChatTemplate make_text_template()
         ids.push_back(Index(2));
         return ids;
     };
-    const auto parser = [](ReasoningMode, const TokenizerOperator&) { return GenerationParserSpec{}; };
+    const auto parser = [](ReasoningMode, const TextTokenizer&) { return GenerationParserSpec{}; };
     return {render, parser, {.temperature = 0.0f}};
 }
 
@@ -184,7 +184,7 @@ void prepare_constant_decoder(Network& network,
     ASSERT_GT(preferred_token, 0);
     ASSERT_LT(preferred_token, bias.size());
     bias(preferred_token) = 8.0f;
-    network.upload_parameters_bf16_inference();
+    network.upload_parameters_for_inference();
 }
 #endif
 
@@ -301,11 +301,11 @@ TEST(ChatTemplateTest, Qwen3ParserUsesTokenizerMarkersInBothModes)
 TEST(ChatTemplateTest, CustomProfilesMayDefaultToDirectResponses)
 {
     const TemplateTokenizer tokenizer;
-    const auto render = [](const vector<ChatMessage>&, ReasoningMode mode, const TokenizerOperator&)
+    const auto render = [](const vector<ChatMessage>&, ReasoningMode mode, const TextTokenizer&)
     {
         return vector<Index>{mode == ReasoningMode::Disabled ? 2 : 3};
     };
-    const auto parser = [](ReasoningMode, const TokenizerOperator&) { return GenerationParserSpec{}; };
+    const auto parser = [](ReasoningMode, const TextTokenizer&) { return GenerationParserSpec{}; };
     const ChatTemplate format(render, parser, {.maximum_tokens = 1}, SamplingConfig{.maximum_tokens = 4});
     EXPECT_TRUE(format.supports_reasoning());
     EXPECT_EQ(format.default_sampling(ReasoningMode::Automatic).maximum_tokens, 1);
@@ -506,6 +506,45 @@ TEST(ChatSessionTest, PreservesSystemMessageWhenTrimming)
     EXPECT_EQ(session.get_messages()[1].content, "u3");
 }
 
+// Without top-k or top-p the draws follow the softmax of the whole row over the
+// temperature, and greedy decoding still takes its largest logit. At 0.5,
+// dropping the temperature or multiplying by it moves the largest frequency by
+// 0.2 or more.
+TEST(ChatSessionTest, UnrestrictedSamplingFollowsTheSoftmax)
+{
+    const TemplateTokenizer tokenizer;
+    const Index samples = 2000;
+    Network network;
+    make_tiny_decoder(network, samples + 8, tokenizer.get_vocabulary_size());
+    network.get_parameters_map().setZero();
+    VectorMap bias = network.get_layers().back()->get_parameter_views()[0].as_vector();
+    bias.setConstant(-30.0f);
+    const string letters = "ABC";
+    const vector<float> logits = {1.0f, 0.0f, -1.0f};
+    for (size_t i = 0; i < letters.size(); ++i)
+        bias(tokenizer.id(letters.substr(i, 1))) = logits[i];
+
+    ChatSession session(network, tokenizer, make_plain_template(), 42);
+    EXPECT_EQ(session.send("prompt", greedy_options(4)).content, "AAAA");
+    session.clear();
+
+    const double temperature = 0.5;
+    ChatOptions options = greedy_options(samples);
+    options.sampling->temperature = float(temperature);
+    options.sampling->top_k = 0;
+    options.sampling->top_p = 1.0f;
+    const ChatResponse response = session.send("prompt", options);
+    ASSERT_EQ(response.generated_tokens, samples);
+
+    double normalizer = 0.0;
+    for (const float logit : logits) normalizer += exp(double(logit) / temperature);
+    for (size_t i = 0; i < letters.size(); ++i)
+    {
+        const double frequency = double(ranges::count(response.content, letters[i])) / double(samples);
+        EXPECT_NEAR(frequency, exp(double(logits[i]) / temperature) / normalizer, 0.04) << letters[i];
+    }
+}
+
 #ifdef OPENNN_HAS_CUDA
 TEST(ChatSessionTest, ClassicDecoderUsesCommonResponseAndStreaming)
 {
@@ -614,7 +653,7 @@ TEST(ChatSessionTest, SequenceToSequenceGreedyMatchesFullForwardReference)
 
     Tensor3 decoder_inputs(1, decoder_length, 1);
     decoder_inputs.setZero();
-    decoder_inputs(0, 0, 0) = float(TokenizerOperator::START_INDEX);
+    decoder_inputs(0, 0, 0) = float(TextTokenizer::START_INDEX);
 
     vector<Index> expected_ids;
     for (Index position = 1; position < decoder_length; ++position)
@@ -627,7 +666,7 @@ TEST(ChatSessionTest, SequenceToSequenceGreedyMatchesFullForwardReference)
             if (logits(0, position - 1, v) > logits(0, position - 1, best))
                 best = v;
 
-        if (best == TokenizerOperator::END_INDEX) break;
+        if (best == TextTokenizer::END_INDEX) break;
         decoder_inputs(0, position, 0) = float(best);
         if (best != 0) expected_ids.push_back(best);
     }
@@ -645,6 +684,169 @@ TEST(ChatSessionTest, SequenceToSequenceGreedyMatchesFullForwardReference)
               network.get_target_tokenizer()->decode(expected_ids));
 }
 
+static unique_ptr<TextGenerationNetwork> make_classic_decoder()
+{
+    auto network = make_unique<TextGenerationNetwork>(6, 10, 8, 2, 16, 1, true);
+    network->set_vocabulary({
+        "[PAD]", "[UNK]", "[START]", "[END]", "alpha",
+        "beta", "gamma", "delta", "epsilon", "zeta"
+    });
+    return network;
+}
+
+// With every weight zero the logits of each position are the output bias,
+// which this makes favour the padding id.
+static void prefer_padding(Network& network)
+{
+    network.get_parameters_map().setZero();
+    VectorMap bias = network.get_layers().back()->get_parameter_views()[0].as_vector();
+    ASSERT_EQ(bias.size(), network.get_output_shape().back());
+    bias.setConstant(-8.0f);
+    bias(0) = 8.0f;
+}
+
+// Greedy decoding takes the largest logit of the whole row, padding included,
+// as a full forward pass over the same window shows.
+TEST(ChatSessionTest, ClassicDecoderGreedyMatchesFullForwardReference)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP();
+
+    set_seed(16);
+    Configuration::instance().set(Device::CUDA, Type::FP32);
+
+    const unique_ptr<TextGenerationNetwork> network = make_classic_decoder();
+    network->set_parameters_random();
+    const TextTokenizer& tokenizer = *network->get_tokenizer();
+    const Index sequence_length = network->get_sequence_length();
+    const Index vocabulary = network->get_output_shape().back();
+    const Index maximum_tokens = 4;
+
+    vector<Index> context = tokenizer.encode("alpha beta");
+    vector<Index> expected_ids;
+    for (Index step = 0; step < maximum_tokens; ++step)
+    {
+        const Index window_length = min(ssize(context), sequence_length);
+        MatrixR window = MatrixR::Zero(1, sequence_length);
+        for (Index i = 0; i < window_length; ++i)
+            window(0, i) = float(context[size_t(ssize(context) - window_length + i)]);
+
+        const MatrixR logits = network->calculate_outputs(window);
+        const Index row = (window_length - 1) * vocabulary;
+        Index best = 0;
+        for (Index v = 1; v < vocabulary; ++v)
+            if (logits(0, row + v) > logits(0, row + best)) best = v;
+
+        context.push_back(best);
+        if (best != 0) expected_ids.push_back(best);
+    }
+
+    ChatSession session(*network);
+    const ChatResponse response = session.send("alpha beta", greedy_options(maximum_tokens));
+
+    EXPECT_EQ(response.generated_tokens, maximum_tokens);
+    EXPECT_EQ(response.control_tokens, maximum_tokens - ssize(expected_ids));
+    EXPECT_EQ(response.content, tokenizer.decode(expected_ids));
+}
+
+// Classic sessions may draw the padding id: their loops count it as a control
+// token, and the sequence-to-sequence loop feeds it back to the decoder.
+TEST(ChatSessionTest, ClassicSessionsMayDrawPadding)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP();
+
+    set_seed(42);
+    Configuration::instance().set(Device::CUDA, Type::FP32);
+
+    const unique_ptr<TextGenerationNetwork> decoder = make_classic_decoder();
+    Transformer translator(5, 4, 8, 8, 8, 2, 16, 1);
+    translator.set_input_vocabulary({
+        "[PAD]", "[UNK]", "[START]", "[END]",
+        "hello", "world", "small", "source"
+    });
+    translator.set_target_vocabulary({
+        "[PAD]", "[UNK]", "[START]", "[END]",
+        "hola", "mundo", "small", "target"
+    });
+    prefer_padding(*decoder);
+    prefer_padding(translator);
+
+    ChatSession decoder_session(*decoder);
+    ChatSession translator_session(translator);
+
+    // Without a repetition penalty a top-k of 8 is one the GPU sampler covers,
+    // and it takes padding among the candidates of these sessions.
+    ChatOptions sampled = greedy_options(2);
+    sampled.sampling->temperature = 1.0f;
+    sampled.sampling->top_k = 8;
+
+    const auto expect_only_padding = [&](ChatSession& session, const string& prompt)
+    {
+        for (const ChatOptions& options : {greedy_options(2), sampled})
+        {
+            const ChatResponse response = session.send(prompt, options);
+            EXPECT_EQ(response.generated_tokens, 2);
+            EXPECT_EQ(response.control_tokens, 2);
+            EXPECT_TRUE(response.content.empty());
+        }
+    };
+    expect_only_padding(decoder_session, "alpha");
+    expect_only_padding(translator_session, "hello world");
+}
+
+// Chat-template sessions never draw the padding id, neither on the GPU sampler
+// nor on the host one that a repetition penalty selects.
+TEST(ChatSessionTest, TemplateSessionsNeverDrawPadding)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP();
+
+    Configuration::instance().set(Device::CUDA, Type::BF16);
+    const TemplateTokenizer tokenizer;
+    Network network;
+    make_tiny_decoder(network, 16, tokenizer.get_vocabulary_size());
+    prefer_padding(network);
+    VectorMap bias = network.get_layers().back()->get_parameter_views()[0].as_vector();
+    bias(tokenizer.id("A")) = 4.0f;
+    network.upload_parameters_for_inference();
+
+    ChatSession session(network, tokenizer, make_plain_template(), 42);
+    ChatOptions penalized = greedy_options(3);
+    penalized.sampling->repetition_penalty = 1.1f;
+    for (const ChatOptions& options : {greedy_options(3), penalized})
+        EXPECT_EQ(session.send("prompt", options).content, string(3, 'A'));
+}
+
+// A classic session takes its sampler's seed from the global generator when it
+// is built, so set_seed reproduces its samples whatever else draws afterwards.
+TEST(ChatSessionTest, ClassicSamplingFollowsTheGlobalSeed)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP();
+
+    set_seed(3);
+    Configuration::instance().set(Device::CUDA, Type::FP32);
+
+    const unique_ptr<TextGenerationNetwork> network = make_classic_decoder();
+    network->set_parameters_random();
+
+    ChatOptions options = greedy_options(5);
+    options.sampling->temperature = 1.5f;
+    options.sampling->repetition_penalty = 1.3f;
+
+    const auto generate = [&](bool draw_in_between)
+    {
+        set_seed(7);
+        ChatSession session(*network);
+        if (draw_in_between)
+            for (int i = 0; i < 16; ++i) random_uniform();
+        return session.send("alpha", options);
+    };
+
+    const ChatResponse expected = generate(false);
+    const ChatResponse actual = generate(true);
+    EXPECT_EQ(actual.content, expected.content);
+    EXPECT_EQ(actual.generated_tokens, expected.generated_tokens);
+    EXPECT_EQ(actual.control_tokens, expected.control_tokens);
+}
+
 TEST(ChatSessionTest, ReusesCudaGraphAcrossFiveTurns)
 {
     if (!device::has_cuda_device()) GTEST_SKIP();
@@ -653,6 +855,8 @@ TEST(ChatSessionTest, ReusesCudaGraphAcrossFiveTurns)
 
     Configuration::instance().set(Device::CUDA, Type::BF16);
 
+    // A head size of 64 is one the split decode kernel covers, which a
+    // captured decode needs (see DecodesEagerlyWhenAttentionReadsTheHostLength).
     const TemplateTokenizer tokenizer;
     Qwen3 network(
         64,
@@ -661,10 +865,10 @@ TEST(ChatSessionTest, ReusesCudaGraphAcrossFiveTurns)
         1,
         4,
         2,
-        8,
+        64,
         64);
     network.set_parameters_random();
-    network.upload_parameters_bf16_inference();
+    network.upload_parameters_for_inference();
 
     ChatSession session(
         network, tokenizer, make_plain_template(), 42);
@@ -684,10 +888,10 @@ TEST(ChatSessionTest, ReusesCudaGraphAcrossFiveTurns)
 
         const ForwardPropagation& decode =
             session.get_decode_propagation();
-        ASSERT_TRUE(static_cast<bool>(decode.inference_graph_exec));
+        ASSERT_TRUE(decode.get_cuda_graph());
         if (!graph_identity)
-            graph_identity = decode.inference_graph_exec.get();
-        EXPECT_EQ(decode.inference_graph_exec.get(), graph_identity);
+            graph_identity = decode.get_cuda_graph();
+        EXPECT_EQ(decode.get_cuda_graph(), graph_identity);
     }
 
     ASSERT_EQ(session.get_messages().size(), 10);
@@ -696,12 +900,34 @@ TEST(ChatSessionTest, ReusesCudaGraphAcrossFiveTurns)
                   ChatRole::Assistant);
 }
 
+// With a head size of 8 the split decode kernel does not apply, and the
+// attention that runs instead takes the past length as a launch argument: a
+// captured graph would replay the capture's length on every later token.
+TEST(ChatSessionTest, DecodesEagerlyWhenAttentionReadsTheHostLength)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP();
+
+    Configuration::instance().set(Device::CUDA, Type::BF16);
+    const TemplateTokenizer tokenizer;
+    Qwen3 network(64, tokenizer.get_vocabulary_size() - 1, 32, 1, 4, 2, 8, 64);
+    network.set_parameters_random();
+    network.upload_parameters_for_inference();
+
+    ChatSession session(network, tokenizer, make_plain_template(), 42);
+    const ChatResponse response = session.send("hello", greedy_options(3));
+
+    EXPECT_EQ(response.generated_tokens, 3);
+    EXPECT_FALSE(session.get_decode_propagation().get_cuda_graph());
+}
+
 TEST(ChatSessionTest, NoCudaBufferGrowthFromFirstSend)
 {
     if (!device::has_cuda_device()) GTEST_SKIP();
 
     Configuration::instance().set(Device::CUDA, Type::BF16);
     const TemplateTokenizer tokenizer;
+    // A head size of 64 lets the sends replay the decode graph the warm-up
+    // captured (see DecodesEagerlyWhenAttentionReadsTheHostLength).
     Qwen3 network(
         64,
         tokenizer.get_vocabulary_size() - 1,
@@ -709,10 +935,10 @@ TEST(ChatSessionTest, NoCudaBufferGrowthFromFirstSend)
         1,
         4,
         2,
-        8,
+        64,
         64);
     network.set_parameters_random();
-    network.upload_parameters_bf16_inference();
+    network.upload_parameters_for_inference();
 
     ChatSession session(
         network, tokenizer, make_plain_template(), 42);
@@ -724,6 +950,7 @@ TEST(ChatSessionTest, NoCudaBufferGrowthFromFirstSend)
         EXPECT_NO_THROW(session.send("first", options));
         EXPECT_NO_THROW(session.send("a longer second turn", options));
     }
+    ASSERT_TRUE(session.get_decode_propagation().get_cuda_graph());
 }
 
 TEST(ChatSessionTest, SamplerCanSwitchBetweenGpuAndLazyHostStorage)
@@ -753,9 +980,10 @@ TEST(ChatSessionTest, TrimPreservesConversationAndOtherSession)
     Configuration::instance().set(Device::CUDA, Type::BF16);
     set_seed(42);
     const TemplateTokenizer tokenizer;
-    Qwen3 network(2304, tokenizer.get_vocabulary_size() - 1, 32, 1, 4, 2, 8, 64);
+    // A head size of 64 captures the decode graph that trim has to release.
+    Qwen3 network(2304, tokenizer.get_vocabulary_size() - 1, 32, 1, 4, 2, 64, 64);
     network.set_parameters_random();
-    network.upload_parameters_bf16_inference();
+    network.upload_parameters_for_inference();
     ChatSession used(network, tokenizer, ChatTemplate::qwen3(), 42);
     ChatSession reference(network, tokenizer, ChatTemplate::qwen3(), 42);
     const ChatOptions options = greedy_options(3);
@@ -766,14 +994,14 @@ TEST(ChatSessionTest, TrimPreservesConversationAndOtherSession)
         if (storage) for (const auto& buffer : *storage) bytes += buffer.byte_size();
         return bytes;
     };
-    EXPECT_EQ(cache_bytes(used), 2 * 1024 * 16 * Index(sizeof(uint16_t)));
+    EXPECT_EQ(cache_bytes(used), 2 * 1024 * 128 * Index(sizeof(uint16_t)));
     for (int turn = 0; turn < 5; ++turn)
     {
         const string prompt = turn == 0 ? string(1100, 'a') : "next";
         const ChatResponse actual = used.send(prompt, options);
         const ChatResponse expected = reference.send(prompt, options);
         EXPECT_GT(actual.prompt_tokens, 1024);
-        EXPECT_EQ(cache_bytes(used), 2 * 2048 * 16 * Index(sizeof(uint16_t)));
+        EXPECT_EQ(cache_bytes(used), 2 * 2048 * 128 * Index(sizeof(uint16_t)));
         EXPECT_EQ(actual.content, expected.content);
         EXPECT_EQ(actual.reasoning, expected.reasoning);
         EXPECT_EQ(actual.generated_tokens, expected.generated_tokens);
@@ -782,13 +1010,13 @@ TEST(ChatSessionTest, TrimPreservesConversationAndOtherSession)
         EXPECT_GE(actual.prefill_tokens, expected.prefill_tokens);
         const size_t messages = used.get_messages().size();
         const Index reference_bytes = cache_bytes(reference);
+        ASSERT_TRUE(used.get_decode_propagation().get_cuda_graph());
         used.trim();
         EXPECT_EQ(used.get_messages().size(), messages);
         EXPECT_EQ(cache_bytes(used), 0);
         EXPECT_EQ(cache_bytes(reference), reference_bytes);
-        EXPECT_FALSE(used.get_decode_propagation().inference_graph_exec);
-        for (const Buffer& workspace : used.get_decode_propagation().inference_graph_workspaces)
-            EXPECT_TRUE(workspace.empty());
+        EXPECT_FALSE(used.get_decode_propagation().get_cuda_graph());
+        EXPECT_EQ(used.get_decode_propagation().get_cuda_graph_workspace_bytes(), 0);
         EXPECT_NO_THROW(used.trim());
     }
     used.clear();
@@ -1018,7 +1246,7 @@ TEST(ChatSessionTest, DraftAttachedMidConversationKeepsTheCachedPrefix)
     for (Qwen3* model : {&network, &draft})
     {
         model->set_parameters_random();
-        model->upload_parameters_bf16_inference();
+        model->upload_parameters_for_inference();
     }
     ChatSession used(network, tokenizer, make_text_template(), 42);
     ChatSession reference(network, tokenizer, make_text_template(), 42);
@@ -1051,7 +1279,7 @@ TEST(ChatSessionTest, SpeculativeSessionGrowsKvCachesOnDemand)
     for (Qwen3* model : {&network, &draft})
     {
         model->set_parameters_random();
-        model->upload_parameters_bf16_inference();
+        model->upload_parameters_for_inference();
     }
     ChatSession session(network, tokenizer, make_text_template(), 42);
 

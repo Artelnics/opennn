@@ -68,12 +68,12 @@ static void read_neurons(const Json* root_element, FeatureScaling& config)
     }
 }
 
+// A saved "Trainable" is dropped: the layer loads frozen.
 void Scaling::from_JSON(const Json& document)
 {
     // Layer reads the shape before the body, which can reset the configuration on a width change.
     const Shape previous_shape = input_shape;
     string previous_label = get_label();
-    const bool previous_trainable = get_is_trainable();
     FeatureScaling previous_config = config;
     try
     {
@@ -81,44 +81,41 @@ void Scaling::from_JSON(const Json& document)
     }
     catch (...)
     {
+        set_is_trainable(false);
         input_shape = previous_shape;
         set_label(std::move(previous_label));
-        set_is_trainable(previous_trainable);
         config = std::move(previous_config);
-        op_storage_dirty = true;
+        feature_storage_dirty = true;
+        refresh_features(feature_storage.get_device());
         throw;
     }
+    set_is_trainable(false);
 }
 
 void Scaling::read_JSON_body(const Json* root)
 {
-    if (!root) return;
     FeatureScaling next = config;
     if (root->has("MinRange")) next.min_range = parse_float(read_json_string(root, "MinRange"), "MinRange");
     if (root->has("MaxRange")) next.max_range = parse_float(read_json_string(root, "MaxRange"), "MaxRange");
     if (is_inverse()) read_neurons(root, next);
     else read_columns(root, next);
-    apply_feature_scaling(std::move(next));
+    set_feature_scaling(std::move(next));
 }
 
 static void write_neurons(Json& json, const FeatureScaling& config)
 {
-    const Index features = ssize(config.descriptives);
-
     Json& neurons_json = json.append_member("Neurons", Json::make_array());
-    for (Index i = 0; i < features; ++i)
+    for (size_t i = 0; i < config.descriptives.size(); ++i)
     {
         Json& item = neurons_json.push_back(Json::make_object());
 
-        ostringstream descriptives_stream;
-        descriptives_stream.precision(10);
-        descriptives_stream << config.descriptives[size_t(i)].minimum << ' '
-                            << config.descriptives[size_t(i)].maximum << ' '
-                            << config.descriptives[size_t(i)].mean    << ' '
-                            << config.descriptives[size_t(i)].standard_deviation;
+        const Descriptives& d = config.descriptives[i];
+        ostringstream values;
+        values.precision(10);
+        values << d.minimum << ' ' << d.maximum << ' ' << d.mean << ' ' << d.standard_deviation;
 
-        item.set("Descriptives", descriptives_stream.str());
-        item.set("Scaler", scaler_method_to_string(config.scalers[size_t(i)]));
+        item.set("Descriptives", values.str());
+        item.set("Scaler", scaler_method_to_string(config.scalers[i]));
     }
 }
 

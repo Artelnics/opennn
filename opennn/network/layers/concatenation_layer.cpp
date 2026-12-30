@@ -2,13 +2,10 @@
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
 #include "opennn/network/layers/concatenation_layer.h"
+#include "opennn/network/layers/upsampling_layer.h"
 #include "opennn/network/layers/layer_registry.h"
 #include "opennn/core/json.h"
 #include "opennn/core/string_utilities.h"
-
-#include "opennn/core/tensor_operations.h"
-#include "opennn/network/forward_propagation.h"
-#include "opennn/network/back_propagation.h"
 #ifdef OPENNN_HAS_CUDA
 #include "opennn/network/layers/kernel_concat.cuh"
 #endif
@@ -16,110 +13,98 @@
 namespace opennn
 {
 
-void ConcatenationOperator::forward_propagate(ForwardPropagation& forward_propagation, size_t layer, ForwardPropagationMode)
+// Forward joins the slices along the last axis. Backward copies the same
+// ranges in reverse, skipping inputs that do not need a gradient. The slice
+// `skipped`, whose channels another layer writes, is left as it is.
+template<bool Join>
+static void copy_channels(const TensorView& combined, span<const TensorView> slices, span<const Index> channels,
+                          size_t skipped = SIZE_MAX)
 {
-    const vector<TensorView>& inputs = get_inputs(forward_propagation, layer);
-    TensorView& output = get_output(forward_propagation, layer);
-
-    throw_if(inputs.size() != input_channels.size(),
-             "Concatenation: input count mismatch.");
-
-    const Index total_channels = output.get_shape()[3];
-
+    const Index pixels = combined.flat_rows();
+    const Index width = combined.flat_columns();
+    float* const data = combined.as<float>();
 #ifdef OPENNN_HAS_CUDA
-    if (output.is_cuda())
+    if (combined.is_cuda())
     {
-        const Index batch_size = output.get_shape()[0];
-        const Index height     = inputs[0].get_shape()[1];
-        const Index width      = inputs[0].get_shape()[2];
-        Index ch_offset = 0;
-        for (size_t i = 0; i < inputs.size(); ++i)
+        // One launch for up to ConcatSlices::capacity slices.
+        ConcatSlices group;
+        Index offset = 0;
+        for (size_t i = 0; i < slices.size(); ++i)
         {
-            const Index slice_channels = input_channels[i];
-            const Index slice_offset = ch_offset;
-            ch_offset += slice_channels;
+            const Index first = offset;
+            offset += channels[i];
+            if (i == skipped || (!Join && slices[i].empty())) continue;
 
-            concat_forward_slice_cuda(to_int(batch_size), to_int(height), to_int(width),
-                                      to_int(slice_channels), to_int(total_channels), to_int(slice_offset),
-                                      inputs[i].as<float>(), output.as<float>());
+            group.data[group.count] = slices[i].as<float>();
+            group.channels[group.count] = to_int(channels[i]);
+            group.offset[group.count] = to_int(first);
+            if (++group.count < ConcatSlices::capacity) continue;
+
+            concat_slices_cuda<Join>(pixels, to_int(width), group, data);
+            group.count = 0;
         }
+        if (group.count > 0) concat_slices_cuda<Join>(pixels, to_int(width), group, data);
         return;
     }
 #endif
 
-    float* dst = output.as<float>();
-    const Index pixels = output.size() / total_channels;
-
     #pragma omp parallel for
     for (Index pixel = 0; pixel < pixels; ++pixel)
     {
-        float* out_row = dst + pixel * total_channels;
-        Index ch_offset = 0;
-        for (size_t i = 0; i < inputs.size(); ++i)
+        float* row = data + pixel * width;
+        for (size_t i = 0; i < slices.size(); ++i)
         {
-            const Index in_c = inputs[i].get_shape()[3];
-            memcpy(out_row + ch_offset, inputs[i].as<float>() + pixel * in_c, in_c * sizeof(float));
-            ch_offset += in_c;
+            const Index count = channels[i];
+            if (Join && i != skipped)
+                memcpy(row, slices[i].as<float>() + pixel * count, count * sizeof(float));
+            else if (!Join && !slices[i].empty())
+                memcpy(slices[i].as<float>() + pixel * count, row, count * sizeof(float));
+            row += count;
         }
     }
 }
 
-void ConcatenationOperator::back_propagate(ForwardPropagation&, BackPropagation& back_propagation, size_t layer) const
+// Checks every input against the output, then copies all but `computed`.
+static void join_inputs(span<const TensorView> inputs, const TensorView& output, span<const Index> input_channels,
+                        size_t computed = SIZE_MAX)
 {
-    const TensorView& output_delta = get_output_delta(back_propagation, layer);
+    throw_if(inputs.size() != input_channels.size(), "Concatenation: input count mismatch.");
 
-    const auto& backward_slots = back_propagation.slots[layer];
-    const bool needs_input_delta = ranges::any_of(input_delta_slots, [&](size_t slot)
-    {
-        return slot < backward_slots.size() && !backward_slots[slot].empty();
-    });
+    const Index pixels = output.flat_rows();
+    for (size_t i = 0; i < inputs.size(); ++i)
+        throw_if(inputs[i].size() != pixels * input_channels[i],
+                 "Concatenation: input {} holds {} values, not {} pixels of {} channels.",
+                 i, inputs[i].size(), pixels, input_channels[i]);
 
-    if (!needs_input_delta) return;
+    copy_channels<true>(output, inputs, input_channels, computed);
+}
 
-    const Index total_channels = output_delta.get_shape()[3];
+void Concatenation::forward_propagate(ForwardPropagation& fp, size_t layer, ForwardPropagationMode)
+{
+    join_inputs(fp.inputs[layer], fp.slots[layer][Output], input_channels);
+}
 
-#ifdef OPENNN_HAS_CUDA
-    if (output_delta.is_cuda())
-    {
-        const Index batch_size = output_delta.get_shape()[0];
-        const Index height     = output_delta.get_shape()[1];
-        const Index width      = output_delta.get_shape()[2];
-        Index ch_offset = 0;
-        for (size_t i = 0; i < input_channels.size(); ++i)
-        {
-            TensorView& in_delta = get_input_delta(back_propagation, layer, i);
-            const Index slice_offset = ch_offset;
-            ch_offset += input_channels[i];
+bool Concatenation::forward_propagate_with_upsampling(ForwardPropagation& fp, size_t layer,
+                                                      const Upsampling& upsampling, size_t upsampling_layer) const
+{
+    const auto& inputs = fp.inputs[layer];
+    const size_t slice = size_t(ranges::find(inputs, fp.slots[upsampling_layer][Output].get_data(),
+                                             &TensorView::get_data) - inputs.begin());
+    if (slice >= input_channels.size() || upsampling.get_output_shape().back() != input_channels[slice])
+        return false;
 
-            if (in_delta.empty()) continue;
+    const TensorView& output = fp.slots[layer][Output];
+    join_inputs(inputs, output, input_channels, slice);
+    const Index first = accumulate(input_channels.begin(), input_channels.begin() + ptrdiff_t(slice), Index(0));
+    upsampling.upsample(fp.inputs[upsampling_layer][Input], output.as<float>() + first, output.flat_columns());
+    return true;
+}
 
-            const float* delta_source = output_delta.as<float>();
-            float* delta_target = in_delta.as<float>();
-            concat_backward_slice_cuda(to_int(batch_size), to_int(height), to_int(width),
-                                       to_int(input_channels[i]), to_int(total_channels), to_int(slice_offset),
-                                       delta_source, delta_target);
-        }
-        return;
-    }
-#endif
-
-    const float* delta = output_delta.as<float>();
-    const Index pixels = output_delta.size() / total_channels;
-
-    #pragma omp parallel for
-    for (Index pixel = 0; pixel < pixels; ++pixel)
-    {
-        const float* delta_row = delta + pixel * total_channels;
-        Index ch_offset = 0;
-        for (size_t i = 0; i < input_channels.size(); ++i)
-        {
-            const Index in_c = input_channels[i];
-            TensorView& in_delta = get_input_delta(back_propagation, layer, i);
-            if (!in_delta.empty())
-                memcpy(in_delta.as<float>() + pixel * in_c, delta_row + ch_offset, in_c * sizeof(float));
-            ch_offset += in_c;
-        }
-    }
+void Concatenation::back_propagate(ForwardPropagation&, BackPropagation& bp, size_t layer) const
+{
+    const auto deltas = span(bp.slots[layer]).subspan(InputDelta);
+    if (ranges::all_of(deltas, &TensorView::empty)) return;
+    copy_channels<false>(bp.output_deltas[layer], deltas, input_channels);
 }
 
 Concatenation::Concatenation(const Shape& new_input_shape,
@@ -127,21 +112,20 @@ Concatenation::Concatenation(const Shape& new_input_shape,
                              const string& new_label)
     : Layer(LayerType::Concatenation)
 {
-    operators = {&concatenation};
     set(new_input_shape, per_input_channels, new_label);
 }
 
 Shape Concatenation::get_output_shape() const
 {
     if (input_shape.empty()) return {};
-    const Index total_channels = accumulate(concatenation.input_channels.begin(), concatenation.input_channels.end(), Index(0));
+    const Index total_channels = accumulate(input_channels.begin(), input_channels.end(), Index(0));
     return { input_shape[0], input_shape[1], total_channels };
 }
 
 vector<TensorSpec> Concatenation::get_backward_specs(Index batch_size) const
 {
-    vector<TensorSpec> specs(concatenation.input_channels.size());
-    ranges::transform(concatenation.input_channels, specs.begin(),
+    vector<TensorSpec> specs(input_channels.size());
+    ranges::transform(input_channels, specs.begin(),
                       [&](const Index channels) -> TensorSpec
                       { return { Shape{batch_size, input_shape[0], input_shape[1], channels}, compute_dtype }; });
     return specs;
@@ -152,36 +136,12 @@ void Concatenation::set(const Shape& new_input_shape,
                         const string& new_label)
 {
     check_input_rank(new_input_shape);
+    throw_if(ranges::any_of(per_input_channels, [](Index channels) { return channels <= 0; }),
+             "Concatenation layer needs a positive channel count for every input.");
 
     input_shape = new_input_shape;
-    concatenation.input_channels = per_input_channels;
+    input_channels = per_input_channels;
     set_label(new_label);
-
-    concatenation.input_delta_slots.resize(per_input_channels.size());
-    iota(concatenation.input_delta_slots.begin(), concatenation.input_delta_slots.end(), size_t(1));
-
-}
-
-const Json* Concatenation::legacy_body(const Json& document) const
-{
-    if (document.find(get_name())) return nullptr;
-    return document.find("Concatenate");
-}
-
-void Concatenation::from_JSON(const Json& document)
-{
-    if (const Json* legacy = legacy_body(document))
-        return Layer::from_JSON(Json::wrap(get_name(), *legacy));
-
-    Layer::from_JSON(document);
-}
-
-void Concatenation::load_state_from_JSON(const Json& document)
-{
-    if (const Json* legacy = legacy_body(document))
-        return Layer::load_state_from_JSON(Json::wrap(get_name(), *legacy));
-
-    Layer::load_state_from_JSON(document);
 }
 
 void Concatenation::read_JSON_body(const Json* root)
@@ -193,7 +153,7 @@ void Concatenation::read_JSON_body(const Json* root)
 
 void Concatenation::write_JSON_body(Json& json) const
 {
-    json.set("InputChannels", vector_to_string(concatenation.input_channels, " "));
+    json.set("InputChannels", vector_to_string(input_channels, " "));
 }
 
 }

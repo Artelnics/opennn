@@ -4,31 +4,9 @@
 #pragma once
 
 #include "opennn/network/layers/layer.h"
-#include "opennn/network/operators/operator.h"
 
 namespace opennn
 {
-
-class NonMaxSuppressionOperator : public Operator
-{
-public:
-    Index grid_size = 0;
-    Index grid_width = 0;
-    Index boxes_per_cell = 0;
-    Index classes_number = 0;
-    float confidence_threshold = 0.5f;
-    float iou_threshold = 0.4f;
-
-    void set(const Shape&,
-             Index,
-             float,
-             float);
-
-    void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
-
-private:
-    void apply(const TensorView&, TensorView&) const;
-};
 
 class NonMaxSuppression final : public Layer
 {
@@ -54,17 +32,22 @@ public:
 
     void apply_input_shape(const Shape&) override;
 
-    float get_confidence_threshold() const { return nms.confidence_threshold; }
-    void  set_confidence_threshold(float t) { nms.confidence_threshold = t; }
+    float get_confidence_threshold() const { return confidence_threshold; }
+    void  set_confidence_threshold(float);
+
+    void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
 
     void read_JSON_body(const Json*) override;
     void write_JSON_body(Json&) const override;
 
 private:
 
-    NonMaxSuppressionOperator nms;
+    Index boxes_per_cell = 1;
+    Index classes_number = 0;
+    float confidence_threshold = 0.5f;
+    float iou_threshold = 0.4f;
 
-    void configure_operator();
+    void apply(const TensorView&, TensorView&) const;
 };
 
 }

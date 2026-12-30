@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
 #include "tests/common/pch.h"
+#include "tests/common/device_test_helpers.h"
 
 #include <utility>
 
@@ -608,6 +609,15 @@ TEST(TensorView, SlotOrRejectsInvalidMappedIndex)
     EXPECT_THROW(slot_or(views, invalid_slot, 0, fallback), runtime_error);
 }
 
+TEST(TensorOperationsValidation, FloatDownloadRejectsInvalidSizesBeforeStaging)
+{
+    vector<uint16_t> staging;
+    EXPECT_THROW(copy_device_to_host_float(nullptr, Type::BF16, -1, nullptr, {}, staging), runtime_error);
+    EXPECT_THROW(copy_device_to_host_float(nullptr, Type::FP32, numeric_limits<Index>::max(),
+                                           nullptr, {}, staging), runtime_error);
+    EXPECT_TRUE(staging.empty());
+}
+
 TEST(TensorOperationsValidation, CopyRequiresMatchingMetadata)
 {
     std::array<float, 4> source_storage{};
@@ -661,6 +671,94 @@ TEST(TensorOperationsValidation, ActivationBackwardRequiresMatchingTensors)
     EXPECT_THROW(activation_backward(outputs, wrong_delta, ActivationFunction::ReLU), runtime_error);
 }
 
+TEST(TensorOperationsValidation, SeparateActivationPreservesInputAndMatchesInPlace)
+{
+    using enum ActivationFunction;
+    MatrixR values(2, 5);
+    values << -3, -1, 0, 1, 2, 100, 98, 99, 97, 96;
+    for (const auto function : {Identity, Sigmoid, Tanh, ReLU, LeakyReLU, GELU, GELUTanh, SiLU, Softmax})
+    {
+        SCOPED_TRACE(activation_function_to_string(function));
+        MatrixR source = values, expected = values, result = MatrixR::Zero(2, 5);
+        TensorView x(source.data(), {1, 2, 5}), y(result.data(), {1, 2, 5}), in_place(expected.data(), {1, 2, 5});
+        activation_forward(in_place, function);
+        activation_forward(x, y, function);
+        EXPECT_EQ(source, values);
+        EXPECT_EQ(result, expected);
+        if (function == Softmax)
+            for (Index row = 0; row < 2; ++row) EXPECT_NEAR(result.row(row).sum(), 1.0f, 1e-6f);
+    }
+
+    TensorView empty(nullptr, {2, 0}), no_rows(nullptr, {0, 8});
+    EXPECT_THROW(softmax_backward(empty, empty), runtime_error);
+    EXPECT_NO_THROW(activation_forward(no_rows, Tanh));
+    EXPECT_NO_THROW(activation_forward(no_rows, Softmax));
+
+    VectorR shifted = VectorR::Ones(33);
+    TensorView unaligned(shifted.data() + 1, {2, 16});
+    activation_forward(unaligned, Softmax);
+    EXPECT_EQ(shifted[0], 1.0f);
+    EXPECT_TRUE((shifted.tail(32).array() == 1.0f / 16).all());
+}
+
+TEST(TensorOperationsValidation, BatchedMultiplyHandlesAllLayoutsAndUnalignedMatrixOffsets)
+{
+    using opennn::Transpose;
+    for (const auto ta : {Transpose::No, Transpose::Yes})
+        for (const auto tb : {Transpose::No, Transpose::Yes})
+        {
+            MatrixR a(4, 6), b(4, 15), c = MatrixR::Constant(4, 10, 4.0f);
+            for (Index i = 0; i < a.size(); ++i) a.data()[i] = float(i % 7 - 3);
+            for (Index i = 0; i < b.size(); ++i) b.data()[i] = float(i % 11 - 5);
+            const TensorView left(a.data(), ta == Transpose::No ? Shape{2, 2, 2, 3} : Shape{2, 2, 3, 2});
+            const TensorView right(b.data(), tb == Transpose::No ? Shape{2, 2, 3, 5} : Shape{2, 2, 5, 3});
+            TensorView product(c.data(), {2, 2, 2, 5});
+            multiply(left, ta, right, tb, product, 2.0f, 0.5f);
+            for (Index batch = 0; batch < 4; ++batch)
+                for (Index row = 0; row < 2; ++row)
+                    for (Index col = 0; col < 5; ++col)
+                    {
+                        float expected = 2.0f;
+                        for (Index k = 0; k < 3; ++k)
+                            expected += 2.0f * a(batch, ta == Transpose::No ? row*3+k : k*2+row)
+                                             * b(batch, tb == Transpose::No ? k*5+col : col*3+k);
+                        EXPECT_EQ(c(batch, row * 5 + col), expected);
+                    }
+#ifdef OPENNN_HAS_CUDA
+            if (!device::has_cuda_device()) continue;
+            using opennn_test::DeviceBlock;
+            const DeviceBlock x(a.data(), a.size()), y(b.data(), b.size()), z(c.size(), Type::FP32, 4.0f);
+            TensorView result = z.view(product.get_shape());
+            multiply(x.view(left.get_shape()), ta, y.view(right.get_shape()), tb, result, 2.0f, 0.5f);
+            EXPECT_EQ(z.download(), vector<float>(c.data(), c.data() + c.size()));
+#endif
+        }
+}
+
+#ifdef OPENNN_HAS_CUDA
+TEST(TensorOperationsValidation, CudaMultiplySharesWeightsAcrossBatchesAndAccumulates)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "CUDA device unavailable.";
+    using opennn::Transpose;
+    using opennn_test::DeviceBlock;
+
+    MatrixR a(6, 4), weights(5, 4);
+    for (Index i = 0; i < a.size(); ++i) a.data()[i] = float(i - 8);
+    for (Index i = 0; i < weights.size(); ++i) weights.data()[i] = float(i % 7 - 3);
+    const MatrixR expected = a * weights.transpose();
+    const DeviceBlock x(a.data(), a.size()), w(weights.data(), weights.size());
+    const DeviceBlock y(expected.size(), Type::FP32, numeric_limits<float>::quiet_NaN());
+    TensorView output = y.view({2, 3, 5});
+    for (const float beta : {0.0f, 1.0f})
+    {
+        multiply(x.view({2, 3, 4}), Transpose::No, w.view({5, 4}), Transpose::Yes, output, 1.0f, beta);
+        const vector<float> result = y.download();
+        for (Index i = 0; i < expected.size(); ++i)
+            EXPECT_EQ(result[size_t(i)], (1.0f + beta) * expected.data()[i]);
+    }
+}
+#endif
+
 TEST(TensorOperationsValidation, LinearForwardValidatesOutputAndBiasShapes)
 {
     std::array<float, 6> input_storage{};
@@ -674,8 +772,12 @@ TEST(TensorOperationsValidation, LinearForwardValidatesOutputAndBiasShapes)
     TensorView wrong_bias(bias_storage.data(), {2, 2});
     TensorView empty;
 
-    EXPECT_THROW(linear_forward(input, weights, empty, wrong_output), runtime_error);
+    EXPECT_THROW(linear_forward(input, weights, empty, wrong_output, LinearEpilogue::Default), runtime_error);
     EXPECT_THROW(linear_forward(input, weights, wrong_bias, output), runtime_error);
+    TensorView transposed(weight_storage.data(), {4, 3});
+    TensorView bf16_bias(bias_storage.data(), {4}, Type::BF16);
+    EXPECT_THROW(linear_forward_transposed(input, transposed, output, {}, bf16_bias, LinearEpilogue::Bias),
+                 runtime_error);
 }
 
 TEST(TensorOperationsValidation, LinearBackwardValidatesGradientShapes)

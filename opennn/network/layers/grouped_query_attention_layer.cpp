@@ -12,7 +12,10 @@
 #include <utility>
 #include <vector>
 
+#include "opennn/core/json.h"
+#include "opennn/core/normalization.h"
 #include "opennn/core/profiler.h"
+#include "opennn/core/shared_instance.h"
 #include "opennn/core/tensor_operations.h"
 #include "opennn/core/tensor_types.h"
 #include "opennn/network/forward_propagation.h"
@@ -22,24 +25,13 @@
 #include "opennn/core/device_backend.h"
 #include "opennn/core/cuda/cudnn_frontend_utilities.h"
 #include "opennn/core/cuda/kernel_attention.cuh"
-#include "opennn/core/cuda/kernel_normalization.cuh"
+#include "opennn/network/layers/kernel_grouped_query_attention.cuh"
 #endif
 
 namespace opennn
 {
 
-static pair<void*, void*> prepare_kv_cache(Buffer& storage,
-                                           const Index cache_bytes,
-                                           const Device device)
-{
-    if (storage.byte_size() != 2 * cache_bytes || storage.get_device() != device)
-        storage.resize_bytes(2 * cache_bytes, device);
-
-    uint8_t* const base = storage.as<uint8_t>();
-    return {base, base + cache_bytes};
-}
-
-static void grouped_attention_gpu(const TensorView&, const TensorView&, const TensorView&, TensorView&, Index, Index, Index, bool causal, float, Index, float*, const int*, GroupedQueryAttentionOperator::GraphCache*);
+static void grouped_attention_gpu(const TensorView&, const TensorView&, const TensorView&, TensorView&, Index, Index, Index, bool causal, float, Index, float*, const int*);
 
 // Which backend an attention launch took is otherwise invisible from outside:
 // a benchmark could publish a number from the materialized fallback without
@@ -51,7 +43,6 @@ static void note_attention_backend(const char* key)
     if (profiler::is_enabled()) profiler::stats().add(key, 0.0);
 }
 #endif
-static void qk_norm_gpu(const TensorView&, const TensorView&, TensorView&, Index, float);
 static void rope_forward_gpu(const TensorView&, const TensorView&, const TensorView&, TensorView&, Index, Index, Index);
 
 void rotary_build_tables(TensorView& cos_table, TensorView& sin_table,
@@ -85,39 +76,38 @@ static void rotary_forward_cpu(const TensorView& input, const TensorView& cos_ta
     const Index rows      = input.size() / model_dim;
     const Index half      = rotary_dim / 2;
 
-    const float* in       = input.as<float>();
-    float* out            = output.as<float>();
-    const float* cos_data = cos_table.as<float>();
-    const float* sin_data = sin_table.as<float>();
-
-    const bool parallel = rows * model_dim >= 65536;
-
-    #pragma omp parallel for schedule(static) if(parallel)
-    for (Index row = 0; row < rows; ++row)
+    const auto rotate = [&](Index row)
     {
-        const Index pos = (row % seq) + position_offset;
-        const float* cr = cos_data + pos * rotary_dim;
-        const float* sr = sin_data + pos * rotary_dim;
+        const Index pos = row % seq + position_offset;
+        const float* cr = cos_table.as<float>() + pos * rotary_dim;
+        const float* sr = sin_table.as<float>() + pos * rotary_dim;
 
         for (Index h = 0; h < num_heads; ++h)
         {
             const Index base = row * model_dim + h * head_dim;
+            const float* x = input.as<float>() + base;
+            float* y = output.as<float>() + base;
 
-            for (Index j = 0; j < rotary_dim; ++j)
-            {
-                const float rotated = (j < half) ? -in[base + j + half] : in[base + j - half];
-                out[base + j] = in[base + j] * cr[j] + rotated * sr[j];
-            }
+            for (Index j = 0; j < half; ++j)
+                y[j] = x[j] * cr[j] - x[j + half] * sr[j];
+            for (Index j = half; j < rotary_dim; ++j)
+                y[j] = x[j] * cr[j] + x[j - half] * sr[j];
             for (Index j = rotary_dim; j < head_dim; ++j)
-                out[base + j] = in[base + j];
+                y[j] = x[j];
         }
-    }
+    };
+
+    if (rows == 1) return rotate(0);
+
+    const bool parallel = input.size() >= 65536;
+    #pragma omp parallel for schedule(static) if(parallel)
+    for (Index row = 0; row < rows; ++row) rotate(row);
 }
 
 void rotary_forward(const TensorView& input, const TensorView& cos_table, const TensorView& sin_table,
                     TensorView& output, Index head_dim, Index rotary_dim, Index position_offset)
 {
-    if (input.is_cuda()) { rope_forward_gpu(input, cos_table, sin_table, output, head_dim, rotary_dim, position_offset); return; }
+    if (input.is_cuda()) return rope_forward_gpu(input, cos_table, sin_table, output, head_dim, rotary_dim, position_offset);
     rotary_forward_cpu(input, cos_table, sin_table, output, head_dim, rotary_dim, position_offset);
 }
 
@@ -127,11 +117,9 @@ void grouped_attention_forward(const TensorView& query, const TensorView& key, c
                                float* decode_partials, const int* position_device)
 {
     if (query.is_cuda())
-    {
         return grouped_attention_gpu(query, key, value, output, n_query_heads, n_kv_heads, head_dim,
                                      causal, scale, query_position_offset, decode_partials,
-                                     position_device, nullptr);
-    }
+                                     position_device);
 
     const Index batch     = query.get_shape()[0];
     const Index query_seq = query.get_shape()[1];
@@ -207,31 +195,14 @@ void grouped_attention_forward(const TensorView& query, const TensorView& key, c
     }
 }
 
+// Every head of every token is a row of its own for the RMS normalization.
 void qk_norm_forward(const TensorView& input, const TensorView& weight, TensorView& output,
                      Index head_dim, float epsilon)
 {
-    if (input.is_cuda()) { qk_norm_gpu(input, weight, output, head_dim, epsilon); return; }
-
-    const Index rows  = input.size() / head_dim;
-    const float inv_D = 1.0f / to_type(head_dim);
-
-    const float* x = input.as<float>();
-    float* o       = output.as<float>();
-    const float* w = weight.as<float>();
-
-    #pragma omp parallel for schedule(static)
-    for (Index r = 0; r < rows; ++r)
-    {
-        const float* x_row = x + r * head_dim;
-        float* o_row       = o + r * head_dim;
-
-        const Map<const Array<float, Dynamic, 1>> x_map(x_row, head_dim);
-        const float mean_square = x_map.square().sum() * inv_D;
-        const float inverse     = 1.0f / sqrt(mean_square + epsilon);
-
-        Map<Array<float, Dynamic, 1>>(o_row, head_dim) =
-            Map<const Array<float, Dynamic, 1>>(w, head_dim) * x_map * inverse;
-    }
+    const Shape heads{input.size() / head_dim, head_dim};
+    TensorView head_rows = output.reshape(heads);
+    TensorView no_statistics;
+    rms_normalization_forward(input.reshape(heads), weight, no_statistics, head_rows, epsilon);
 }
 
 #ifdef OPENNN_HAS_CUDA
@@ -248,11 +219,6 @@ static void rope_forward_gpu(const TensorView& input, const TensorView& cos_tabl
                              input.as<T>(), output.as<T>(),
                              cos_table.as<float>(), sin_table.as<float>());
     });
-}
-
-Index grouped_attention_decode_scratch_floats(Index n_query_heads, Index head_dim)
-{
-    return n_query_heads * GROUPED_ATTENTION_DECODE_SPLITS * (head_dim + 2);
 }
 
 static void grouped_attention_gemm(cublasHandle_t handle,
@@ -376,6 +342,12 @@ static bool grouped_attention_gemm_gpu(const int batch, const int query_seq, con
     }
     catch (...)
     {
+        // Under the growth guard a scratch that has to grow throws. Falling back
+        // would put the generic kernel into the CUDA graph being captured, so the
+        // error goes on to the capture, which grows the workspace and retries,
+        // as run_frontend does for the cuDNN graphs.
+        if (device::cuda_allocation_growth_forbidden()) throw;
+
         device::reset_last_error();
         return false;
     }
@@ -383,159 +355,44 @@ static bool grouped_attention_gemm_gpu(const int batch, const int query_seq, con
     return true;
 }
 
-struct GroupedQueryAttentionOperator::GraphCache
+// The cuDNN flash-attention plans a layer runs: one per prefill capacity, for a
+// single sequence, always bottom-right causal with padded lengths. The key is
+// the query capacity, the key/value capacity, the head counts and the head size.
+struct GroupedQueryAttention::GraphCache
 {
-    bool compact_inference = false;
-    mutex access_mutex;
+    using Key = tuple<Index, Index, Index, Index, Index>;
 
-    // Both cached graphs are an SDPA forward over the same BSHD layout, so they
-    // share one key and one entry. They were a struct-keyed unordered_map with
-    // a hand-rolled FNV hash and a tuple-keyed map, each with its own copy of
-    // the graph/workspace pair the shared GraphSlot now holds.
-    struct Key
-    {
-        int batch = 0, query_seq = 0, key_seq = 0;
-        int query_heads = 0, kv_heads = 0, head_dim = 0;
-        bool causal = false;
-
-        bool operator==(const Key&) const = default;
-    };
-
-    struct KeyHash
-    {
-        size_t operator()(const Key& key) const
-        {
-            return hash_combine(key.batch, key.query_seq, key.key_seq,
-                                key.query_heads, key.kv_heads, key.head_dim,
-                                key.causal);
-        }
-    };
-
-    // A built prefill plan. It is immutable once built, which is what lets
-    // operators share one (see gqa_sdpa_acquire); the mutex only serializes
+    // A built plan is shared by every layer with its key (see
+    // build_prefill_plan). run_slot takes the slot by non-const reference;
+    // built without autotune it never changes it. The mutex serializes
     // launches of the same plan from different threads.
     struct PrefillPlan
     {
-        cudnn_frontend::GraphSlot slot;
-        shared_ptr<cudnn_frontend::graph::Tensor_attributes> Q, K, V, O, SeqQ, SeqKV;
+        mutable cudnn_frontend::GraphSlot slot;
+        cudnn_frontend::SdpaForwardTensors tensors;
         mutable mutex execute_mutex;
-    };
 
-    struct Entry
-    {
-        cudnn_frontend::GraphSlot slot;
-        shared_ptr<cudnn_frontend::graph::Tensor_attributes> Q, K, V, O;
-
-        // The prefill graph alone takes its sequence lengths as tensors, and it
-        // alone remembers a build that threw rather than retrying every call.
-        shared_ptr<cudnn_frontend::graph::Tensor_attributes> SeqQ, SeqKV;
-        bool failed = false;
-
-        // The prefill fields above are copies of this shared plan's; the
-        // reference keeps the plan alive for as long as this entry exists.
-        shared_ptr<const PrefillPlan> shared_prefill;
-    };
-
-    using Entries = unordered_map<Key, Entry, KeyHash>;
-
-    // Two maps rather than one: graph_cache_capacity is 8, and a single map
-    // would let the prefill and batched graphs evict each other.
-    Entries entries;
-    Entries prefill_entries;
-    bool disabled = false;
-
-    static Entry& get_or_create(Entries& cache_entries, const Key& key)
-    {
-        return detail::bounded_cache_entry(
-            cache_entries, key, cudnn_frontend::graph_cache_capacity);
-    }
-};
-
-// Both graphs lay Q, K and V out the same way: batch-major, then sequence, with
-// the heads interleaved inside a row. The prefill graph is the batch == 1 case.
-static shared_ptr<cudnn_frontend::graph::Tensor_attributes>
-gqa_bshd_tensor(cudnn_frontend::graph::Graph& graph, const char* name,
-                int64_t batch, int64_t heads, int64_t seq, int64_t head_dim)
-{
-    return graph.tensor(cudnn_frontend::graph::Tensor_attributes()
-                        .set_name(name)
-                        .set_dim   ({batch, heads, seq, head_dim})
-                        .set_stride({seq * heads * head_dim, head_dim, heads * head_dim, 1}));
-}
-
-static void gqa_set_bshd_output(const shared_ptr<cudnn_frontend::graph::Tensor_attributes>& tensor,
-                                int64_t batch, int64_t heads, int64_t seq, int64_t head_dim)
-{
-    tensor->set_output(true)
-           .set_dim   ({batch, heads, seq, head_dim})
-           .set_stride({seq * heads * head_dim, head_dim, heads * head_dim, 1});
-}
-
-template<typename T>
-static bool grouped_attention_sdpa_gpu(const int batch, const int query_seq, const int key_seq,
-                                       const int n_query_heads, const int n_kv_heads, const int head_dim,
-                                       const float scale, const int query_position_offset, const bool causal,
-                                       const T* Q, const T* K, const T* V, T* O,
-                                       GroupedQueryAttentionOperator::GraphCache* cache)
-{
-    if constexpr (!is_same_v<T, bfloat16>)
-        return false;
-    else
-    {
-        static const bool disabled = env_flag_enabled("OPENNN_GQA_DISABLE_SDPA");
-        if (disabled || !cache) return false;
-
-        if (query_position_offset != 0) return false;
-        if (n_kv_heads <= 0 || n_query_heads % n_kv_heads != 0) return false;
-
-        const GroupedQueryAttentionOperator::GraphCache::Key key{
-            batch, query_seq, key_seq,
-            n_query_heads, n_kv_heads, head_dim, causal};
-
-        return cudnn_frontend::run_frontend(*cache, "GroupedQueryAttention",
-                                            [&](GroupedQueryAttentionOperator::GraphCache& graph_cache)
+        cudnn_frontend::VariantPack bind(const TensorView& query, const TensorView& keys,
+                                         const TensorView& values, const TensorView& output,
+                                         Index total, const TensorView& lengths, device::PinnedBuffer& pinned) const;
+        void execute(cudnn_frontend::VariantPack& pack) const
         {
-            auto& entry = GroupedQueryAttentionOperator::GraphCache::get_or_create(
-                graph_cache.entries, key);
+            const lock_guard lock(execute_mutex);
+            cudnn_frontend::run_slot(slot, pack, "gqa sdpa execute", false);
+            note_attention_backend("gqa:prefill_sdpa");
+        }
+    };
 
-            if (!entry.slot)
-            {
-                const auto graph = cudnn_frontend::new_graph(Type::BF16);
-
-                entry.Q = gqa_bshd_tensor(*graph, "Q", batch, n_query_heads, query_seq, head_dim);
-                entry.K = gqa_bshd_tensor(*graph, "K", batch, n_kv_heads,    key_seq,   head_dim);
-                entry.V = gqa_bshd_tensor(*graph, "V", batch, n_kv_heads,    key_seq,   head_dim);
-
-                auto [out, stats] = graph->sdpa(entry.Q, entry.K, entry.V,
-                                                cudnn_frontend::graph::SDPA_attributes()
-                                                .set_name("gqa_flash_fwd")
-                                                .set_generate_stats(false)
-                                                .set_causal_mask(causal)
-                                                .set_attn_scale(scale));
-                (void)stats;
-
-                gqa_set_bshd_output(out, batch, n_query_heads, query_seq, head_dim);
-                entry.O = out;
-
-                entry.slot.build_attention(graph, "gqa sdpa fwd", false);
-            }
-
-            cudnn_frontend::VariantPack tensors;
-            tensors[entry.Q] = const_cast<T*>(Q);
-            tensors[entry.K] = const_cast<T*>(K);
-            tensors[entry.V] = const_cast<T*>(V);
-            tensors[entry.O] = O;
-
-            cudnn_frontend::run_slot(entry.slot, tensors, "gqa sdpa execute", string(), false);
-        });
-    }
-}
+    shared_ptr<const PrefillPlan> prefill(const Key&);
+    mutex access_mutex;
+    // A null entry remembers that this shape failed to build.
+    map<Key, shared_ptr<const PrefillPlan>> prefill_entries;
+};
 
 static void grouped_attention_gpu(const TensorView& query, const TensorView& key, const TensorView& value,
                                   TensorView& output, Index n_query_heads, Index n_kv_heads, Index head_dim,
                                   bool causal, float scale, Index query_position_offset,
-                                  float* decode_partials, const int* kv_length_device,
-                                  GroupedQueryAttentionOperator::GraphCache* cache)
+                                  float* decode_partials, const int* kv_length_device)
 {
     const int batch      = to_int(query.get_shape()[0]);
     const int query_seq  = to_int(query.get_shape()[1]);
@@ -544,27 +401,15 @@ static void grouped_attention_gpu(const TensorView& query, const TensorView& key
     const int kv_heads   = to_int(n_kv_heads);
     const int dim        = to_int(head_dim);
     const int pos_offset = to_int(query_position_offset);
-    const int group      = kv_heads > 0 ? to_int(n_query_heads / n_kv_heads) : 0;
 
-    const bool has_work = batch * query_seq * q_heads > 0;
+    if (batch == 0 || query_seq == 0 || q_heads == 0) return;
 
     const bool decode = batch == 1 && query_seq == 1 && causal && decode_partials
-                     && grouped_attention_decode_supported(dim, group);
+                     && grouped_attention_decode_supported(dim, q_heads, kv_heads);
 
     output.dispatch([&]<typename T>() {
 
-        if (has_work && !decode && !kv_length_device
-            && grouped_attention_sdpa_gpu<T>(batch, query_seq, key_seq,
-                                             q_heads, kv_heads, dim,
-                                             scale, pos_offset, causal,
-                                             query.as<T>(), key.as<T>(), value.as<T>(), output.as<T>(),
-                                             cache))
-        {
-            note_attention_backend("gqa:sdpa_batched");
-            return;
-        }
-
-        if (has_work && !decode
+        if (!decode
             && grouped_attention_gemm_gpu<T>(batch, query_seq, key_seq,
                                              q_heads, kv_heads, dim,
                                              scale, pos_offset, causal,
@@ -577,127 +422,80 @@ static void grouped_attention_gpu(const TensorView& query, const TensorView& key
         note_attention_backend(decode ? "gqa:decode_split" : "gqa:kernel");
         grouped_attention_cuda<T>(batch, query_seq, key_seq, q_heads, kv_heads,
                                   dim, scale, pos_offset, causal,
-                                  kv_length_device, decode_partials,
+                                  kv_length_device, decode ? decode_partials : nullptr,
                                   query.as<T>(), key.as<T>(), value.as<T>(), output.as<T>());
     });
 }
 
-void qk_rope_cache_append(const TensorView& qkv_row, const TensorView& q_norm_weight,
-                          const TensorView& k_norm_weight, const TensorView& cos_table,
-                          const TensorView& sin_table, TensorView& q_out,
-                          TensorView& key_cache, TensorView& value_cache,
-                          Index n_query_heads, Index n_kv_heads, Index head_dim,
-                          float epsilon, const int* position_device)
+static void qk_rope_cache_append(const TensorView& qkv_row, const TensorView& q_norm_weight,
+                                 const TensorView& k_norm_weight, const TensorView& cos_table,
+                                 const TensorView& sin_table, TensorView& q_out,
+                                 TensorView& key_cache, TensorView& value_cache,
+                                 Index n_query_heads, Index n_kv_heads, Index head_dim,
+                                 float epsilon, const int* position_device)
 {
     throw_if(!qkv_row.is_cuda() || !position_device, "qk_rope_cache_append: GPU tensors and a device position are required.");
 
     q_out.dispatch([&]<typename T>() {
         qk_rope_cache_append_cuda<T>(to_int(n_query_heads), to_int(n_kv_heads), to_int(head_dim),
                                      epsilon, position_device, qkv_row.as<T>(),
-                                     q_norm_weight.empty() ? nullptr : q_norm_weight.as<float>(),
-                                     k_norm_weight.empty() ? nullptr : k_norm_weight.as<float>(),
+                                     q_norm_weight.as<float>(), k_norm_weight.as<float>(),
                                      cos_table.as<float>(), sin_table.as<float>(),
                                      q_out.as<T>(), key_cache.as<T>(), value_cache.as<T>());
     });
 }
 
-static void qk_norm_gpu(const TensorView& input, const TensorView& weight, TensorView& output,
-                        Index head_dim, float epsilon)
-{
-    const int rows = to_int(input.size() / head_dim);
-    output.dispatch([&]<typename T>() {
-        rmsnorm_forward_cuda<T>(rows, to_int(head_dim), input.as<T>(), output.as<T>(),
-                                nullptr, weight.as<float>(), epsilon);
-    });
-}
-
 #else
 
-struct GroupedQueryAttentionOperator::GraphCache { bool compact_inference = false; };
+struct GroupedQueryAttention::GraphCache {};
 
-Index grouped_attention_decode_scratch_floats(Index, Index)
-{
-    return 0;
-}
-
-void qk_rope_cache_append(const TensorView&, const TensorView&, const TensorView&, const TensorView&,
-                          const TensorView&, TensorView&, TensorView&, TensorView&,
-                          Index, Index, Index, float, const int*)
-{
-    throw_cuda_required("qk_rope_cache_append");
-}
-
-OPENNN_CUDA_STUB(void, grouped_attention_gpu, (const TensorView&, const TensorView&, const TensorView&, TensorView&, Index, Index, Index, bool, float, Index, float*, const int*, GroupedQueryAttentionOperator::GraphCache*))
-OPENNN_CUDA_STUB(void, qk_norm_gpu, (const TensorView&, const TensorView&, TensorView&, Index, float))
+OPENNN_CUDA_STUB(void, grouped_attention_gpu, (const TensorView&, const TensorView&, const TensorView&, TensorView&, Index, Index, Index, bool, float, Index, float*, const int*))
 OPENNN_CUDA_STUB(void, rope_forward_gpu, (const TensorView&, const TensorView&, const TensorView&, TensorView&, Index, Index, Index))
 
 #endif
 
-GroupedQueryAttentionOperator::GroupedQueryAttentionOperator()
-    : graph_cache(make_unique<GraphCache>())
-{
-}
+GroupedQueryAttention::~GroupedQueryAttention() = default;
 
-GroupedQueryAttentionOperator::~GroupedQueryAttentionOperator() = default;
-
-void GroupedQueryAttention::enable_compact_inference()
-{
-    attention.graph_cache->compact_inference = true;
-}
-
-bool GroupedQueryAttention::uses_compact_inference() const noexcept
-{
-    return attention.graph_cache->compact_inference;
-}
-
-bool GroupedQueryAttention::is_forward_slot_inference_elidable(
-    const size_t slot, const Device device, const Index batch) const noexcept
-{
-    return uses_compact_inference() && device == Device::CUDA && batch == 1
-        && get_compute_dtype() == Type::BF16 && weights_dtype == Type::BF16
-        && (slot == GroupedQueryAttentionOperator::Value
-            || slot == GroupedQueryAttentionOperator::RotatedKey);
-}
-
-void GroupedQueryAttentionOperator::apply_attention(
-    const TensorView& query, const TensorView& key, const TensorView& value,
-    TensorView& output, bool causal, float scale,
-    Index query_position_offset, float* decode_partials,
-    const int* position_device)
+bool GroupedQueryAttention::decode_reads_device_length() const noexcept
 {
 #ifdef OPENNN_HAS_CUDA
-    if (query.is_cuda())
-        return grouped_attention_gpu(
-            query, key, value, output, q_heads, kv_heads, head_dim,
-            causal, scale, query_position_offset, decode_partials,
-            position_device, graph_cache.get());
+    // The fused path appends the token at the device position, and only the
+    // split decode kernel reads that position: every other attention kernel
+    // takes the past length as a launch argument.
+    return qkv_fused && use_qk_norm
+        && grouped_attention_decode_supported(int(head_dim), int(q_heads), int(kv_heads));
+#else
+    return false;
 #endif
-
-    grouped_attention_forward(
-        query, key, value, output, q_heads, kv_heads, head_dim,
-        causal, scale, query_position_offset, decode_partials,
-        position_device);
 }
 
-void GroupedQueryAttentionOperator::set(Index new_sequence_length, Index new_hidden,
-                                        Index new_q_heads, Index new_kv_heads, Index new_head_dim,
-                                        float new_rope_theta, float new_rms_epsilon, bool new_use_qk_norm)
+bool GroupedQueryAttention::grow_kv_cache(const Buffer& cache, Buffer& grown, const Index tokens,
+                                          const Index preserved, const DeviceStream stream) const
 {
-    sequence_length = new_sequence_length;
-    hidden          = new_hidden;
-    q_heads         = new_q_heads;
-    kv_heads        = new_kv_heads;
-    head_dim        = new_head_dim;
-    rope_theta      = new_rope_theta;
-    rms_epsilon     = new_rms_epsilon;
-    use_qk_norm     = new_use_qk_norm;
+    const Index context = get_sequence_length();
+    Index rows = min(Index(256), context);
+    while (rows < min(tokens, context)) rows = min(2 * rows, context);
 
-    output_slots = {Output};
+    const Index row_bytes = kv_dim() * Index(type_bytes(compute_dtype));
+    const Index half = cache.byte_size() / 2;
+    throw_if(cache.byte_size() % (2 * row_bytes) != 0 || preserved * row_bytes > half,
+             "GroupedQueryAttention '{}': a KV cache of {} bytes cannot keep a prefix of {} tokens.",
+             get_label(), cache.byte_size(), preserved);
+    if (half >= rows * row_bytes) return false;
 
-    rope_tables.reset();
+    grown.resize_bytes(2 * rows * row_bytes, Device::CUDA);
+    device::set_zero_async(grown.data(), grown.byte_size(), stream);
+    if (preserved == 0) return true;
+
+    // The keys fill the first half and the values the second.
+    device::copy_async(grown.data(), cache.data(), preserved * row_bytes,
+                       device::CopyKind::DeviceToDevice, stream);
+    device::copy_async(grown.as<char>() + rows * row_bytes, cache.as<char>() + half,
+                       preserved * row_bytes, device::CopyKind::DeviceToDevice, stream);
+    return true;
 }
 
-vector<Operator::ParameterSlot> GroupedQueryAttentionOperator::parameter_slots()
+vector<ParameterSlot> GroupedQueryAttention::parameter_slots()
 {
     // Inference only, so no slot has a gradient. A projection is quantized per output row.
     const auto projection = [this](TensorView& weights, TensorView& scale, Index rows, Index columns)
@@ -706,6 +504,7 @@ vector<Operator::ParameterSlot> GroupedQueryAttentionOperator::parameter_slots()
                              .quantization = {rows, 0}, .scale = &scale};
     };
 
+    const Index hidden = get_hidden();
     const TensorSpec norm{Shape{head_dim}, Type::FP32};
 
     return {
@@ -718,545 +517,337 @@ vector<Operator::ParameterSlot> GroupedQueryAttentionOperator::parameter_slots()
     };
 }
 
-vector<TensorSpec> GroupedQueryAttentionOperator::forward_scratch_specs() const
+vector<TensorSpec> GroupedQueryAttention::get_forward_specs(Index batch_size) const
 {
-    const Index decode_partials =
-        grouped_attention_decode_scratch_floats(q_heads, head_dim);
+    const Index sequence_length = get_sequence_length();
+    TensorSpec fused_qkv, decode_partials, lengths;
+#ifdef OPENNN_HAS_CUDA
+    if (batch_size == 1)
+    {
+        fused_qkv = {{1, 1, q_dim() + 2 * kv_dim()}, compute_dtype};
+        if (grouped_attention_decode_supported(to_int(head_dim), to_int(q_heads), to_int(kv_heads)))
+            decode_partials = {{q_heads * GROUPED_ATTENTION_DECODE_SPLITS * (head_dim + 2)}, Type::FP32};
+    }
+    if (compute_dtype == Type::BF16)
+        lengths = {{2 * Index(sizeof(int32_t))}, Type::INT8};
+#endif
 
-    return {
+    // A single sequence writes its values and rotated keys straight into the
+    // KV cache; only a batch stages them in the Value and RotatedKey slots.
+    const TensorSpec staged_kv = batch_size == 1
+        ? TensorSpec{}
+        : TensorSpec{{1, sequence_length, kv_dim()}, compute_dtype};
+
+    vector<TensorSpec> specs = {
         {{1, sequence_length, q_dim()},  compute_dtype},
         {{1, sequence_length, kv_dim()}, compute_dtype},
-        {{1, sequence_length, kv_dim()}, compute_dtype},
+        staged_kv,
         {{1, sequence_length, q_dim()},  compute_dtype},
-        {{1, sequence_length, kv_dim()}, compute_dtype},
+        staged_kv,
         {{1, sequence_length, q_dim()},  compute_dtype},
-        {{1, 1, q_dim() + 2 * kv_dim()}, compute_dtype},
-        {decode_partials > 0 ? Shape{decode_partials} : Shape{}, Type::FP32},
-        {{2 * Index(sizeof(int32_t))}, Type::INT8},
+        fused_qkv,
+        decode_partials,
+        lengths,
+        {{batch_size, sequence_length, get_hidden()}, compute_dtype},
     };
+
+    // Every slot but the output is scratch of the layer's own steps.
+    for(size_t slot = Query; slot < Output; ++slot)
+        specs[slot - 1].kind = ForwardSlotKind::Transient;
+
+    return specs;
 }
 
 // Every attention layer of a model builds the same table -- it depends only on
 // the context capacity, the head size and theta -- so the layers share one: at
-// a 32k context that is 32 MiB of fp32 once instead of once per layer. The
-// registry holds weak references, so a table lives exactly as long as its last
-// user and no device memory is left to static destruction.
-static shared_ptr<const Buffer> shared_rope_tables(const Index sequence_length,
-                                                   const Index head_dim,
-                                                   const float rope_theta,
-                                                   const Device target_device)
+// a 32k context that is 32 MiB of fp32 once instead of once per layer.
+void GroupedQueryAttention::prepare_rope_tables(const Device target_device)
 {
-    using Key = tuple<Index, Index, uint32_t, Device>;
-    static map<Key, weak_ptr<const Buffer>> tables;
-    static mutex tables_mutex;
-
-    const Key key{sequence_length, head_dim, bit_cast<uint32_t>(rope_theta), target_device};
-    const lock_guard lock(tables_mutex);
-
-    if (const auto found = tables.find(key); found != tables.end())
-        if (shared_ptr<const Buffer> alive = found->second.lock()) return alive;
-
-    erase_if(tables, [](const auto& entry) { return entry.second.expired(); });
-
-    const Index table_bytes = sequence_length * head_dim * Index(sizeof(float));
-    auto built = make_shared<Buffer>(Device::CPU);
-    built->resize_bytes(2 * table_bytes, Device::CPU);
-
-    TensorView cos_view(built->data(), {sequence_length, head_dim});
-    TensorView sin_view(built->as<char>() + table_bytes,
-                        {sequence_length, head_dim});
-    rotary_build_tables(cos_view, sin_view, sequence_length, head_dim, rope_theta);
-
-#ifdef OPENNN_HAS_CUDA
-    if (target_device == Device::CUDA)
-        built->migrate_to(Device::CUDA, device::get_compute_stream());
-#endif
-
-    tables[key] = built;
-    return built;
-}
-
-void GroupedQueryAttentionOperator::prepare_rope_tables(const Device target_device)
-{
+    const Index sequence_length = get_sequence_length();
     const Index table_bytes = sequence_length * head_dim * Index(sizeof(float));
     if (rope_tables && rope_tables->byte_size() == 2 * table_bytes
         && rope_tables->get_device() == target_device)
         return;
 
-    rope_tables = shared_rope_tables(sequence_length, head_dim, rope_theta, target_device);
+    using Key = tuple<Index, Index, uint32_t, Device>;
+    const Key key{sequence_length, head_dim, bit_cast<uint32_t>(rope_theta), target_device};
+    rope_tables = shared_instance<Key, Buffer>(key, [&]
+    {
+        auto built = make_shared<Buffer>(Device::CPU);
+        built->resize_bytes(2 * table_bytes, Device::CPU);
+
+        TensorView cos_view(built->data(), {sequence_length, head_dim});
+        TensorView sin_view(built->as<char>() + table_bytes,
+                            {sequence_length, head_dim});
+        rotary_build_tables(cos_view, sin_view, sequence_length, head_dim, rope_theta);
+
+#ifdef OPENNN_HAS_CUDA
+        if (target_device == Device::CUDA)
+            built->migrate_to(Device::CUDA, device::get_compute_stream());
+#endif
+        return built;
+    });
 }
 
-void GroupedQueryAttentionOperator::link_parameters(span<const TensorView> views)
+// The fused projection is one GEMM over the Q, K and V weights, so they, and
+// with INT8 weights their scales, must lie back to back.
+void GroupedQueryAttention::on_parameters_linked()
 {
-    if (!link_slots(views, &ParameterSlot::parameter)) return;
+    const auto adjacent = [](const TensorView& a, const TensorView& b)
+    {
+        return a.get_data() && a.get_type() == b.get_type()
+            && a.as<const char>() + a.byte_size() == b.get_data();
+    };
 
-    const Index elem = Index(type_bytes(q_proj.get_type()));
-    qkv_fused = q_proj.get_type() == k_proj.get_type() && k_proj.get_type() == v_proj.get_type()
-        && static_cast<const char*>(k_proj.get_data()) == static_cast<const char*>(q_proj.get_data()) + q_proj.size() * elem
-        && static_cast<const char*>(v_proj.get_data()) == static_cast<const char*>(k_proj.get_data()) + k_proj.size() * elem;
-}
-
-void GroupedQueryAttentionOperator::link_parameter_scales(span<const TensorView> views)
-{
-    if (!link_slots(views, &ParameterSlot::scale)) return;
-
-    const bool scales_fused = q_scale.get_data() && k_scale.get_data() && v_scale.get_data()
-        && k_scale.as<const float>() == q_scale.as<const float>() + q_scale.size()
-        && v_scale.as<const float>() == k_scale.as<const float>() + k_scale.size();
-
+    const bool scales_fused = adjacent(q_scale, k_scale) && adjacent(k_scale, v_scale);
     qkv_scale = scales_fused
-        ? TensorView(q_scale.get_data(), Shape{q_dim() + 2 * kv_dim()}, Type::FP32, q_scale.get_device())
+        ? TensorView(q_scale.get_data(), {q_dim() + 2 * kv_dim()}, Type::FP32, q_scale.get_device())
         : TensorView{};
 
-    if (q_proj.is_int8() && !scales_fused)
-        qkv_fused = false;
+    qkv_fused = adjacent(q_proj, k_proj) && adjacent(k_proj, v_proj) && (!q_proj.is_int8() || scales_fused);
 }
 
-void GroupedQueryAttentionOperator::set_parameters_random()
+void GroupedQueryAttention::set_parameters_random()
 {
     if (q_norm.get_data()) q_norm.as_vector().setOnes();
     if (k_norm.get_data()) k_norm.as_vector().setOnes();
 }
 
-void GroupedQueryAttentionOperator::back_propagate(ForwardPropagation&, BackPropagation&, size_t) const
+void GroupedQueryAttention::back_propagate(ForwardPropagation&, BackPropagation&, size_t) const
 {
-
     throw runtime_error("GroupedQueryAttention is inference-only: back-propagation is not implemented.");
 }
 
-void GroupedQueryAttentionOperator::attend_sequence_cpu(
-    const TensorView& x_b,
-    TensorView& q_v, TensorView& k_v,
-    TensorView& v_target, TensorView& k_target,
-    TensorView& qr_v,
-    const TensorView& key_all, const TensorView& value_all,
-    TensorView& attn_v, TensorView& o_b,
-    const TensorView& cos_v, const TensorView& sin_v,
-    float scale, Index position_offset)
+// The batch shares the rotary tables and reuses the same scratch for each
+// sequence. Only a single sequence can append to a persistent KV cache.
+struct GroupedQueryAttention::Pass
 {
-    linear_forward_transposed(x_b, q_proj, q_v);
-    linear_forward_transposed(x_b, k_proj, k_v);
-    linear_forward_transposed(x_b, v_proj, v_target);
+    vector<TensorView>& slots;
+    TensorView cos, sin;
+    TensorView keys, values;
+    Index past;
+    bool fuse_qkv;
+    const int* position_device;
+};
+
+GroupedQueryAttention::Pass GroupedQueryAttention::prepare_pass(ForwardPropagation& fp, size_t layer)
+{
+    auto& slots = fp.slots[layer];
+    const TensorView& input = fp.inputs[layer][Input];
+    const Index seq = input.get_shape()[1];
+    const Index past = fp.past_length;
+    const Index context = get_sequence_length();
+    const bool single = fp.batch_size == 1;
+    throw_if(seq < 1 || seq > fp.get_sequence_capacity(),
+             "GroupedQueryAttention: query length {} exceeds its temporary capacity {}.",
+             seq, fp.get_sequence_capacity());
+    throw_if(past < 0 || past > context - seq,
+             "GroupedQueryAttention: query of length {} at {} exceeds the {}-token KV cache.", seq, past, context);
+    throw_if(!single && past != 0,
+             "GroupedQueryAttention: KV-cache decoding requires batch size 1.");
+
+    const Device device = input.get_device();
+    const Type act = input.get_type();
+    prepare_rope_tables(device);
+    const Shape table{context, head_dim};
+    const bool fused = single && seq == 1 && qkv_fused && input.is_cuda();
+    Pass pass{slots,
+              {rope_tables->data(), table, Type::FP32, device},
+              {static_cast<float*>(rope_tables->data()) + table.size(), table, Type::FP32, device},
+              slots[RotatedKey], slots[Value], past, fused,
+              fused && use_qk_norm ? static_cast<const int*>(fp.position_device.data()) : nullptr};
+
+    if (!single) return pass;
+
+    Buffer& cache = (*fp.layer_session_state_storage)[layer];
+    const Index row_bytes = kv_dim() * Index(type_bytes(act));
+    const Index capacity = grows_kv_cache(act) && !cache.empty()
+        ? cache.byte_size() / (2 * row_bytes) : context;
+    throw_if(past + seq > capacity,
+             "GroupedQueryAttention: reserve KV before extending past {} tokens.", capacity);
+
+    const Index half = capacity * row_bytes;
+    // Resizing an externally supplied view would discard its cached prefix.
+    if (cache.byte_size() != 2 * half || cache.get_device() != device)
+        cache.resize_bytes(2 * half, device);
+    pass.keys = {cache.data(), {1, capacity, kv_dim()}, act, device};
+    pass.values = {cache.as<char>() + half, pass.keys.get_shape(), act, device};
+    return pass;
+}
+
+void GroupedQueryAttention::prepare_qkv(Pass& pass, const TensorView& input, TensorView& rotated_query) const
+{
+    const Index seq = input.get_shape()[1];
+    const Index kd = kv_dim();
+    const Index qd = q_dim();
+    const Type act = input.get_type();
+    const Device device = input.get_device();
+    const Index elem = Index(type_bytes(act));
+    const auto append_rows = [&](const TensorView& store)
+    {
+        return TensorView(store.as<char>() + pass.past * kd * elem, {1, seq, kd}, act, device);
+    };
+
+    TensorView q = pass.slots[Query].reshape_prefix({1, seq, qd});
+    TensorView k = pass.slots[Key].reshape_prefix({1, seq, kd});
+    TensorView values = append_rows(pass.values);
+#ifdef OPENNN_HAS_CUDA
+    if (pass.fuse_qkv)
+    {
+        TensorView& row = pass.slots[FusedQkv];
+        const TensorView weights(q_proj.get_data(), {qd + 2 * kd, get_hidden()}, q_proj.get_type(), device);
+        linear_forward_transposed(input, weights, row, qkv_scale);
+
+        if (pass.position_device)
+            return qk_rope_cache_append(row, q_norm, k_norm, pass.cos, pass.sin, rotated_query,
+                                        pass.keys, pass.values, q_heads, kv_heads, head_dim,
+                                        rms_epsilon, pass.position_device);
+
+        char* const data = row.as<char>();
+        q = {data, {1, 1, qd}, act, device};
+        k = {data + qd * elem, {1, 1, kd}, act, device};
+        device::copy_async(values.get_data(), data + (qd + kd) * elem, kd * elem,
+                           device::CopyKind::DeviceToDevice, device::get_compute_stream());
+    }
+    else
+#endif
+    {
+        linear_forward_transposed(input, q_proj, q, q_scale);
+        linear_forward_transposed(input, k_proj, k, k_scale);
+        linear_forward_transposed(input, v_proj, values, v_scale);
+    }
 
     if (use_qk_norm)
     {
-        qk_norm_forward(q_v, q_norm, q_v, head_dim, rms_epsilon);
-        qk_norm_forward(k_v, k_norm, k_v, head_dim, rms_epsilon);
+        qk_norm_forward(q, q_norm, q, head_dim, rms_epsilon);
+        qk_norm_forward(k, k_norm, k, head_dim, rms_epsilon);
     }
 
-    rotary_forward(q_v, cos_v, sin_v, qr_v,     head_dim, head_dim, position_offset);
-    rotary_forward(k_v, cos_v, sin_v, k_target, head_dim, head_dim, position_offset);
-
-    apply_attention(qr_v, key_all, value_all, attn_v, true, scale, position_offset);
-
-    linear_forward_transposed(attn_v, o_proj, o_b);
+    TensorView keys = append_rows(pass.keys);
+    rotary_forward(q, pass.cos, pass.sin, rotated_query, head_dim, head_dim, pass.past);
+    rotary_forward(k, pass.cos, pass.sin, keys, head_dim, head_dim, pass.past);
 }
 
-void GroupedQueryAttentionOperator::forward_propagate(ForwardPropagation& forward_propagation, size_t layer, ForwardPropagationMode  )
+void GroupedQueryAttention::forward_propagate(ForwardPropagation& fp, size_t layer, ForwardPropagationMode)
 {
-    TensorView& input  = get_input(forward_propagation, layer);
-    TensorView& output = get_output(forward_propagation, layer);
-    vector<TensorView>& forward_slots = forward_propagation.slots[layer];
+    Pass pass = prepare_pass(fp, layer);
+    const TensorView& input = fp.inputs[layer][Input];
+    const Index seq = input.get_shape()[1];
+    const Index total = pass.past + seq;
+    const Shape shape{1, seq, get_hidden()};
+    const Index bytes = shape.size() * Index(type_bytes(input.get_type()));
+    const auto sequence = [&](const TensorView& view, Index b)
+    {
+        return TensorView(view.as<char>() + b * bytes, shape, input.get_type(), input.get_device());
+    };
 
-    const Index batch = forward_propagation.batch_size;
+    TensorView query = pass.slots[RotatedQuery].reshape_prefix({1, seq, q_dim()});
+    TensorView attention = pass.slots[AttentionOutput].reshape_prefix(query.get_shape());
+    const auto run_batch = [&](const auto& attend)
+    {
+        for (Index b = 0; b < fp.batch_size; ++b)
+        {
+            prepare_qkv(pass, sequence(input, b), query);
+            attend();
+            TensorView output = sequence(pass.slots[Output], b);
+            linear_forward_transposed(attention, o_proj, output, o_scale);
+        }
+    };
 
 #ifdef OPENNN_HAS_CUDA
-    if (input.is_cuda())
-        return forward_gpu(input, output, batch, forward_propagation.past_length,
-                           forward_propagation.get_sequence_capacity(),
-                           static_cast<const int*>(forward_propagation.position_device.data()),
-                           forward_slots,
-                           (*forward_propagation.layer_session_state_storage)[layer],
-                           forward_propagation.layer_pinned_storage[layer]);
+    const bool prefill = seq > 1 && input.is_cuda() && input.is_bf16();
+    if (prefill)
+    {
+        const GraphCache::Key key{fp.get_sequence_capacity(), pass.keys.get_shape()[1], q_heads, kv_heads, head_dim};
+        if (const auto plan = graph_cache->prefill(key))
+        {
+            auto pack = plan->bind(query, pass.keys, pass.values, attention, total,
+                                   pass.slots[SdpaLengths], fp.layer_pinned_storage[layer]);
+            return run_batch([&] { plan->execute(pack); });
+        }
+    }
 #endif
 
-    const Index seq   = input.get_shape()[1];
-    const Index qd    = q_dim();
-    const Index kd    = kv_dim();
+    // A replayed decode graph reads its position on device. Its views must
+    // span the whole cache even when the graph was captured at an early token.
+    const Index rows = pass.position_device ? pass.keys.get_shape()[1] : total;
+    const TensorView keys = pass.keys.reshape_prefix({1, rows, kv_dim()});
+    const TensorView values = pass.values.reshape_prefix(keys.get_shape());
     const float scale = 1.0f / sqrt(float(head_dim));
-
-    const Index table_len = sequence_length;
-    throw_if(seq < 1 || forward_propagation.past_length < 0
-             || forward_propagation.past_length + seq > table_len,
-             "GroupedQueryAttentionOperator: query [{}, {}) exceeds the "
-             "{}-token KV cache.",
-             forward_propagation.past_length,
-             forward_propagation.past_length + seq, table_len);
-    prepare_rope_tables(Device::CPU);
-    const Index rope_table_bytes = table_len * head_dim * Index(sizeof(float));
-    TensorView cos_v(rope_tables->data(), {table_len, head_dim});
-    TensorView sin_v(static_cast<char*>(rope_tables->data()) + rope_table_bytes,
-                     {table_len, head_dim});
-
-    float* x_all = input.as<float>();
-    float* o_all = output.as<float>();
-
-    if (batch == 1)
-    {
-        const Index past  = forward_propagation.past_length;
-        const Index total = past + seq;
-
-        const Index capacity_bytes = table_len * kd * Index(sizeof(float));
-        const auto [key_cache, value_cache] = prepare_kv_cache(
-            (*forward_propagation.layer_session_state_storage)[layer],
-            capacity_bytes, Device::CPU);
-        float* kcache = static_cast<float*>(key_cache);
-        float* vcache = static_cast<float*>(value_cache);
-
-        float* q    = forward_slots[Query].as<float>();
-        float* k    = forward_slots[Key].as<float>();
-        float* qr   = forward_slots[RotatedQuery].as<float>();
-        float* attn = forward_slots[AttentionOutput].as<float>();
-
-        TensorView x_b(x_all, {1, seq, hidden});
-        TensorView q_v(q, {1, seq, qd}), k_v(k, {1, seq, kd});
-        TensorView v_slot(vcache + size_t(past) * kd, {1, seq, kd});
-        TensorView k_slot(kcache + size_t(past) * kd, {1, seq, kd});
-
-        TensorView qr_v(qr, {1, seq, qd});
-        TensorView key_all(kcache, {1, total, kd}), val_all(vcache, {1, total, kd});
-        TensorView attn_v(attn, {1, seq, qd});
-        TensorView o_b(o_all, {1, seq, hidden});
-
-        return attend_sequence_cpu(x_b, q_v, k_v, v_slot, k_slot, qr_v,
-                                   key_all, val_all, attn_v, o_b,
-                                   cos_v, sin_v, scale, past);
-    }
-
-    throw_if(forward_propagation.past_length != 0,
-             "GroupedQueryAttentionOperator: KV-cache decoding requires batch size 1.");
-
-    float* q    = forward_slots[Query].as<float>();
-    float* k    = forward_slots[Key].as<float>();
-    float* v    = forward_slots[Value].as<float>();
-    float* qr   = forward_slots[RotatedQuery].as<float>();
-    float* kr   = forward_slots[RotatedKey].as<float>();
-    float* attn = forward_slots[AttentionOutput].as<float>();
-
-    for (Index b = 0; b < batch; ++b)
-    {
-        TensorView x_b(x_all + size_t(b) * seq * hidden, {1, seq, hidden});
-        TensorView q_v(q, {1, seq, qd}), k_v(k, {1, seq, kd}), v_v(v, {1, seq, kd});
-
-        TensorView qr_v(qr, {1, seq, qd}), kr_v(kr, {1, seq, kd});
-        TensorView attn_v(attn, {1, seq, qd});
-        TensorView o_b(o_all + size_t(b) * seq * hidden, {1, seq, hidden});
-
-        attend_sequence_cpu(x_b, q_v, k_v, v_v, kr_v, qr_v,
-                            kr_v, v_v, attn_v, o_b,
-                            cos_v, sin_v, scale, 0);
-    }
+    auto* partials = static_cast<float*>(pass.slots[DecodePartials].get_data());
+    run_batch([&] {
+#ifdef OPENNN_HAS_CUDA
+        if (prefill) note_attention_backend("gqa:prefill_fallback");
+#endif
+        grouped_attention_forward(query, keys, values, attention, q_heads, kv_heads, head_dim,
+                                  true, scale, pass.past, partials, pass.position_device);
+    });
 }
 
 #ifdef OPENNN_HAS_CUDA
 
-static GroupedQueryAttentionOperator::GraphCache::Entry& gqa_sdpa(
-    GroupedQueryAttentionOperator::GraphCache& cache,
-    Index max_q, Index max_kv,
-    Index q_heads, Index kv_heads, Index head_dim)
-{
-    // The prefill graph is built once per capacity, for a single sequence, and
-    // is always bottom-right causal -- hence the fixed batch and causal fields.
-    const GroupedQueryAttentionOperator::GraphCache::Key key{
-        1, to_int(max_q), to_int(max_kv),
-        to_int(q_heads), to_int(kv_heads), to_int(head_dim), true};
-
-    return GroupedQueryAttentionOperator::GraphCache::get_or_create(
-        cache.prefill_entries, key);
-}
-
-static void gqa_sdpa_build(GroupedQueryAttentionOperator::GraphCache::PrefillPlan& s,
-                           Index max_q, Index max_kv,
-                           Index q_heads, Index kv_heads, Index head_dim, float scale)
+// The prefill plan has nothing per layer in it -- its key is capacities,
+// heads and head size -- so the attention layers of a model share one rather
+// than each building its own: for Qwen3-4B that is one build instead of 36 of
+// about 280 ms each on an RTX 4080, most of a session's warm-up. Only a plan
+// that built is shared; the failure record and bounded cache stay per layer,
+// and a plan lives as long as some layer's entry holds it.
+static shared_ptr<const GroupedQueryAttention::GraphCache::PrefillPlan>
+build_prefill_plan(const GroupedQueryAttention::GraphCache::Key& key)
 {
     PROFILE_SCOPE_HOST("gqa:sdpa_build");
 
-    auto graph = cudnn_frontend::new_graph(Type::BF16);
+    const auto [max_q, max_kv, q_heads, kv_heads, head_dim] = key;
 
-    s.Q = gqa_bshd_tensor(*graph, "Q", 1, q_heads,  max_q,  head_dim);
-    s.K = gqa_bshd_tensor(*graph, "K", 1, kv_heads, max_kv, head_dim);
-    s.V = gqa_bshd_tensor(*graph, "V", 1, kv_heads, max_kv, head_dim);
-
-    s.SeqQ  = cudnn_frontend::seq_len_scalar(*graph, "SeqQ");
-    s.SeqKV = cudnn_frontend::seq_len_scalar(*graph, "SeqKV");
-
-    auto options = cudnn_frontend::graph::SDPA_attributes()
-                   .set_name("gqa_prefill")
-                   .set_generate_stats(false)
-                   .set_padding_mask(true)
-                   .set_seq_len_q(s.SeqQ)
-                   .set_seq_len_kv(s.SeqKV)
-                   .set_causal_mask_bottom_right(true)
-                   .set_attn_scale(scale);
-
-    auto [O, stats] = graph->sdpa(s.Q, s.K, s.V, options);
-    (void)stats;
-    gqa_set_bshd_output(O, 1, q_heads, max_q, head_dim);
-    s.O = O;
-
-    s.slot.build_attention(std::move(graph), "gqa sdpa", false);
+    auto plan = make_shared<GroupedQueryAttention::GraphCache::PrefillPlan>();
+    plan->tensors = cudnn_frontend::build_sdpa_forward(plan->slot, {
+        .query_heads = q_heads, .kv_heads = kv_heads,
+        .query_sequence = max_q, .kv_sequence = max_kv, .head_dim = head_dim,
+        .scale = 1.0f / sqrt(float(head_dim)),
+        .causal = cudnn_frontend::SdpaCausal::BottomRight,
+        .name = "gqa_prefill", .query_lengths_name = "SeqQ", .kv_lengths_name = "SeqKV"},
+        "gqa sdpa", false);
+    return plan;
 }
 
-// The prefill plan has nothing per layer in it -- its key is capacities,
-// heads, head size and scale -- yet every attention layer of a model built
-// its own: for Qwen3-4B, 36 builds of about 280 ms each on an RTX 4080, most
-// of a session's warm-up. Built plans are therefore shared through a
-// process-wide registry of weak references. Only a plan that built is
-// registered; the failure flag and the bounded cache stay per operator; and
-// a plan lives exactly as long as some operator's entry holds it.
-static void gqa_sdpa_acquire(GroupedQueryAttentionOperator::GraphCache::Entry& s,
-                             Index max_q, Index max_kv,
-                             Index q_heads, Index kv_heads, Index head_dim, float scale)
+shared_ptr<const GroupedQueryAttention::GraphCache::PrefillPlan>
+GroupedQueryAttention::GraphCache::prefill(const Key& key)
 {
-    using Plan = GroupedQueryAttentionOperator::GraphCache::PrefillPlan;
-    using Key = tuple<Index, Index, Index, Index, Index, uint32_t>;
-    static map<Key, weak_ptr<const Plan>> plans;
-    static mutex plans_mutex;
+    const lock_guard lock(access_mutex);
+    if (const auto found = prefill_entries.find(key); found != prefill_entries.end())
+        return found->second;
 
-    const Key key{max_q, max_kv, q_heads, kv_heads, head_dim, bit_cast<uint32_t>(scale)};
-    shared_ptr<const Plan> plan;
+    detail::make_bounded_cache_room(prefill_entries, cudnn_frontend::graph_cache_capacity);
+    shared_ptr<const PrefillPlan> plan;
+    try
     {
-        const lock_guard lock(plans_mutex);
-
-        if (const auto found = plans.find(key); found != plans.end())
-            plan = found->second.lock();
-
-        if (!plan)
-        {
-            erase_if(plans, [](const auto& entry) { return entry.second.expired(); });
-
-            auto built = make_shared<Plan>();
-            gqa_sdpa_build(*built, max_q, max_kv, q_heads, kv_heads, head_dim, scale);
-            plans[key] = built;
-            plan = built;
-        }
+        plan = shared_instance<Key, PrefillPlan>(key, [&] { return build_prefill_plan(key); });
     }
-
-    s.slot  = plan->slot;
-    s.Q     = plan->Q;
-    s.K     = plan->K;
-    s.V     = plan->V;
-    s.O     = plan->O;
-    s.SeqQ  = plan->SeqQ;
-    s.SeqKV = plan->SeqKV;
-    s.shared_prefill = plan;
+    catch (const exception& e)
+    {
+        logging::warning() << "GroupedQueryAttention: cuDNN flash-attention prefill unavailable ("
+                           << e.what() << "); using the generic kernel.\n";
+    }
+    prefill_entries.emplace(key, plan);
+    return plan;
 }
 
-void GroupedQueryAttentionOperator::forward_gpu(TensorView& input, TensorView& output, Index batch, Index past,
-                                                 Index query_capacity,
-                                                 const int* position_device,
-                                                 vector<TensorView>& forward_slots,
-                                                 Buffer& kv_cache,
-                                                 device::PinnedBuffer& pinned_storage)
+// All sequences in this batch reuse the same addresses and lengths.
+cudnn_frontend::VariantPack GroupedQueryAttention::GraphCache::PrefillPlan::bind(
+    const TensorView& query, const TensorView& keys, const TensorView& values, const TensorView& output,
+    Index total, const TensorView& lengths, device::PinnedBuffer& pinned) const
 {
-    const Index seq = input.get_shape()[1];
-    const Index qd  = q_dim();
-    const Index kd  = kv_dim();
-    const float scale = 1.0f / sqrt(float(head_dim));
-    DeviceStream stream = device::get_compute_stream();
+    constexpr Index bytes = 2 * sizeof(int32_t);
+    pinned.resize_bytes(bytes);
+    int32_t* const host = pinned.as<int32_t>();
+    host[0] = int32_t(query.get_shape()[1]);
+    host[1] = int32_t(total);
+    device::copy_async(lengths.get_data(), host, bytes,
+                       device::CopyKind::HostToDevice, device::get_compute_stream());
 
-    const Type  act  = input.get_type();
-    const Index elem = Index(type_bytes(act));
-
-    const Index table_len = sequence_length;
-    throw_if(seq < 1 || query_capacity < seq,
-             "GroupedQueryAttentionOperator: query length {} exceeds its "
-             "temporary capacity {}.", seq, query_capacity);
-    throw_if(past < 0 || past + seq > table_len,
-             "GroupedQueryAttentionOperator: query [{}, {}) exceeds the "
-             "{}-token KV cache.", past, past + seq, table_len);
-    prepare_rope_tables(Device::CUDA);
-
-    const Index cache_capacity = graph_cache->compact_inference && batch == 1
-        && act == Type::BF16 && weights_dtype == Type::BF16 && !kv_cache.empty()
-        ? kv_cache.byte_size() / (2 * kd * elem) : table_len;
-    throw_if(past + seq > cache_capacity,
-             "GroupedQueryAttentionOperator: reserve KV before extending past {} tokens.",
-             cache_capacity);
-    const Index cache_bytes = cache_capacity * kd * elem;
-    const auto [key_cache, value_cache] =
-        prepare_kv_cache(kv_cache, cache_bytes, Device::CUDA);
-
-    const Index rope_table_bytes = table_len * head_dim * Index(sizeof(float));
-    TensorView cos_v(rope_tables->data(), {table_len, head_dim}, Type::FP32, Device::CUDA);
-    TensorView sin_v(static_cast<char*>(rope_tables->data()) + rope_table_bytes,
-                     {table_len, head_dim}, Type::FP32, Device::CUDA);
-
-    if (batch == 1)
-    {
-        const Index total = past + seq;
-        TensorView x_b(input.get_data(),  {1, seq, hidden}, act, Device::CUDA);
-        TensorView o_b(output.get_data(), {1, seq, hidden}, act, Device::CUDA);
-        TensorView q_v = forward_slots[Query].reshape_prefix({1, seq, qd});
-        TensorView k_v = forward_slots[Key].reshape_prefix({1, seq, kd});
-        TensorView qr_v = forward_slots[RotatedQuery].reshape_prefix({1, seq, qd});
-        TensorView attn_v = forward_slots[AttentionOutput].reshape_prefix({1, seq, qd});
-
-        char* v_at = static_cast<char*>(value_cache) + size_t(past) * kd * elem;
-        char* k_at = static_cast<char*>(key_cache)   + size_t(past) * kd * elem;
-        TensorView v_slot(v_at, {1, seq, kd}, act, Device::CUDA);
-        TensorView k_slot(k_at, {1, seq, kd}, act, Device::CUDA);
-
-        if (seq == 1 && qkv_fused && position_device && use_qk_norm)
-        {
-            TensorView qkv_row = forward_slots[FusedQkv];
-            {
-                TensorView qkv_w(q_proj.get_data(), {qd + 2 * kd, hidden}, q_proj.get_type(), Device::CUDA);
-                linear_forward_transposed(x_b, qkv_w, qkv_row, qkv_scale);
-            }
-
-            TensorView key_cache_view(key_cache,   {1, cache_capacity, kd}, act, Device::CUDA);
-            TensorView val_cache_view(value_cache, {1, cache_capacity, kd}, act, Device::CUDA);
-            {
-                qk_rope_cache_append(qkv_row, q_norm, k_norm, cos_v, sin_v, qr_v,
-                                     key_cache_view, val_cache_view,
-                                     q_heads, kv_heads, head_dim, rms_epsilon, position_device);
-            }
-            {
-                apply_attention(qr_v, key_cache_view, val_cache_view, attn_v,
-                                true, scale, past,
-                                forward_slots[DecodePartials].as<float>(),
-                                position_device);
-            }
-            {
-                linear_forward_transposed(attn_v, o_proj, o_b, o_scale);
-            }
-            return;
-        }
-
-        if (seq == 1 && qkv_fused)
-        {
-            TensorView qkv_row = forward_slots[FusedQkv];
-            TensorView qkv_w(q_proj.get_data(), {qd + 2 * kd, hidden}, q_proj.get_type(), Device::CUDA);
-            linear_forward_transposed(x_b, qkv_w, qkv_row, qkv_scale);
-            q_v = TensorView(qkv_row.get_data(), {1, 1, qd}, act, Device::CUDA);
-            k_v = TensorView(static_cast<char*>(qkv_row.get_data()) + size_t(qd) * elem,
-                             {1, 1, kd}, act, Device::CUDA);
-            device::copy_async(v_at, static_cast<char*>(qkv_row.get_data()) + size_t(qd + kd) * elem,
-                               kd * elem, device::CopyKind::DeviceToDevice, stream);
-        }
-        else
-        {
-            linear_forward_transposed(x_b, q_proj, q_v, q_scale);
-            linear_forward_transposed(x_b, k_proj, k_v, k_scale);
-            linear_forward_transposed(x_b, v_proj, v_slot, v_scale);
-        }
-
-        {
-            if (use_qk_norm)
-            {
-                qk_norm_forward(q_v, q_norm, q_v, head_dim, rms_epsilon);
-                qk_norm_forward(k_v, k_norm, k_v, head_dim, rms_epsilon);
-            }
-
-            rotary_forward(q_v, cos_v, sin_v, qr_v,   head_dim, head_dim, past);
-            rotary_forward(k_v, cos_v, sin_v, k_slot, head_dim, head_dim, past);
-        }
-
-        if (seq > 1 && act == Type::BF16)
-        {
-            bool ran_sdpa = false;
-            {
-                const lock_guard cache_lock(graph_cache->access_mutex);
-                auto& sdpa = gqa_sdpa(*graph_cache, query_capacity, cache_capacity,
-                                      q_heads, kv_heads, head_dim);
-
-                if (!sdpa.slot && !sdpa.failed)
-                {
-                    try
-                    {
-                        gqa_sdpa_acquire(sdpa, query_capacity, cache_capacity,
-                                         q_heads, kv_heads, head_dim, scale);
-                    }
-                    catch (const exception& e)
-                    {
-                        sdpa.failed = true;
-                        logging::warning() << "GroupedQueryAttention: cuDNN flash-attention prefill unavailable ("
-                             << e.what() << "); using the generic kernel.\n";
-                    }
-                }
-
-                if (sdpa.slot)
-                {
-                    pinned_storage.resize_bytes(Index(2 * sizeof(int32_t)));
-                    TensorView& sequence_lengths_device = forward_slots[SequenceLengths];
-                    int32_t* const sequence_lengths = pinned_storage.as<int32_t>();
-                    sequence_lengths[0] = int32_t(seq);
-                    sequence_lengths[1] = int32_t(total);
-                    device::copy_async(sequence_lengths_device.get_data(),
-                                       pinned_storage.data(),
-                                       Index(2 * sizeof(int32_t)),
-                                       device::CopyKind::HostToDevice, stream);
-
-                    cudnn_frontend::VariantPack tensors;
-                    tensors[sdpa.Q]     = qr_v.get_data();
-                    tensors[sdpa.K]     = key_cache;
-                    tensors[sdpa.V]     = value_cache;
-                    tensors[sdpa.O]     = attn_v.get_data();
-                    tensors[sdpa.SeqQ]  = sequence_lengths_device.as<int32_t>();
-                    tensors[sdpa.SeqKV] = sequence_lengths_device.as<int32_t>() + 1;
-                    const lock_guard plan_lock(sdpa.shared_prefill->execute_mutex);
-                    cudnn_frontend::run_slot(sdpa.slot, tensors, "gqa sdpa execute",
-                                             cudnn_frontend::timing_label("gqa_sdpa"), false);
-                    ran_sdpa = true;
-                }
-            }
-
-            if (ran_sdpa)
-            {
-                note_attention_backend("gqa:prefill_sdpa");
-                linear_forward_transposed(attn_v, o_proj, o_b, o_scale);
-                return;
-            }
-
-            note_attention_backend("gqa:prefill_fallback");
-        }
-
-        TensorView key_all(key_cache,   {1, total, kd}, act, Device::CUDA);
-        TensorView val_all(value_cache, {1, total, kd}, act, Device::CUDA);
-        {
-            apply_attention(qr_v, key_all, val_all, attn_v, true, scale, past,
-                            forward_slots[DecodePartials].as<float>());
-        }
-        {
-            linear_forward_transposed(attn_v, o_proj, o_b, o_scale);
-        }
-        return;
-    }
-
-    throw_if(past != 0, "GroupedQueryAttentionOperator: KV-cache decoding requires batch size 1.");
-
-    TensorView q_v = forward_slots[Query].reshape_prefix({1, seq, qd});
-    TensorView k_v = forward_slots[Key].reshape_prefix({1, seq, kd});
-    TensorView v_v = forward_slots[Value].reshape_prefix({1, seq, kd});
-    TensorView qr_v = forward_slots[RotatedQuery].reshape_prefix({1, seq, qd});
-    TensorView kr_v = forward_slots[RotatedKey].reshape_prefix({1, seq, kd});
-    TensorView attn_v = forward_slots[AttentionOutput].reshape_prefix({1, seq, qd});
-
-    for (Index b = 0; b < batch; ++b)
-    {
-        char* in_b  = static_cast<char*>(input.get_data())  + size_t(b) * seq * hidden * elem;
-        char* out_b = static_cast<char*>(output.get_data()) + size_t(b) * seq * hidden * elem;
-        TensorView x_b(in_b,  {1, seq, hidden}, act, Device::CUDA);
-        TensorView o_b(out_b, {1, seq, hidden}, act, Device::CUDA);
-
-        linear_forward_transposed(x_b, q_proj, q_v, q_scale);
-        linear_forward_transposed(x_b, k_proj, k_v, k_scale);
-        linear_forward_transposed(x_b, v_proj, v_v, v_scale);
-
-        if (use_qk_norm)
-        {
-            qk_norm_forward(q_v, q_norm, q_v, head_dim, rms_epsilon);
-            qk_norm_forward(k_v, k_norm, k_v, head_dim, rms_epsilon);
-        }
-
-        rotary_forward(q_v, cos_v, sin_v, qr_v, head_dim, head_dim, 0);
-        rotary_forward(k_v, cos_v, sin_v, kr_v, head_dim, head_dim, 0);
-
-        apply_attention(qr_v, kr_v, v_v, attn_v, true, scale, 0);
-
-        linear_forward_transposed(attn_v, o_proj, o_b, o_scale);
-    }
+    return {{tensors.Q, query.get_data()}, {tensors.K, keys.get_data()}, {tensors.V, values.get_data()},
+            {tensors.O, output.get_data()}, {tensors.SeqQ, lengths.as<int32_t>()},
+            {tensors.SeqKV, lengths.as<int32_t>() + 1}};
 }
 
 #endif
@@ -1266,19 +857,10 @@ GroupedQueryAttention::GroupedQueryAttention(const Shape& new_input_shape,
                                              float new_rope_theta, float new_rms_epsilon,
                                              bool new_use_qk_norm,
                                              const string& new_name)
-    : Layer(LayerType::GroupedQueryAttention)
+    : Layer(LayerType::GroupedQueryAttention, Trainability::Untrainable), graph_cache(make_unique<GraphCache>())
 {
-    operators = {&attention};
-
     set(new_input_shape, new_q_heads, new_kv_heads, new_head_dim,
         new_rope_theta, new_rms_epsilon, new_use_qk_norm, new_name);
-}
-
-vector<TensorSpec> GroupedQueryAttention::get_forward_specs(const Index batch_size) const
-{
-    vector<TensorSpec> specs = attention.forward_scratch_specs();
-    specs.push_back({{batch_size, attention.sequence_length, attention.hidden}, compute_dtype});
-    return specs;
 }
 
 void GroupedQueryAttention::set(const Shape& new_input_shape,
@@ -1287,44 +869,50 @@ void GroupedQueryAttention::set(const Shape& new_input_shape,
                                 bool new_use_qk_norm,
                                 const string& new_label)
 {
+    mark_parameter_layout_changed();
+    // The query heads split into equal groups, each reading one key/value head.
+    // The default-constructed layer, with no heads at all, is still accepted.
+    throw_if(new_q_heads > 0 && (new_kv_heads <= 0 || new_q_heads % new_kv_heads != 0),
+             "GroupedQueryAttention: {} query heads cannot be grouped over {} key/value heads.",
+             new_q_heads, new_kv_heads);
+
     set_label(new_label);
 
-    attention.set(new_input_shape.dim_or_zero(0), new_input_shape.dim_or_zero(1),
-                  new_q_heads, new_kv_heads, new_head_dim,
-                  new_rope_theta, new_rms_epsilon, new_use_qk_norm);
+    input_shape = {new_input_shape.dim_or_zero(0), new_input_shape.dim_or_zero(1)};
+    q_heads = new_q_heads;
+    kv_heads = new_kv_heads;
+    head_dim = new_head_dim;
+    rope_theta = new_rope_theta;
+    rms_epsilon = new_rms_epsilon;
+    use_qk_norm = new_use_qk_norm;
+    rope_tables.reset();
 }
 
 void GroupedQueryAttention::apply_input_shape(const Shape& new_input_shape)
 {
+    mark_parameter_layout_changed();
     if (new_input_shape.get_rank() < 2) return;
-    set({new_input_shape[0], new_input_shape[1]},
-        attention.q_heads, attention.kv_heads, attention.head_dim,
-        attention.rope_theta, attention.rms_epsilon, attention.use_qk_norm, label);
+    input_shape = {new_input_shape[0], new_input_shape[1]};
+    rope_tables.reset();
 }
 
 void GroupedQueryAttention::read_JSON_body(const Json* element)
 {
-    const Index new_q_heads  = read_json_index(element, "QueryHeads");
-    const Index new_kv_heads = read_json_index(element, "KeyValueHeads");
-    const Index new_head_dim = read_json_index(element, "HeadDim");
-    const float new_rope_theta  = read_json_float(element, "RopeTheta");
-    const float new_rms_epsilon = read_json_float(element, "RmsEpsilon");
-
-    const bool new_use_qk_norm = read_json_bool(element, "QKNorm", true);
-
-    set(get_input_shape(), new_q_heads, new_kv_heads, new_head_dim,
-        new_rope_theta, new_rms_epsilon, new_use_qk_norm, get_label());
+    set(get_input_shape(), read_json_index(element, "QueryHeads"),
+        read_json_index(element, "KeyValueHeads"), read_json_index(element, "HeadDim"),
+        read_json_float(element, "RopeTheta"), read_json_float(element, "RmsEpsilon"),
+        read_json_bool(element, "QKNorm", true), get_label());
 }
 
 void GroupedQueryAttention::write_JSON_body(Json& json) const
 {
     json.set({
-        {"QueryHeads",    attention.q_heads},
-        {"KeyValueHeads", attention.kv_heads},
-        {"HeadDim",       attention.head_dim},
-        {"RopeTheta",     attention.rope_theta},
-        {"RmsEpsilon",    attention.rms_epsilon},
-        {"QKNorm",        attention.use_qk_norm}
+        {"QueryHeads",    q_heads},
+        {"KeyValueHeads", kv_heads},
+        {"HeadDim",       head_dim},
+        {"RopeTheta",     rope_theta},
+        {"RmsEpsilon",    rms_epsilon},
+        {"QKNorm",        use_qk_norm}
     });
 }
 

@@ -16,9 +16,12 @@
 #include "opennn/models/models.h"
 #include "opennn/core/statistics.h"
 #include "opennn/core/tensor_operations.h"
-#include "opennn/network/operators/tokenizer_operator.h"
+#include "opennn/core/text_tokenizer.h"
 #ifdef OPENNN_HAS_CUDA
-#include "opennn/core/cuda/kernel_attention.cuh"
+#include "opennn/network/kernel_sampling.cuh"
+#endif
+#ifndef OPENNN_NO_VISION
+#include "opennn/network/layers/grouped_query_attention_layer.h"
 #endif
 
 namespace opennn
@@ -29,16 +32,16 @@ namespace
 
 #ifdef OPENNN_HAS_CUDA
 
-void sample_logits_row(const TensorView& logits_row, float temperature, Index top_k, float top_p,
-                       unsigned long long seed, unsigned long long step,
+void sample_logits_row(const TensorView& logits_row, Index first_token, float temperature, Index top_k,
+                       float top_p, unsigned long long seed, unsigned long long step,
                        void* candidates_scratch, int* id_device, float* token_device)
 {
     throw_if(!logits_row.is_cuda() || !candidates_scratch || !id_device,
              "sample_logits_row: a GPU logits row, device scratch and a device id are required.");
 
     logits_row.dispatch([&]<typename T>() {
-        sample_logits_row_cuda<T>(to_int(logits_row.size()), temperature, to_int(top_k), top_p,
-                                  seed, step, logits_row.as<T>(),
+        sample_logits_row_cuda<T>(to_int(first_token), to_int(logits_row.size()), temperature, to_int(top_k),
+                                  top_p, seed, step, logits_row.as<T>(),
                                   static_cast<float2*>(candidates_scratch), id_device, token_device);
     });
 }
@@ -80,7 +83,7 @@ size_t complete_utf8_prefix_size(string_view text)
     return i;
 }
 
-vector<Index> encode_required(const TokenizerOperator& tokenizer,
+vector<Index> encode_required(const TextTokenizer& tokenizer,
                               string_view text,
                               const char* label)
 {
@@ -127,17 +130,11 @@ void top_k_partition(vector<pair<float, Index>>& values, Index top_k)
                                   descending_first);
 }
 
-struct SamplingWorkspace
-{
-    VectorR original;
-    vector<pair<float, Index>> ranked;
-    vector<char> keep;
-};
+}
 
-Index sample_token_with_workspace(VectorR& probabilities,
-                                  const SamplingConfig& sampling_config,
-                                  const vector<Index>& history,
-                                  SamplingWorkspace& workspace)
+Index sample_token(VectorR& probabilities,
+                   const SamplingConfig& sampling_config,
+                   const vector<Index>& history)
 {
     const Index vocabulary_size = probabilities.size();
     throw_if(vocabulary_size == 0,
@@ -145,11 +142,10 @@ Index sample_token_with_workspace(VectorR& probabilities,
 
     const SamplingConfig config = clamp_sampling(sampling_config);
 
-    VectorR& original = workspace.original;
-    vector<pair<float, Index>>& ranked = workspace.ranked;
-    vector<char>& keep = workspace.keep;
+    const VectorR original = probabilities;
+    vector<pair<float, Index>> ranked;
+    vector<char> keep;
 
-    original = probabilities;
     if (config.repetition_penalty != 1.0f)
         for (const Index token : history)
             if (token >= 0 && token < vocabulary_size)
@@ -222,16 +218,6 @@ Index sample_token_with_workspace(VectorR& probabilities,
     return vocabulary_size - 1;
 }
 
-}
-
-Index sample_token(VectorR& probabilities,
-                   const SamplingConfig& sampling_config,
-                   const vector<Index>& history)
-{
-    SamplingWorkspace workspace;
-    return sample_token_with_workspace(probabilities, sampling_config, history, workspace);
-}
-
 ChatTemplate::ChatTemplate(RenderPrompt prompt, MakeParserSpec parser, SamplingConfig direct,
                            optional<SamplingConfig> reasoning, ReasoningMode default_reasoning)
     : render_prompt(std::move(prompt)), make_parser_spec(std::move(parser)),
@@ -255,7 +241,7 @@ SamplingConfig ChatTemplate::default_sampling(ReasoningMode mode) const
     return resolve_reasoning_mode(mode) == ReasoningMode::Enabled ? *reasoning_sampling : direct_sampling;
 }
 
-static vector<Index> render_qwen3(const vector<ChatMessage>& messages, ReasoningMode mode, const TokenizerOperator& tokenizer)
+static vector<Index> render_qwen3(const vector<ChatMessage>& messages, ReasoningMode mode, const TextTokenizer& tokenizer)
 {
     string prompt;
     for (const ChatMessage& message : messages)
@@ -275,7 +261,7 @@ static vector<Index> render_qwen3(const vector<ChatMessage>& messages, Reasoning
     return encode_required(tokenizer, prompt, "chat prompt");
 }
 
-static GenerationParserSpec qwen3_parser_spec(ReasoningMode mode, const TokenizerOperator& tokenizer)
+static GenerationParserSpec qwen3_parser_spec(ReasoningMode mode, const TextTokenizer& tokenizer)
 {
     GenerationParserSpec parser;
     parser.initial_channel = mode == ReasoningMode::Enabled
@@ -297,7 +283,7 @@ ChatTemplate ChatTemplate::qwen3()
 }
 
 GenerationParser::GenerationParser(
-    const TokenizerOperator& new_tokenizer,
+    const TextTokenizer& new_tokenizer,
     const GenerationParserSpec& new_spec)
     : tokenizer(&new_tokenizer),
       spec(new_spec),
@@ -452,15 +438,31 @@ void GenerationParser::emit_stable_delta(const GenerationChannel output_channel,
 namespace
 {
 
+// Whether a sampler may draw token 0, the padding id. Chat-template sessions
+// never do. Transformer and TextGenerationNetwork sessions may: their loops
+// count a drawn padding token as a control token, and the
+// sequence-to-sequence loop feeds it back as the next decoder input. Apart
+// from that they sample like the others: the repetition penalty divides
+// positive logits and multiplies negative ones, and the draws come from the
+// seed given when the session is built. The GPU sampler starts its candidates
+// at the first token a session may draw.
+enum class PaddingToken
+{
+    Excluded,
+    Sampled
+};
+
 class DecoderSampler
 {
 public:
     DecoderSampler(Index new_output_vocabulary,
                    Index new_sample_vocabulary,
                    unsigned long long new_seed,
-                   Buffer* new_token_device)
+                   Buffer* new_token_device,
+                   PaddingToken padding)
         : output_vocabulary(new_output_vocabulary),
           vocabulary(new_sample_vocabulary),
+          first_token(padding == PaddingToken::Sampled ? 0 : 1),
           generator(new_seed)
 #ifdef OPENNN_HAS_CUDA
           , seed(new_seed),
@@ -503,6 +505,7 @@ public:
 
 #ifdef OPENNN_HAS_CUDA
         const bool fast_gpu = output.is_cuda()
+            && vocabulary <= LOGITS_SAMPLE_CAPACITY
             && config.repetition_penalty == 1.0f
             && (config.temperature == 0.0f
                 || (config.top_k > 0 && config.top_k <= 32));
@@ -515,6 +518,7 @@ public:
             const TensorView row_view(row, {vocabulary},
                                       output.get_type(), Device::CUDA);
             sample_logits_row(row_view,
+                              first_token,
                               config.temperature,
                               config.temperature == 0.0f ? 1 : config.top_k,
                               config.top_p,
@@ -616,11 +620,11 @@ private:
                       const vector<Index>& history)
     {
         adjusted = logits;
-        adjusted[0] = NEG_INFINITY;
+        if (first_token > 0) adjusted[0] = NEG_INFINITY;
 
         if (config.repetition_penalty != 1.0f)
             for (const Index token : history)
-                if (token > 0 && token < vocabulary)
+                if (token >= first_token && token < vocabulary)
                 {
                     float& value = adjusted[size_t(token)];
                     value = value < 0.0f
@@ -633,9 +637,35 @@ private:
                                   max_element(adjusted.begin(),
                                               adjusted.end())));
 
+        const bool uses_top_p = config.top_p > 0.0f && config.top_p < 1.0f;
+
+        // Without top-k or top-p every token is a candidate, so the draw walks
+        // the softmax weights in token order and needs no sort.
+        if (config.top_k == 0 && !uses_top_p)
+        {
+            const auto first = adjusted.begin() + first_token;
+            const float maximum = *max_element(first, adjusted.end());
+            transform(first, adjusted.end(), first,
+                      [&](float logit) { return exp((logit - maximum) / config.temperature); });
+            const double draw =
+                uniform_real_distribution<double>(0.0, accumulate(first, adjusted.end(), 0.0))(generator);
+
+            // A token of zero weight leaves the sum as it was, so it never
+            // takes the draw.
+            double cumulative = 0.0;
+            for (Index token = first_token; token < vocabulary; ++token)
+            {
+                cumulative += adjusted[size_t(token)];
+                if (draw < cumulative) return token;
+            }
+
+            // Only rounding brings the draw up to the sum.
+            return Index(distance(adjusted.begin(), max_element(first, adjusted.end())));
+        }
+
         candidates.clear();
-        candidates.reserve(size_t(vocabulary - 1));
-        for (Index token = 1; token < vocabulary; ++token)
+        candidates.reserve(size_t(vocabulary - first_token));
+        for (Index token = first_token; token < vocabulary; ++token)
             candidates.push_back({
                 adjusted[size_t(token)] / config.temperature,
                 token
@@ -664,7 +694,7 @@ private:
         }
 
         double kept_probability = 1.0;
-        if (config.top_p > 0.0f && config.top_p < 1.0f)
+        if (uses_top_p)
         {
             double cumulative = 0.0;
             size_t keep = 0;
@@ -691,6 +721,7 @@ private:
 
     Index output_vocabulary = 0;
     Index vocabulary = 0;
+    Index first_token = 1;
     mt19937_64 generator;
 #ifdef OPENNN_HAS_CUDA
     unsigned long long seed = 0;
@@ -764,8 +795,8 @@ struct ClassicGenerationState
     ClassicSessionKind kind;
     Transformer* transformer = nullptr;
     TextGenerationNetwork* decoder = nullptr;
-    const TokenizerOperator* input_tokenizer = nullptr;
-    const TokenizerOperator* output_tokenizer = nullptr;
+    const TextTokenizer* input_tokenizer = nullptr;
+    const TextTokenizer* output_tokenizer = nullptr;
 
     Buffer arena{Device::CUDA};
     TensorView source_device;
@@ -776,10 +807,9 @@ struct ClassicGenerationState
     Tensor2 source;
     Tensor2 target;
     vector<Index> history;
-    VectorR distribution;
-    SamplingWorkspace sampling_workspace;
-    vector<uint16_t> bf16_staging;
+    unique_ptr<DecoderSampler> sampler;
 
+    Index vocabulary = 0;
     Index input_length = 0;
     Index sequence_length = 0;
     Index encoder_embedding = -1;
@@ -830,10 +860,15 @@ void allocate_classic_buffers(ClassicGenerationState& state,
     state.target = Tensor2(batch_size, state.sequence_length);
     state.history.reserve(size_t(state.sequence_length));
 
-    const Index vocabulary =
+    // Classic sessions draw from the whole output row. They take no seed, so
+    // the global generator draws one: set_seed before building a session
+    // reproduces its samples, and sessions built after one another differ.
+    state.vocabulary =
         network.get_layers().back()->get_output_shape().back();
-    state.distribution = VectorR::Zero(vocabulary);
-    state.bf16_staging.assign(size_t(vocabulary), 0);
+    state.sampler = make_unique<DecoderSampler>(
+        state.vocabulary, state.vocabulary,
+        static_cast<unsigned long long>(random_integer(0, numeric_limits<Index>::max())),
+        nullptr, PaddingToken::Sampled);
 }
 
 unique_ptr<ClassicGenerationState>
@@ -932,61 +967,31 @@ void copy_classic_input(const TensorView& destination,
                        device::get_compute_stream());
 }
 
-// The text networks emit logits - the softmax is fused into CrossEntropyError3d - so the
-// distribution the sampler works on has to be normalized here. sample_token_with_workspace
-// genuinely needs probabilities: it divides by a repetition penalty, raises to 1/temperature
-// and accumulates a top-p mass, none of which mean anything on raw logits.
-//
-// The GPU fast path in generate() does not come through here; sample_logits_row_cuda takes
-// logits directly and normalizes internally, so it needs no change.
-void softmax_in_place(VectorR& values, const Index count)
-{
-    if (count <= 0) return;
-
-    auto row = values.head(count).array();
-    const float maximum = row.maxCoeff();
-
-    row = (row - maximum).exp();
-    const float total = row.sum();
-    if (total > 0.0f) row /= total;
-}
-
-void read_classic_distribution(ClassicGenerationState& state,
-                               const Index position)
-{
-    const TensorView output = state.propagation->get_outputs();
-    const Index vocabulary = output.get_shape().back();
-    const Index offset = position * vocabulary;
-    const DeviceStream stream = device::get_compute_stream();
-
-    if (output.is_bf16())
-    {
-        device::copy_async(state.bf16_staging.data(),
-                           output.as<bfloat16>() + offset,
-                           vocabulary * Index(sizeof(uint16_t)),
-                           device::CopyKind::DeviceToHost,
-                           stream);
-        device::synchronize(stream);
-        ranges::transform(state.bf16_staging | views::take(vocabulary),
-                          state.distribution.data(), bfloat16_to_float_host);
-        softmax_in_place(state.distribution, vocabulary);
-        return;
-    }
-
-    throw_if(!output.is_fp32(),
-             "ChatSession: unsupported text output dtype.");
-    device::copy_async(state.distribution.data(),
-                       output.as<float>() + offset,
-                       vocabulary * Index(sizeof(float)),
-                       device::CopyKind::DeviceToHost,
-                       stream);
-    device::synchronize(stream);
-    softmax_in_place(state.distribution, vocabulary);
-}
-
 #endif
 
 }
+
+#ifdef OPENNN_HAS_CUDA
+
+// A replayed decode graph sees a new past length only through the device
+// position, which calculate_outputs_resident writes before each launch; every
+// host-side argument keeps its value from the capture. Decode is captured only
+// when every attention layer reads the past length from the device.
+static bool decode_graph_replays_correctly(const Network& network)
+{
+#ifdef OPENNN_NO_VISION
+    (void)network;
+    return true;
+#else
+    return ranges::all_of(network.get_layers(), [](const unique_ptr<Layer>& layer)
+    {
+        const auto* attention = dynamic_cast<const GroupedQueryAttention*>(layer.get());
+        return !attention || attention->decode_reads_device_length();
+    });
+#endif
+}
+
+#endif
 
 struct ChatSession::Impl
 {
@@ -998,7 +1003,7 @@ struct ChatSession::Impl
           context_length(new_network.get_decoder_sequence_length())
     {
         classic = make_sequence_to_sequence_state(new_network);
-        vocabulary = classic->distribution.size();
+        vocabulary = classic->vocabulary;
     }
 
     explicit Impl(TextGenerationNetwork& new_network)
@@ -1008,12 +1013,12 @@ struct ChatSession::Impl
           context_length(new_network.get_sequence_length())
     {
         classic = make_decoder_only_state(new_network);
-        vocabulary = classic->distribution.size();
+        vocabulary = classic->vocabulary;
     }
 #endif
 
     Impl(Network& new_network,
-         const TokenizerOperator& new_tokenizer,
+         const TextTokenizer& new_tokenizer,
          ChatTemplate new_template,
          unsigned long long new_seed)
         : network(&new_network),
@@ -1043,7 +1048,8 @@ struct ChatSession::Impl
             : new_seed;
         sampler = make_unique<DecoderSampler>(
             vocabulary, tokenizer->get_vocabulary_size(),
-            effective_seed, gpu ? &token_device : nullptr);
+            effective_seed, gpu ? &token_device : nullptr,
+            PaddingToken::Excluded);
         warm_up();
     }
 
@@ -1068,7 +1074,7 @@ struct ChatSession::Impl
                         .retained_output_layers = {}});
             decode.share_session_state_from(prefill);
             decode.set_active_sequence_length(1);
-            decode.set_cuda_graph(true);
+            decode.set_cuda_graph(decode_graph_replays_correctly(*network));
             const DeviceStream stream = device::get_compute_stream();
             prefill.stage_position(stream);
             decode.stage_position(stream);
@@ -1076,7 +1082,7 @@ struct ChatSession::Impl
                 TensorView(token_device.data(), {1, 1},
                            Type::FP32, Device::CUDA)
             };
-            prefill.reserve_kv_cache(prefill.get_sequence_capacity(), 0);
+            decode.reserve_kv_cache(prefill.get_sequence_capacity(), 0);
         }
 #endif
         execution_trimmed = false;
@@ -1195,8 +1201,7 @@ struct ChatSession::Impl
 
     void run_draft_decode(Index past)
     {
-        if (draft->prefill.reserve_kv_cache(past + 1, past))
-            draft->decode.reset_cuda_graph();
+        draft->decode.reserve_kv_cache(past + 1, past);
         draft->decode.past_length = past;
         draft->network->calculate_outputs_resident(
             draft->decode_inputs, draft->decode, false);
@@ -1207,8 +1212,7 @@ struct ChatSession::Impl
 #ifdef OPENNN_HAS_CUDA
         if (gpu)
         {
-            if (prefill.reserve_kv_cache(past + 1, past))
-                decode.reset_cuda_graph();
+            decode.reserve_kv_cache(past + 1, past);
             decode.past_length = past;
             network->calculate_outputs_resident(
                 decode_inputs, decode, false);
@@ -1222,7 +1226,7 @@ struct ChatSession::Impl
     }
 
     Network* network = nullptr;
-    const TokenizerOperator* tokenizer = nullptr;
+    const TextTokenizer* tokenizer = nullptr;
     optional<ChatTemplate> chat_template;
 #ifndef OPENNN_NO_VISION
     unique_ptr<ClassicGenerationState> classic;
@@ -1261,7 +1265,7 @@ ChatSession::ChatSession(TextGenerationNetwork& network)
 
 ChatSession::ChatSession(
     Network& network,
-    const TokenizerOperator& tokenizer,
+    const TextTokenizer& tokenizer,
     ChatTemplate chat_template,
     const unsigned long long seed)
     : impl(make_unique<Impl>(network, tokenizer,
@@ -1306,8 +1310,7 @@ void ChatSession::attach_draft_model(Network& draft_network, Index draft_tokens)
     const Index warm_past = min(ssize(impl->cached_tokens),
                                 impl->context_length - verify_capacity);
     impl->cached_tokens.resize(size_t(warm_past));
-    if (impl->prefill.reserve_kv_cache(warm_past + verify_capacity, warm_past))
-        impl->decode.reset_cuda_graph();
+    impl->decode.reserve_kv_cache(warm_past + verify_capacity, warm_past);
     auto draft = make_unique<Impl::SpeculativeDraft>();
     draft->network = &draft_network;
     draft->propose_count = draft_tokens;
@@ -1329,7 +1332,7 @@ void ChatSession::attach_draft_model(Network& draft_network, Index draft_tokens)
                        .retained_output_layers = {}});
     draft->decode.share_session_state_from(draft->prefill);
     draft->decode.set_active_sequence_length(1);
-    draft->decode.set_cuda_graph(true);
+    draft->decode.set_cuda_graph(decode_graph_replays_correctly(draft_network));
 
     draft->target_verify.set(
         1, impl->network, nullptr, ForwardPropagationMode::Inference,
@@ -1350,7 +1353,7 @@ void ChatSession::attach_draft_model(Network& draft_network, Index draft_tokens)
     };
     draft->sampler = make_unique<DecoderSampler>(
         impl->vocabulary, impl->tokenizer->get_vocabulary_size(),
-        1ull, &draft->token_device);
+        1ull, &draft->token_device, PaddingToken::Excluded);
     draft->proposals.reserve(size_t(draft_tokens));
 
     impl->draft = std::move(draft);
@@ -1359,7 +1362,7 @@ void ChatSession::attach_draft_model(Network& draft_network, Index draft_tokens)
     // allocated at the full context, and a reservation never shrinks it.
     const Index warmup_tokens =
         impl->draft->prefill.get_sequence_capacity();
-    impl->draft->prefill.reserve_kv_cache(warmup_tokens, 0);
+    impl->draft->decode.reserve_kv_cache(warmup_tokens, 0);
     fill_n(impl->token_window.begin(), size_t(warmup_tokens), 0.0f);
     impl->run_prefill(impl->draft->prefill, impl->draft->prefill_inputs,
                       *impl->draft->network, warmup_tokens, 0);
@@ -1399,10 +1402,8 @@ struct ClassicDecodeLoop
 
     Index sample_at(Index position)
     {
-        read_classic_distribution(state, position);
-        const Index next =
-            sample_token_with_workspace(state.distribution, sampling, state.history,
-                                        state.sampling_workspace);
+        const Index next = state.sampler->sample_row(
+            *state.propagation, position, sampling, state.history);
         ++response.generated_tokens;
         state.history.push_back(next);
         return next;
@@ -1442,8 +1443,8 @@ ChatResponse send_sequence_to_sequence(
     const ChatCallback& callback)
 {
     constexpr Index pad = 0;
-    constexpr Index start = TokenizerOperator::START_INDEX;
-    constexpr Index end = TokenizerOperator::END_INDEX;
+    constexpr Index start = TextTokenizer::START_INDEX;
+    constexpr Index end = TextTokenizer::END_INDEX;
     using Clock = chrono::steady_clock;
 
     state.target.setConstant(pad);
@@ -1634,11 +1635,9 @@ ChatResponse ChatSession::send(
     {
         const Index reserve = min(impl->context_length,
                                  ssize(prompt) + min(maximum_tokens, Index(256)));
-        if (impl->prefill.reserve_kv_cache(reserve, past))
-            impl->decode.reset_cuda_graph();
+        impl->decode.reserve_kv_cache(reserve, past);
         // The draft prefills the whole prompt from position 0 below.
-        if (speculative && impl->draft->prefill.reserve_kv_cache(reserve, 0))
-            impl->draft->decode.reset_cuda_graph();
+        if (speculative) impl->draft->decode.reserve_kv_cache(reserve, 0);
     }
 
     using Clock = chrono::steady_clock;
@@ -1761,8 +1760,7 @@ ChatResponse ChatSession::send(
             impl->token_window[0] = float(next);
             for (Index j = 0; j < propose; ++j)
                 impl->token_window[size_t(1 + j)] = float(proposals[size_t(j)]);
-            if (impl->prefill.reserve_kv_cache(cache_length + propose + 1, cache_length))
-                impl->decode.reset_cuda_graph();
+            impl->decode.reserve_kv_cache(cache_length + propose + 1, cache_length);
             ForwardPropagation& verification =
                 impl->run_target_verify(propose + 1, cache_length);
 

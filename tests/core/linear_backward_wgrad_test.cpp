@@ -14,6 +14,7 @@
 // uncleared destination, cannot pass by coincidence.
 
 #include "tests/common/pch.h"
+#include "tests/common/device_test_helpers.h"
 
 #include "opennn/core/device_backend.h"
 #include "opennn/core/tensor_operations.h"
@@ -26,52 +27,9 @@ namespace
 
 #ifdef OPENNN_HAS_CUDA
 
+using opennn_test::DeviceBlock;
+
 constexpr float poison = -123456.0f;
-
-// One device allocation holding a BF16 or FP32 copy of a host vector.
-struct DeviceTensor
-{
-    void* data = nullptr;
-    Index bytes = 0;
-    Type type = Type::FP32;
-
-    DeviceTensor(const vector<float>& host, Type new_type) : type(new_type)
-    {
-        const size_t element_bytes = type == Type::BF16 ? sizeof(uint16_t) : sizeof(float);
-        bytes = Index(host.size() * element_bytes);
-        data = device::allocate(Device::CUDA, bytes);
-
-        if (type == Type::BF16)
-        {
-            vector<uint16_t> staged(host.size());
-            for (size_t i = 0; i < host.size(); ++i)
-                staged[i] = float_to_bfloat16_host(host[i]);
-            device::copy_async(data, staged.data(), bytes, device::CopyKind::HostToDevice);
-        }
-        else
-            device::copy_async(data, host.data(), bytes, device::CopyKind::HostToDevice);
-
-        device::synchronize();
-    }
-
-    TensorView view(const Shape& shape) const
-    {
-        return TensorView(data, shape, type, Device::CUDA);
-    }
-
-    vector<float> to_host(Index size) const
-    {
-        vector<float> host(static_cast<size_t>(size), 0.0f);
-        copy_device_to_host_float(data, type, size, host.data(), device::get_compute_stream());
-        device::synchronize(device::get_compute_stream());
-        return host;
-    }
-
-    ~DeviceTensor() { device::deallocate(Device::CUDA, data, bytes); }
-
-    DeviceTensor(const DeviceTensor&) = delete;
-    DeviceTensor& operator=(const DeviceTensor&) = delete;
-};
 
 // Values representable in BF16, so the reference sums exactly the operands
 // the device reads.
@@ -108,12 +66,12 @@ void check_backward(Index rows, Index inputs, Index outputs, bool with_bias)
     const vector<float> weight_host = bf16_pattern(inputs * outputs, 5, 17, 0.0625f, -0.5f);
     const vector<float> delta_host = bf16_pattern(rows * outputs, 3, 29, 0.03125f, -0.4375f);
 
-    const DeviceTensor input(input_host, Type::BF16);
-    const DeviceTensor weights(weight_host, Type::BF16);
-    const DeviceTensor output_delta(delta_host, Type::BF16);
-    const DeviceTensor weight_gradient(vector<float>(static_cast<size_t>(inputs * outputs), poison), Type::FP32);
-    const DeviceTensor bias_gradient(vector<float>(static_cast<size_t>(outputs), poison), Type::FP32);
-    const DeviceTensor input_delta(vector<float>(static_cast<size_t>(rows * inputs), poison), Type::BF16);
+    const DeviceBlock input(input_host, Type::BF16);
+    const DeviceBlock weights(weight_host, Type::BF16);
+    const DeviceBlock output_delta(delta_host, Type::BF16);
+    const DeviceBlock weight_gradient(inputs * outputs, Type::FP32, poison);
+    const DeviceBlock bias_gradient(outputs, Type::FP32, poison);
+    const DeviceBlock input_delta(rows * inputs, Type::BF16, poison);
 
     TensorView input_delta_view = input_delta.view(Shape{rows, inputs});
     linear_backward(output_delta.view(Shape{rows, outputs}),
@@ -145,11 +103,11 @@ void check_backward(Index rows, Index inputs, Index outputs, bool with_bias)
     const string shape = "rows " + to_string(rows) + ", inputs " + to_string(inputs)
                        + ", outputs " + to_string(outputs) + (with_bias ? ", bias" : ", no bias");
 
-    expect_close(weight_gradient.to_host(inputs * outputs), expected_weight_gradient, "weight gradient", shape);
-    expect_close(input_delta.to_host(rows * inputs), expected_input_delta, "input delta", shape);
+    expect_close(weight_gradient.download(), expected_weight_gradient, "weight gradient", shape);
+    expect_close(input_delta.download(), expected_input_delta, "input delta", shape);
 
     if (with_bias)
-        expect_close(bias_gradient.to_host(outputs), expected_bias_gradient, "bias gradient", shape);
+        expect_close(bias_gradient.download(), expected_bias_gradient, "bias gradient", shape);
 }
 
 #endif

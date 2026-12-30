@@ -398,12 +398,11 @@ static bool calculate_activation_derivatives(const ActivationFunction activation
 }
 
 
-static const CombinationOperator* get_dense_combination(const Dense& dense)
+static const LinearProjection* get_dense_combination(const Dense& dense)
 {
-    if (dense.get_gated() || dense.get_batch_normalization() || dense.get_tied_weight().source
-     || dense.get_operators().empty()) return nullptr;
-    const auto* combination = dynamic_cast<const CombinationOperator*>(dense.get_operators().front());
-    if (!combination || combination->transposed_inference_active || combination->tied_transposed) return nullptr;
+    if (dense.get_gated() || dense.get_batch_normalization() || dense.get_tied_weight().source) return nullptr;
+    const auto* combination = &dense.get_projection();
+    if (combination->transposed_inference_active || combination->tied_transposed) return nullptr;
     const TensorView& weights = combination->weights;
     if (!weights.get_data() || !weights.is_fp32() || weights.get_device() != Device::CPU
      || weights.get_shape() != Shape{dense.get_inputs_number(), dense.get_outputs_number()}) return nullptr;
@@ -418,23 +417,18 @@ static bool calculate_scaling_derivatives(const Scaling& layer, VectorR& values,
 {
     const auto& scalers = layer.get_scalers();
     const auto& descriptives = layer.get_descriptives();
-    if (Index(scalers.size()) != values.size() || scalers.size() != descriptives.size()
-     || layer.get_operators().empty()) return false;
-    const auto* operation = dynamic_cast<const ScaleOperator*>(layer.get_operators().front());
-    if (!operation) return false;
+    if (Index(scalers.size()) != values.size() || scalers.size() != descriptives.size()) return false;
     derivatives.resize(values.size());
     for (Index i = 0; i < values.size(); i++)
     {
         const ScalerMethod scaler = scalers[size_t(i)];
         if (scaler == ScalerMethod::Logarithm) return false;
         const Descriptives& descriptive = descriptives[size_t(i)];
-        derivatives(i) = (layer.is_inverse() ? unscaling_affine : scaling_affine)
-            (scaler, descriptive, layer.get_min_range(), layer.get_max_range()).slope;
+        derivatives(i) = scaling_affine(layer.is_inverse(), scaler, descriptive,
+                                        layer.get_min_range(), layer.get_max_range()).slope;
     }
     TensorView buffer(values.data(), {1, values.size()}, Type::FP32, Device::CPU);
-    (layer.is_inverse() ? unscale : scale)(buffer, operation->minimums, operation->maximums,
-        operation->means, operation->standard_deviations, operation->scalers,
-        operation->min_range, operation->max_range, buffer);
+    layer.apply(buffer, buffer);
     return true;
 }
 
@@ -531,7 +525,7 @@ static MatrixR calculate_network_jacobian(const Network& network, const VectorR&
             jacobian.array().rowwise() *= derivatives[i].transpose().array();
         if (layer.get_type() == LayerType::Dense)
         {
-            const auto* combination = static_cast<const CombinationOperator*>(layer.get_operators().front());
+            const auto* combination = &static_cast<const Dense&>(layer).get_projection();
             jacobian = (jacobian*combination->weights.as_matrix().transpose()).eval();
         }
     }

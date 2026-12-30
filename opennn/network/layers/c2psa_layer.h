@@ -4,7 +4,6 @@
 #pragma once
 
 #include "opennn/network/layers/layer.h"
-#include "opennn/network/operators/c2psa_operator.h"
 
 namespace opennn
 {
@@ -22,25 +21,26 @@ public:
 
     void apply_input_shape(const Shape& new_input_shape) override { set(new_input_shape, label); }
 
+    vector<ParameterSlot> parameter_slots() override;
+    void set_parameters_random() override { set_parameters_glorot(); }
+    void set_parameters_glorot() override;
+
+    void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
+    void back_propagate(ForwardPropagation&, BackPropagation&, size_t) const override;
+
     vector<TensorSpec> get_forward_specs(Index) const override;
     vector<TensorSpec> get_backward_specs(Index) const override;
 
-    ForwardSlotKind get_forward_slot_kind(size_t slot) const override
-    {
-        return slot == C2PSAOperator::ForwardScratch
-            ? ForwardSlotKind::Transient
-            : ForwardSlotKind::Pooled;
-    }
+    // The backward reads the intermediate slots, never the output.
+    bool backward_uses_forward_output() const noexcept override { return false; }
 
 private:
 
-    C2PSAOperator c2psa;
-
-    using enum C2PSAOperator::Slot;
-
+    enum Forward {Input, Split, Query, Key, AttentionWeights, Value, Concatenated, ForwardScratch, Output};
     enum Backward {OutputDelta, InputDelta, BackwardScratch};
 
-    void configure_operator();
+    TensorView Wq, Wk, Wv, Wout;
+    TensorView dWq, dWk, dWv, dWout;
 };
 
 }

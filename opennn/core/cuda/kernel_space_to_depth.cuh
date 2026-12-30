@@ -8,37 +8,60 @@
 
 #include "opennn/core/cuda/kernel_common.cuh"
 
-// One pixel of space_to_depth_cuda's output (kernel_tensor.cuh), written four
-// values at a time; load(input_pixel, channel) reads the input as a float.
-template<typename T, typename Load>
-__device__ __forceinline__ void write_space_to_depth_pixel(const Index pixel,
-                                                           const int height, const int width, const int channels,
-                                                           const int pad_top, const int pad_left,
-                                                           const int out_height, const int out_width,
-                                                           const int out_channels,
-                                                           const Load& load, T* __restrict__ output)
+// The input and output shapes of space_to_depth_cuda (kernel_tensor.cuh).
+struct SpaceToDepthGeometry
 {
-    const Index image = pixel / (Index(out_height) * out_width);
-    const int position = int(pixel - image * out_height * out_width);
-    const int row = position / out_width;
-    const int column = position - row * out_width;
+    int height, width, channels;
+    int pad_top, pad_left;
+    int out_height, out_width, out_channels;
+};
 
-    for (int first = 0; first < out_channels; first += 4)
+// A thread's output pixels of space_to_depth_cuda, written four values at a
+// time; load(input_pixel, channel) reads the input as a float.
+template<typename T, typename Load>
+__device__ __forceinline__ void write_space_to_depth_pixels(const int pixels, const SpaceToDepthGeometry& g,
+                                                            const Load& load, T* __restrict__ output)
+{
+    for (const Index pixel : grid_stride(pixels))
     {
-        float values[4];
-        #pragma unroll
-        for (int k = 0; k < 4; ++k)
+        const Index image = pixel / (Index(g.out_height) * g.out_width);
+        const int position = int(pixel - image * g.out_height * g.out_width);
+        const int row = position / g.out_width;
+        const int column = position - row * g.out_width;
+
+        for (int first = 0; first < g.out_channels; first += 4)
         {
-            const int value = first + k;
-            const int block = value / channels;
-            const int y = 2 * row + block / 2 - pad_top;
-            const int x = 2 * column + block % 2 - pad_left;
-            values[k] = block < 4 && y >= 0 && y < height && x >= 0 && x < width
-                ? load((image * height + y) * width + x, value - block * channels)
-                : 0.0f;
+            float values[4];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k)
+            {
+                const int value = first + k;
+                const int block = value / g.channels;
+                const int y = 2 * row + block / 2 - g.pad_top;
+                const int x = 2 * column + block % 2 - g.pad_left;
+                values[k] = block < 4 && y >= 0 && y < g.height && x >= 0 && x < g.width
+                    ? load((image * g.height + y) * g.width + x, value - block * g.channels)
+                    : 0.0f;
+            }
+            VecIO<T, 4>::store_float(output + pixel * g.out_channels + first, values);
         }
-        VecIO<T, 4>::store_float(output + pixel * out_channels + first, values);
     }
+}
+
+// kernel(pixels, geometry, args...) over the images' output pixels, after the
+// check every space-to-depth layout needs.
+template<typename K, typename... Args>
+static void launch_space_to_depth(K kernel, const Index images, const Index height, const Index width,
+                                  const int channels, const Index pad_top, const Index pad_left,
+                                  const Index out_height, const Index out_width, const int out_channels,
+                                  Args... args)
+{
+    checked_host_condition(out_channels % 4 != 0 || out_channels < 4 * channels,
+                           "space-to-depth needs a multiple of four output channels, at least four times the input's.");
+    const SpaceToDepthGeometry geometry{checked_int(height), checked_int(width), channels,
+                                        checked_int(pad_top), checked_int(pad_left),
+                                        checked_int(out_height), checked_int(out_width), out_channels};
+    launch_elementwise_strided(images * out_height * out_width, kernel, geometry, args...);
 }
 
 #endif

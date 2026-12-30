@@ -778,20 +778,9 @@ void YoloDataset::setup_metadata(Index new_samples_number)
     cache_input_shape = input_shape;
     cache_image_record_bytes = image_record_bytes;
 
-    variables.assign(2, Variable());
-
-    Variable& image_variable = variables[0];
-    image_variable.name = "image";
-    image_variable.role = VariableRole::Input;
-    image_variable.type = VariableType::Numeric;
-    image_variable.scaler = ScalerMethod::None;
-    image_variable.features = input_shape.size();
-
-    Variable& target_variable = variables[1];
-    target_variable.name = "yolo_target";
-    target_variable.role = VariableRole::Target;
-    target_variable.type = VariableType::Numeric;
-    target_variable.scaler = ScalerMethod::None;
+    variables = {{"image", "Input", VariableType::Numeric, "None"},
+                 {"yolo_target", "Target", VariableType::Numeric, "None"}};
+    variables[0].features = input_shape.size();
     update_target_layout();
 
     sample_roles.assign(size_t(samples_number), SampleRole::Training);
@@ -856,16 +845,17 @@ void YoloDataset::from_JSON(const Json& document)
     const Json* source = require_json_field(yolo_element, "DataSource");
 
     AugmentationPolicy parsed_policy;
-    parsed_policy.enabled    = source->has("AugEnabled")    ? (read_json_index(source, "AugEnabled")    != 0) : false;
-    parsed_policy.jitter     = source->has("AugJitter")     ? read_json_float(source, "AugJitter")     : 0.2f;
-    parsed_policy.exposure   = source->has("AugExposure")   ? read_json_float(source, "AugExposure")   : 1.5f;
-    parsed_policy.saturation = source->has("AugSaturation") ? read_json_float(source, "AugSaturation") : 1.5f;
-    parsed_policy.hue        = source->has("AugHue")        ? read_json_float(source, "AugHue")        : 0.1f;
-    parsed_policy.flip       = source->has("AugFlip")       ? (read_json_index(source, "AugFlip")      != 0) : true;
-    parsed_policy.mosaic     = source->has("AugMosaic")     ? (read_json_index(source, "AugMosaic")    != 0) : false;
+    parsed_policy.enabled = read_json_index(source, "AugEnabled", parsed_policy.enabled) != 0;
+    parsed_policy.jitter = read_json_float(source, "AugJitter", parsed_policy.jitter);
+    parsed_policy.exposure = read_json_float(source, "AugExposure", parsed_policy.exposure);
+    parsed_policy.saturation = read_json_float(source, "AugSaturation", parsed_policy.saturation);
+    parsed_policy.hue = read_json_float(source, "AugHue", parsed_policy.hue);
+    parsed_policy.flip = read_json_index(source, "AugFlip", parsed_policy.flip) != 0;
+    parsed_policy.mosaic = read_json_index(source, "AugMosaic", parsed_policy.mosaic) != 0;
     parsed_policy.cutout_count = cutout_count_from_json(source);
-    parsed_policy.cutout_max_size_ratio = read_json_float(source, "AugCutoutMaxSizeRatio", 0.04f);
-    parsed_policy.factor = read_json_index(source, "AugFactor", 1);
+    parsed_policy.cutout_max_size_ratio = read_json_float(source, "AugCutoutMaxSizeRatio",
+                                                         parsed_policy.cutout_max_size_ratio);
+    parsed_policy.factor = read_json_index(source, "AugFactor", parsed_policy.factor);
 
     vector<Index> grid_sizes;
     vector<vector<array<float, 2>>> per_head_anchors;
@@ -876,7 +866,7 @@ void YoloDataset::from_JSON(const Json& document)
             per_head_anchors.push_back(anchors_from_json(&head));
         }
 
-    const string storage = source->has("StorageMode") ? read_json_string(source, "StorageMode") : "BinaryFile";
+    const string storage = read_json_string(source, "StorageMode", "BinaryFile");
 
     // set() rescans the folder and replaces the caches, so whatever the document
     // can be rejected for is checked first, on a dataset without samples.

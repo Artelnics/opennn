@@ -4,11 +4,16 @@
 #include "tests/common/pch.h"
 #include "tests/common/numerical_derivatives.h"
 
+#include "opennn/core/configuration.h"
+#include "opennn/core/device_backend.h"
 #include "opennn/core/json.h"
 #include "opennn/core/tensor_types.h"
 #include "opennn/network/layers/layer.h"
 #include "opennn/network/layers/dense_layer.h"
+#include "opennn/dataset/batch.h"
 #include "opennn/dataset/tabular_dataset.h"
+#include "opennn/network/back_propagation.h"
+#include "opennn/network/forward_propagation.h"
 #include "opennn/network/network.h"
 #include "opennn/training/loss.h"
 
@@ -233,3 +238,196 @@ TEST(Dense, BatchNormForwardOrGradient)
 
     EXPECT_LT(max_abs_diff / gradient_scale, type(1.0e-2));
 }
+
+#ifdef OPENNN_HAS_CUDA
+
+// The largest difference from reference, relative to its largest value or 1.
+template <typename Values>
+static float relative_difference(const Values& reference, const Values& other)
+{
+    return (reference - other).array().abs().maxCoeff() / max(1.0f, reference.array().abs().maxCoeff());
+}
+
+// The MSE gradient that one training step of a CUDA network applies, over the
+// training samples, and what became of the derivative of its first layer's ReLU.
+// A given between runs after that step, and a second step on the same
+// propagations gives the results instead.
+static pair<VectorR, ReluBackward> training_step_gradient(Network& network, Dataset& dataset,
+                                                          const function<void()>& between = {})
+{
+    Loss loss(&network, &dataset);
+    loss.set_error(Loss::Error::MeanSquaredError);
+
+    const Index samples_number = dataset.get_samples_number("Training");
+    Batch batch(samples_number, &dataset, network.get_config());
+    batch.fill(dataset.get_sample_indices("Training"), dataset.get_feature_selection());
+    batch.upload_to_device_batch_async(batch, device::get_transfer_stream());
+    batch.wait_h2d_complete();
+
+    ForwardPropagation forward_propagation(samples_number, &network);
+    BackPropagation back_propagation(samples_number, loss);
+    const auto step = [&]
+    {
+        network.forward_propagate(batch.get_inputs(), forward_propagation, ForwardPropagationMode::Training);
+        loss.back_propagate(batch, forward_propagation, back_propagation);
+    };
+    step();
+    if (between)
+    {
+        between();
+        step();
+    }
+    back_propagation.gradient.migrate_to(Device::CPU);
+
+    return {back_propagation.gradient.as_vector(), forward_propagation.relu_backward_by_layer[0]};
+}
+
+// A ReLU layer switched to Tanh after compile leaves the one-output layer after
+// it wired for the ReLU fusion until the next compile. The link no longer
+// holds, so the Tanh layer applies its own derivative and the step is that of
+// the network built with Tanh.
+TEST(Dense, ReluProducerSwitchedAfterCompileTrainsUnfusedGpu)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+    const ScopeExit reset_configuration([] { Configuration::instance().set(Device::CPU, Type::FP32); });
+
+    TabularDataset dataset(64, {4}, {1});
+    dataset.set_data_random();
+    dataset.set_sample_roles("Training");
+
+    // 256 hidden features: the one-output kernel takes them in fp32 and bf16.
+    const auto build = [](Network& network, const string& hidden)
+    {
+        network.add_layer(make_unique<opennn::Dense>(Shape{4}, Shape{256}, hidden));
+        network.add_layer(make_unique<opennn::Dense>(Shape{256}, Shape{1}, "Identity"));
+        network.compile();
+    };
+
+    for (const Type type : {Type::FP32, Type::BF16})
+    {
+        if (type == Type::BF16 && device::cuda_compute_capability() < 80) continue;
+        SCOPED_TRACE(type == Type::BF16 ? "bf16" : "fp32");
+        Configuration::instance().set(Device::CUDA, type);
+
+        Network switched;
+        build(switched, "ReLU");
+        auto& head = static_cast<opennn::Dense&>(*switched.get_layer(1));
+        ASSERT_TRUE(head.single_output_relu_fusion_wired());
+        // A new activation of the one-output layer keeps the link.
+        head.set_activation_function("Sigmoid");
+        head.set_activation_function("Identity");
+        ASSERT_TRUE(head.single_output_relu_fusion_wired());
+        switched.set_parameters_random();
+        const VectorR parameters = switched.get_parameters_map();
+        EXPECT_NE(training_step_gradient(switched, dataset).second, ReluBackward::Pending);
+
+        static_cast<opennn::Dense&>(*switched.get_layer(0)).set_activation_function("Tanh");
+        const auto [gradient, relu_backward] = training_step_gradient(switched, dataset);
+        EXPECT_EQ(relu_backward, ReluBackward::Pending);
+
+        Network built_with_tanh;
+        build(built_with_tanh, "Tanh");
+        built_with_tanh.set_parameters(parameters);
+        const VectorR expected = training_step_gradient(built_with_tanh, dataset).first;
+
+        ASSERT_EQ(gradient.size(), expected.size());
+        EXPECT_LT(relative_difference(expected, gradient), type == Type::BF16 ? 1.0e-2f : 1.0e-3f);
+    }
+}
+
+// A gate given to the one-output layer and taken away again drops its link
+// until the next compile, so the layer no longer sets its producer's ReLU
+// state. A propagation kept from a step that set it trains unfused next: the
+// producer's forward resets the state, and the gradient is the fused step's.
+TEST(Dense, KeptPropagationTrainsUnfusedOnceTheReluLinkIsDroppedGpu)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+    const ScopeExit reset_configuration([] { Configuration::instance().set(Device::CPU, Type::FP32); });
+
+    TabularDataset dataset(64, {4}, {1});
+    dataset.set_data_random();
+    dataset.set_sample_roles("Training");
+
+    for (const Type type : {Type::FP32, Type::BF16})
+    {
+        if (type == Type::BF16 && device::cuda_compute_capability() < 80) continue;
+        SCOPED_TRACE(type == Type::BF16 ? "bf16" : "fp32");
+        Configuration::instance().set(Device::CUDA, type);
+
+        Network network;
+        network.add_layer(make_unique<opennn::Dense>(Shape{4}, Shape{256}, "ReLU"));
+        network.add_layer(make_unique<opennn::Dense>(Shape{256}, Shape{1}, "Identity"));
+        network.compile();
+        network.set_parameters_random();
+        auto& head = static_cast<opennn::Dense&>(*network.get_layer(1));
+        ASSERT_TRUE(head.single_output_relu_fusion_wired());
+        const auto [expected, fused_relu_backward] = training_step_gradient(network, dataset);
+        ASSERT_NE(fused_relu_backward, ReluBackward::Pending);
+
+        const auto [gradient, relu_backward] = training_step_gradient(network, dataset, [&]
+        {
+            head.set_gated(true);
+            head.set_gated(false);
+        });
+        ASSERT_FALSE(head.single_output_relu_fusion_wired());
+        EXPECT_EQ(relu_backward, ReluBackward::Pending);
+        ASSERT_EQ(gradient.size(), expected.size());
+        EXPECT_LT(relative_difference(expected, gradient), type == Type::BF16 ? 1.0e-2f : 1.0e-3f);
+    }
+}
+
+// The GELU epilogue of the CUDA product adds a bias, so a layer without one
+// applies its GELU after the product and keeps that product for backward.
+TEST(Dense, GeluTanhWithoutBiasMatchesCpuGpu)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+    const ScopeExit reset_configuration([] { Configuration::instance().set(Device::CPU, Type::FP32); });
+    Configuration::instance().set(Device::CPU, Type::FP32);
+
+    // 32 outputs: CUDA fuses the GELU into the product where it can.
+    const auto build = [](Network& network)
+    {
+        auto dense = make_unique<opennn::Dense>(Shape{16}, Shape{32}, "GELUTanh");
+        dense->set_use_bias(false);
+        network.add_layer(std::move(dense));
+        network.compile();
+    };
+
+    MatrixR inputs(64, 16);
+    inputs.setRandom();
+
+    Network cpu_network;
+    build(cpu_network);
+    cpu_network.set_parameters_random();
+    const VectorR parameters = cpu_network.get_parameters_map();
+    const MatrixR expected = cpu_network.calculate_outputs(inputs);
+    TabularDataset dataset(64, {16}, {32});
+    dataset.set_data_random();
+    dataset.set_sample_roles("Training");
+    const auto gradient = [&](Network& network)
+    {
+        Loss loss(&network, &dataset);
+        loss.set_error(Loss::Error::MeanSquaredError);
+        return calculate_gradient(loss);
+    };
+    const VectorR expected_gradient = gradient(cpu_network);
+
+    for (const Type type : {Type::FP32, Type::BF16})
+    {
+        if (type == Type::BF16 && device::cuda_compute_capability() < 80) continue;
+        SCOPED_TRACE(type == Type::BF16 ? "bf16" : "fp32");
+        Configuration::instance().set(Device::CUDA, type);
+
+        Network network;
+        build(network);
+        network.set_parameters(parameters);
+        const MatrixR outputs = network.calculate_outputs(inputs);
+
+        ASSERT_EQ(outputs.rows(), expected.rows());
+        ASSERT_EQ(outputs.cols(), expected.cols());
+        EXPECT_LT(relative_difference(expected, outputs), type == Type::BF16 ? 3.0e-2f : 1.0e-3f);
+        EXPECT_LT(relative_difference(expected_gradient, gradient(network)), type == Type::BF16 ? 3.0e-2f : 1.0e-3f);
+    }
+}
+
+#endif

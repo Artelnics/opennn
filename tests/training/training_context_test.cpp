@@ -9,11 +9,13 @@
 
 #include "tests/common/pch.h"
 
+#include "opennn/dataset/batch.h"
 #include "opennn/dataset/tabular_dataset.h"
 #include "opennn/models/models.h"
 #include "opennn/training/loss.h"
 #include "opennn/training/optimizer.h"
 #include "opennn/training/training_context.h"
+#include "tests/common/numerical_derivatives.h"
 
 using namespace opennn;
 
@@ -128,6 +130,14 @@ protected:
 };
 
 
+TEST(TrainingContextInputs, EncoderTokenizerCanFollowTrainableDecoderEmbedding)
+{
+    Transformer model(5, 4, 8, 8, 8, 2, 16, 1);
+    Loss loss(&model);
+    loss.set_error(Loss::Error::CrossEntropy3d);
+    EXPECT_NO_THROW(TrainingContext(2, loss));
+}
+
 TEST_F(TrainingContextTest, AStandaloneContextOwnsItsArena)
 {
     const TrainingContext context(8, *loss);
@@ -209,12 +219,99 @@ TEST_F(TrainingContextTest, JointGradientSlicesLiveInsideTheTrainingArena)
 }
 
 
-// Without an explicit cap, cuDNN plans convolutions under one process-wide
-// workspace cap taken from a propagation's largest layer, at their first pass.
-// The optimizer builds the validation pass right after the training context,
-// often for fewer samples; that pass must not shrink the cap the training
-// convolutions are planned under.
-TEST_F(TrainingContextTest, ValidationPassKeepsTheTrainingWorkspaceCap)
+TEST_F(TrainingContextTest, AlternatingGradientLayoutsWriteOnlyToTheActiveContext)
+{
+    network->compile(Device::CPU);
+    network->set_parameters(VectorR::Constant(network->get_parameters_buffer_size(), 0.125f));
+    dataset->set_data_constant(1.0f);
+    const VectorR expected = calculate_gradient(*loss);
+    ASSERT_GT(expected.norm(), 0.0f);
+
+    TrainingContext joint(samples_number, *loss, false, nullptr, true);
+    TrainingContext tail(3, *loss, false, &joint);
+    TrainingContext contiguous(samples_number, *loss);
+    ASSERT_TRUE(joint.backward.has_joint_gradient_arena());
+    ASSERT_TRUE(tail.backward.has_joint_gradient_arena());
+    ASSERT_EQ(joint.forward.arena.data(), tail.forward.arena.data());
+
+    // All samples are identical, so the mean gradient is independent of batch size.
+    for (TrainingContext* active : {&joint, &tail, &joint, &contiguous, &joint})
+    {
+        auto indices = dataset->get_sample_indices("Training");
+        indices.resize(size_t(active->backward.batch_size));
+        Batch batch(active->backward.batch_size, dataset.get(), network->get_config());
+        batch.fill(indices, dataset->get_feature_selection());
+        const auto& inactive = active == &contiguous ? joint.backward : contiguous.backward;
+        for (const auto& slice : active->backward.get_gradient_slices())
+            slice.values.as_vector().setZero();
+        for (const auto& slice : inactive.get_gradient_slices())
+            slice.values.as_vector().setZero();
+
+        network->forward_propagate(batch.get_inputs(), active->forward, ForwardPropagationMode::Training);
+        loss->back_propagate(batch, active->forward, active->backward);
+
+        for (const auto& slice : active->backward.get_gradient_slices())
+            EXPECT_TRUE(slice.values.as_vector().isApprox(expected.segment(slice.parameter_offset, slice.values.size())));
+        for (const auto& slice : inactive.get_gradient_slices())
+            EXPECT_TRUE(slice.values.as_vector().isZero(0.0f));
+    }
+}
+
+
+// The output Unscaling and Clamping of an approximation network are read by
+// neither the loss nor the backward: a training or validation pass plans no
+// slots for them and stops before them, and computes the same error and gradient.
+TEST_F(TrainingContextTest, APassForTheLossStopsAtTheLastLayerItReads)
+{
+    network->set_parameters_random();
+    const Index last_read = network->get_last_trainable_layer_index();
+    ASSERT_EQ(loss->get_last_read_layer_index(), last_read);
+    ASSERT_LT(last_read + 1, network->get_layers_number());
+
+    TrainingContext context(samples_number, *loss);
+    ForwardPropagation validation(samples_number, network.get(), ForwardPropagationMode::Inference,
+                                  {.retained_output_layers = {last_read}}, false, last_read);
+    for (const ForwardPropagation* propagation : {&context.forward, &validation})
+    {
+        EXPECT_EQ(propagation->get_execution_end_layer(), last_read);
+        for (Index layer = last_read + 1; layer < network->get_layers_number(); ++layer)
+            EXPECT_TRUE(propagation->slots[size_t(layer)].empty()) << "layer " << layer;
+    }
+
+    Batch batch(samples_number, dataset.get(), network->get_config());
+    batch.fill(dataset->get_sample_indices("Training"), dataset->get_feature_selection());
+#ifdef OPENNN_HAS_CUDA
+    if (network->is_gpu())
+    {
+        batch.upload_to_device_batch_async(batch, device::get_transfer_stream());
+        batch.wait_h2d_complete();
+    }
+#endif
+
+    network->forward_propagate(batch.get_inputs(), validation, ForwardPropagationMode::Inference);
+    const float full_error = calculate_numerical_error(*loss);
+    const float tolerance = 1e-5f * max(1.0f, abs(full_error));
+    EXPECT_NEAR(loss->evaluate(batch, validation).error, full_error, tolerance);
+
+    network->forward_propagate(batch.get_inputs(), context.forward, ForwardPropagationMode::Training);
+    const auto result = loss->back_propagate(batch, context.forward, context.backward);
+    EXPECT_NEAR(result.error, full_error, tolerance);
+
+    context.backward.gradient.migrate_to(Device::CPU);
+    const VectorR stopped = context.backward.gradient.as_vector();
+    const VectorR full = calculate_gradient(*loss);
+    ASSERT_EQ(stopped.size(), full.size());
+    EXPECT_LE((stopped - full).cwiseAbs().maxCoeff(),
+              1e-5f * max(1.0f, full.cwiseAbs().maxCoeff()));
+}
+
+
+// Without a cap set for every plan, each propagation's cuDNN plans are built
+// under its own workspace cap, its largest layer's bytes, so a validation pass
+// for fewer samples than the training context has the smaller cap, and a cap
+// set for every plan wins over both. Which plans a pass builds under which cap
+// is in conv_workspace_cap_test.cpp.
+TEST_F(TrainingContextTest, EachPropagationPlansUnderItsOwnWorkspaceCap)
 {
     struct RestoreCap
     {
@@ -222,20 +319,30 @@ TEST_F(TrainingContextTest, ValidationPassKeepsTheTrainingWorkspaceCap)
     } restore;
     device::set_conv_workspace_cap(-1);
 
-    int64_t training_cap = 0;
+    TrainingContext context(samples_number, *loss);
+    const int64_t training_cap = context.forward.get_conv_workspace_cap();
+
+    ForwardPropagation validation;
+    validation.set(1, network.get(), &context.forward.arena, ForwardPropagationMode::Inference);
+    const int64_t validation_cap = validation.get_conv_workspace_cap();
+
+    EXPECT_GT(validation_cap, 0);
+    EXPECT_LT(validation_cap, training_cap);
+
+    EXPECT_EQ(device::conv_workspace_limit_bytes(training_cap), training_cap);
+    EXPECT_EQ(device::conv_workspace_limit_bytes(validation_cap), validation_cap);
+    EXPECT_EQ(device::conv_workspace_limit_bytes(), int64_t(256) << 20)
+        << "a plan built outside a propagation";
+
+    // A cap set for every plan wins over each propagation's own, no cap included.
+    for (const int64_t explicit_cap : {int64_t(16) << 20, int64_t(0)})
     {
-        TrainingContext context(samples_number, *loss);
-        training_cap = device::conv_workspace_limit_bytes();
-
-        ForwardPropagation validation;
-        validation.set(1, network.get(), &context.forward.arena,
-                       ForwardPropagationMode::Inference);
-
-        EXPECT_EQ(device::conv_workspace_limit_bytes(), training_cap)
-            << "the validation pass replaced the training pass's workspace cap";
+        device::set_conv_workspace_cap(explicit_cap);
+        EXPECT_EQ(device::conv_workspace_limit_bytes(training_cap), explicit_cap);
+        EXPECT_EQ(device::conv_workspace_limit_bytes(validation_cap), explicit_cap);
     }
 
-    // With no training pass alive, an inference pass sets its own.
-    const ForwardPropagation inference(1, network.get(), ForwardPropagationMode::Inference);
-    EXPECT_LT(device::conv_workspace_limit_bytes(), training_cap);
+    device::set_conv_workspace_cap(-1);
+    EXPECT_EQ(device::conv_workspace_limit_bytes(training_cap), training_cap);
+    EXPECT_EQ(device::conv_workspace_limit_bytes(validation_cap), validation_cap);
 }

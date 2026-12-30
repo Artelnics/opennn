@@ -34,50 +34,30 @@ void LevenbergMarquardt::set_damping_parameter_factor(const float factor)
     damping_parameter_factor = factor;
 }
 
-void LevenbergMarquardt::back_propagate(const Batch& batch,
-                                                  const ForwardPropagation& forward_propagation,
-                                                  BackPropagationLM& back_propagation_lm) const
+float LevenbergMarquardt::back_propagate(const Batch& batch, const ForwardPropagation& forward_propagation,
+                                         BackPropagationLM& back_propagation_lm) const
 {
-    if (batch.is_empty()) return;
+    if (batch.is_empty()) return 0.0f;
 
-    calculate_errors(batch, forward_propagation, back_propagation_lm);
+    const VectorMap output = forward_propagation.get_last_trainable_layer_outputs().as_vector();
+    const VectorMap target = batch.get_targets().as_vector();
+    VectorR& errors = back_propagation_lm.errors;
+    throw_if(output.size() != target.size() || output.size() != errors.size(),
+             "LevenbergMarquardt: outputs ({}), targets ({}) and errors ({}) sizes do not match. "
+             "The dataset target count does not match the network outputs.", output.size(), target.size(), errors.size());
 
+    errors.noalias() = output - target;
     compute_jacobian(batch, forward_propagation, back_propagation_lm);
 
     const MatrixR& J = back_propagation_lm.squared_errors_jacobian;
-    const VectorR& errors_vector = back_propagation_lm.errors;
-    const float factor = 2.0f / float(errors_vector.size());
+    const float factor = 2.0f / float(errors.size());
 
-    back_propagation_lm.gradient.noalias() = factor * J.transpose() * errors_vector;
+    back_propagation_lm.gradient.noalias() = factor * J.transpose() * errors;
     back_propagation_lm.hessian.noalias() = factor * J.transpose() * J;
 
-    const TensorView parameters(loss->get_network()->get_parameters_data(),
-                                {loss->get_network()->get_parameters_buffer_size()},
-                                Type::FP32,
-                                loss->get_network()->get_device());
-    back_propagation_lm.regularization = loss->calculate_regularization(parameters);
-
-    loss->add_regularization_gradient(TensorView(back_propagation_lm.gradient.data(),
-                                                 { back_propagation_lm.gradient.size() },
-                                                 Type::FP32,
-                                                 parameters.get_device()));
-
-    back_propagation_lm.loss = back_propagation_lm.error + back_propagation_lm.regularization;
-}
-
-void LevenbergMarquardt::calculate_errors(const Batch& batch,
-                                                   const ForwardPropagation& forward_propagation,
-                                                   BackPropagationLM& back_propagation_lm) const
-{
-    const VectorMap output = forward_propagation.get_last_trainable_layer_outputs().as_vector();
-    const VectorMap target = batch.get_targets().as_vector();
-
-    throw_if(output.size() != target.size() || output.size() != back_propagation_lm.errors.size(),
-             "LevenbergMarquardt: outputs ({}), targets ({}) and errors ({}) sizes do not match. The dataset target count does not match the network outputs.", output.size(), target.size(), back_propagation_lm.errors.size());
-
-    back_propagation_lm.errors.noalias() = output - target;
-    back_propagation_lm.error = back_propagation_lm.errors.squaredNorm()
-                              / float(back_propagation_lm.errors.size());
+    VectorR& gradient = back_propagation_lm.gradient;
+    loss->add_regularization_gradient(TensorView(gradient.data(), {gradient.size()}, Type::FP32, Device::CPU));
+    return errors.squaredNorm() / float(errors.size());
 }
 
 static void lm_activation_derivative(ActivationFunction activation_function, const MatrixMap& outputs, MatrixR& result)
@@ -238,69 +218,54 @@ TrainingResult LevenbergMarquardt::train()
              "Levenberg-Marquardt works only with MeanSquaredError or NormalizedSquaredError, not {}.",
              loss->get_name());
 
+    for (const unique_ptr<Layer>& layer : network->get_layers())
+        throw_if(!layer->get_is_trainable() && layer->get_parameters_number() > 0,
+                 "LevenbergMarquardt: layer '{}' is frozen; Levenberg-Marquardt updates every "
+                 "parameter, so unfreeze it or train with another optimizer.",
+                 layer->get_label());
+
     FullBatchContext context;
     prepare_full_batch_training(context, "Starting Levenberg-Marquardt training");
 
-    BackPropagationLM training_back_propagation_lm(context.training_samples_number, loss);
-
-    const Index parameters_number = network->get_parameters_buffer_size();
-
-    OptimizerData optimization_data;
+    BackPropagationLM backward(context.forward.batch_size, loss);
+    const Index n = network->get_parameters_buffer_size();
+    OptimizerData data;
     damping_parameter = initial_damping_parameter;
+    EpochReport report;
+    report.minimum_loss_decrease = minimum_loss_decrease;
+    report.progress_label = "Damping: ";
 
-    FullBatchHooks hooks;
-    hooks.minimum_loss_decrease = minimum_loss_decrease;
+    data.set({Shape{n}});
+    potential_parameters.resize(n);
 
-    hooks.setup_state = [&]
+    const auto train = [&](Index index, EpochReport& epoch)
     {
-        optimization_data.set({Shape{parameters_number}});
-        potential_parameters.resize(parameters_number);
+        const Batch& batch = *context.training_batch;
+        // The first epoch measures the initial weights. A step is needed only
+        // when the previous epoch passed all stopping checks.
+        if (index > 0) update_full_batch_parameters(batch, context.forward, backward, data, epoch.loss);
+        network->forward_propagate(batch.get_inputs(), context.forward, ForwardPropagationMode::Training);
+        epoch.training.error = back_propagate(batch, context.forward, backward);
+        epoch.loss = loss->regularized_loss(epoch.training.error);
+        epoch.progress_value = damping_parameter;
+        return epoch.training.error;
     };
-
-    hooks.train_step = [&]() -> FullBatchStep
+    const auto validation_error = [](const Batch& batch, const ForwardPropagation& forward)
     {
-        back_propagate(*context.training_batch,
-                       *context.training_forward_propagation,
-                       training_back_propagation_lm);
-
-        return {training_back_propagation_lm.error,
-                training_back_propagation_lm.error,
-                training_back_propagation_lm.loss};
-    };
-
-    hooks.validation_error = [&]
-    {
-        const VectorMap output = context.validation_forward_propagation
-            ->get_last_trainable_layer_outputs().as_vector();
-        const VectorMap target = context.validation_batch->get_targets().as_vector();
-
+        const VectorMap output = forward.get_last_trainable_layer_outputs().as_vector();
+        const VectorMap target = batch.get_targets().as_vector();
         throw_if(output.size() != target.size(),
                  "LevenbergMarquardt: validation outputs ({}) and targets ({}) sizes do not match.",
                  output.size(), target.size());
-
         return (output - target).squaredNorm() / float(output.size());
     };
 
-    hooks.display_extra = [&]
-    {
-        logging::info() << "Damping: " << damping_parameter << "\n";
-    };
-
-    hooks.post_step = [&]
-    {
-        update_full_batch_parameters(*context.training_batch,
-                                     *context.training_forward_propagation,
-                                     training_back_propagation_lm,
-                                     optimization_data);
-    };
-
-    return train_full_batch(context, hooks);
+    return train_full_batch(context, report, train, validation_error);
 }
 
-void LevenbergMarquardt::update_full_batch_parameters(const Batch& batch,
-                                                               ForwardPropagation& forward_propagation,
-                                                               BackPropagationLM& back_propagation_lm,
-                                                               OptimizerData& optimization_data)
+void LevenbergMarquardt::update_full_batch_parameters(const Batch& batch, ForwardPropagation& forward_propagation,
+                                                      const BackPropagationLM& back_propagation_lm,
+                                                      OptimizerData& optimization_data, float current_loss)
 {
     Network* network = loss->get_network();
     if (damping_parameter <= 0.0f)
@@ -317,15 +282,10 @@ void LevenbergMarquardt::update_full_batch_parameters(const Batch& batch,
         const VectorR residuals = forward_propagation.get_last_trainable_layer_outputs().as_vector()
                                 - batch.get_targets().as_vector();
         const float error = residuals.squaredNorm() / float(residuals.size());
-        const float penalty = loss->calculate_regularization(potential_parameters);
-        const float objective = error + penalty;
-        if (!std::isfinite(objective) || !(objective < back_propagation_lm.loss)) return false;
+        const float objective = error + loss->calculate_regularization(potential_parameters);
+        if (!std::isfinite(objective) || !(objective < current_loss)) return false;
 
         parameters = potential_parameters;
-        back_propagation_lm.errors = residuals;
-        back_propagation_lm.error = error;
-        back_propagation_lm.regularization = penalty;
-        back_propagation_lm.loss = objective;
         return true;
     };
 

@@ -124,68 +124,52 @@ float standard_deviation(const VectorR& vector)
     return sqrt(variance(vector));
 }
 
-float median(const VectorR& input_vector)
+static VectorR sorted_finite_values(const VectorR& data)
 {
-    VectorR valid = filter_missing_values(input_vector);
-    const Index size = valid.size();
+    VectorR values = filter_missing_values(data);
+    if (values.size() > 1) sort(values.data(), values.data() + values.size());
+    return values;
+}
 
-    if (size == 0) return QUIET_NAN;
+static float sorted_median(span<const float> values)
+{
+    if (values.empty()) return QUIET_NAN;
+    const size_t middle = values.size() / 2;
+    return values.size() % 2 ? values[middle] : (values[middle - 1] + values[middle]) / 2.0f;
+}
 
-    sort(valid.data(), valid.data() + size);
-
-    return (size % 2 == 0)
-        ? (valid(size/2 - 1) + valid(size/2)) / 2.0f
-        : valid(size/2);
+float median(const VectorR& data)
+{
+    const VectorR values = sorted_finite_values(data);
+    return sorted_median({values.data(), size_t(values.size())});
 }
 
 VectorR quartiles(const VectorR& data)
 {
-    VectorR valid_data = filter_missing_values(data);
-    const Index new_size = valid_data.size();
-
-    if (new_size == 0)
-        return VectorR::Constant(3, QUIET_NAN);
-
-    sort(valid_data.data(), valid_data.data() + new_size);
-
-    VectorR quartiles(3);
-
-    if (new_size == 1)
-        quartiles.setConstant(valid_data(0));
-    else if (new_size == 2)
-    {
-        const float v0 = valid_data(0);
-        const float v1 = valid_data(1);
-        quartiles(0) = v0 + 0.25f * (v1 - v0);
-        quartiles(1) = v0 + 0.50f * (v1 - v0);
-        quartiles(2) = v0 + 0.75f * (v1 - v0);
-    }
-    else if (new_size == 3)
-    {
-        quartiles(0) = (valid_data(0) + valid_data(1)) / 2.0f;
-        quartiles(1) = valid_data(1);
-        quartiles(2) = (valid_data(1) + valid_data(2)) / 2.0f;
-    }
-    else
-    {
-        const Index half_size = new_size / 2;
-
-        quartiles(0) = median(VectorR(valid_data.head(half_size)));
-        quartiles(1) = median(valid_data);
-        quartiles(2) = median(VectorR(valid_data.tail(half_size)));
-    }
-
-    return quartiles;
+    const BoxPlot plot = box_plot(data);
+    VectorR result(3);
+    result << plot.first_quartile, plot.median, plot.third_quartile;
+    return result;
 }
 
-BoxPlot box_plot(const VectorR& vector)
+BoxPlot box_plot(const VectorR& data)
 {
-    const VectorR valid = filter_missing_values(vector);
+    const VectorR sorted = sorted_finite_values(data);
+    const span<const float> values(sorted.data(), size_t(sorted.size()));
+    if (values.empty()) return {};
 
-    if (valid.size() == 0) return {};
+    const float low = values.front(), high = values.back();
+    if (values.size() == 1) return {low, low, low, low, low};
+    if (values.size() == 2)
+    {
+        const float range = high - low;
+        return {low, low + 0.25f * range, low + 0.5f * range, low + 0.75f * range, high};
+    }
 
-    const VectorR quartiles = opennn::quartiles(valid);
-    return {minimum(valid), quartiles(0), quartiles(1), quartiles(2), maximum(valid)};
+    // Only the three-point convention includes the middle value in both halves.
+    const size_t half = values.size() == 3 ? 2 : values.size() / 2;
+    return {low, sorted_median(values.first(half)), sorted_median(values),
+            sorted_median(values.last(half)), high};
 }
 
 BoxPlot box_plot(const VectorR& data, const vector<Index>& indices)
@@ -282,35 +266,25 @@ Histogram histogram_centered(const VectorR& values, float center, Index bins_num
     return Histogram{minimums, maximums, centers, frequencies};
 }
 
+static vector<Descriptives> column_descriptives(Index rows, Index columns, const auto& value)
+{
+    vector<Descriptives> result(size_t(columns), Descriptives{});
+    #pragma omp parallel for
+    for (Index j = 0; j < columns; ++j)
+        result[j] = accumulate_moments(rows, [&](Index i) { return value(i, j); }).descriptives();
+    return result;
+}
+
 vector<Descriptives> descriptives(const MatrixR& matrix)
 {
-    vector<Index> rows(size_t(matrix.rows()));
-    vector<Index> columns(size_t(matrix.cols()));
-    iota(rows.begin(), rows.end(), 0);
-    iota(columns.begin(), columns.end(), 0);
-
-    return descriptives(matrix, rows, columns);
+    return column_descriptives(matrix.rows(), matrix.cols(), matrix);
 }
 
 vector<Descriptives> descriptives(const MatrixR& matrix,
-                                  const vector<Index>& row_indices,
-                                  const vector<Index>& column_indices)
+                                  const vector<Index>& rows, const vector<Index>& columns)
 {
-    const Index row_indices_size = ssize(row_indices);
-    const Index column_indices_size = ssize(column_indices);
-
-    vector<Descriptives> descriptives_results(column_indices_size);
-
-    #pragma omp parallel for
-    for (Index j = 0; j < column_indices_size; ++j)
-    {
-        const Index column_index = column_indices[j];
-
-        descriptives_results[j] = accumulate_moments(row_indices_size,
-            [&](Index i) { return matrix(row_indices[i], column_index); }).descriptives();
-    }
-
-    return descriptives_results;
+    return column_descriptives(ssize(rows), ssize(columns),
+                               [&](Index i, Index j) { return matrix(rows[i], columns[j]); });
 }
 
 VectorR mean(const MatrixR& matrix)
@@ -418,15 +392,13 @@ VectorI calculate_rank(const VectorR& vector)
 
 VectorR filter_missing_values(const VectorR& x)
 {
-    vector<Index> valid;
-    valid.reserve(x.size());
-
+    VectorR result(x.size());
+    Index count = 0;
     for (Index i = 0; i < x.size(); ++i)
-        if (isfinite(x(i))) valid.push_back(i);
-
-    return x(valid);
+        if (isfinite(x(i))) result(count++) = x(i);
+    if (count != x.size()) result.conservativeResize(count);
+    return result;
 }
-
 
 vector<VectorI> nearest_neighbors(const MatrixR& distances, Index neighbors_number)
 {

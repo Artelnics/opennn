@@ -21,6 +21,82 @@ static constexpr Index CHAN    = 8;
 static constexpr Index TARGETS = 1;
 static constexpr Index SAMPLES = 3;
 
+static constexpr Index HALF_CHAN = CHAN / 2;
+
+TEST(C2PSA, QueryKeyValueAreHalfWidthAndTheOutputIsFull)
+{
+    C2PSA layer({H_GRID, W_GRID, CHAN});
+    const auto specs = layer.get_parameter_specs();
+
+    ASSERT_EQ(specs.size(), 4u);
+    for (size_t i = 0; i < 3; ++i)
+        EXPECT_EQ(specs[i].shape, (Shape{HALF_CHAN, HALF_CHAN}));
+    EXPECT_EQ(specs[3].shape, (Shape{CHAN, CHAN}));
+}
+
+TEST(C2PSA, NoChannelsMeansNoParameters)
+{
+    C2PSA layer({H_GRID, W_GRID, 0});
+    EXPECT_TRUE(layer.get_parameter_specs().empty());
+
+    layer.set_input_shape({H_GRID, W_GRID, CHAN});
+    EXPECT_EQ(layer.get_parameter_specs().size(), 4u);
+    layer.set_input_shape({});
+    EXPECT_TRUE(layer.get_parameter_specs().empty());
+}
+
+// Attention reads the first half of the channels and the rest passes through,
+// so an odd count would leave one channel to neither.
+TEST(C2PSA, OddChannelCountsAreRejected)
+{
+    const Shape odd{H_GRID, W_GRID, CHAN - 1};
+    EXPECT_ANY_THROW(C2PSA{odd});
+
+    C2PSA layer({H_GRID, W_GRID, CHAN});
+    EXPECT_ANY_THROW(layer.set_input_shape({H_GRID, W_GRID, 1}));
+}
+
+TEST(C2PSA, LinkParametersBindsQkvThenOutput)
+{
+    C2PSA layer({H_GRID, W_GRID, CHAN});
+    MatrixR weights[4];
+    vector<TensorView> views;
+    for (size_t i = 0; i < 4; ++i)
+    {
+        const Index width = i < 3 ? HALF_CHAN : CHAN;
+        weights[i].resize(width, width);
+        views.emplace_back(weights[i].data(), Shape{width, width});
+    }
+    layer.link_parameters(views);
+
+    const auto slots = layer.parameter_slots();
+    ASSERT_EQ(slots.size(), views.size());
+    for (size_t i = 0; i < slots.size(); ++i)
+    {
+        ASSERT_NE(slots[i].parameter, nullptr);
+        EXPECT_EQ(slots[i].parameter->get_data(), weights[i].data());
+    }
+}
+
+TEST(C2PSA, GlorotUsesTheHalfLimitForQkvAndTheFullOneForOutput)
+{
+    Network network;
+    network.add_layer(make_unique<C2PSA>(Shape{H_GRID, W_GRID, CHAN}));
+    network.compile();
+    network.set_parameters_glorot();
+
+    const auto& weights = network.get_layer(0)->get_parameter_views();
+    ASSERT_EQ(weights.size(), 4u);
+    for (size_t i = 0; i < weights.size(); ++i)
+    {
+        const Index width = i < 3 ? HALF_CHAN : CHAN;
+        const float limit = sqrt(6.0f / float(width + width));
+        const float maximum = weights[i].as_vector().cwiseAbs().maxCoeff();
+        EXPECT_GT(maximum, 0.0f);
+        EXPECT_LE(maximum, limit + 1.0e-5f);
+    }
+}
+
 struct C2PSANet
 {
     TabularDataset dataset{SAMPLES, Shape{H_GRID, W_GRID, CHAN}, Shape{TARGETS}};
@@ -69,6 +145,64 @@ TEST(C2PSA, CpuGradientMatchesNumerical)
     const float max_diff = (analytical - numerical).array().abs().maxCoeff();
     EXPECT_LT(max_diff, 1e-3f)
         << "Max element-wise diff (CPU): " << max_diff;
+}
+
+// The gradient is written once at setup and every backward pass overwrites
+// it, so a second pass over the same batch must leave what the first left.
+static void expect_repeated_backward_matches(Device device)
+{
+    Configuration::instance().set(device, Type::FP32);
+
+    C2PSANet net;
+    auto loss = net.make_loss();
+    Dataset& dataset = net.dataset;
+
+    Batch batch(SAMPLES, &net.dataset, net.network.get_config());
+    batch.fill(dataset.get_sample_indices("Training"), dataset.get_feature_selection());
+#ifdef OPENNN_HAS_CUDA
+    if (net.network.is_gpu())
+    {
+        batch.upload_to_device_batch_async(batch, device::get_transfer_stream());
+        batch.wait_h2d_complete();
+    }
+#endif
+
+    ForwardPropagation forward(SAMPLES, &net.network);
+    BackPropagation backward(SAMPLES, *loss);
+
+    const auto gradient = [&]
+    {
+        net.network.forward_propagate(batch.get_inputs(), forward, ForwardPropagationMode::Training);
+        loss->back_propagate(batch, forward, backward);
+
+        VectorR host(backward.gradient.byte_size() / Index(sizeof(float)));
+        device::copy_async(host.data(), backward.gradient.data(), backward.gradient.byte_size(),
+                           device::copy_kind(backward.gradient.get_device(), Device::CPU));
+        device::synchronize();
+        return host;
+    };
+
+    const VectorR first = gradient();
+    const VectorR second = gradient();
+
+    Configuration::instance().set(Device::CPU, Type::FP32);
+
+    const float largest = first.cwiseAbs().maxCoeff();
+    ASSERT_GT(largest, 0.0f);
+    EXPECT_LT((second - first).cwiseAbs().maxCoeff(), 1e-4f * largest);
+}
+
+TEST(C2PSA, CpuRepeatedBackwardLeavesTheSameGradient)
+{
+    expect_repeated_backward_matches(Device::CPU);
+}
+
+TEST(C2PSA, GpuRepeatedBackwardLeavesTheSameGradient)
+{
+    if (!opennn::device::has_cuda_device())
+        GTEST_SKIP() << "No CUDA device.";
+
+    expect_repeated_backward_matches(Device::CUDA);
 }
 
 TEST(C2PSA, GpuGradientMatchesNumerical)

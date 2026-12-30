@@ -126,7 +126,7 @@ TEST(YoloOverfit, SPPFGradientFlowsAndLossDecreases)
         net->add_layer(make_unique<Convolutional>(
             Shape{H, W, 4*ch}, Shape{1,1, 4*ch, ch}, "LeakyReLU", Shape{1,1}, "Same", BatchNormalization::Yes, "sppf_out"), {cat_idx});
         net->add_layer(make_unique<Convolutional>(
-            Shape{H, W, ch}, Shape{1,1, ch, logit_ch}, "Identity", Shape{1,1}, "Same", BatchNormalization::No, "logits"));
+            Shape{H, W, ch}, Shape{1,1, ch, logit_ch}, "Identity", Shape{H/grid, W/grid}, "Same", BatchNormalization::No, "logits"));
         net->add_layer(make_unique<Detection>(Shape{grid, grid, logit_ch}, anchors, "detection"));
 
         net->compile();
@@ -217,7 +217,7 @@ TEST(YoloOverfit, CSPGradientFlowsAndLossDecreases)
                                 feat, Shape{1, 1, ch, ch}, "LeakyReLU", Shape{1, 1}, "Same", BatchNormalization::Yes, "csp_merge"), {cat});
 
         net->add_layer(make_unique<Convolutional>(
-            feat, Shape{1, 1, ch, logit_ch}, "Identity", Shape{1, 1}, "Same", BatchNormalization::No, "logits"), {merge});
+            feat, Shape{1, 1, ch, logit_ch}, "Identity", Shape{H/grid, W/grid}, "Same", BatchNormalization::No, "logits"), {merge});
         net->add_layer(make_unique<Detection>(Shape{grid, grid, logit_ch}, anchors, "detection"));
 
         net->compile();

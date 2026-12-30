@@ -133,7 +133,7 @@ int main()
             targets(i, 0) = labels(testing_indices[size_t(i)]) >= 0.5f ? 0.0f : 1.0f;
 
         const MatrixI confusion = evaluation.calculate_confusion(targets, predictions);
-        const VectorR tests = evaluation.calculate_binary_classification_tests(targets, predictions);
+        const VectorR tests = evaluation.calculate_binary_classification_tests(confusion);
         const float area_under_curve = evaluation.calculate_area_under_curve(evaluation.calculate_roc_curve(targets, scores));
 
         cout << setprecision(7)
@@ -143,11 +143,11 @@ int main()
              << "Confusion matrix (rows: actual anomaly, normal; columns: predicted anomaly, normal):" << endl
              << confusion(0, 0) << ' ' << confusion(0, 1) << endl
              << confusion(1, 0) << ' ' << confusion(1, 1) << endl
-             << "Accuracy    : " << tests(0) << endl
-             << "Precision   : " << tests(4) << endl
-             << "Sensitivity : " << tests(2) << endl
-             << "Specificity : " << tests(3) << endl
-             << "F1 score    : " << tests(7) << endl
+             << "Accuracy    : " << tests(Evaluation::Accuracy) << endl
+             << "Precision   : " << tests(Evaluation::Precision) << endl
+             << "Sensitivity : " << tests(Evaluation::Sensitivity) << endl
+             << "Specificity : " << tests(Evaluation::Specificity) << endl
+             << "F1 score    : " << tests(Evaluation::F1Score) << endl
              << "ROC AUC     : " << area_under_curve << endl;
 
         cout << "Good bye!" << endl;

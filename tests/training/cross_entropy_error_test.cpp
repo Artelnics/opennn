@@ -5,6 +5,7 @@
 #include "opennn/core/random_utilities.h"
 #include "opennn/dataset/tabular_dataset.h"
 #include "tests/common/numerical_derivatives.h"
+#include "tests/common/device_test_helpers.h"
 
 #include "opennn/training/loss.h"
 #include "opennn/training/error_functions.h"
@@ -144,7 +145,7 @@ TEST(CrossEntropyError2d, CalculateError)
     ForwardPropagation forward_propagation(5, &network);
     network.forward_propagate(batch.get_inputs(), forward_propagation, ForwardPropagationMode::Inference);
 
-    const type error = loss.calculate_error(batch, forward_propagation).error;
+    const type error = loss.evaluate(batch, forward_propagation).error;
 
     EXPECT_FALSE(isnan(error));
     EXPECT_GE(error, type(0));
@@ -219,12 +220,13 @@ void expect_saturated_binary_logits(Device device_kind, Type precision)
     Network network;
     network.add_layer(make_unique<opennn::Dense>(Shape{1}, Shape{1}, "Sigmoid"));
     network.compile();
-    auto* combination = dynamic_cast<CombinationOperator*>(network.get_layer(0)->get_operators()[0]);
-    ASSERT_NE(combination, nullptr);
+    const auto* head = dynamic_cast<const opennn::Dense*>(network.get_layer(0).get());
+    ASSERT_NE(head, nullptr);
+    const auto* combination = &head->get_projection();
     {
         const Network::HostParametersGuard guard(network);
         combination->weights.as_vector().setOnes();
-        combination->bias.setZero();
+        combination->bias.as_vector().setZero();
         network.mark_parameters_changed();
     }
     Loss loss(&network, &dataset);
@@ -247,8 +249,8 @@ void expect_saturated_binary_logits(Device device_kind, Type precision)
     EXPECT_NEAR(probabilities[1], 1.0f, 1.0e-7f);
     EXPECT_EQ(probabilities[2], 0.0f);
     EXPECT_NEAR(probabilities[3], 1.0f, 1.0e-7f);
-    loss.back_propagate(batch, context.forward, context.backward);
-    EXPECT_NEAR(context.backward.metrics.loss_value, 510.0f, 1.0e-4f);
+    const float saturated_error = loss.back_propagate(batch, context.forward, context.backward).error;
+    EXPECT_NEAR(saturated_error, 510.0f, 1.0e-4f);
     EXPECT_NEAR(binary_loss_host_values(combination->weight_gradient)[0], 510.0f, 1.0e-4f);
     EXPECT_NEAR(binary_loss_host_values(combination->bias_gradient)[0], 0.0f, 1.0e-6f);
 
@@ -256,7 +258,7 @@ void expect_saturated_binary_logits(Device device_kind, Type precision)
     validation_policy.capture_binary_logits = true;
     ForwardPropagation validation(4, &network, ForwardPropagationMode::Inference, validation_policy);
     network.forward_propagate(batch.get_inputs(), validation, ForwardPropagationMode::Inference);
-    EXPECT_NEAR(loss.calculate_error(batch, validation).error, 510.0f, 1.0e-4f);
+    EXPECT_NEAR(loss.evaluate(batch, validation).error, 510.0f, 1.0e-4f);
 
     ForwardPropagation inference(4, &network, ForwardPropagationMode::Inference);
     EXPECT_TRUE(inference.binary_logits.empty());
@@ -271,18 +273,15 @@ void expect_saturated_binary_logits(Device device_kind, Type precision)
     EXPECT_EQ(tail.forward.binary_logits_storage.data(), context.forward.binary_logits_storage.data());
 
 #ifdef OPENNN_HAS_CUDA
-    if (device_kind == Device::CUDA)
-    {
-        Buffer metric(Device::CUDA);
-        metric.resize_bytes(sizeof(float), Device::CUDA);
-        metric.setZero();
+    const auto check_device_metrics = [&](float error, float gradient) {
+        if (device_kind != Device::CUDA) return;
+        const opennn_test::DeviceBlock sum(1, Type::FP32, 0.0f);
         network.forward_propagate(batch.get_inputs(), context.forward, ForwardPropagationMode::Training);
-        ASSERT_TRUE(loss.back_propagate_device_metrics(batch, context.forward, context.backward,
-            metric.as<float>(), nullptr));
-        EXPECT_NEAR(binary_loss_host_values(TensorView(metric.data(), {1}, Type::FP32, Device::CUDA))[0],
-            510.0f, 1.0e-4f);
-        EXPECT_NEAR(binary_loss_host_values(combination->weight_gradient)[0], 510.0f, 1.0e-4f);
-    }
+        ASSERT_TRUE(loss.accumulate_device_metrics(batch, context.forward, &context.backward, sum.as<float>()));
+        EXPECT_NEAR(sum.download()[0], error, error * 1.0e-5f);
+        EXPECT_FLOAT_EQ(binary_loss_host_values(combination->weight_gradient)[0], gradient);
+    };
+    check_device_metrics(saturated_error, 510.0f);
 #endif
 
     // Correct predictions must retain their tiny gradients after sigmoid
@@ -301,15 +300,41 @@ void expect_saturated_binary_logits(Device device_kind, Type precision)
         }
 #endif
         network.forward_propagate(batch.get_inputs(), context.forward, ForwardPropagationMode::Training);
-        loss.back_propagate(batch, context.forward, context.backward);
+        const float actual_loss = loss.back_propagate(batch, context.forward, context.backward).error;
         const float expected_loss = log1p(exp(-magnitude));
         const float expected_gradient = -magnitude / (1.0f + exp(magnitude));
         const float actual_gradient = binary_loss_host_values(combination->weight_gradient)[0];
-        EXPECT_NEAR(context.backward.metrics.loss_value, expected_loss, expected_loss * 1.0e-5f);
+        EXPECT_NEAR(actual_loss, expected_loss, expected_loss * 1.0e-5f);
         EXPECT_LT(actual_gradient, 0.0f);
         EXPECT_NEAR(actual_gradient, expected_gradient,
             abs(expected_gradient) * (precision == Type::BF16 ? 0.01f : 1.0e-5f));
+
+#ifdef OPENNN_HAS_CUDA
+        check_device_metrics(actual_loss, actual_gradient);
+#endif
     }
+
+#ifdef OPENNN_HAS_CUDA
+    if (device_kind != Device::CUDA) return;
+    // Cover the fused gradient, the separate grid and the cuBLAS fallback.
+    using opennn_test::DeviceBlock;
+    for (const Index count : {4096, 4097, 131073})
+    {
+        SCOPED_TRACE(count);
+        const DeviceBlock logits(count, precision, 8.0f), targets(count, Type::FP32, 1.0f);
+        const DeviceBlock terms(count + 1, Type::FP32, 0.0f), sum(1, Type::FP32, 0.0f);
+        const DeviceBlock gradient(count, precision, 1.0f);
+        const auto delta = gradient.view({count, 1});
+        binary_cross_entropy_logits_batch(logits.view({count, 1}), targets.view({count, 1}), &delta,
+                                          terms.as<float>(), sum.as<float>());
+        EXPECT_NEAR(sum.download()[0], log1p(exp(-8.0f)), 1.0e-8f);
+        const float expected = -1.0f / ((1.0f + exp(8.0f)) * float(count));
+        const auto values = gradient.download();
+        EXPECT_TRUE(std::all_of(values.begin(), values.end(), [&](float value) {
+            return abs(value - expected) <= abs(expected) * (precision == Type::BF16 ? 0.01f : 1.0e-5f);
+        }));
+    }
+#endif
 }
 }
 

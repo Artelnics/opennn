@@ -48,35 +48,36 @@ void TabularDataset::set(const Index new_samples_number,
     split_samples_random();
 }
 
-MatrixR TabularDataset::get_feature_data(const string& variable_role) const
+MatrixR TabularDataset::get_all_rows(const vector<Index>& features) const
 {
+    if (storage_mode != StorageMode::BinaryFile && !features.empty() && is_contiguous(features))
+        return data.middleCols(features.front(), ssize(features));
+
     vector<Index> indices(get_samples_number());
     iota(indices.begin(), indices.end(), 0);
+    return get_data_from_indices(indices, features);
+}
 
-    return get_data_from_indices(indices, get_feature_indices(variable_role));
+MatrixR TabularDataset::get_feature_data(const string& variable_role) const
+{
+    return get_all_rows(get_feature_indices(variable_role));
 }
 
 MatrixR TabularDataset::get_data_from_indices(const vector<Index>& sample_indices, const vector<Index>& feature_indices) const
 {
-    MatrixR this_data(sample_indices.size(), feature_indices.size());
-    fill_tensor_data(data, sample_indices, feature_indices, span<float>(this_data.data(), static_cast<size_t>(this_data.size())));
-    return this_data;
+    MatrixR result(ssize(sample_indices), ssize(feature_indices));
+    fill_features(sample_indices, feature_indices, result.data(), FillMode::Inference);
+    return result;
 }
 
 MatrixR TabularDataset::get_variable_data(Index variable_index) const
 {
-    const Index start_column = transform_reduce(variables.begin(), variables.begin() + variable_index,
-        Index(0), plus<>{}, [](const Variable& v) { return v.get_feature_count(); });
-    return data.block(0, start_column, data.rows(), variables[variable_index].get_feature_count());
+    return get_all_rows(get_feature_indices(variable_index));
 }
 
 MatrixR TabularDataset::get_variable_data(Index variable_index, const vector<Index>& row_indices) const
 {
-    const vector<Index> feature_indices = get_feature_indices(variable_index);
-    MatrixR variable_data(row_indices.size(), feature_indices.size());
-    fill_tensor_data(data, row_indices, feature_indices,
-                     span<float>(variable_data.data(), size_t(variable_data.size())));
-    return variable_data;
+    return get_data_from_indices(row_indices, get_feature_indices(variable_index));
 }
 
 bool TabularDataset::has_nan() const
@@ -364,9 +365,7 @@ void TabularDataset::fill_features(const vector<Index>& sample_indices, const ve
     if (storage_mode == StorageMode::BinaryFile)
         fill_from_binary_cache(sample_indices, feature_indices, output, column_contiguity);
     else
-        fill_tensor_data(data, sample_indices, feature_indices,
-                         span<float>(output, size_t(ssize(sample_indices) * ssize(feature_indices))),
-                         column_contiguity);
+        fill_matrix(sample_indices, feature_indices, output, column_contiguity);
 
     if (mode != FillMode::Inference) apply_training_scaling(feature_indices, output, ssize(sample_indices));
 }
@@ -377,60 +376,16 @@ void TabularDataset::apply_training_scaling(const vector<Index>& feature_indices
 {
     if (training_transforms.empty() || !output) return;
 
-    const Index features_number = ssize(feature_indices);
-    const auto transform_of = [&](Index j) -> const TrainingTransform*
+    // One thread: this is a few microseconds per batch.
+    scale_rows(output, samples_number, ssize(feature_indices), false, [&](Index j)
     {
         const Index feature_index = feature_indices[size_t(j)];
-        return feature_index >= 0 && size_t(feature_index) < training_transforms.size()
-            ? &training_transforms[size_t(feature_index)] : nullptr;
-    };
-
-    // Affine columns go in chunks with their factors on the stack, so each row of a chunk is a
-    // contiguous, vectorized loop with the same operations as scale_value. Identity factors keep
-    // every bit, -0 included. One thread: this is a few microseconds per batch.
-    constexpr Index chunk = 64;
-
-    for (Index first = 0; first < features_number; first += chunk)
-    {
-        const Index width = min(chunk, features_number - first);
-        std::array<float, chunk> centers, divisors, multipliers, offsets;
-        bool affine = false;
-
-        for (Index j = 0; j < width; ++j)
-        {
-            const TrainingTransform* transform = transform_of(first + j);
-            const optional<scaling_detail::Factors> factors = transform ? transform->affine_factors() : nullopt;
-            const scaling_detail::Factors f = factors.value_or(scaling_detail::Factors{0.0f, 1.0f, 1.0f, -0.0f});
-            affine |= factors.has_value();
-            centers[size_t(j)] = f.center;
-            divisors[size_t(j)] = f.divisor;
-            multipliers[size_t(j)] = f.multiplier;
-            offsets[size_t(j)] = f.offset;
-        }
-
-        if (!affine) continue;
-
-        for (Index i = 0; i < samples_number; ++i)
-        {
-            float* const row = output + i * features_number + first;
-            for (Index j = 0; j < width; ++j)
-                row[j] = (row[j] - centers[size_t(j)]) / divisors[size_t(j)] * multipliers[size_t(j)] + offsets[size_t(j)];
-        }
-    }
-
-    // Logarithmic and constant columns keep the per-element transform.
-    for (Index j = 0; j < features_number; ++j)
-    {
-        const TrainingTransform* transform = transform_of(j);
-        if (!transform || !transform->configured || transform->scaler == ScalerMethod::None
-            || transform->affine_factors()) continue;
-
-        for (Index i = 0; i < samples_number; ++i)
-        {
-            float& value = output[i * features_number + j];
-            value = transform->apply(value);
-        }
-    }
+        if (feature_index < 0 || size_t(feature_index) >= training_transforms.size()) return ColumnScaler();
+        const TrainingTransform& transform = training_transforms[size_t(feature_index)];
+        return transform.configured
+            ? ColumnScaler(false, transform.scaler, transform.descriptives, transform.min_range, transform.max_range)
+            : ColumnScaler();
+    });
 }
 
 void TabularDataset::fill_inputs(const vector<Index>& sample_indices, const vector<Index>& input_indices,
@@ -438,8 +393,7 @@ void TabularDataset::fill_inputs(const vector<Index>& sample_indices, const vect
 {
     if (defer_input_scaling) mode = FillMode::Inference;
     if (is_forecasting())
-        fill_window_features(sample_indices, input_indices, input_data, 0, past_time_steps,
-                              false, mode, column_contiguity);
+        fill_window_features(sample_indices, input_indices, input_data, input_window(), mode, column_contiguity);
     else
         fill_features(sample_indices, input_indices, input_data, mode, column_contiguity);
 }
@@ -456,13 +410,11 @@ void TabularDataset::fill_targets(const vector<Index>& sample_indices, const vec
     if (!is_forecasting())
         return fill_features(sample_indices, target_indices, target_data, mode, column_contiguity);
 
-    const Index steps = multi_target ? future_time_steps : 1;
+    const auto window = target_window();
     throw_if(target_shape.size() != detail::checked_index_multiply(
-                 ssize(target_indices), steps, "Forecasting targets"),
+                 ssize(target_indices), window.steps, "Forecasting targets"),
              "TabularDataset target shape does not match the forecasting horizon.");
-    fill_window_features(sample_indices, target_indices, target_data,
-                          past_time_steps + (multi_target ? 0 : future_time_steps - 1),
-                          steps, multi_target, mode, column_contiguity);
+    fill_window_features(sample_indices, target_indices, target_data, window, mode, column_contiguity);
 }
 
 void TabularDataset::resize_data_from_JSON(Index samples_number)
@@ -852,11 +804,7 @@ vector<Descriptives> TabularDataset::calculate_feature_descriptives(const string
         if (sample_indices.empty() || input_feature_indices.empty())
             return vector<Descriptives>(input_feature_indices.size());
 
-        MatrixR block(ssize(sample_indices), ssize(input_feature_indices));
-
-        fill_from_binary_cache(sample_indices, input_feature_indices, block.data());
-
-        return descriptives(block);
+        return descriptives(get_data_from_indices(sample_indices, input_feature_indices));
     }
 
     return descriptives(data, sample_indices, input_feature_indices);
@@ -1379,8 +1327,9 @@ void TabularDataset::unuse_samples_with_missing_targets(const vector<Index>& sam
 {
     // A forecasting sample is a window start; its targets are the rows fill_targets reads.
     const Index rows_number = get_samples_number();
-    const Index first = is_forecasting() ? past_time_steps + (multi_target ? 0 : future_time_steps - 1) : 0;
-    const Index end = is_forecasting() ? past_time_steps + future_time_steps : 1;
+    const auto window = target_window();
+    const Index first = window.row_offset;
+    const Index end = first + window.steps;
     const vector<Index> missing_before = count_missing_rows(target_feature_indices);
 
     vector<Index> unused_samples;
@@ -1726,20 +1675,25 @@ Tensor3 TabularDataset::get_sequence_data(const string& sample_role, const strin
 
 void TabularDataset::fill_window_features(const vector<Index>& samples,
                                           const vector<Index>& features,
-                                          float* output, Index row_offset, Index steps,
-                                          bool feature_major, FillMode mode, ColumnContiguity column_contiguity) const
+                                          float* output, DeviceGather::Window window,
+                                          FillMode mode, ColumnContiguity column_contiguity) const
 {
     if (samples.empty() || features.empty()) return;
+    const Index row_offset = window.row_offset, steps = window.steps;
+    const bool feature_major = window.feature_major;
     const Index row_count = get_samples_number();
     const Index feature_count = ssize(features);
+    const Index columns = get_features_number();
     const Index values_per_sample = detail::checked_index_multiply(steps, feature_count, "Forecasting inputs");
     for (Index sample : samples)
         throw_if(sample < 0 || sample >= row_count, "Forecasting sample index is out of range.");
     for (Index feature : features)
-        throw_if(feature < 0 || feature >= get_features_number(), "Forecasting feature index is out of range.");
+        throw_if(feature < 0 || feature >= columns, "Forecasting feature index is out of range.");
 
-    const bool contiguous = resolve_column_contiguity(column_contiguity, features);
-    const bool direct = storage_mode != StorageMode::BinaryFile && contiguous && !feature_major;
+    if (column_contiguity == ColumnContiguity::Unknown)
+        column_contiguity = classify_column_contiguity(features);
+    const bool direct = storage_mode != StorageMode::BinaryFile
+                     && column_contiguity == ColumnContiguity::Contiguous && !feature_major;
     const auto fill_sample = [&](Index sample)
     {
         const Index available = row_count - samples[size_t(sample)];
@@ -1863,29 +1817,27 @@ void TabularDataset::fill_batch(Batch& batch,
              "TabularDataset batch shape is stale; recreate it after changing the dataset layout.");
     if (!is_forecasting())
     {
+        throw_if(ssize(features.inputs) > input_shape.size() || ssize(features.targets) > target_shape.size()
+                 || ssize(features.decoder) > decoder_shape.size(),
+                 "Selected columns exceed the tabular batch shape.");
         if (mode == FillMode::Inference && !training_transforms.empty())
             return fill_batch_host(batch, sample_indices, features, mode);
         return Dataset::fill_batch(batch, sample_indices, features, mode);
     }
-    const vector<Index>& input_indices = features.inputs;
-    const vector<Index>& target_indices = features.targets;
+    const auto inputs = input_window();
+    const auto targets = target_window();
 
-    throw_if(Index(sample_indices.size()) != batch.batch_size,
-             "fill_batch sample count does not match the batch size.");
-    throw_if((batch.input.shape != Shape{batch.batch_size, past_time_steps, ssize(input_indices)}
+    throw_if((batch.input.shape != Shape{batch.batch_size, inputs.steps, ssize(features.inputs)}
              || batch.target.shape != Shape{batch.batch_size,
-                 detail::checked_index_multiply(ssize(target_indices),
-                     multi_target ? future_time_steps : 1, "Forecasting targets")}),
+                 detail::checked_index_multiply(ssize(features.targets), targets.steps, "Forecasting targets")}),
              "TabularDataset batch shape does not match the forecasting window.");
 
     if ((mode != FillMode::Inference || training_transforms.empty())
         && can_device_gather(batch, features))
     {
-        // The windows fill_inputs and fill_targets read on the host.
         DeviceGather& gather = start_device_gather(batch, sample_indices, features);
-        gather.input_window = {0, past_time_steps, false};
-        gather.target_window = {past_time_steps + (multi_target ? 0 : future_time_steps - 1),
-                                multi_target ? future_time_steps : 1, multi_target};
+        gather.input_window = inputs;
+        gather.target_window = targets;
         return;
     }
 
@@ -1906,67 +1858,62 @@ pair<vector<Index>, Index> TabularDataset::correlation_lags(Index lags) const
     return {std::move(numeric), effective};
 }
 
+static VectorR temporal_series(const MatrixR& data, const Variable& variable, Index column)
+{
+    if (variable.get_feature_count() == 1) return data.col(column);
+
+    // Keep the original row-major ordering for grouped numeric variables.
+    return data.middleCols(column, variable.get_feature_count()).reshaped<Layout>().head(data.rows());
+}
+
 MatrixR TabularDataset::calculate_autocorrelations(const Index lags_number) const
 {
-    const auto [numeric_variable_indices, effective_lags_number] = correlation_lags(lags_number);
-    const Index numeric_variables_number = ssize(numeric_variable_indices);
+    const auto [numeric, lags] = correlation_lags(lags_number);
+    MatrixR result(ssize(numeric), lags);
 
-    MatrixR autocorrelations(numeric_variables_number, effective_lags_number);
-
-    for (Index i = 0; i < numeric_variables_number; ++i)
+    for (Index i = 0; i < ssize(numeric); ++i)
     {
-        const Index variable_index = numeric_variable_indices[i];
+        const Variable& variable = variables[numeric[i]];
+        if (display) logging::info() << "Calculating " << variable.name << " autocorrelations\n";
 
-        const MatrixR input_i = get_variable_data(variable_index);
-        if (display) logging::info() << "Calculating " << variables[variable_index].name << " autocorrelations" << "\n";
-
-        const Map<const VectorR> current_input_i(input_i.data(), input_i.rows());
-
-        autocorrelations.row(i) = opennn::autocorrelations(current_input_i, effective_lags_number).transpose();
+        const VectorR x = temporal_series(data, variable, get_feature_indices(numeric[i]).front());
+        result.row(i) = opennn::autocorrelations(x, lags).transpose();
     }
 
-    return autocorrelations;
+    return result;
 }
 
 Tensor3 TabularDataset::calculate_cross_correlations(const Index lags_number) const
 {
-    const auto [numeric_variable_indices, effective_lags_number] = correlation_lags(lags_number);
-    const Index numeric_variables_number = ssize(numeric_variable_indices);
+    const auto [numeric, lags] = correlation_lags(lags_number);
+    const Index count = ssize(numeric);
+    Tensor3 result(count, count, lags);
 
-    Tensor3 cross_correlations(numeric_variables_number,
-                               numeric_variables_number,
-                               effective_lags_number);
+    // Resolve each column once, keeping only the current pair of series in memory.
+    vector<Index> columns;
+    columns.reserve(numeric.size());
+    for (Index variable : numeric)
+        columns.push_back(get_feature_indices(variable).front());
 
-    VectorR cross_correlations_vector(effective_lags_number);
-
-    for (Index i = 0; i < numeric_variables_number; ++i)
+    for (Index i = 0; i < count; ++i)
     {
-        const Index variable_i = numeric_variable_indices[i];
+        const Variable& variable = variables[numeric[i]];
+        const VectorR x = temporal_series(data, variable, columns[i]);
+        if (display) logging::info() << "Calculating " << variable.name << " cross correlations:\n";
 
-        const MatrixR input_i = get_variable_data(variable_i);
-
-        if (display) logging::info() << "Calculating " << variables[variable_i].name << " cross correlations:" << "\n";
-
-        for (Index j = 0; j < numeric_variables_number; ++j)
+        for (Index j = 0; j < count; ++j)
         {
-            const Index variable_j = numeric_variable_indices[j];
+            const Variable& other = variables[numeric[j]];
+            if (display) logging::info() << "  vs. " << other.name << "\n";
 
-            const MatrixR input_j = get_variable_data(variable_j);
-
-            if (display) logging::info() << "  vs. " << variables[variable_j].name << "\n";
-
-            const Map<const VectorR> current_input_i(input_i.data(), input_i.rows());
-            const Map<const VectorR> current_input_j(input_j.data(), input_j.rows());
-
-            cross_correlations_vector =
-                opennn::cross_correlations(current_input_i, current_input_j, effective_lags_number);
-
-            for (Index k = 0; k < effective_lags_number; ++k)
-                cross_correlations(i, j, k) = cross_correlations_vector(k);
+            const VectorR values = i == j ? opennn::autocorrelations(x, lags)
+                : opennn::cross_correlations(x, temporal_series(data, other, columns[j]), lags);
+            for (Index k = 0; k < lags; ++k)
+                result(i, j, k) = values(k);
         }
     }
 
-    return cross_correlations;
+    return result;
 }
 
 }

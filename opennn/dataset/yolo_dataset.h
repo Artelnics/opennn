@@ -172,6 +172,7 @@ private:
 
     struct AugmentationBatch;
     AugmentationBatch prepare_augmentation_batch(const vector<Index>&, FillMode) const;
+    void encode_targets(const AugmentationBatch&, float*) const;
     span<const Index> get_mosaic_training_indices() const;
     void on_sample_roles_changed() noexcept override { mosaic_indices_valid = false; }
 

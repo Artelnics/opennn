@@ -71,7 +71,11 @@ TEST(YoloLossCheck, GradientMatchesFiniteDifferences)
 
         prediction[k] = original;
 
-        const float numerical = (error_forward - error_backward) / (2.0f * step);
+        // The objectness and sigmoid-class entries are gradients with respect to the logits,
+        // the central difference one with respect to the probability.
+        float numerical = (error_forward - error_backward) / (2.0f * step);
+        if (Index(k) % (5 + classes_number) >= 4)
+            numerical *= original * (1.0f - original);
         const float analytical = gradient[k];
         const float relative_error = std::abs(numerical - analytical)
                                    / (std::max(std::abs(numerical), std::abs(analytical)) + 1e-8f);
@@ -117,7 +121,7 @@ TEST(YoloLossCheck, ForwardMatchesExpectedValues)
                                  boxes_per_cell, classes_number, true, weights);
     };
 
-    // Objectness gradient mapped from the post-sigmoid confidence c to logit space.
+    // The objectness entry is the gradient with respect to the logit.
     const auto objectness_logit_gradient = [&](vector<float> prediction, vector<float> target)
     {
         vector<float> gradient(prediction.size(), 0.0f);
@@ -126,8 +130,7 @@ TEST(YoloLossCheck, ForwardMatchesExpectedValues)
         const TensorView gradient_view(gradient.data(), box_shape, Type::FP32);
         yolo_gradient_kernel(prediction_view, target_view, gradient_view,
                              boxes_per_cell, classes_number, true, 1.0f, weights);
-        const float confidence = prediction[4];
-        return gradient[4] * confidence * (1.0f - confidence);
+        return gradient[4];
     };
 
     // Case A: identical boxes, so the coordinate term vanishes.

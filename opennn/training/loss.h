@@ -85,7 +85,11 @@ public:
 
     void set_network(Network* new_network) { network = new_network; }
 
-    virtual void set_dataset(Dataset* new_dataset) { dataset = new_dataset; }
+    virtual void set_dataset(Dataset* new_dataset)
+    {
+        if (dataset != new_dataset) weighted_samples_number = 0;
+        dataset = new_dataset;
+    }
 
     string get_regularization_method() const { return regularization_to_string(regularization_method); }
     void set_regularization(const string& new_regularization_method) { regularization_method = string_to_regularization(new_regularization_method); }
@@ -102,35 +106,34 @@ public:
         Index active_tokens_count = 0;
     };
 
-    EvaluationResult calculate_error(const Batch&,
-                                     const ForwardPropagation&) const;
+    // Both passes return the batch error. Only back_propagate writes gradients.
+    EvaluationResult evaluate(const Batch&, const ForwardPropagation&) const;
+    EvaluationResult back_propagate(const Batch&, ForwardPropagation&, BackPropagation&) const;
 
     void set_error(const Error&);
     void set_error(const string&);
 
     Error get_error() const noexcept { return error; }
 
+    // The binary cross-entropy is computed from the sigmoid head's logits.
+    bool wants_binary_logits() const noexcept { return error == Error::CrossEntropy; }
+
     vector<Index> get_output_delta_layer_indices() const;
+
+    // The last layer a pass computing this loss runs: neither the loss nor the
+    // backward of a trainable layer reads any layer after it. -1 without one.
+    Index get_last_read_layer_index() const;
 
     bool output_delta_overwrites_outputs() const;
 
-    void back_propagate(const Batch&,
-                        ForwardPropagation&,
-                        BackPropagation&) const;
-
     bool supports_device_epoch_metrics() const;
+    // A null backward selects validation. Accumulate batch means, or raw
+    // CrossEntropy3d totals (loss, active tokens, hits) for the whole epoch.
+    bool accumulate_device_metrics(const Batch&, ForwardPropagation&, BackPropagation*,
+                                   float* error_sum, float* accuracy_sum = nullptr, double* token_sums = nullptr) const;
 
-    bool back_propagate_device_metrics(const Batch&,
-                                       ForwardPropagation&,
-                                       BackPropagation&,
-                                       float*,
-                                       float*) const;
-
-    bool calculate_error_device_metrics(const Batch&,
-                                        const ForwardPropagation&,
-                                        float*,
-                                        float*) const;
-
+    // Penalties and their gradients cover only the parameters of trainable layers.
+    float regularized_loss(float error) const;
     float calculate_regularization(const VectorR&) const;
     float calculate_regularization(const TensorView&) const;
 
@@ -152,6 +155,12 @@ public:
     void set_yolo_lambda_dfl(float v)       { yolo_lambda_dfl       = v; }
     void set_yolo_focal_gamma(float v)      { yolo_focal_gamma      = v; }
     void set_yolo_obj_focal_gamma(float v)  { yolo_obj_focal_gamma  = v; }
+    bool has_regularization() const noexcept
+    {
+        return regularization_method != Regularization::NoRegularization
+            && regularization_weight != 0.0f;
+    }
+
 protected:
 
     Error error = Error::MeanSquaredError;
@@ -162,6 +171,7 @@ protected:
     // read from JSON only last until the next training.
     float positives_weight = 1.0f;
     float negatives_weight = 1.0f;
+    // Number of training samples represented by the normalization coefficient.
     Index weighted_samples_number = 0;
     VectorR class_weights;
     mutable Buffer class_weights_device{Device::CUDA};
@@ -197,33 +207,17 @@ private:
         return device::is_cuda_build() && network && network->is_gpu();
     }
 
-    bool has_regularization() const noexcept
-    {
-        return regularization_method != Regularization::NoRegularization
-            && regularization_weight != 0.0f;
-    }
-
-    Index error_workspace_floats(const TensorView&) const;
     bool uses_binary_cross_entropy(const TensorView&) const;
     TensorView get_class_weights(const TensorView&) const;
-    float* ensure_error_workspace(Buffer&, const TensorView&,
-                                  Index batch_samples,
-                                  Index reduction_floats = 0) const;
-
-    float get_weighted_coefficient(const Batch& batch) const { return get_batch_scale(batch) / (normalization_coefficient + EPSILON); }
-
+    float* ensure_error_workspace(Buffer&, const TensorView& input, const TensorView* delta,
+                                  const float* error_sum) const;
     float get_batch_scale(const Batch&) const;
 
-    void calculate_layers_error_gradient(const Batch&,
-                                         ForwardPropagation&,
-                                         BackPropagation&) const;
-
-    void back_propagate_layers(ForwardPropagation&,
-                               BackPropagation&) const;
-
-    void calculate_output_deltas(const Batch&,
-                                 const ForwardPropagation&,
-                                 BackPropagation&) const;
+    // Only training requests output deltas. The token accumulator holds loss, count and hits.
+    bool evaluate(const Batch&, const ForwardPropagation&, EvaluationResult&, BackPropagation* = nullptr,
+                  float* error_sum = nullptr, float* accuracy_sum = nullptr, double* token_sums = nullptr) const;
+    bool evaluate_gradient(const Batch&, ForwardPropagation&, BackPropagation&, EvaluationResult&,
+                           float* error_sum = nullptr, float* accuracy_sum = nullptr, double* token_sums = nullptr) const;
 
 #ifndef OPENNN_NO_VISION
     EvaluationResult calculate_yolo(const ForwardPropagation&,
@@ -249,6 +243,12 @@ void yolo_gradient_kernel(const TensorView& output,
                           bool sigmoid_classes,
                           float inv_batch,
                           YoloLambdas lam);
+
+// The YOLOv8 loss on the CPU of anchor-free heads that read the same targets, lambda-weighted
+// and not divided by the batch. With deltas[h], the gradient of every channel of head h; deltas
+// may be null.
+float yolo_v8_kernel(const YoloV8Head* heads, const float* const* outputs, float* const* deltas, int count,
+                     const float* targets, const YoloLambdas& lambdas);
 
 #endif
 

@@ -6,9 +6,8 @@
 #include <cstdio>
 #include "opennn/core/image_transform.h"
 #include "opennn/network/layers/layer.h"
-#include "opennn/network/operators/activation_operator.h"
-#include "opennn/network/operators/batch_norm_operator.h"
-#include "opennn/network/operators/convolution_operator.h"
+#include "opennn/network/layers/batch_norm.h"
+#include "opennn/network/layers/convolution_kernel.h"
 
 namespace opennn
 {
@@ -26,7 +25,7 @@ public:
                   const string& = "convolutional_layer");
 
     Shape get_input_shape() const noexcept override
-    { return {convolution.input_height, convolution.input_width, input_channels}; }
+    { return {convolution.input_height, convolution.input_width, convolution.kernel_channels}; }
     Shape get_output_shape() const override;
 
     Index get_output_height() const;
@@ -43,50 +42,22 @@ public:
     Index get_padding_height() const;
     Index get_padding_width() const;
 
-    ActivationFunction get_activation_function() const noexcept { return activation_operator.activation_function; }
-    ActivationFunction get_output_activation() const noexcept override { return activation_operator.activation_function; }
+    ActivationFunction get_activation_function() const noexcept { return activation_function; }
+    ActivationFunction get_output_activation() const noexcept override { return activation_function; }
 
     bool get_batch_normalization() const { return batch_norm.active(); }
 
     void get_folded_parameters(vector<float>& kernel_oihw, vector<float>& bias) const;
 
-    bool get_residual() const noexcept { return residual; }
-    Index get_sources_number() const noexcept override { return residual ? 2 : 1; }
+    bool get_residual() const noexcept { return batch_norm.fuse_add; }
+    Index get_sources_number() const noexcept override { return get_residual() ? 2 : 1; }
     void set_residual(bool new_residual);
 
     vector<TensorSpec> get_forward_specs(Index) const override;
     vector<TensorSpec> get_backward_specs(Index) const override;
     bool backward_uses_forward_output() const noexcept override { return get_output_activation() != ActivationFunction::Identity; }
-    bool backward_uses_input(size_t input) const noexcept override { return input != 1 || !residual; }
-    ForwardSlotKind get_forward_slot_kind(size_t slot) const override
-    {
-        if (slot == ReluMask) return ForwardSlotKind::TrainingOnly;
-        return slot == PaddedInput ? ForwardSlotKind::InferenceOnly : ForwardSlotKind::Pooled;
-    }
-    // With batch normalization folded into the convolution, inference convolves
-    // straight into the output slot and never writes ConvolutionView -- so the
-    // arena was reserving a second full activation per layer that nothing
-    // touched. The guard mirrors forward_propagate_folded's own, because the
-    // unfolded fallback still writes the slot: no CUDA build, activations off
-    // the device, or weights outside fp32/bf16 all keep it.
-    bool is_forward_slot_inference_elidable(size_t slot, Device device) const noexcept override
-    {
-#ifdef OPENNN_HAS_CUDA
-        return slot == ConvolutionView
-            && batch_norm.active()
-            && device == Device::CUDA
-            && (weights_dtype == Type::FP32 || weights_dtype == Type::BF16);
-#else
-        (void)slot; (void)device;
-        return false;
-#endif
-    }
+    bool backward_uses_input(size_t input) const noexcept override { return input == 0; }
     bool folds_input_delta_addend(size_t input) const noexcept override { return input == 0; }
-    size_t get_recomputable_forward_slot() const noexcept override
-    {
-        return batch_norm.active() ? size_t(ConvolutionView) : SIZE_MAX;
-    }
-    void recompute_forward_slot(ForwardPropagation&, size_t) override;
 
     void set(const Shape& = {0, 0, 0},
              const Shape& = {3, 3, 1, 1},
@@ -96,11 +67,11 @@ public:
              BatchNormalization = BatchNormalization::No,
              const string& = "convolutional_layer");
 
-    bool accepts_input_rank(Index rank) const override { return is_one_of(rank, 3); }
+    bool accepts_input_rank(Index rank) const override { return rank == 3; }
 
     void apply_input_shape(const Shape&) override;
 
-    void on_compute_dtype_changed() override { update_convolution_operator(); }
+    void on_compute_dtype_changed() override { configure_convolution(); }
 #ifdef OPENNN_HAS_CUDA
     void on_inference_deployment(bool deployed) override;
 #endif
@@ -130,21 +101,19 @@ public:
     void read_JSON_body(const Json*) override;
     string write_expression(const vector<string>&, const vector<string>&) const override;
     void write_JSON_body(Json&) const override;
-    // The activation operator reads the JSON's activation without the checks of
-    // set_activation_function, so they run here.
-    void on_loaded() override { apply_activation(get_activation_function()); }
-
+    vector<ParameterSlot> parameter_slots() override;
+    vector<TensorSpec> get_state_specs() const override { return batch_norm.state_specs(); }
+    void initialize_states() override { batch_norm.initialize_states(); invalidate_folded(); }
+    using Layer::link_states;
+    void link_states(span<const TensorView> views) override { batch_norm.link_states(views); invalidate_folded(); }
+    void on_parameters_linked() override;
+    void read_state(const Json* root) override { batch_norm.load_state_from_JSON(root); invalidate_folded(); }
+    void set_parameters_random() override;
+    void set_parameters_glorot() override;
     void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
+    void back_propagate(ForwardPropagation&, BackPropagation&, size_t) const override;
 
-    // Whether inference widens the input to padded_input_channels().
-    bool widens_input() const noexcept
-    {
-#ifdef OPENNN_HAS_CUDA
-        return padded_input_channels() > 0 && !scale_in_weights;
-#else
-        return false;
-#endif
-    }
+    bool widens_input() const noexcept;
 
     // Inference with the widened input written by fill in place of the
     // layer's input, which goes unread: a scaling layer before it then scales
@@ -156,83 +125,87 @@ public:
 
 private:
 
-    void apply_activation(ActivationFunction);
-
-    // Folded inference on the GPU widens an input of one to three channels,
-    // like an image's, to four with zeros, so that the convolution loads four
-    // channels at a time: ResNet-50's first layer at batch 32 on an RTX 3060
-    // Laptop took 1.54 ms with three channels and 1.14 ms with four in fp32,
-    // 1.28 and 0.78 ms in bf16. 0 when the input is not widened.
-    Index padded_input_channels() const noexcept;
-
-    // A layout of the widened input: each pixel's channels followed by zeros
-    // up to `channels`, or, with space_to_depth, each two-by-two block of
-    // pixels as one pixel of `channels` values (space_to_depth_cuda), which a
-    // stride-2 convolution reads with stride 1. With scale_in_weights that
-    // convolution's weights carry the batch normalization scale.
-    struct WidenedLayout
+    // Whether inference on this device folds the batch normalization into the
+    // convolution: on the host always, into the convolution's epilogue, and on
+    // CUDA (forward_propagate_folded) with fp32 or bf16 weights.
+    bool folds_inference(Device device) const noexcept
     {
-        Index channels = 0;
-        bool space_to_depth = false;
-        bool scale_in_weights = false;
-    };
-
-    // The layouts the widened input can take, the first served until the
-    // others are timed for a batch size. Empty when the input is not widened.
-    vector<WidenedLayout> widened_layouts() const;
-
-    // Rows, columns and channels of one image of the input in that layout.
-    Shape widened_image_shape(const WidenedLayout&) const;
+#ifdef OPENNN_HAS_CUDA
+        if (device == Device::CUDA)
+            return batch_norm.active() && (weights_dtype == Type::FP32 || weights_dtype == Type::BF16);
+#endif
+        return batch_norm.active() && device == Device::CPU;
+    }
 
 #ifdef OPENNN_HAS_CUDA
     Buffer folded_parameters;
-    bool   folded_dirty = true;
+    // The network's parameters and states versions folded_parameters were
+    // computed at, zero for none.
+    array<uint64_t, 2> folded_versions{};
     // The deployed bf16 weights carry the batch normalization scale.
     bool   scale_in_weights = false;
+    // That scale, on the host, and the network's versions at the last fold
+    // found to give it again, zero for none.
+    VectorR deployed_scale;
+    array<uint64_t, 2> verified_versions{};
 
     void update_folded_parameters();
-    void apply_folded(const ConvolutionOperator& folded, const TensorView& input, bool weights_carry_scale,
+    // Throws when the fold just computed has another scale than the deployed weights carry.
+    void check_deployed_scale(const array<uint64_t, 2>& versions);
+    void apply_folded(const ConvolutionKernel& folded, const TensorView& input, bool weights_carry_scale,
                       ForwardPropagation&, size_t layer);
     bool forward_propagate_folded(ForwardPropagation&, size_t,
                                   const function<bool(TensorView&, const SpaceToDepth*)>* fill_widened_input = nullptr);
 
-    // The convolution over the input in each of widened_layouts(), with the
-    // weights rearranged alike, built when first used; all of them, and the
-    // layouts timed fastest per batch size, dropped when the layer's geometry
-    // or its weights' type changes.
+    // The layouts depend on the layer configuration. Their weights and
+    // kernels are materialized only for candidates that actually run.
     struct WidenedConvolution
     {
-        unique_ptr<ConvolutionOperator> convolution;
+        Shape image;
+        bool space_to_depth = false;
+        bool scale_in_weights = false;
+        unique_ptr<ConvolutionKernel> convolution;
         Buffer weights;
         bool weights_stale = true;
+
+        TensorView input(const TensorView& slot) const
+        {
+            return slot.reshape_prefix(Shape{slot.get_shape()[0]}.append(image));
+        }
     };
     vector<WidenedConvolution> widened_convolutions;
     vector<pair<Index, int>> widened_choices;
-    array<Index, 14> widened_source{};
-    const ConvolutionOperator& widened_convolution(const WidenedLayout&, size_t index);
+
+    void configure_widened();
+    WidenedConvolution& select_widened(ForwardPropagation&, size_t layer);
+    const ConvolutionKernel& widened_convolution(WidenedConvolution&);
 #endif
 
-    // Weights written from outside training leave the folded inference parameters stale.
+    // Weights or statistics written behind the network's versions, by a
+    // relink, a loader, an initializer or a deployment, leave the folded
+    // inference parameters stale. A frozen layer counts the invalidation
+    // (ForwardPropagation::get_cache_invalidations): ahead of the first
+    // trainable layer, its fold serves all the steps of a training run.
     void invalidate_folded() noexcept
     {
+        batch_norm.invalidate_inference_cache();
 #ifdef OPENNN_HAS_CUDA
-        folded_dirty = true;
+        folded_versions = {};
+        if (!get_is_trainable()) ForwardPropagation::count_cache_invalidation();
 #endif
     }
 
-    Index input_channels = 0;
-
     bool use_padding = false;
-    bool residual = false;
 
-    ConvolutionOperator convolution;
-    ActivationOperator  activation_operator;
-    BatchNormalizationOperator   batch_norm;
+    ConvolutionKernel convolution;
+    ActivationFunction activation_function = ActivationFunction::Identity;
+    enum Backward {OutputDelta, InputDelta, ResidualDelta};
+    BatchNorm batch_norm;
 
-    enum Forward {Input, ConvolutionView, BatchNormMean, BatchNormInverseVariance, ReluMask, PaddedInput,
+    enum Forward {Input, ConvolutionView, BatchNormMean, BatchNormInverseVariance, ReluMask, WidenedInput,
                   Output};
 
-    void update_convolution_operator();
+    void configure_convolution();
 };
 
 }

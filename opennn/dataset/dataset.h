@@ -42,7 +42,7 @@ inline SampleRole string_to_sample_role(string_view name)
 
 enum class Shuffle { No, Yes };
 
-class TokenizerOperator;
+class TextTokenizer;
 
 class Dataset
 {
@@ -198,8 +198,8 @@ public:
     virtual bool configure_training_inputs(bool apply_in_batch) { return apply_in_batch; }
     virtual void clear_training_scaling() noexcept {}
 
-    virtual const TokenizerOperator* get_training_tokenizer(VariableRole) const { return nullptr; }
-    const TokenizerOperator* get_training_tokenizer() const { return get_training_tokenizer(VariableRole::Input); }
+    virtual const TextTokenizer* get_training_tokenizer(VariableRole) const { return nullptr; }
+    const TextTokenizer* get_training_tokenizer() const { return get_training_tokenizer(VariableRole::Input); }
 
     void set_sample_roles(SampleRole);
     void set_sample_roles(string_view role) { set_sample_roles(string_to_sample_role(role)); }
@@ -316,6 +316,9 @@ public:
                               FillMode,
                               ColumnContiguity column_contiguity = ColumnContiguity::Unknown) const;
 
+    // Whether the input values survive rounding to BF16, in which a CUDA batch
+    // for a BF16 network stores them. A network that reads an input as exact
+    // values, as an Embedding reads token ids, keeps that input FP32 anyway.
     virtual bool supports_bf16_inputs() const { return true; }
     virtual bool supports_byte_inputs() const { return false; }
     virtual optional<ImageTransformBatch> get_gpu_image_transform(Index) const { return nullopt; }
@@ -355,6 +358,9 @@ protected:
     // Validates augmented Training indices and splits them into sources and copies.
     AugmentedSamples resolve_augmented_samples(span<const Index>) const;
     uint64_t get_augmentation_seed() const noexcept;
+
+    void fill_matrix(const vector<Index>& samples, const vector<Index>& features,
+                     float* output, ColumnContiguity) const;
 
     void fill_batch_host(Batch&,
                          const vector<Index>& sample_indices,
@@ -441,6 +447,10 @@ protected:
     // sample count changed since saving. The saved roles would then fall on other
     // samples or past the data, so the caller keeps the scan and its split.
     bool saved_samples_match_source(const Json*, string_view type_name) const;
+
+private:
+    void prepare_data_update(const MatrixR&);
+    void assign_sample_roles(span<const Index>, SampleRole);
 };
 
 struct FoldScope

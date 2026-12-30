@@ -2,14 +2,22 @@
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
 #include "opennn/training/training_result.h"
+#include "opennn/core/string_utilities.h"
 
 namespace opennn
 {
 
-TrainingResult::TrainingResult(const Index epochs_number)
+TrainingResult::TrainingResult(Index epochs)
+    : training_error_history(VectorR::Constant(epochs, QUIET_NAN)),
+      validation_error_history(VectorR::Constant(epochs, QUIET_NAN))
 {
-    training_error_history = VectorR::Constant(epochs_number, QUIET_NAN);
-    validation_error_history = VectorR::Constant(epochs_number, QUIET_NAN);
+}
+
+void TrainingResult::finish(Index completed_epochs, bool has_validation, float elapsed_seconds)
+{
+    training_error_history.conservativeResize(completed_epochs);
+    validation_error_history.conservativeResize(has_validation ? completed_epochs : 0);
+    elapsed_time = get_time(elapsed_seconds);
 }
 
 string TrainingResult::write_stopping_condition() const

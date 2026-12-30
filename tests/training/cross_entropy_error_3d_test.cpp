@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
 #include "tests/common/pch.h"
+#include "tests/common/device_test_helpers.h"
 #include "opennn/core/device_backend.h"
 #include "opennn/core/tensor_types.h"
 #include "opennn/training/error_functions.h"
@@ -265,38 +266,50 @@ TEST(CrossEntropyError3DTest, CudaForwardMatchesCpuOnALargeVocabulary)
             logits.data()[token * vocabulary_size + target] = 10.0f;
     }
 
-    float cpu_error = 0;
-    Index cpu_active_tokens = 0;
-    Index cpu_correct_tokens = 0;
-    cross_entropy_3d(TensorView(logits.data(), {batch, sequence_length, vocabulary_size}),
-                     TensorView(targets.data(), {batch, sequence_length}),
-                     cpu_error, cpu_active_tokens, cpu_correct_tokens);
+    using opennn_test::DeviceBlock;
+    const Shape shape{batch, sequence_length, vocabulary_size};
+    const DeviceBlock target_data(targets.data(), tokens);
+    const TensorView target = target_data.view({batch, sequence_length});
+    const DeviceBlock reduction(3, Type::FP32, -1.0f);
 
-    const Index logits_bytes = logits.size() * Index(sizeof(float));
-    const Index targets_bytes = tokens * Index(sizeof(float));
-    Buffer logits_device(Device::CUDA);
-    Buffer targets_device(Device::CUDA);
-    Buffer reduction_device(Device::CUDA);
-    logits_device.resize_bytes(logits_bytes, Device::CUDA);
-    targets_device.resize_bytes(targets_bytes, Device::CUDA);
-    reduction_device.resize_bytes(3 * Index(sizeof(float)), Device::CUDA);
+    for (const Type precision : {Type::FP32, Type::BF16})
+    {
+        if (precision == Type::BF16 && device::cuda_compute_capability() < 80) continue;
+        SCOPED_TRACE(precision == Type::FP32 ? "FP32" : "BF16");
+        const DeviceBlock input_data(logits.data(), logits.size(), precision);
+        const TensorView input = input_data.view(shape);
+        auto reference = input_data.download(); // Compare the same rounded logits on both devices.
 
-    const auto stream = device::get_compute_stream();
-    device::copy_async(logits_device.data(), logits.data(), logits_bytes, device::CopyKind::HostToDevice, stream);
-    device::copy_async(targets_device.data(), targets.data(), targets_bytes, device::CopyKind::HostToDevice, stream);
+        float cpu_error = 0, cuda_error = 0;
+        Index cpu_active = 0, cpu_correct = 0, cuda_active = 0, cuda_correct = 0;
+        cross_entropy_3d(TensorView(reference.data(), shape), TensorView(targets.data(), {batch, sequence_length}),
+                         cpu_error, cpu_active, cpu_correct);
+        cross_entropy_3d(input, target, cuda_error, cuda_active, cuda_correct, reduction.as<float>());
+        EXPECT_EQ(cpu_active, 26);
+        EXPECT_EQ(cuda_active, cpu_active);
+        EXPECT_EQ(cuda_correct, cpu_correct);
+        EXPECT_GT(cpu_correct, 0);
+        EXPECT_NEAR(cuda_error, cpu_error, 1.0e-5f * std::abs(cpu_error));
 
-    float cuda_error = 0;
-    Index cuda_active_tokens = 0;
-    Index cuda_correct_tokens = 0;
-    cross_entropy_3d(TensorView(logits_device.data(), {batch, sequence_length, vocabulary_size}, Type::FP32, Device::CUDA),
-                     TensorView(targets_device.data(), {batch, sequence_length}, Type::FP32, Device::CUDA),
-                     cuda_error, cuda_active_tokens, cuda_correct_tokens, reduction_device.as<float>());
-
-    EXPECT_EQ(cpu_active_tokens, 26);
-    EXPECT_EQ(cuda_active_tokens, cpu_active_tokens);
-    EXPECT_EQ(cuda_correct_tokens, cpu_correct_tokens);
-    EXPECT_GT(cpu_correct_tokens, 0);
-    EXPECT_NEAR(cuda_error, cpu_error, 1.0e-5f * std::abs(cpu_error));
+        // Graph replay reads the token count on the device and may overwrite the logits.
+        const DeviceBlock delta(logits.size(), precision, -1.0f);
+        cross_entropy_3d_gradient(input, target, delta.view(shape), cpu_active);
+        const DeviceBlock sums(2, Type::FP32, 0.0f);
+        float accuracy = 0.0f;
+        cross_entropy_3d_batch(input, target, cuda_active, accuracy, &input, reduction.as<float>(),
+                               sums.as<float>(), sums.as<float>() + 1);
+        const auto metrics = sums.download();
+        EXPECT_NEAR(metrics[0], cpu_error, 1.0e-5f * std::abs(cpu_error));
+        EXPECT_FLOAT_EQ(metrics[1], float(cpu_correct) / float(cpu_active));
+        const auto gradient = input_data.download();
+        EXPECT_EQ(gradient, delta.download());
+        EXPECT_LT(gradient[1], 0.0f);
+        for (Index token = 0; token < tokens; ++token)
+            if (targets(token) == 0)
+                EXPECT_TRUE(std::all_of(gradient.begin() + token * vocabulary_size,
+                                        gradient.begin() + (token + 1) * vocabulary_size,
+                                        [](float value) { return value == 0.0f; }));
+    }
 }
 
 #endif

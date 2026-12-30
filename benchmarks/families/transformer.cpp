@@ -310,23 +310,10 @@ int main(int argc, char* argv[])
                     device::synchronize(device::get_compute_stream());
             };
 
-            // Uploading parameters is a device operation -- a CPU-compiled
-            // network has no device copy and `copy_parameters_device` throws,
-            // which aborted every CPU inference cell in this family. The
-            // warm-up pass still has to happen, so it is the upload that is
-            // conditional, not the pass.
-            // Deploy the parameters for inference before the warm-up: the
-            // forward pass reads the bf16 mirror (and compact fp32 for the
-            // slots that stay fp32), so the fp32 master is released rather
-            // than kept resident beside it -- the footprint the PyTorch driver
-            // reaches with model.to(torch.bfloat16). The library does not do
-            // this inside calculate_outputs_resident because training after
-            // it needs the master back; here it is an explicit deployment step.
+            // Deploy compact inference weights once before warming up the graph.
             if (options.device == Device::CUDA)
-                network->upload_parameters_bf16_inference();
-
-            network->calculate_outputs_resident(inputs, forward_propagation,
-                                                options.device == Device::CUDA);
+                network->upload_parameters_for_inference();
+            network->calculate_outputs_resident(inputs, forward_propagation);
             run_pass();
 
             const auto unix_now = []
@@ -351,9 +338,7 @@ int main(int argc, char* argv[])
 
             report(batch, times, processed, sequence);
             cout << "batch_" << batch << "_cuda_graph="
-                 << (!graph ? "off"
-                     : forward_propagation.cuda_graph_failed ? "failed"
-                     : forward_propagation.inference_graph_exec ? "captured" : "warming")
+                 << forward_propagation.get_cuda_graph_status()
                  << "\n" << flush;
         }
     }

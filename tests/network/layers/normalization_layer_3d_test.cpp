@@ -6,6 +6,9 @@
 
 #include <utility>
 
+#include "opennn/core/configuration.h"
+#include "opennn/core/device_backend.h"
+#include "opennn/core/json.h"
 #include "opennn/core/tensor_types.h"
 #include "opennn/core/random_utilities.h"
 #include "opennn/network/layers/layer_registry.h"
@@ -438,7 +441,7 @@ TEST(Normalization3dTest, LoadsLegacyRMSLayerName)
     EXPECT_NEAR(restored_norm->get_epsilon(), 0.002f, 1.0e-9f);
 }
 
-TEST(Normalization3dTest, FusedResidualAddGradientMatchesNumerical)
+static void check_fused_residual_gradient(bool residual_first)
 {
     const Index samples_number = 5;
     const Index sequence_length = 3;
@@ -458,7 +461,8 @@ TEST(Normalization3dTest, FusedResidualAddGradientMatchesNumerical)
 
     auto norm = make_unique<Normalization3d>(input_shape, "fused_norm");
     norm->set_fuse_add(true);
-    const Index norm_index = network.add_layer(std::move(norm), {dense_index, -1});
+    const vector<Index> sources = residual_first ? vector<Index>{-1, dense_index} : vector<Index>{dense_index, -1};
+    const Index norm_index = network.add_layer(std::move(norm), sources);
 
     network.add_layer(make_unique<Flatten>(network.get_layer(norm_index)->get_output_shape()),
                              {norm_index});
@@ -479,3 +483,157 @@ TEST(Normalization3dTest, FusedResidualAddGradientMatchesNumerical)
 
     EXPECT_LT((gradient - numerical_gradient).array().abs().maxCoeff(), type(2.0e-3));
 }
+
+TEST(Normalization3dTest, FusedResidualAddGradientMatchesNumerical)
+{
+    check_fused_residual_gradient(false);
+}
+
+TEST(Normalization3dTest, FusedResidualAddGradientWithExternalFirstInput)
+{
+    check_fused_residual_gradient(true);
+}
+
+// A rank-3 shape {H, W, C} would size the parameters by W while the kernels
+// take the row length C from the input, reading past gamma and the output.
+TEST(Normalization3dTest, RefusesAnInputOfRankThree)
+{
+    EXPECT_THROW(Normalization3d(Shape{2, 3, 4}), exception);
+
+    Normalization3d normalization(Shape{2, 4});
+    EXPECT_FALSE(normalization.accepts_input_rank(3));
+    EXPECT_THROW(normalization.set_input_shape(Shape{2, 3, 4}), exception);
+    EXPECT_EQ(normalization.get_input_shape(), (Shape{2, 4}));
+}
+
+TEST(Normalization3dTest, ForwardRefusesRowsOrResidualsOfAnotherShape)
+{
+    Network network;
+    auto norm = make_unique<Normalization3d>(Shape{1, 4}, "fused_norm");
+    norm->set_fuse_add(true);
+    network.add_layer(std::move(norm), {-1, -2});
+    network.compile();
+    network.set_parameters_random();
+
+    vector<float> values(8, 1.0f);
+    ForwardPropagation forward_propagation(1, &network);
+
+    const auto expect_refused = [&](const Shape& input_shape, const Shape& residual_shape)
+    {
+        const vector<TensorView> inputs{TensorView(values.data(), input_shape),
+                                        TensorView(values.data(), residual_shape)};
+        try
+        {
+            network.forward_propagate(inputs, forward_propagation, ForwardPropagationMode::Inference);
+            FAIL() << "the forward accepted inputs it cannot normalize";
+        }
+        catch (const exception& error)
+        {
+            EXPECT_NE(string(error.what()).find("Normalization3d"), string::npos) << error.what();
+        }
+    };
+
+    expect_refused({1, 1, 8}, {1, 1, 8});
+    expect_refused({1, 1, 4}, {1, 2, 2});
+}
+
+// Epsilon is all that keeps a constant row's 1 / sqrt(variance + epsilon)
+// finite, so zero is refused along with the values that are not numbers.
+TEST(Normalization3dTest, RefusesAnEpsilonThatCannotKeepAConstantRowFinite)
+{
+    Normalization3d normalization(Shape{2, 4}, "norm");
+
+    for (const float epsilon : {0.0f, -1.0e-6f, numeric_limits<float>::infinity(),
+                                numeric_limits<float>::quiet_NaN()})
+        EXPECT_THROW(normalization.set_epsilon(epsilon), exception) << epsilon;
+
+    EXPECT_FLOAT_EQ(normalization.get_epsilon(), 1.0e-6f);
+    EXPECT_THROW(Normalization3d(Shape{2, 4}, NormalizationMethod::RMS, 0.0f), exception);
+
+    Json document;
+    normalization.to_JSON(document);
+    document["Normalization3d"].set("Epsilon", -1.0f);
+
+    Normalization3d restored;
+    EXPECT_THROW(restored.from_JSON(document), exception);
+}
+
+// set_fuse_add changes the source count after add_layer has checked it.
+TEST(Normalization3dTest, CompileRefusesASourceCountTheLayerNoLongerTakes)
+{
+    Network network;
+    network.add_layer(make_unique<Normalization3d>(Shape{2, 4}, "norm"), {-1});
+    static_cast<Normalization3d*>(network.get_layer(0).get())->set_fuse_add(true);
+
+    EXPECT_THROW(network.compile(), exception);
+}
+
+#ifdef OPENNN_HAS_CUDA
+
+// 1024 columns is the widest row the FP32 warp kernels take, at eight vectors
+// a lane. The CPU is the reference for the outputs and for every gradient,
+// the first Dense's included, which only the normalization's input delta reaches.
+TEST(Normalization3dTest, WideRowsMatchTheCpuOnTheGpu)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+    const ScopeExit reset_configuration([] { Configuration::instance().set(Device::CPU, Type::FP32); });
+
+    constexpr Index samples = 4, sequence = 3, features = 8, width = 1024, targets = 2;
+    const Shape input_shape{sequence, features};
+
+    TabularDataset dataset(samples, input_shape, {targets});
+    dataset.set_data_random();
+    dataset.set_sample_roles("Training");
+
+    enum class Variant { LayerNorm, FusedAdd, RMS };
+
+    for (const Variant variant : {Variant::LayerNorm, Variant::FusedAdd, Variant::RMS})
+    {
+        SCOPED_TRACE(int(variant));
+
+        const auto build = [&](Network& network)
+        {
+            const auto add_dense = [&](const string& label)
+            {
+                return network.add_layer(make_unique<opennn::Dense>(input_shape, Shape{width}, "Identity",
+                                                                    BatchNormalization::No, label), {-1});
+            };
+
+            const Index first = add_dense("first");
+            auto norm = make_unique<Normalization3d>(Shape{sequence, width}, "norm");
+            if (variant == Variant::RMS) norm->set_method(NormalizationMethod::RMS);
+            if (variant == Variant::FusedAdd) norm->set_fuse_add(true);
+            const vector<Index> sources = variant == Variant::FusedAdd
+                ? vector<Index>{first, add_dense("second")}
+                : vector<Index>{first};
+            const Index norm_index = network.add_layer(std::move(norm), sources);
+
+            network.add_layer(make_unique<Flatten>(Shape{sequence, width}), {norm_index});
+            network.add_layer(make_unique<opennn::Dense>(network.get_output_shape(), Shape{targets}, "Identity"));
+            network.compile();
+        };
+
+        Configuration::instance().set(Device::CPU, Type::FP32);
+        Network cpu;
+        build(cpu);
+        cpu.set_parameters_random();
+        const VectorR parameters = cpu.get_parameters_map();
+        Loss cpu_loss(&cpu, &dataset);
+        cpu_loss.set_error(Loss::Error::MeanSquaredError);
+        const VectorR cpu_gradient = calculate_gradient(cpu_loss);
+
+        Configuration::instance().set(Device::CUDA, Type::FP32);
+        Network gpu;
+        build(gpu);
+        gpu.set_parameters(parameters);
+        Loss gpu_loss(&gpu, &dataset);
+        gpu_loss.set_error(Loss::Error::MeanSquaredError);
+        const VectorR gpu_gradient = calculate_gradient(gpu_loss);
+
+        ASSERT_EQ(cpu_gradient.size(), gpu_gradient.size());
+        const float scale = max(1.0f, cpu_gradient.array().abs().maxCoeff());
+        EXPECT_LT((cpu_gradient - gpu_gradient).array().abs().maxCoeff() / scale, 1.0e-3f);
+    }
+}
+
+#endif

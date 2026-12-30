@@ -36,18 +36,6 @@ public:
     void from_JSON(const Json&) override;
     void to_JSON(Json&) const override;
 
-    void fill_inputs(const vector<Index>&,
-                     const vector<Index>&,
-                     float*,
-                     FillMode,
-                     ColumnContiguity column_contiguity = ColumnContiguity::Unknown) const override;
-
-    void fill_targets(const vector<Index>&,
-                      const vector<Index>&,
-                      float*,
-                      FillMode,
-                      ColumnContiguity column_contiguity = ColumnContiguity::Unknown) const override;
-
     bool configure_training_inputs(bool) override { return false; }
     FeatureScaling prepare_training_scaling(VariableRole, const FeatureScaling&, Index) override;
     FeatureScaling calculate_used_feature_scaling(VariableRole) const override;

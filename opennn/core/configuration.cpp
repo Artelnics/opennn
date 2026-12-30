@@ -5,7 +5,7 @@
 #include "opennn/core/device_backend.h"
 
 #include <cstdlib>
-#include <string>
+#include <string_view>
 
 namespace opennn
 {
@@ -13,9 +13,8 @@ namespace opennn
 Configuration::Configuration()
     : blas(Blas::Eigen)
 {
-    const char* const requested = getenv("OPENNN_BLAS");
-
-    if (requested && string(requested) == "mkl") blas.store(Blas::Mkl);
+    if (const char* requested = getenv("OPENNN_BLAS"); requested && string_view(requested) == "mkl")
+        blas.store(Blas::Mkl);
 }
 
 void Configuration::set_blas(const Blas new_blas)
@@ -72,49 +71,25 @@ EffectiveConfig Configuration::resolve_for(const Device requested_device) const
 
 EffectiveConfig Configuration::resolve_effective(const Device requested_device) const
 {
-    EffectiveConfig resolved{Device::CPU, Type::FP32, generation};
+    const bool cuda = (requested_device == Device::Auto || requested_device == Device::CUDA)
+                   && device::has_cuda_device();
+    throw_if(requested_device == Device::CUDA && !cuda,
+             "Configuration: CUDA requested but no GPU detected.");
 
-    switch (requested_device)
-    {
-    case Device::Auto:
-        resolved.device = device::has_cuda_device() ? Device::CUDA : Device::CPU;
-        break;
-    case Device::CPU:
-        resolved.device = Device::CPU;
-        break;
-    case Device::CUDA:
-        throw_if(!device::has_cuda_device(),
-                 "Configuration: CUDA requested but no GPU detected.");
-        resolved.device = Device::CUDA;
-        break;
-    }
+    EffectiveConfig resolved{cuda ? Device::CUDA : Device::CPU, Type::FP32, generation};
+    if (training_type == Type::FP32) return resolved;
 
-    const int compute_capability = resolved.device == Device::CUDA && training_type != Type::FP32
-        ? device::cuda_compute_capability()
-        : -1;
-
-    switch (training_type)
-    {
-    case Type::Auto:
-        resolved.training_type = resolved.device == Device::CUDA && compute_capability >= 80
-            ? Type::BF16
-            : Type::FP32;
-        break;
-    case Type::FP32:
-        resolved.training_type = Type::FP32;
-        break;
-    case Type::BF16:
-    case Type::INT8:
+    const bool supports_bf16 = cuda && device::cuda_compute_capability() >= 80;
+    if (training_type == Type::Auto)
+        resolved.training_type = supports_bf16 ? Type::BF16 : Type::FP32;
+    else if (training_type == Type::BF16 || training_type == Type::INT8)
     {
         const char* const type_name = training_type == Type::BF16 ? "BF16" : "INT8";
-        throw_if(resolved.device != Device::CUDA,
-                 "Configuration: {} requires CUDA.", type_name);
-        throw_if(compute_capability < 80,
+        throw_if(!cuda, "Configuration: {} requires CUDA.", type_name);
+        throw_if(!supports_bf16,
                  "Configuration: {} requires CUDA compute capability >= 8.0 (Ampere+).",
                  type_name);
         resolved.training_type = training_type;
-        break;
-    }
     }
 
     return resolved;

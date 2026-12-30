@@ -5,6 +5,7 @@
 #include "opennn/core/string_utilities.h"
 
 #include <atomic>
+#include <thread>
 
 namespace opennn::device
 {
@@ -14,7 +15,6 @@ static atomic_bool cuda_matmul_plan_creation_forbidden_runtime{false};
 
 static constexpr int64_t conv_workspace_auto_ceiling = int64_t(256) * 1024 * 1024;
 static atomic<int64_t> conv_workspace_cap_mode{-1};
-static atomic<int64_t> conv_workspace_auto_bytes{conv_workspace_auto_ceiling};
 static atomic_bool conv_autotune_enabled_flag{false};
 
 static atomic_bool& allow_tf32_setting() noexcept
@@ -107,17 +107,24 @@ bool has_cuda_device() noexcept
 #endif
 }
 
+// Queried once: it sits behind per-call kernel choices, and the device
+// properties query is a driver round trip.
 int cuda_compute_capability() noexcept
 {
 #ifdef OPENNN_HAS_CUDA
-    cudaDeviceProp properties{};
-    if (cudaGetDeviceProperties(&properties, 0) != cudaSuccess)
+    static const int capability = []() noexcept
     {
-        cudaGetLastError();
-        return -1;
-    }
+        cudaDeviceProp properties{};
+        if (cudaGetDeviceProperties(&properties, 0) != cudaSuccess)
+        {
+            cudaGetLastError();
+            return -1;
+        }
 
-    return properties.major * 10 + properties.minor;
+        return properties.major * 10 + properties.minor;
+    }();
+
+    return capability;
 #else
     return -1;
 #endif
@@ -202,10 +209,10 @@ void set_cuda_allocation_growth_forbidden(bool forbidden) noexcept
     cuda_allocation_growth_forbidden_runtime.store(forbidden, memory_order_relaxed);
 }
 
-int64_t conv_workspace_limit_bytes() noexcept
+int64_t conv_workspace_limit_bytes(const int64_t automatic) noexcept
 {
     const int64_t mode = conv_workspace_cap_mode.load(memory_order_relaxed);
-    return mode >= 0 ? mode : conv_workspace_auto_bytes.load(memory_order_relaxed);
+    return mode >= 0 ? mode : automatic > 0 ? automatic : conv_workspace_auto_ceiling;
 }
 
 void set_conv_workspace_cap(int64_t mode) noexcept
@@ -213,10 +220,10 @@ void set_conv_workspace_cap(int64_t mode) noexcept
     conv_workspace_cap_mode.store(mode, memory_order_relaxed);
 }
 
-void set_conv_workspace_auto_limit_bytes(int64_t bytes) noexcept
+int64_t conv_workspace_auto_limit_bytes(const int64_t largest_layer_bytes) noexcept
 {
-    if (bytes > 0)
-        conv_workspace_auto_bytes.store(min(bytes, conv_workspace_auto_ceiling), memory_order_relaxed);
+    return largest_layer_bytes > 0 ? min(largest_layer_bytes, conv_workspace_auto_ceiling)
+                                   : conv_workspace_auto_ceiling;
 }
 
 bool conv_autotune_enabled() noexcept
@@ -238,6 +245,62 @@ void set_allow_tf32(bool enabled) noexcept
 {
     allow_tf32_setting().store(enabled);
     refresh_blas_math_mode();
+}
+
+bool deterministic_algorithms() noexcept
+{
+    static const bool enabled = env_flag_enabled("OPENNN_DETERMINISTIC", false);
+    return enabled;
+}
+
+filesystem::path tuning_cache_root(const char* variable, const char* leaf)
+{
+    if (const char* setting = getenv(variable); setting && *setting)
+        return filesystem::path(setting);
+
+    error_code error;
+    const filesystem::path temporary = filesystem::temp_directory_path(error);
+    return error ? filesystem::path{} : temporary / leaf;
+}
+
+#ifdef OPENNN_HAS_CUDA
+filesystem::path tuning_cache_directory(const char* variable, const char* leaf, string_view libraries)
+{
+    const filesystem::path root = tuning_cache_root(variable, leaf);
+    if (root.empty()) return {};
+
+    cudaDeviceProp properties{};
+    if (cudaGetDeviceProperties(&properties, 0) != cudaSuccess)
+    {
+        cudaGetLastError();
+        return {};
+    }
+
+    string card(properties.name);
+    for (char& character : card)
+        if (!isalnum(static_cast<unsigned char>(character))) character = '-';
+
+    return root / format("{}-sm{}{}-{}", card, properties.major, properties.minor, libraries);
+}
+#endif
+
+void write_tuning_cache_file(const filesystem::path& file, string_view bytes)
+{
+    error_code failed;
+    filesystem::create_directories(file.parent_path(), failed);
+    if (failed) return;
+
+    static atomic<uint64_t> sequence{0};
+
+    const filesystem::path pending = file.string()
+        + format(".{:x}-{}.tmp", std::hash<thread::id>{}(this_thread::get_id()), sequence++);
+
+    ofstream stream(pending, ios::binary | ios::trunc);
+    if (!stream) return;
+    stream.write(bytes.data(), streamsize(bytes.size()));
+    stream.close();
+    if (stream) filesystem::rename(pending, file, failed);
+    if (!stream || failed) filesystem::remove(pending, failed);
 }
 
 template<typename Rung> Rung rung() noexcept

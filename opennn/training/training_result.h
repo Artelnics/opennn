@@ -19,7 +19,6 @@ enum class StoppingCondition {LossGoal,
 struct TrainingResult
 {
     TrainingResult(const Index = 0);
-    virtual ~TrainingResult() = default;
 
     string write_stopping_condition() const;
 
@@ -39,9 +38,7 @@ struct TrainingResult
 
     Tensor<string, 2> write_override_results(const Index = 3) const;
 
-    void resize_training_error_history(const Index new_size) { training_error_history.conservativeResize(new_size); }
-
-    void resize_validation_error_history(const Index new_size) { validation_error_history.conservativeResize(new_size); }
+    void finish(Index completed_epochs, bool has_validation, float elapsed_seconds);
 
     VectorR training_error_history;
 
@@ -51,6 +48,7 @@ struct TrainingResult
 
     double training_seconds = 0.0;
 
+    // Last objective, including regularization, even when the best model is restored.
     float loss = QUIET_NAN;
 
     optional<Index> restored_epoch;

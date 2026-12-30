@@ -10,30 +10,31 @@ namespace opennn
 
 #ifdef OPENNN_HAS_CUDA
 
-static float sum_squared_diff_cuda(const TensorView& input, const TensorView& target, float* workspace)
+static void residuals_cuda(const TensorView& input, const TensorView& target, float* workspace)
 {
-    const int total_size = to_int(input.size());
-
     input.dispatch([&]<typename TIn>() {
-        scaled_diff_cuda_typed<TIn, float>(input.size(), input.as<TIn>(), target.as<float>(),
-                                           1.0f, workspace);
+        scaled_diff_cuda_typed<TIn, float>(input.size(), input.as<TIn>(), target.as<float>(), 1.0f, workspace);
     });
-
-    float sum_squared = 0.0f;
-    CHECK_CUBLAS(cublasSdot(device::get_cublas_handle(), total_size,
-                            workspace, 1, workspace, 1, &sum_squared));
-    return sum_squared;
 }
 
-static void scaled_diff_cuda(const TensorView& input, const TensorView& target, float scale, const TensorView& output)
+static void scaled_diff_cuda(const TensorView& input, const TensorView& target, float scale, const TensorView& output,
+                             float* residuals = nullptr)
 {
     visit_type_pair<Type::FP32, Type::BF16>(input.get_type(), output.get_type(),
                                             [&]<typename TIn, typename TOut>() {
-        scaled_diff_cuda_typed<TIn, TOut>(input.size(),
-                                          input.as<TIn>(),
-                                          target.as<float>(),
-                                          scale,
-                                          output.as<TOut>());
+        scaled_diff_cuda_typed<TIn, TOut>(input.size(), input.as<TIn>(), target.as<float>(),
+                                          scale, output.as<TOut>(), residuals);
+    });
+}
+
+// scale sign(d) |d|^(power - 1) for d = input - target, the output in its own type.
+static void scaled_minkowski_slope_cuda(const TensorView& input, const TensorView& target, float power, float scale,
+                                        const TensorView& output)
+{
+    visit_type_pair<Type::FP32, Type::BF16>(input.get_type(), output.get_type(),
+                                            [&]<typename TIn, typename TOut>() {
+        minkowski_error_gradient_cuda<TIn, TOut>(input.size(), output.as<TOut>(), target.as<float>(),
+                                                 input.as<TIn>(), power, scale);
     });
 }
 
@@ -52,59 +53,93 @@ static float squared_norm_cuda(const float* data, Index size)
     return dot;
 }
 
-static void cross_entropy_3d_gradient_device_count_cuda(const TensorView& input,
-                                                        const TensorView& target,
-                                                        const TensorView& input_delta,
-                                                        const float* active_tokens_count_device)
+// The one-block reduction preserves a fixed summation order. Larger batches
+// use the extra float after the terms for cuBLAS, keeping the sum on the GPU.
+static void accumulate_terms(float* terms, Index size, float scale, float* error_sum, bool squared = false)
 {
-    const Index vocabulary_size = input.get_shape().back();
+    if (accumulate_metric_terms_cuda(terms, size, squared, scale, error_sum)) return;
 
+    float* result = terms + size;
+    cublasHandle_t handle = device::get_cublas_handle();
+    {
+        device::CublasPointerModeGuard pointer_mode(handle, CUBLAS_POINTER_MODE_DEVICE);
+        if (squared)
+            CHECK_CUBLAS(cublasSdot(handle, to_int(size), terms, 1, terms, 1, result));
+        else
+            CHECK_CUBLAS(cublasSasum(handle, to_int(size), terms, 1, result));
+    }
+    accumulate_scaled_metric_cuda(result, scale, error_sum);
+}
+
+static void token_metrics_cuda(const TensorView& input, const TensorView& target, float* sums)
+{
+    const Index vocabulary = input.get_shape().back();
+    device::set_zero_async(sums, 3 * Index(sizeof(float)), device::get_compute_stream());
     input.dispatch([&]<typename T>() {
-        cross_entropy_3d_multiple_backward_cuda<T>(
-            static_cast<size_t>(input.size()), to_int(vocabulary_size),
-            input.as<T>(), target.as<float>(), input_delta.as<T>(),
-            0.0f, active_tokens_count_device);
+        cross_entropy_3d_metrics_cuda<T>(input.size() / vocabulary, to_int(vocabulary),
+                                         input.as<T>(), target.as<float>(), sums);
     });
 }
 
 #else
 
 #define OPENNN_CUDA_STUBS(X) \
-    X(float, sum_squared_diff_cuda, (const TensorView&, const TensorView&, float*)) \
+    X(void,  residuals_cuda, (const TensorView&, const TensorView&, float*)) \
     X(void,  scaled_diff_cuda, (const TensorView&, const TensorView&, float, const TensorView&)) \
+    X(void,  scaled_minkowski_slope_cuda, (const TensorView&, const TensorView&, float, float, const TensorView&)) \
     X(float, sum_abs_cuda, (const float*, Index)) \
-    X(float, squared_norm_cuda, (const float*, Index)) \
-    X(void,  cross_entropy_3d_gradient_device_count_cuda, (const TensorView&, const TensorView&, const TensorView&, const float*))
+    X(float, squared_norm_cuda, (const float*, Index))
 
 OPENNN_CUDA_STUBS(OPENNN_CUDA_STUB)
 #undef OPENNN_CUDA_STUBS
 
 OPENNN_CUDA_TEMPLATE_STUB(weighted_squared_error_cuda)
-OPENNN_CUDA_TEMPLATE_STUB(scaled_diff_cuda_typed)
-OPENNN_CUDA_TEMPLATE_STUB(minkowski_error_cuda)
-OPENNN_CUDA_TEMPLATE_STUB(minkowski_error_gradient_cuda)
-OPENNN_CUDA_TEMPLATE_STUB(weighted_squared_error_gradient_cuda)
-OPENNN_CUDA_TEMPLATE_STUB(binary_cross_entropy_cuda)
-OPENNN_CUDA_TEMPLATE_STUB(binary_cross_entropy_logits_cuda)
 OPENNN_CUDA_TEMPLATE_STUB(binary_cross_entropy_logits_gradient_cuda)
 OPENNN_CUDA_TEMPLATE_STUB(binary_cross_entropy_gradient_cuda)
-OPENNN_CUDA_TEMPLATE_STUB(categorical_cross_entropy_cuda)
 OPENNN_CUDA_TEMPLATE_STUB(categorical_cross_entropy_gradient_cuda)
 OPENNN_CUDA_TEMPLATE_STUB(weighted_cross_entropy_gradient_cuda)
 OPENNN_CUDA_TEMPLATE_STUB(cross_entropy_3d_multiple_backward_cuda)
 
 #endif
 
+static float squared_difference(const TensorView& input, const TensorView& target, float* workspace)
+{
+    if (!input.is_cuda()) return (input.as_vector() - target.as_vector()).squaredNorm();
+    residuals_cuda(input, target, workspace);
+    return squared_norm_cuda(workspace, input.size());
+}
+
 void mean_squared_error(const TensorView& input, const TensorView& target, float& error,
                         float* workspace_device)
 {
-    const Index batch_size = input.get_shape()[0];
-    if (input.is_cuda())
+    error = squared_difference(input, target, workspace_device) / to_type(2 * input.get_shape()[0]);
+}
+
+float mean_squared_error_batch(const TensorView& input, const TensorView& target, const TensorView* delta,
+                               float* workspace, float* error_sum)
+{
+#ifdef OPENNN_HAS_CUDA
+    if (error_sum)
     {
-        error = sum_squared_diff_cuda(input, target, workspace_device) / to_type(2 * batch_size);
-        return;
+        const Index samples = input.get_shape()[0];
+        if (delta)
+            visit_type_pair<Type::FP32, Type::BF16>(input.get_type(), delta->get_type(),
+                [&]<typename TIn, typename TOut>() {
+                    mean_squared_error_metrics_gradient_cuda<TIn, TOut>(input.size(), samples,
+                        input.as<TIn>(), target.as<float>(), delta->as<TOut>(), error_sum);
+                });
+        else
+        {
+            residuals_cuda(input, target, workspace);
+            accumulate_terms(workspace, input.size(), 1.0f / float(2 * samples), error_sum, true);
+        }
+        return 0.0f;
     }
-    error = (input.as_vector() - target.as_vector()).squaredNorm() / to_type(2 * batch_size);
+#endif
+    float error;
+    mean_squared_error(input, target, error, workspace);
+    if (delta) mean_squared_error_gradient(input, target, *delta);
+    return error;
 }
 
 void mean_squared_error_gradient(const TensorView& input, const TensorView& target, const TensorView& input_delta)
@@ -131,16 +166,29 @@ void mean_absolute_error(const TensorView& input,
 
     if (input.is_cuda())
     {
-        input.dispatch([&]<typename TIn>()
-        {
-            scaled_diff_cuda_typed<TIn, float>(input.size(), input.as<TIn>(), target.as<float>(),
-                                               1.0f, workspace_device);
-        });
+        residuals_cuda(input, target, workspace_device);
         error = sum_abs_cuda(workspace_device, input.size()) / to_type(input.size());
         return;
     }
 
     error = (input.as_vector() - target.as_vector()).array().abs().mean();
+}
+
+float mean_absolute_error_batch(const TensorView& input, const TensorView& target, const TensorView* delta,
+                                float* workspace, float* error_sum)
+{
+    float error = 0.0f;
+#ifdef OPENNN_HAS_CUDA
+    if (error_sum)
+    {
+        residuals_cuda(input, target, workspace);
+        accumulate_terms(workspace, input.size(), 1.0f / float(input.size()), error_sum);
+    }
+    else
+#endif
+        mean_absolute_error(input, target, error, workspace);
+    if (delta) mean_absolute_error_gradient(input, target, *delta);
+    return error;
 }
 
 void mean_absolute_error_gradient(const TensorView& input,
@@ -156,14 +204,7 @@ void mean_absolute_error_gradient(const TensorView& input,
 
     // On the GPU this is the Minkowski gradient with power 1, since |d|^0 = 1.
     if (input.is_cuda())
-    {
-        input.dispatch([&]<typename T>()
-        {
-            minkowski_error_gradient_cuda<T>(input.size(), input_delta.as<T>(),
-                                             target.as<float>(), input.as<T>(), 1.0f, scale);
-        });
-        return;
-    }
+        return scaled_minkowski_slope_cuda(input, target, 1.0f, scale, input_delta);
 
     input_delta.as_vector().array() = scale * (input.as_vector() - target.as_vector()).array().sign();
 }
@@ -171,12 +212,27 @@ void mean_absolute_error_gradient(const TensorView& input,
 void normalized_squared_error(const TensorView& input, const TensorView& target, float coefficient, float& error,
                               float* workspace_device)
 {
-    if (input.is_cuda())
+    error = squared_difference(input, target, workspace_device) / (coefficient + EPSILON);
+}
+
+float normalized_squared_error_batch(const TensorView& input, const TensorView& target, float normalization,
+                                     float batch_scale, const TensorView* delta, float* workspace, float* error_sum)
+{
+    // Apply epsilon after the batch adjustment only for the gradient.
+    const float coefficient = delta ? normalization / batch_scale : normalization;
+#ifdef OPENNN_HAS_CUDA
+    if (error_sum)
     {
-        error = sum_squared_diff_cuda(input, target, workspace_device) / (coefficient + EPSILON);
-        return;
+        if (delta) scaled_diff_cuda(input, target, 2.0f / (coefficient + EPSILON), *delta, workspace);
+        else residuals_cuda(input, target, workspace);
+        accumulate_terms(workspace, input.size(), batch_scale / (normalization + EPSILON), error_sum, true);
+        return 0.0f;
     }
-    error = (input.as_vector() - target.as_vector()).squaredNorm() / (coefficient + EPSILON);
+#endif
+    float error;
+    normalized_squared_error(input, target, normalization, error, workspace);
+    if (delta) normalized_squared_error_gradient(input, target, coefficient, *delta);
+    return error * batch_scale;
 }
 
 void normalized_squared_error_gradient(const TensorView& input, const TensorView& target, float coefficient, const TensorView& input_delta)
@@ -186,35 +242,45 @@ void normalized_squared_error_gradient(const TensorView& input, const TensorView
     input_delta.as_vector().noalias() = 2.0f * (input.as_vector() - target.as_vector()) / (coefficient + EPSILON);
 }
 
-void weighted_squared_error(const TensorView& input, const TensorView& target, float positive_weight, float negative_weight, float& error,
-                            [[maybe_unused]] float* workspace_device)
+void weighted_squared_error(const TensorView& input, const TensorView& target, float positive, float negative,
+                            float& error, float* workspace)
 {
-    if (input.is_cuda()) {
-        input.dispatch([&]<typename T>() {
-            weighted_squared_error_cuda<T>(input.size(),
-                                           workspace_device,
-                                           target.as<float>(),
-                                           input.as<T>(),
-                                           positive_weight,
-                                           negative_weight);
-        });
+    error = weighted_squared_error_batch(input, target, positive, negative, 1.0f, nullptr, workspace, nullptr);
+}
 
-        error = 0.5f * sum_abs_cuda(workspace_device, input.size());
-        return;
+float weighted_squared_error_batch(const TensorView& input, const TensorView& target, float positive_weight,
+                                   float negative_weight, float coefficient, const TensorView* delta,
+                                   float* workspace, float* error_sum)
+{
+#ifdef OPENNN_HAS_CUDA
+    if (input.is_cuda())
+    {
+        const Type output_type = delta ? delta->get_type() : Type::FP32;
+        visit_type_pair<Type::FP32, Type::BF16>(input.get_type(), output_type,
+            [&]<typename TIn, typename TOut>() {
+                weighted_squared_error_cuda<TIn, TOut>(input.size(), workspace, target.as<float>(), input.as<TIn>(),
+                    positive_weight, negative_weight, delta ? delta->as<TOut>() : nullptr, coefficient);
+            });
+        if (!error_sum) return 0.5f * sum_abs_cuda(workspace, input.size()) * coefficient;
+        accumulate_terms(workspace, input.size(), 0.5f * coefficient, error_sum);
+        return 0.0f;
     }
-
+#endif
     const auto inputs = input.as_vector().array();
     const auto targets = target.as_vector().array();
     const auto squared_error = (inputs - targets).square();
-    error = 0.5f * (targets >= 0.5f).select(squared_error * positive_weight, squared_error * negative_weight).sum();
+    const float error = 0.5f * (targets >= 0.5f).select(squared_error * positive_weight, squared_error * negative_weight).sum();
+    if (delta) weighted_squared_error_gradient(input, target, positive_weight, negative_weight, coefficient, *delta);
+    return error * coefficient;
 }
 
 void weighted_squared_error_gradient(const TensorView& input, const TensorView& target, float positive_weight, float negative_weight, float coefficient, const TensorView& input_delta)
 {
     if (input.is_cuda()) {
-        input.dispatch([&]<typename T>() {
-            weighted_squared_error_gradient_cuda<T>(input.size(),
-                input_delta.as<T>(), target.as<float>(), input.as<T>(), positive_weight, negative_weight, coefficient);
+        visit_type_pair<Type::FP32, Type::BF16>(input.get_type(), input_delta.get_type(),
+                                                [&]<typename TIn, typename TOut>() {
+            weighted_squared_error_cuda<TIn, TOut>(input.size(), nullptr, target.as<float>(), input.as<TIn>(),
+                positive_weight, negative_weight, input_delta.as<TOut>(), coefficient);
         });
         return;
     }
@@ -226,24 +292,19 @@ void weighted_squared_error_gradient(const TensorView& input, const TensorView& 
         = (targets >= 0.5f).select(positive_weight * difference, negative_weight * difference) * coefficient;
 }
 
-void binary_cross_entropy(const TensorView& input, const TensorView& target, float& error,
-                          [[maybe_unused]] float* workspace_device)
+void binary_cross_entropy(const TensorView& input, const TensorView& target, float& error, float* workspace)
 {
-    if (input.is_cuda()) {
-        input.dispatch([&]<typename T>() {
-            binary_cross_entropy_cuda<T>(input.size(),
-                workspace_device, target.as<float>(), input.as<T>(), EPSILON);
-        });
+    error = cross_entropy_batch(input, target, true, {}, nullptr, workspace, nullptr);
+}
 
-        error = sum_abs_cuda(workspace_device, input.size()) / input.get_shape()[0];
-        return;
-    }
+static float binary_cross_entropy_cpu(const TensorView& input, const TensorView& target)
+{
     const Index samples_number = input.get_shape()[0];
 
     const MatrixMap outputs = input.as_matrix();
     const MatrixMap targets = target.as_matrix();
 
-    error = -(targets.array() * (outputs.array() + EPSILON).log()
+    return -(targets.array() * (outputs.array() + EPSILON).log()
             + (1.0f - targets.array()) * (1.0f - outputs.array() + EPSILON).log()).sum()
             / to_type(samples_number);
 }
@@ -251,15 +312,34 @@ void binary_cross_entropy(const TensorView& input, const TensorView& target, flo
 void binary_cross_entropy_logits(const TensorView& logits, const TensorView& target,
                                   float& error, float* workspace_device)
 {
+    error = binary_cross_entropy_logits_batch(logits, target, nullptr, workspace_device, nullptr);
+}
+
+float binary_cross_entropy_logits_batch(const TensorView& logits, const TensorView& target, const TensorView* delta,
+                                        float* workspace, float* error_sum)
+{
+#ifdef OPENNN_HAS_CUDA
     if (logits.is_cuda())
     {
+        const float scale = 1.0f / float(logits.get_shape()[0]);
+        bool accumulated = false;
+        if (error_sum)
+            visit_type_pair<Type::FP32, Type::BF16>(logits.get_type(), delta ? delta->get_type() : Type::FP32,
+                [&]<typename TIn, typename TOut>() {
+                    accumulated = accumulate_binary_cross_entropy_logits_cuda<TIn, TOut>(logits.size(),
+                        target.as<float>(), logits.as<TIn>(), scale, error_sum, delta ? delta->as<TOut>() : nullptr);
+                });
+        if (accumulated) return 0.0f;
+
         logits.dispatch([&]<typename T>() {
-            binary_cross_entropy_logits_cuda<T>(logits.size(), workspace_device,
-                target.as<float>(), logits.as<T>());
+            binary_cross_entropy_logits_cuda<T>(logits.size(), workspace, target.as<float>(), logits.as<T>());
         });
-        error = sum_abs_cuda(workspace_device, logits.size()) / logits.get_shape()[0];
-        return;
+        if (delta) binary_cross_entropy_logits_gradient(logits, target, *delta);
+        if (!error_sum) return sum_abs_cuda(workspace, logits.size()) / logits.get_shape()[0];
+        accumulate_terms(workspace, logits.size(), scale, error_sum);
+        return 0.0f;
     }
+#endif
     double total = 0.0;
     const float* values = logits.as<float>();
     const float* targets = target.as<float>();
@@ -268,7 +348,8 @@ void binary_cross_entropy_logits(const TensorView& logits, const TensorView& tar
         const double x = values[i], y = targets[i];
         total += max(x, 0.0) - x * y + log1p(exp(-abs(x)));
     }
-    error = float(total / logits.get_shape()[0]);
+    if (delta) binary_cross_entropy_logits_gradient(logits, target, *delta);
+    return float(total / logits.get_shape()[0]);
 }
 
 void binary_cross_entropy_logits_gradient(const TensorView& logits, const TensorView& target,
@@ -299,33 +380,64 @@ void binary_cross_entropy_logits_gradient(const TensorView& logits, const Tensor
     }
 }
 
-void categorical_cross_entropy(const TensorView& input, const TensorView& target, float& error,
-                               [[maybe_unused]] float* workspace_device)
+void categorical_cross_entropy(const TensorView& input, const TensorView& target, float& error, float* workspace)
 {
-    if (input.is_cuda()) {
-        input.dispatch([&]<typename T>() {
-            categorical_cross_entropy_cuda<T>(input.size(),
-                workspace_device, target.as<float>(), input.as<T>(), EPSILON);
-        });
-
-        error = sum_abs_cuda(workspace_device, input.size()) / input.get_shape()[0];
-        return;
-    }
-    const Index samples_number = input.get_shape()[0];
-
-    const MatrixMap outputs = input.as_matrix();
-    const MatrixMap targets = target.as_matrix();
-
-    error = (targets.array() * (outputs.array() + EPSILON).log()).sum() / to_type(-samples_number);
+    error = cross_entropy_batch(input, target, false, {}, nullptr, workspace, nullptr);
 }
 
-void cross_entropy(const TensorView& input, const TensorView& target, float& error,
-                   float* workspace_device, bool binary)
+void cross_entropy(const TensorView& input, const TensorView& target, float& error, float* workspace, bool binary)
 {
-    if (binary)
-        binary_cross_entropy(input, target, error, workspace_device);
+    error = cross_entropy_batch(input, target, binary, {}, nullptr, workspace, nullptr);
+}
+
+void weighted_cross_entropy(const TensorView& input, const TensorView& target, const TensorView& weights,
+                            float& error, float* workspace)
+{
+    error = cross_entropy_batch(input, target, false, weights, nullptr, workspace, nullptr);
+}
+
+static float categorical_cross_entropy_cpu(const TensorView& input, const TensorView& target,
+                                            const TensorView& class_weights)
+{
+    const MatrixMap outputs = input.as_matrix();
+    const MatrixMap targets = target.as_matrix();
+    const auto log_probabilities = (outputs.array() + EPSILON).log();
+    const float divisor = to_type(-input.get_shape()[0]);
+    if (class_weights.empty()) return (targets.array() * log_probabilities).sum() / divisor;
+
+    const VectorMap weights = class_weights.as_vector();
+    return (targets.array().rowwise() * weights.transpose().array() * log_probabilities).sum() / divisor;
+}
+
+float cross_entropy_batch(const TensorView& input, const TensorView& target, bool binary,
+                          const TensorView& class_weights, const TensorView* delta, float* workspace, float* error_sum)
+{
+    float error = 0.0f;
+#ifdef OPENNN_HAS_CUDA
+    if (input.is_cuda())
+    {
+        input.dispatch([&]<typename T>() {
+            if (binary)
+                binary_cross_entropy_cuda<T>(input.size(), workspace, target.as<float>(), input.as<T>(), EPSILON);
+            else
+                categorical_cross_entropy_cuda<T>(input.size(), workspace, target.as<float>(), input.as<T>(), EPSILON,
+                    class_weights.empty() ? nullptr : class_weights.as<float>(), to_int(class_weights.size()));
+        });
+        const Index samples = input.get_shape()[0];
+        if (error_sum) accumulate_terms(workspace, input.size(), 1.0f / float(samples), error_sum);
+        else error = sum_abs_cuda(workspace, input.size()) / samples;
+    }
     else
-        categorical_cross_entropy(input, target, error, workspace_device);
+#endif
+        error = binary ? binary_cross_entropy_cpu(input, target)
+                       : categorical_cross_entropy_cpu(input, target, class_weights);
+
+    if (delta)
+    {
+        if (class_weights.empty()) cross_entropy_gradient(input, target, *delta, binary);
+        else weighted_cross_entropy_gradient(input, target, class_weights, *delta);
+    }
+    return error;
 }
 
 void cross_entropy_gradient(const TensorView& input, const TensorView& target, const TensorView& input_delta,
@@ -358,29 +470,6 @@ void cross_entropy_gradient(const TensorView& input, const TensorView& target, c
         gradients = (outputs - targets) / to_type(samples_number);
 }
 
-void weighted_cross_entropy(const TensorView& input, const TensorView& target, const TensorView& class_weights,
-                            float& error, [[maybe_unused]] float* workspace_device)
-{
-    const Index samples_number = input.get_shape()[0];
-
-    if (input.is_cuda()) {
-        input.dispatch([&]<typename T>() {
-            categorical_cross_entropy_cuda<T>(input.size(), workspace_device, target.as<float>(), input.as<T>(), EPSILON,
-                                              class_weights.as<float>(), to_int(class_weights.size()));
-        });
-
-        error = sum_abs_cuda(workspace_device, input.size()) / samples_number;
-        return;
-    }
-
-    const MatrixMap outputs = input.as_matrix();
-    const MatrixMap targets = target.as_matrix();
-    const VectorMap weights = class_weights.as_vector();
-
-    error = (targets.array().rowwise() * weights.transpose().array() * (outputs.array() + EPSILON).log()).sum()
-            / to_type(-samples_number);
-}
-
 // Softmax outputs: the derivative with respect to the logits is (sum_k w_k y_k) p - w y.
 void weighted_cross_entropy_gradient(const TensorView& input, const TensorView& target, const TensorView& class_weights,
                                      const TensorView& input_delta)
@@ -408,19 +497,29 @@ void weighted_cross_entropy_gradient(const TensorView& input, const TensorView& 
 
 void minkowski_error(const TensorView& input, const TensorView& target, float power, float& error, float* workspace_device)
 {
-    const Index batch_size = input.get_shape()[0];
+    error = minkowski_error_batch(input, target, power, nullptr, workspace_device, nullptr);
+}
 
+float minkowski_error_batch(const TensorView& input, const TensorView& target, float power, const TensorView* delta,
+                            float* workspace, float* error_sum)
+{
+    const float divisor = power * to_type(input.get_shape()[0]);
+    float error = 0.0f;
+#ifdef OPENNN_HAS_CUDA
     if (input.is_cuda())
     {
         input.dispatch([&]<typename T>() {
-            minkowski_error_cuda<T>(input.size(), workspace_device, target.as<float>(), input.as<T>(), power);
+            minkowski_error_cuda<T>(input.size(), workspace, target.as<float>(), input.as<T>(), power);
         });
-
-        error = sum_abs_cuda(workspace_device, input.size()) / (power * to_type(batch_size));
-        return;
+        if (error_sum) accumulate_terms(workspace, input.size(), 1.0f / divisor, error_sum);
+        else error = sum_abs_cuda(workspace, input.size()) / divisor;
     }
+    else
+#endif
+        error = (input.as_vector() - target.as_vector()).array().abs().pow(power).sum() / divisor;
 
-    error = (input.as_vector() - target.as_vector()).array().abs().pow(power).sum() / (power * to_type(batch_size));
+    if (delta) minkowski_error_gradient(input, target, power, *delta);
+    return error;
 }
 
 // on_gpu is kept for source compatibility: the input's device decides, as in the other errors.
@@ -434,13 +533,7 @@ void minkowski_error_gradient(const TensorView& input,
     const float scale = 1.0f / to_type(batch_size);
 
     if (input.is_cuda())
-    {
-        input.dispatch([&]<typename T>() {
-            minkowski_error_gradient_cuda<T>(input.size(), input_delta.as<T>(), target.as<float>(), input.as<T>(),
-                                             power, scale);
-        });
-        return;
-    }
+        return scaled_minkowski_slope_cuda(input, target, power, scale, input_delta);
 
     const VectorR difference_vec = input.as_vector() - target.as_vector();
     const float exponent = power - 1.0f;
@@ -458,17 +551,8 @@ void cross_entropy_3d(const TensorView& input, const TensorView& target, float& 
 #ifdef OPENNN_HAS_CUDA
     if (input.is_cuda())
     {
-        // One warp per token sums the loss, the active tokens and the correct ones
-        // straight into the three floats.
-        const Index token_count = input.size() / vocabulary_size;
-        DeviceStream stream = device::get_compute_stream();
-
-        device::set_zero_async(reduction_device, 3 * Index(sizeof(float)), stream);
-        input.dispatch([&]<typename T>() {
-            cross_entropy_3d_metrics_cuda<T>(token_count, to_int(vocabulary_size),
-                                             input.as<T>(), target.as<float>(), reduction_device);
-        });
-
+        token_metrics_cuda(input, target, reduction_device);
+        const auto stream = device::get_compute_stream();
         float host_results[3];
         device::copy_async(host_results, reduction_device,
                            3 * Index(sizeof(float)),
@@ -529,25 +613,56 @@ void cross_entropy_3d(const TensorView& input, const TensorView& target, float& 
     error = active_tokens > 0 ? total_log_loss / to_type(active_tokens) : 0.0f;
 }
 
+#ifdef OPENNN_HAS_CUDA
+void cross_entropy_3d_device(const TensorView& input, const TensorView& target, const TensorView* delta,
+                              float* workspace, float* error_sum, float* accuracy_sum, double* token_sums)
+{
+    token_metrics_cuda(input, target, workspace);
+    accumulate_cross_entropy_3d_metrics_cuda(workspace, error_sum, accuracy_sum, token_sums);
+    if (delta) cross_entropy_3d_gradient_device_count(input, target, *delta, workspace + 1);
+}
+#endif
+
+float cross_entropy_3d_batch(const TensorView& input, const TensorView& target, Index& active_tokens,
+                             float& accuracy, const TensorView* delta, float* workspace,
+                             float* error_sum, float* accuracy_sum)
+{
+#ifdef OPENNN_HAS_CUDA
+    if (error_sum)
+    {
+        cross_entropy_3d_device(input, target, delta, workspace, error_sum, accuracy_sum, nullptr);
+        return 0.0f;
+    }
+#endif
+    float error;
+    Index correct_tokens = 0;
+    cross_entropy_3d(input, target, error, active_tokens, correct_tokens, workspace);
+    accuracy = active_tokens > 0 ? float(correct_tokens) / float(active_tokens) : 0.0f;
+    if (delta) cross_entropy_3d_gradient(input, target, *delta, active_tokens);
+    return error;
+}
+
+static void token_gradient_cuda(const TensorView& input, const TensorView& target, const TensorView& delta,
+                                float scale, const float* device_count)
+{
+    input.dispatch([&]<typename T>() {
+        cross_entropy_3d_multiple_backward_cuda<T>(static_cast<size_t>(input.size()), to_int(input.get_shape().back()),
+            input.as<T>(), target.as<float>(), delta.as<T>(), scale, device_count);
+    });
+}
+
 void cross_entropy_3d_gradient(const TensorView& input, const TensorView& target, const TensorView& input_delta,
                                Index active_tokens_count)
 {
     const Index vocabulary_size = input.get_shape().back();
 
-    if (input.is_cuda()) {
-        input.dispatch([&]<typename T>() {
-            const float scale = active_tokens_count > 0 ? 1.0f / static_cast<float>(active_tokens_count) : 0.0f;
-            cross_entropy_3d_multiple_backward_cuda<T>(static_cast<size_t>(input.size()), to_int(vocabulary_size),
-                input.as<T>(), target.as<float>(), input_delta.as<T>(), scale);
-        });
-        return;
-    }
+    const float scale = active_tokens_count > 0 ? 1.0f / to_type(active_tokens_count) : 0.0f;
+    if (input.is_cuda()) return token_gradient_cuda(input, target, input_delta, scale, nullptr);
+
     const Index token_count = input.size() / vocabulary_size;
     MatrixMap gradients_flat = input_delta.as_flat_matrix();
     const MatrixMap outputs_flat = input.as_flat_matrix();
     const VectorMap targets_flat = target.as_vector();
-
-    const float scale = active_tokens_count > 0 ? 1.0f / to_type(active_tokens_count) : 0.0f;
 
     // d(loss)/d(logits) = softmax(logits) - onehot(target), scaled. The softmax is computed
     // here because the output layer no longer applies one; the delta is the same quantity
@@ -577,7 +692,7 @@ void cross_entropy_3d_gradient_device_count(const TensorView& input, const Tenso
                                             const float* active_tokens_count_device)
 {
     if (input.is_cuda())
-        return cross_entropy_3d_gradient_device_count_cuda(input, target, input_delta, active_tokens_count_device);
+        return token_gradient_cuda(input, target, input_delta, 0.0f, active_tokens_count_device);
 
     const Index vocabulary_size = input.get_shape().back();
 

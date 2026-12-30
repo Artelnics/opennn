@@ -2,11 +2,16 @@
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
 #include "tests/common/pch.h"
+#include "tests/common/device_test_helpers.h"
+#include "tests/common/test_helpers.h"
 
 #include "opennn/core/configuration.h"
 #include "opennn/core/device_backend.h"
+#include "opennn/core/log.h"
+#include "opennn/core/tensor_operations.h"
 #include "opennn/core/tensor_types.h"
 
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <chrono>
@@ -421,9 +426,13 @@ TEST(DeviceBackendTest, PinnedBufferGrowthDoesNotShrink)
 
 TEST(DeviceBackendTest, PinnedBufferRejectsNegativeSize)
 {
-    device::PinnedBuffer buffer;
+    EXPECT_THROW((void)device::PinnedBuffer(-8), runtime_error);
+    device::PinnedBuffer buffer(32);
+    void* const pointer = buffer.data();
     EXPECT_THROW(buffer.resize_bytes(-8), runtime_error);
     EXPECT_THROW(buffer.grow_to(-8), runtime_error);
+    EXPECT_EQ(buffer.data(), pointer);
+    EXPECT_EQ(buffer.byte_size(), 32);
 }
 
 TEST(DeviceBackendTest, ComputeStreamMatchesBuild)
@@ -448,14 +457,12 @@ TEST(DeviceBackendTest, LibraryHandlesMatchBuild)
         EXPECT_NE(device::get_cublas_handle(), nullptr);
         EXPECT_NE(device::get_cublas_lt_handle(), nullptr);
         EXPECT_NE(device::get_cudnn_handle(), nullptr);
-        EXPECT_NE(device::get_op_tensor_add_descriptor(), nullptr);
     }
     else
     {
         EXPECT_EQ(device::get_cublas_handle(), nullptr);
         EXPECT_EQ(device::get_cublas_lt_handle(), nullptr);
         EXPECT_EQ(device::get_cudnn_handle(), nullptr);
-        EXPECT_EQ(device::get_op_tensor_add_descriptor(), nullptr);
     }
 }
 
@@ -496,6 +503,30 @@ TEST(DeviceBackendTest, Tf32SettingRefreshesExistingHandles)
 }
 
 #ifdef OPENNN_HAS_CUDA
+TEST(DeviceBackendTest, LibraryHandlesStayBoundToTheirComputeLane)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "CUDA device unavailable.";
+    const int original = device::active_lane();
+    const ScopeExit restore([=] { device::set_active_lane(original); });
+    for (int lane = 0; lane < device::lanes_available(); ++lane)
+    {
+        device::set_active_lane(lane);
+        const auto stream = device::get_compute_stream();
+        const auto blas = device::get_cublas_handle();
+        const auto dnn = device::get_cudnn_handle();
+        ASSERT_NE(stream, nullptr);
+        ASSERT_NE(blas, nullptr);
+        ASSERT_NE(dnn, nullptr);
+        DeviceStream actual = nullptr;
+        ASSERT_EQ(cublasGetStream(blas, &actual), CUBLAS_STATUS_SUCCESS);
+        EXPECT_EQ(actual, stream);
+        ASSERT_EQ(cudnnGetStream(dnn, &actual), CUDNN_STATUS_SUCCESS);
+        EXPECT_EQ(actual, stream);
+        EXPECT_EQ(device::get_cublas_handle(), blas);
+        EXPECT_EQ(device::get_cudnn_handle(), dnn);
+    }
+}
+
 TEST(DeviceBackendTest, CublasModeGuardsRestoreIndependently)
 {
     if (!device::has_cuda_device()) GTEST_SKIP() << "CUDA device unavailable.";
@@ -597,6 +628,8 @@ TEST(DeviceBackendTest, LtPlanCacheNamesCardAndLibraryAndStoresTunedShape)
     EXPECT_GE(plans, 1u) << directory;
 }
 
+using opennn_test::DeviceBlock;
+
 // Materialized attention's two products at a translation transformer's
 // sequence length: scores 130 wide, which no aligned tensor-core kernel loads.
 // The tuner may keep cuBLAS's default or a TF32 or full-fp32 cuBLASLt kernel
@@ -639,61 +672,231 @@ TEST(DeviceBackendTest, TunedStridedBatchedGemmMatchesHostProduct)
             }
         }
 
-    const DeviceStream stream = device::get_compute_stream();
-    const auto upload = [&](const vector<float>& values)
-    {
-        const Index bytes = Index(values.size() * sizeof(float));
-        void* buffer = device::allocate(Device::CUDA, bytes);
-        device::copy_async(buffer, values.data(), bytes, device::CopyKind::HostToDevice, stream);
-        return buffer;
-    };
-    const auto download = [&](const void* buffer, size_t count)
-    {
-        vector<float> values(count);
-        device::copy_async(values.data(), buffer, Index(count * sizeof(float)),
-                           device::CopyKind::DeviceToHost, stream);
-        device::synchronize(stream);
-        return values;
-    };
+    // The outputs start as NaN, so a product that writes nothing cannot pass.
+    const DeviceBlock q(query), k(key), w(weights);
+    const DeviceBlock s(Index(scores.size()), Type::FP32, numeric_limits<float>::quiet_NaN());
+    const DeviceBlock c(Index(context.size()), Type::FP32, numeric_limits<float>::quiet_NaN());
 
-    void* const q = upload(query);
-    void* const k = upload(key);
-    void* const w = upload(weights);
-    void* const s = upload(scores);
-    void* const c = upload(context);
-
-    const auto check = [&](const vector<float>& expected, void* output, size_t count,
-                           const auto& multiply)
+    const auto check = [&](const vector<float>& expected, const DeviceBlock& output, const auto& multiply)
     {
         float largest = 0.0f;
         for (const float value : expected) largest = max(largest, fabs(value));
 
         multiply();
-        const vector<float> tuned = download(output, count);
+        const vector<float> tuned = output.download();
         multiply();
-        const vector<float> planned = download(output, count);
+        const vector<float> planned = output.download();
 
+        EXPECT_TRUE(ranges::all_of(tuned, [](float value) { return isfinite(value); }));
         float error = 0.0f;
-        for (size_t i = 0; i < count; ++i) error = max(error, fabs(tuned[i] - expected[i]));
+        for (size_t i = 0; i < expected.size(); ++i) error = max(error, fabs(tuned[i] - expected[i]));
         EXPECT_LT(error, 5.0e-3f * largest);
         EXPECT_EQ(tuned, planned);
     };
 
-    check(scores, s, scores.size(), [&] {
+    check(scores, s, [&] {
         gemm_strided_batched_cuda(CUBLAS_OP_T, CUBLAS_OP_N, rows, rows, depth,
-                                  k, CUDA_R_32F, depth, operand_stride,
-                                  q, CUDA_R_32F, depth, operand_stride,
-                                  s, CUDA_R_32F, rows, square_stride, batch, alpha, 0.0f); });
+                                  k.data, CUDA_R_32F, depth, operand_stride,
+                                  q.data, CUDA_R_32F, depth, operand_stride,
+                                  s.data, CUDA_R_32F, rows, square_stride, batch, alpha, 0.0f); });
 
-    check(context, c, context.size(), [&] {
+    check(context, c, [&] {
         gemm_strided_batched_cuda(CUBLAS_OP_N, CUBLAS_OP_N, depth, rows, rows,
-                                  k, CUDA_R_32F, depth, operand_stride,
-                                  w, CUDA_R_32F, rows, square_stride,
-                                  c, CUDA_R_32F, depth, operand_stride, batch); });
+                                  k.data, CUDA_R_32F, depth, operand_stride,
+                                  w.data, CUDA_R_32F, rows, square_stride,
+                                  c.data, CUDA_R_32F, depth, operand_stride, batch); });
+}
 
-    for (void* buffer : {q, k, c})
-        device::deallocate(Device::CUDA, buffer, Index(operand * batch * sizeof(float)));
-    for (void* buffer : {w, s})
-        device::deallocate(Device::CUDA, buffer, Index(square * batch * sizeof(float)));
+// run_lt_matmul_cached with leading dimensions past the operands' extents.
+template<typename T>
+static void check_padded_lt_invocations(DeviceDataType dtype, BlasOperation trans_a,
+                                        BlasOperation trans_b, LinearEpilogue epilogue)
+{
+    constexpr int m = 8, n = 5, k = 16, ldd = m + 8;
+    const int lda = (trans_a == CUBLAS_OP_N ? m : k) + 8;
+    const int ldb = ((trans_b == CUBLAS_OP_N ? k : n) + 7) / 8 * 8 + 8;
+    vector<T> a(lda * (trans_a == CUBLAS_OP_N ? k : m), T(7.0f));
+    vector<T> b(ldb * (trans_b == CUBLAS_OP_N ? n : k), T(9.0f));
+    vector<T> c(ldd * n, T(11.0f)), initial_d(ldd * n, T(13.0f)), bias(m);
+    const auto a_index = [&](int row, int inner) {
+        return trans_a == CUBLAS_OP_N ? row + inner * lda : inner + row * lda;
+    };
+    const auto b_index = [&](int inner, int column) {
+        return trans_b == CUBLAS_OP_N ? inner + column * ldb : column + inner * ldb;
+    };
+    for (int row = 0; row < m; ++row)
+        for (int inner = 0; inner < k; ++inner)
+            a[a_index(row, inner)] = T(float((row * 3 + inner) % 9 - 4) / 8.0f);
+    for (int column = 0; column < n; ++column)
+    {
+        for (int inner = 0; inner < k; ++inner)
+            b[b_index(inner, column)] = T(float((inner * 5 + column) % 7 - 3) / 8.0f);
+        for (int row = 0; row < m; ++row)
+        {
+            c[row + column * ldd] = T(float(row + column + 1) / 4.0f);
+            initial_d[row + column * ldd] = T(float(row - column - 2) / 4.0f);
+        }
+    }
+
+    Buffer device_a, device_b, device_c, device_d, device_bias;
+    const DeviceStream stream = device::get_compute_stream();
+    const auto upload = [&](Buffer& buffer, const vector<T>& values) {
+        const Index bytes = Index(values.size() * sizeof(T));
+        buffer.resize_bytes(bytes, Device::CUDA);
+        device::copy_async(buffer.data(), values.data(), bytes, device::CopyKind::HostToDevice, stream);
+    };
+    upload(device_a, a);
+    upload(device_b, b);
+    upload(device_c, c);
+
+    // The first call tunes with D also serving as C. Later calls reuse that
+    // plan while changing the scalars, addend and bias; none belong to its key.
+    for (int pass = 0; pass < 3; ++pass)
+    {
+        SCOPED_TRACE(format("dtype={}, transA={}, transB={}, epilogue={}, pass={}",
+                            int(dtype), int(trans_a), int(trans_b), int(epilogue), pass));
+        const bool in_place = pass != 1;
+        const float alpha = pass == 0 ? 0.5f : pass == 1 ? 1.25f : -0.5f;
+        const float beta = pass == 0 ? 0.25f : pass == 1 ? -0.5f : 1.0f;
+        for (int row = 0; row < m; ++row) bias[row] = T(float(row - pass * 3) / 8.0f);
+        upload(device_d, initial_d);
+        upload(device_bias, bias);
+        ASSERT_NO_THROW(run_lt_matmul_cached(
+            m, n, k, trans_a, trans_b, epilogue,
+            device_a.data(), device_b.data(), device_d.data(),
+            epilogue == LinearEpilogue::Default ? nullptr : device_bias.data(), dtype, dtype, dtype,
+            nullptr, in_place ? nullptr : device_c.data(), alpha, beta, lda, ldb, ldd));
+
+        vector<T> actual(initial_d.size());
+        device::copy_async(actual.data(), device_d.data(), Index(actual.size() * sizeof(T)),
+                           device::CopyKind::DeviceToHost, stream);
+        device::synchronize(stream);
+        for (int column = 0; column < n; ++column)
+            for (int row = 0; row < ldd; ++row)
+            {
+                const int index = row + column * ldd;
+                float expected = float(initial_d[index]);
+                if (row < m)
+                {
+                    float product = 0.0f;
+                    for (int inner = 0; inner < k; ++inner)
+                        product += float(a[a_index(row, inner)]) * float(b[b_index(inner, column)]);
+                    expected = alpha * product + beta * float(in_place ? initial_d[index] : c[index]);
+                    if (epilogue == LinearEpilogue::ReluBias)
+                        expected = max(0.0f, expected + float(bias[row]));
+                    expected = float(T(expected));
+                }
+                EXPECT_NEAR(float(actual[index]), expected, dtype == CUDA_R_32F ? 1.0e-5f : 0.015625f)
+                    << "row=" << row << ", column=" << column;
+            }
+    }
+}
+
+TEST(DeviceBackendTest, CudaLtPreservesPaddedOperandsAndCallTimeValues)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "CUDA device unavailable.";
+    for (const auto trans_a : {CUBLAS_OP_N, CUBLAS_OP_T})
+        for (const auto trans_b : {CUBLAS_OP_N, CUBLAS_OP_T})
+            for (const auto epilogue : {LinearEpilogue::Default, LinearEpilogue::ReluBias})
+            {
+                check_padded_lt_invocations<float>(CUDA_R_32F, trans_a, trans_b, epilogue);
+                if (device::cuda_compute_capability() >= 80)
+                    check_padded_lt_invocations<opennn::bfloat16>(CUDA_R_16BF, trans_a, trans_b, epilogue);
+            }
+}
+
+// linear_backward's accumulating input delta, as self-attention's key and value
+// projections and a gated layer's gate take it: output_delta * weights^T added
+// to the delta already there, through a cuBLASLt plan whose C is its D. The
+// call that tunes the plan, and every call after it, adds the product once.
+// A plan read back from the cache on disk is not tuned, so this runs in a
+// child process with an empty cache of its own, and the tuning must be traced.
+// The verdict is the exit code, the reason on stderr.
+[[noreturn]] static void run_accumulating_input_delta(const std::filesystem::path& cache)
+{
+    std::error_code removed;
+    std::filesystem::remove_all(cache, removed);
+    const opennn_test::ScopedEnvironmentVariable plans("OPENNN_LT_PLAN_CACHE_DIR", cache.string().c_str());
+    bool tuned = false;
+    logging::set_level(logging::Level::Debug);
+    logging::set_sink([&tuned](logging::Level, std::string_view text)
+    {
+        constexpr std::string_view accumulating =
+            "kernel choice: cuBLASLt autotune | m=40 n=96 k=72 TN fp32 fp32 to fp32 accumulate";
+        tuned = tuned || text.starts_with(accumulating);
+    });
+
+    constexpr Index rows = 96, inputs = 40, outputs = 72;
+    const auto pattern = [](Index count, Index seed)
+    {
+        vector<float> values(static_cast<size_t>(count));
+        for (Index i = 0; i < count; ++i) values[size_t(i)] = float((i * 37 + seed * 53) % 101) / 101.0f - 0.5f;
+        return values;
+    };
+    const vector<float> input = pattern(rows * inputs, 1);
+    const vector<float> weights = pattern(inputs * outputs, 2);
+    const vector<float> output_delta = pattern(rows * outputs, 3);
+    const vector<float> initial = pattern(rows * inputs, 4);
+
+    vector<float> expected(initial.size());
+    float largest = 0.0f;
+    for (Index row = 0; row < rows; ++row)
+        for (Index column = 0; column < inputs; ++column)
+        {
+            double sum = initial[size_t(row * inputs + column)];
+            for (Index output = 0; output < outputs; ++output)
+                sum += double(output_delta[size_t(row * outputs + output)])
+                     * double(weights[size_t(column * outputs + output)]);
+            expected[size_t(row * inputs + column)] = float(sum);
+            largest = max(largest, float(fabs(sum)));
+        }
+
+    const DeviceBlock x(input), w(weights), dy(output_delta);
+    const DeviceBlock dw(inputs * outputs, Type::FP32, 0.0f);
+    bool passed = true;
+    const DeviceBlock residual(initial);
+    const TensorView addend = residual.view({rows, inputs});
+    for (int pass = 0; pass < 5; ++pass)
+    {
+        // The last two passes use frozen weights, first accumulating in place
+        // and then reading the same residual from a separate buffer.
+        const bool separate = pass == 4;
+        const DeviceBlock dx(separate ? input : initial);
+        TensorView dx_view = dx.view({rows, inputs});
+        linear_backward(dy.view({rows, outputs}), x.view({rows, inputs}), w.view({inputs, outputs}),
+                        pass < 3 ? dw.view({inputs, outputs}) : TensorView{}, {}, dx_view, !separate,
+                        {.addend = separate ? &addend : nullptr});
+
+        const vector<float> actual = dx.download();
+        float error = 0.0f;
+        for (size_t i = 0; i < actual.size(); ++i) error = max(error, fabs(actual[i] - expected[i]));
+        if (error >= 5.0e-3f * largest)
+        {
+            std::cerr << "pass " << pass << ": the input delta is off by " << error << " of " << largest << '\n';
+            passed = false;
+        }
+    }
+    logging::set_sink({});
+
+    // Nothing is tuned in deterministic mode.
+    if (!tuned && !device::deterministic_algorithms())
+    {
+        std::cerr << "the accumulating plan was not tuned\n";
+        passed = false;
+    }
+    std::exit(passed ? EXIT_SUCCESS : EXIT_FAILURE);
+}
+
+TEST(DeviceBackendDeathTest, LinearBackwardAccumulatesTheInputDeltaOnce)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "CUDA device unavailable.";
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+
+    const std::filesystem::path cache =
+        std::filesystem::temp_directory_path() / "opennn_accumulating_input_delta_test";
+    EXPECT_EXIT(run_accumulating_input_delta(cache), ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+
+    std::error_code removed;
+    std::filesystem::remove_all(cache, removed);
 }
 #endif

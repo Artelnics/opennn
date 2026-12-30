@@ -165,51 +165,41 @@ static void check_expanded_data_size(const vector<Variable>& variables,
 class CsvDataParser
 {
 public:
-    CsvDataParser(const vector<string_view>& lines,
-                  const vector<Variable>& variables,
+    CsvDataParser(const TabularDataset& dataset,
+                  const vector<string_view>& lines,
                   const vector<Index>& token_indices,
                   const vector<vector<Index>>& feature_indices,
-                  const CategoryMaps& category_maps,
                   vector<string>& sample_ids,
-                  vector<SampleRole>& sample_roles,
-                  VectorI& variables_missing,
-                  Index& rows_missing,
-                  Index& missing,
-                  string_view missing_label,
                   const NumberFormat& number_format,
                   const vector<DateFormat>& date_formats,
                   char separator,
                   bool has_quotes,
-                  bool has_sample_ids,
-                  bool binary_storage,
                   Index file_columns,
-                  Index feature_columns)
-        : lines(lines), variables(variables), token_indices(token_indices),
-          feature_indices(feature_indices), category_maps(category_maps),
-          sample_ids(sample_ids), sample_roles(sample_roles),
-          variables_missing(variables_missing), rows_missing(rows_missing), missing(missing),
-          missing_label(missing_label), number_format(number_format), date_formats(date_formats),
-          separator(separator), has_quotes(has_quotes), has_sample_ids(has_sample_ids),
-          binary_storage(binary_storage), file_columns(file_columns),
+                  Index feature_columns,
+                  span<SampleRole> binary_roles = {})
+        : variables_missing(VectorI::Zero(ssize(dataset.get_variables()))),
+          lines(lines), variables(dataset.get_variables()), token_indices(token_indices),
+          feature_indices(feature_indices), category_maps(make_category_maps(variables)),
+          sample_ids(sample_ids), binary_roles(binary_roles),
+          missing_label(dataset.get_missing_values_label()), number_format(number_format), date_formats(date_formats),
+          separator(separator), has_quotes(has_quotes), file_columns(file_columns),
           required_tokens(token_indices.empty() ? 0 : ranges::max(token_indices) + 1),
           feature_columns(feature_columns), numeric_values(variables.size()),
           bad_row_index(ssize(lines)), parse_error_index(ssize(lines))
     {
     }
 
+    VectorI variables_missing;
+    Index rows_missing = 0;
+
     void parse_rows(Index base, Index end, float* destination)
     {
-        Index range_rows_missing = 0;
-        Index range_missing = 0;
-        vector<Index> range_variables_missing(variables.size(), 0);
-
 #pragma omp parallel
         {
             string scratch;
             vector<string_view> tokens;
-            vector<Index> thread_variables_missing(variables.size(), 0);
+            VectorI thread_variables_missing = VectorI::Zero(ssize(variables));
             Index thread_rows_missing = 0;
-            Index thread_missing = 0;
 
 #pragma omp for schedule(static) nowait
             for(Index row_index = base; row_index < end; ++row_index)
@@ -226,7 +216,7 @@ public:
                     continue;
                 }
 
-                if(has_sample_ids) sample_ids[size_t(row_index)] = string(tokens[0]);
+                if(!sample_ids.empty()) sample_ids[size_t(row_index)] = string(tokens[0]);
 
                 try { parse_row(row, tokens); }
                 catch(const exception& error)
@@ -238,27 +228,20 @@ public:
 
                 // Counted after parsing, not before: for a numeric variable the
                 // parsed value is what tells the truth.
-                const bool row_has_missing = count_missing(
-                    tokens, row, thread_rows_missing, thread_missing,
-                    thread_variables_missing);
-
-                if(binary_storage && row_has_missing)
-                    sample_roles[size_t(row_index)] = SampleRole::None;
+                if(count_missing(tokens, row, thread_variables_missing))
+                {
+                    ++thread_rows_missing;
+                    if(!binary_roles.empty()) binary_roles[size_t(row_index)] = SampleRole::None;
+                }
             }
 
 #pragma omp critical
             {
-                range_rows_missing += thread_rows_missing;
-                range_missing += thread_missing;
-                for(size_t i = 0; i < variables.size(); ++i)
-                    range_variables_missing[i] += thread_variables_missing[i];
+                rows_missing += thread_rows_missing;
+                variables_missing += thread_variables_missing;
             }
         }
 
-        rows_missing += range_rows_missing;
-        missing += range_missing;
-        for(Index i = 0; i < ssize(variables); ++i)
-            variables_missing(i) += range_variables_missing[size_t(i)];
         for(Index i = base; i < end; ++i)
             refine_numeric(destination + size_t(i - base) * size_t(feature_columns));
     }
@@ -341,8 +324,7 @@ private:
     // values had in fact been replaced was reported as having none missing.
     // Fields of every other type still go by their token: for those, text that
     // is not a blank is a value.
-    bool count_missing(const vector<string_view>& tokens, const float* row,
-                       Index& rows, Index& count, vector<Index>& columns) const
+    bool count_missing(const vector<string_view>& tokens, const float* row, VectorI& columns) const
     {
         bool row_has_missing = false;
         for(size_t i = 0; i < variables.size(); ++i)
@@ -358,10 +340,8 @@ private:
             if(!field_is_missing) continue;
 
             row_has_missing = true;
-            ++count;
-            ++columns[i];
+            ++columns(Index(i));
         }
-        if(row_has_missing) ++rows;
         return row_has_missing;
     }
 
@@ -412,19 +392,14 @@ private:
     const vector<Variable>& variables;
     const vector<Index>& token_indices;
     const vector<vector<Index>>& feature_indices;
-    const CategoryMaps& category_maps;
+    const CategoryMaps category_maps;
     vector<string>& sample_ids;
-    vector<SampleRole>& sample_roles;
-    VectorI& variables_missing;
-    Index& rows_missing;
-    Index& missing;
+    span<SampleRole> binary_roles;
     string_view missing_label;
     const NumberFormat& number_format;
     const vector<DateFormat>& date_formats;
     char separator;
     bool has_quotes;
-    bool has_sample_ids;
-    bool binary_storage;
     Index file_columns;
     Index required_tokens;
     Index feature_columns;
@@ -668,7 +643,6 @@ Index TabularDataset::append_csv(const filesystem::path& path, const Index verif
     // the import read them: detected again on the new file, an ambiguous first
     // date flipped the order and the rows already loaded no longer matched.
     const vector<vector<Index>> feature_indices = get_feature_indices();
-    const CategoryMaps category_maps = make_category_maps(variables);
     const NumberFormat file_number_format = number_format_automatic && number_format.is_default()
         ? detect_number_format(lines, separator, parsed.has_quotes)
         : number_format;
@@ -676,15 +650,8 @@ Index TabularDataset::append_csv(const filesystem::path& path, const Index verif
         ? date_formats
         : detect_date_formats(lines, variables, columns, separator, parsed.has_quotes, missing_values_label);
     vector<string> file_ids(has_sample_ids ? size_t(rows_number) : 0);
-    vector<SampleRole> file_roles(size_t(rows_number), SampleRole::Training);
-    VectorI file_variables_missing = VectorI::Zero(ssize(variables));
-    Index file_rows_missing = 0;
-    Index file_missing = 0;
-
-    CsvDataParser parser(lines, variables, columns, feature_indices, category_maps, file_ids, file_roles,
-                         file_variables_missing, file_rows_missing, file_missing,
-                         missing_values_label, file_number_format, file_date_formats,
-                         separator, parsed.has_quotes, has_sample_ids, false, file_columns, data.cols());
+    CsvDataParser parser(*this, lines, columns, feature_indices, file_ids, file_number_format,
+                         file_date_formats, separator, parsed.has_quotes, file_columns, data.cols());
 
     verify_csv_rows(parser, verified_rows, file_ids, *this);
 
@@ -692,9 +659,11 @@ Index TabularDataset::append_csv(const filesystem::path& path, const Index verif
 
     if (new_rows == 0) return 0;
 
-    file_variables_missing.setZero();
-    file_rows_missing = file_missing = 0;
+    // Exclude the verified prefix from the missing-value counts.
+    parser.variables_missing.setZero();
+    parser.rows_missing = 0;
 
+    vector<SampleRole> file_roles(size_t(new_rows), SampleRole::Training);
     MatrixR new_data = MatrixR::Zero(new_rows, data.cols());
 
     parser.parse_rows(verified_rows, rows_number, new_data.data());
@@ -708,23 +677,23 @@ Index TabularDataset::append_csv(const filesystem::path& path, const Index verif
 
     for (Index row = 0; row < new_rows; ++row)
         if (!usable_row(new_data, row, variables, feature_indices))
-            file_roles[size_t(verified_rows + row)] = SampleRole::None;
+            file_roles[size_t(row)] = SampleRole::None;
 
     invalidate_data();
 
     data.conservativeResize(samples_number + new_rows, data.cols());
     data.bottomRows(new_rows) = new_data;
 
-    sample_roles.insert(sample_roles.end(), file_roles.begin() + verified_rows, file_roles.end());
+    sample_roles.insert(sample_roles.end(), file_roles.begin(), file_roles.end());
 
     if (has_sample_ids)
         sample_ids.insert(sample_ids.end(), file_ids.begin() + verified_rows, file_ids.end());
 
-    missing_values_number += file_missing;
-    rows_missing_values_number += file_rows_missing;
+    missing_values_number += parser.variables_missing.sum();
+    rows_missing_values_number += parser.rows_missing;
 
-    if (variables_missing_values_number.size() == file_variables_missing.size())
-        variables_missing_values_number += file_variables_missing;
+    if (variables_missing_values_number.size() == parser.variables_missing.size())
+        variables_missing_values_number += parser.variables_missing;
 
     return new_rows;
 }
@@ -916,8 +885,6 @@ void TabularDataset::load_csv_data(const vector<string_view>& lines,
 
     throw_if(variables.empty(),
              "Data file contains no variables (all columns are identifiers).");
-    const Index variables_number = ssize(variables);
-
     date_formats = detect_date_formats(lines, variables, variable_token_indices,
                                        file_separator, has_quotes, missing_values_label);
 
@@ -943,16 +910,9 @@ void TabularDataset::load_csv_data(const vector<string_view>& lines,
     else
         data = MatrixR::Zero(samples_number, feature_columns);
 
-    rows_missing_values_number = 0;
-    missing_values_number = 0;
-    variables_missing_values_number = VectorI::Zero(variables_number);
-    const CategoryMaps category_maps = make_category_maps(variables);
-    CsvDataParser parser(lines, variables, variable_token_indices, feature_indices,
-                         category_maps, sample_ids, sample_roles,
-                         variables_missing_values_number, rows_missing_values_number,
-                         missing_values_number, missing_values_label, number_format,
-                         date_formats, file_separator, has_quotes, has_sample_ids,
-                         binary_storage, file_columns, feature_columns);
+    CsvDataParser parser(*this, lines, variable_token_indices, feature_indices, sample_ids,
+                         number_format, date_formats, file_separator, has_quotes, file_columns,
+                         feature_columns, binary_storage ? span<SampleRole>(sample_roles) : span<SampleRole>{});
 
     if(binary_storage)
     {
@@ -976,6 +936,9 @@ void TabularDataset::load_csv_data(const vector<string_view>& lines,
         cache_reader.open(cache_path);
     }
 
+    rows_missing_values_number = parser.rows_missing;
+    variables_missing_values_number = std::move(parser.variables_missing);
+    missing_values_number = variables_missing_values_number.sum();
     parser.refine_variable_types(variables);
     split_samples_random();
     if(binary_storage) refresh_cache_statistics();

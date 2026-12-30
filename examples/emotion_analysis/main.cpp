@@ -177,7 +177,6 @@ int main(int argc, char* argv[])
 
         auto embedding = make_unique<Embedding>(Shape{vocabulary_size, sequence_length}, dimension, "embedding");
         embedding->set_learned_positional(true);
-        embedding->set_export_valid_lengths(true);   // non-padding lengths for attention and pooling
         current = network.add_layer(std::move(embedding), {current});
 
         for (Index block = 1; block <= blocks; ++block)

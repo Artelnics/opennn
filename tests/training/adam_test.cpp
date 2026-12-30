@@ -9,6 +9,7 @@
 #include "opennn/dataset/text_dataset.h"
 #include "opennn/dataset/image_dataset.h"
 #include "opennn/models/models.h"
+#include "opennn/network/layers/dense_layer.h"
 #include "opennn/training/loss.h"
 #include "opennn/training/adam.h"
 #include "opennn/training/training.h"
@@ -63,6 +64,62 @@ namespace
             data(i, inputs_number) = sum > 0.0f ? 1.0f : 0.0f;
         }
         return data;
+    }
+
+    void expect_token_epoch_average(bool graph, bool callback = false)
+    {
+        SCOPED_TRACE(testing::Message() << "graph=" << graph << " callback=" << callback);
+        // Each split has eight full batches and one tail. Target 0 is padding.
+        TabularDataset dataset(34, {3, 1}, {3});
+        MatrixR data = MatrixR::Zero(34, 6);
+        data.block(0, 3, 8, 1).setOnes();
+        data.block(8, 3, 9, 3).setConstant(2);
+        data.block(17, 3, 8, 3).setOnes();
+        data.block(25, 3, 9, 1).setConstant(2);
+        dataset.set_data(data);
+        dataset.set_variable_scalers("None");
+        dataset.set_sample_roles(SampleRole::Training);
+        for (Index i = 17; i < 34; ++i) dataset.set_sample_role(i, SampleRole::Validation);
+
+        Network network;
+        network.add_layer(make_unique<opennn::Dense>(Shape{3, 1}, Shape{3}, "Identity"));
+        network.compile();
+        VectorR parameters = VectorR::Zero(network.get_parameters_buffer_size());
+        parameters(1) = 1.0f; // Class 1 bias fixes every token's logits at [0, 1, 0].
+        network.set_parameters(parameters);
+
+        Loss loss(&network, &dataset);
+        loss.set_error(Loss::Error::CrossEntropy3d);
+        Adam adam(&loss);
+        adam.set_learning_rate(0.0f);
+        adam.set_batch_size(2);
+        adam.set_maximum_epochs(2);
+        adam.set_shuffle(false);
+        adam.set_cuda_graph(graph);
+        adam.set_display(false);
+
+        // A callback must also see the partial batch without changing token totals.
+        Index calls = 0;
+        if (callback) adam.post_batch_callback = [&](Network*) { ++calls; };
+        const TrainingResult result = adam.train();
+        EXPECT_EQ(calls, callback ? 18 : 0);
+        EXPECT_FALSE(adam.get_cuda_graph_capture_failed());
+
+        const float log_sum_exp = log(2.0f + exp(1.0f));
+        EXPECT_NEAR(result.get_training_error(), log_sum_exp - 8.0f / 35.0f, 1.0e-5f);
+        EXPECT_NEAR(result.get_validation_error(), log_sum_exp - 24.0f / 33.0f, 1.0e-5f);
+
+        // Only the training tail has a valid token. Validation contains just padding.
+        data.setZero();
+        data(16, 3) = 1.0f;
+        dataset.set_data(data);
+        adam.set_maximum_epochs(1);
+        calls = 0;
+        const TrainingResult single_token = adam.train();
+        EXPECT_EQ(calls, callback ? 9 : 0);
+        EXPECT_FALSE(adam.get_cuda_graph_capture_failed());
+        EXPECT_NEAR(single_token.get_training_error(), log_sum_exp - 1.0f, 1.0e-5f);
+        EXPECT_FLOAT_EQ(single_token.get_validation_error(), 0.0f);
     }
 
     string write_text_classification_file()
@@ -249,6 +306,8 @@ TEST_F(AdamTest, TrainsRemainderBatchCPU)
 
     EXPECT_TRUE(isfinite(adam.train().get_training_error()));
     EXPECT_EQ(batches_processed, 3);
+
+    expect_token_epoch_average(false);
 }
 
 TEST_F(AdamTest, TrainingScalingCleanupSurvivesCallbackException)
@@ -431,6 +490,10 @@ TEST_F(AdamTest, TrainsRemainderBatchGPU)
 
     EXPECT_TRUE(isfinite(adam.train().get_training_error()));
     EXPECT_EQ(batches_processed, 3);
+
+    expect_token_epoch_average(false);
+    expect_token_epoch_average(true);
+    expect_token_epoch_average(true, true);
 }
 
 TEST_F(AdamTest, JointGradientArenaMatchesContiguousAdamGPU)
@@ -505,11 +568,10 @@ static void expect_graph_replay_matches_eager_training(Type dtype)
 
     // Batches above 64 samples train two per graph launch.
     constexpr Index batch_size = 65;
-    constexpr Index samples = 5 * batch_size + 1;
-
+    for (const Index samples : {batch_size, batch_size + 1, 5 * batch_size + 1})
     for (bool resident : {false, true})
     {
-        SCOPED_TRACE(testing::Message() << "resident=" << resident);
+        SCOPED_TRACE(testing::Message() << "samples=" << samples << " resident=" << resident);
         TabularDataset dataset(samples, {2}, {1});
         MatrixR values(samples, 3);
         for (Index i = 0; i < samples; ++i)
@@ -536,15 +598,24 @@ static void expect_graph_replay_matches_eager_training(Type dtype)
             optimizer.set_shuffle(false);
             optimizer.set_cuda_graph(graph);
             optimizer.set_joint_gradient_arena(true);
+
+            // A callback between two epochs of replay forces eager steps
+            // without resetting the Adam bias correction.
+            Index callbacks = 0;
+            if (resident)
+                optimizer.post_epoch_callback = [&](Index epoch, float, float, Network*)
+                {
+                    if (epoch == 0) optimizer.post_batch_callback = [&](Network*) { ++callbacks; };
+                    else optimizer.post_batch_callback = {};
+                };
             const TrainingResult result = optimizer.train();
+            EXPECT_EQ(callbacks, resident ? (samples + batch_size - 1) / batch_size : 0);
             EXPECT_FALSE(optimizer.get_cuda_graph_capture_failed());
             EXPECT_FALSE(dataset.is_device_resident());
             return result;
         };
 
-        // Group-capable staging uses two launches, one leftover full batch and
-        // a one-sample tail; host BF16 uses single-batch replay. Nonzero updates
-        // detect duplicated warmup/replay steps in both paths.
+        // Nonzero updates detect duplicated steps on the direct and grouped paths.
         const TrainingResult eager = train(eager_network, false);
         const TrainingResult graph = train(graph_network, true);
         ASSERT_EQ(eager.get_epochs_number(), 3);
@@ -651,31 +722,58 @@ TEST_F(AdamTest, ForecastingGraphUpdatesMatchEagerBF16)
     expect_forecasting_graph_replay_matches_eager_training(Type::BF16);
 }
 
-// With fewer training samples than a batch, validation batches come from their
-// own pool, which holds one batch while it waits for the next.
+// A frozen y = x + 1 gives an independent error for every split, including
+// validation batches that are wider than the entire training set.
 TEST_F(AdamTest, OwnValidationPoolValidatesSeveralBatchesGPU)
 {
     if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
     Configuration::instance().set(Device::CUDA, Type::FP32);
 
-    set_seed(43);
-    TabularDataset dataset(23, {2}, {1});
-    dataset.set_data_random();
-    dataset.set_sample_roles(SampleRole::Validation);
-    for (Index i = 0; i < 3; ++i)
-        dataset.set_sample_role(i, SampleRole::Training);
+    for (const auto& [training, validation] : {pair{3, 20}, pair{3, 19}, pair{9, 3},
+                                              pair{9, 4}, pair{3, 4}, pair{10, 7},
+                                              pair{4, 4}, pair{5, 4}, pair{4, 20}, pair{20, 4}})
+    for (bool resident : {false, true})
+    for (bool graph : {false, true})
+    {
+        SCOPED_TRACE(testing::Message() << training << "/" << validation
+                     << " resident=" << resident << " graph=" << graph);
+        TabularDataset dataset(training + validation, {1}, {1});
+        MatrixR data(training + validation, 2);
+        for (Index i = 0; i < data.rows(); ++i)
+            data.row(i) << float(i % 7), float(i % 5 + 1);
+        dataset.set_data(data);
+        dataset.set_variable_scalers("None");
+        dataset.set_sample_roles(SampleRole::Training);
+        for (Index i = training; i < data.rows(); ++i)
+            dataset.set_sample_role(i, SampleRole::Validation);
+        if (resident) dataset.set_storage_mode(Dataset::StorageMode::GPUPersistantData);
 
-    ApproximationNetwork network({2}, {4}, {1});
-    Loss loss(&network, &dataset);
-    loss.set_error(Loss::Error::MeanSquaredError);
-    Adam optimizer(&loss);
-    optimizer.set_batch_size(4);
-    optimizer.set_maximum_epochs(2);
-    optimizer.set_display(false);
+        Network network;
+        network.add_layer(make_unique<opennn::Dense>(Shape{1}, Shape{1}, "Identity"));
+        network.compile();
+        network.set_parameters(VectorR::Ones(network.get_parameters_buffer_size()));
+        Loss loss(&network, &dataset);
+        loss.set_error(Loss::Error::MeanSquaredError);
+        Adam optimizer(&loss);
+        optimizer.set_learning_rate(0.0f);
+        optimizer.set_batch_size(4);
+        optimizer.set_device_batch_pool_size(1);
+        optimizer.set_maximum_epochs(2);
+        optimizer.set_shuffle(false);
+        optimizer.set_cuda_graph(graph);
+        optimizer.set_restore_best(false);
+        optimizer.set_display(false);
 
-    const TrainingResult result = optimizer.train();
-    ASSERT_EQ(result.get_epochs_number(), 2);
-    EXPECT_TRUE(isfinite(result.validation_error_history(1)));
+        const TrainingResult result = optimizer.train();
+        ASSERT_EQ(result.get_epochs_number(), 2);
+        EXPECT_FALSE(optimizer.get_cuda_graph_capture_failed());
+        const VectorR errors = data.col(0).array() + 1.0f - data.col(1).array();
+        for (Index epoch = 0; epoch < 2; ++epoch)
+        {
+            EXPECT_NEAR(result.training_error_history(epoch), 0.5f * errors.head(training).squaredNorm() / training, 1.0e-5f);
+            EXPECT_NEAR(result.validation_error_history(epoch), 0.5f * errors.tail(validation).squaredNorm() / validation, 1.0e-5f);
+        }
+    }
 }
 
 static void expect_prefetch_matches_synchronized_training(Type dtype)
@@ -788,13 +886,18 @@ TEST_F(AdamTest, CudaGraphByteImageTrainingMatchesEager)
     const filesystem::path root = write_image_classification_dataset();
     ScopeExit cleanup([&] { remove_image_classification_dataset(root); });
 
+    for (const pair<int, int>& sizes : {pair{8, 2}, pair{7, 2}, pair{5, 2}, pair{8, 8}})
     for (const Type dtype : {Type::FP32, Type::BF16})
     {
+        const int training_samples = sizes.first, batch_size = sizes.second;
         if (dtype == Type::BF16 && device::cuda_compute_capability() < 80) continue;
         SCOPED_TRACE(dtype == Type::BF16 ? "BF16" : "FP32");
         Configuration::instance().set(Device::CUDA, dtype);
         ImageDataset dataset(root);
         dataset.set_sample_roles(SampleRole::Training);
+        SCOPED_TRACE(testing::Message() << "samples=" << training_samples << " batch=" << batch_size);
+        for (Index i = training_samples; i < 8; ++i)
+            dataset.set_sample_role(i, SampleRole::Validation);
         ASSERT_TRUE(dataset.supports_byte_inputs());
         set_seed(47);
         ImageClassificationNetwork eager(dataset.get_input_shape(), {4, 8, 4}, dataset.get_target_shape());
@@ -804,17 +907,21 @@ TEST_F(AdamTest, CudaGraphByteImageTrainingMatchesEager)
         {
             Training training(&network, &dataset);
             Optimizer* optimizer = training.get_optimization_algorithm();
-            optimizer->set_batch_size(2);
+            optimizer->set_batch_size(batch_size);
             optimizer->set_maximum_epochs(3);
             optimizer->set_display(false);
             optimizer->set_shuffle(false);
             optimizer->set_cuda_graph(use_graph);
-            return training.train();
+            const TrainingResult result = training.train();
+            EXPECT_FALSE(optimizer->get_cuda_graph_capture_failed());
+            return result;
         };
         const TrainingResult expected = train(eager, false);
         const TrainingResult actual = train(graph, true);
         ASSERT_EQ(actual.get_epochs_number(), expected.get_epochs_number());
         EXPECT_TRUE(actual.training_error_history.isApprox(expected.training_error_history, 1.0e-4f));
+        if (training_samples < 8)
+            EXPECT_TRUE(actual.validation_error_history.isApprox(expected.validation_error_history, 1.0e-4f));
         EXPECT_TRUE(logical_parameters_are_approx(
             eager.get_parameter_specs(), VectorR(eager.get_parameters_map()),
             VectorR(graph.get_parameters_map()), dtype == Type::BF16 ? 2.0e-4f : 2.0e-5f));
@@ -1537,8 +1644,28 @@ TEST_F(AdamTest, AutomaticBatchSizeGrowsWithMemoryAndCountsValidationCPU)
     EXPECT_GE(automatic, 1);
     EXPECT_LE(automatic, 120);
 
-    // A batch larger than the 10 validation samples also needs a validation run.
-    expect_smaller_somewhere(capacities(validated_probe), capacities(unvalidated_probe));
+    const auto without_validation = capacities(unvalidated_probe);
+    expect_smaller_somewhere(capacities(validated_probe), without_validation);
+    CapacityProblem shared(120, SampleRole::Validation);
+    const BatchCapacityProbe shared_probe(&shared.loss);
+    expect_smaller_somewhere(capacities(shared_probe), without_validation);
+
+    // Two full batches share the same 60 rows. One more validation sample
+    // needs exactly one additional row. CPU admits 80% of the budget.
+    constexpr Index batch = 60;
+    constexpr Index row_bytes = 65 * sizeof(float);
+    const auto& network = shared.network;
+    const Index fixed = (network.get_states_size() + 4 * network.get_parameters_buffer_size()) * sizeof(float);
+    const Index bytes = fixed + batch * row_bytes + get_aligned_bytes(network.get_forward_specs(batch))
+                      + get_aligned_bytes(network.get_backward_specs(batch)) + get_aligned_bytes(batch, Type::FP32);
+    const Index budget = 5 * bytes / 4;
+    EXPECT_EQ(shared_probe.capacity(budget), batch);
+    EXPECT_LT(shared_probe.capacity(budget - 1), batch);
+
+    CapacityProblem partial(121, SampleRole::Validation);
+    const BatchCapacityProbe partial_probe(&partial.loss);
+    EXPECT_LT(partial_probe.capacity(budget), batch);
+    EXPECT_EQ(partial_probe.capacity(budget + 5 * row_bytes / 4), batch);
 }
 
 TEST_F(AdamTest, AutomaticBatchSizeCountsDeviceSlotsAndValidationPoolGPU)
@@ -1551,15 +1678,27 @@ TEST_F(AdamTest, AutomaticBatchSizeCountsDeviceSlotsAndValidationPoolGPU)
     CapacityProblem small(10, SampleRole::Validation);
     CapacityProblem unvalidated(120, SampleRole::None);
 
-    // Validation batches as large as the training ones upload into the
-    // training device slots and cost nothing more; smaller ones need their
-    // own pool and propagation.
+    // Shared device slots still need space for a partial validation batch.
+    // A smaller validation set needs one batch and its own propagation.
     const BatchCapacityProbe shared_probe(&shared.loss);
     const BatchCapacityProbe small_probe(&small.loss);
     const BatchCapacityProbe unvalidated_probe(&unvalidated.loss);
     const vector<Index> without_validation = capacities(unvalidated_probe);
-    EXPECT_EQ(capacities(shared_probe), without_validation);
+    const auto with_shared_slots = capacities(shared_probe);
+    EXPECT_EQ(with_shared_slots.back(), 120);
+    expect_smaller_somewhere(with_shared_slots, without_validation);
     expect_smaller_somewhere(capacities(small_probe), without_validation);
+
+    const auto& network = small.network;
+    const auto propagation = [&](Index rows)
+    {
+        return get_aligned_bytes(network.get_forward_specs(rows))
+             + get_aligned_bytes(network.get_backward_specs(rows)) + get_aligned_bytes(rows, Type::FP32);
+    };
+    const Index bytes = (network.get_states_size() + 4 * network.get_parameters_buffer_size()
+                         + (120 + 10) * 65) * sizeof(float) + propagation(120) + propagation(10);
+    EXPECT_EQ(small_probe.capacity(5 * bytes / 4), 120);
+    EXPECT_LT(small_probe.capacity(5 * bytes / 4 - 1), 120);
 
     // A CUDA graph run allocates a slot per pipeline at least, more than an
     // eager ring of one device batch.

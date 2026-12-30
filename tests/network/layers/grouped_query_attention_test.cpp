@@ -35,6 +35,49 @@ TEST(GroupedQueryAttentionTest, GeneralConstructor)
     EXPECT_EQ(attention.get_output_shape()[1], 32);
 }
 
+TEST(GroupedQueryAttentionTest, RejectsHeadsThatDoNotGroup)
+{
+    EXPECT_THROW(GroupedQueryAttention({16, 32}, 4, 0, 8), runtime_error);
+    EXPECT_THROW(GroupedQueryAttention({16, 32}, 4, 3, 8), runtime_error);
+    EXPECT_THROW(GroupedQueryAttention({16, 32}, 4, -2, 8), runtime_error);
+    EXPECT_NO_THROW(GroupedQueryAttention({16, 32}, 4, 4, 8));
+    EXPECT_NO_THROW(GroupedQueryAttention());
+
+    GroupedQueryAttention attention({16, 32}, 4, 2, 8);
+    EXPECT_THROW(attention.set({16, 32}, 6, 4, 8, 1000000.0f, 1.0e-6f, true, "attn"), runtime_error);
+    EXPECT_EQ(attention.get_kv_heads(), 2);
+}
+
+// Value and RotatedKey stage a batch's keys and values; a single sequence
+// writes them straight into the KV cache.
+TEST(GroupedQueryAttentionTest, KeyValueStagingSlotsExistOnlyForBatches)
+{
+    const GroupedQueryAttention attention({16, 32}, 4, 2, 8);
+
+    const vector<TensorSpec> single = attention.get_forward_specs(1);
+    const vector<TensorSpec> batched = attention.get_forward_specs(2);
+
+    for (const size_t slot : {size_t(2), size_t(4)})
+    {
+        EXPECT_TRUE(single[slot].shape.empty());
+        EXPECT_EQ(batched[slot].shape.size(), 16 * 2 * 8);
+    }
+
+    // FusedQkv and DecodePartials are only used by single-token CUDA decode.
+    constexpr size_t fused_qkv = 6, partials = 7;
+    EXPECT_TRUE(batched[fused_qkv].shape.empty());
+    EXPECT_TRUE(batched[partials].shape.empty());
+    EXPECT_TRUE(single[partials].shape.empty()); // No split kernel for head dimension 8.
+#ifdef OPENNN_HAS_CUDA
+    const GroupedQueryAttention supported({16, 32}, 4, 2, 64);
+    EXPECT_FALSE(single[fused_qkv].shape.empty());
+    EXPECT_FALSE(supported.get_forward_specs(1)[partials].shape.empty());
+    EXPECT_TRUE(supported.get_forward_specs(2)[partials].shape.empty());
+#else
+    EXPECT_TRUE(single[fused_qkv].shape.empty());
+#endif
+}
+
 namespace
 {
 
@@ -156,6 +199,51 @@ TEST(GroupedQueryAttentionTest, EveryInitializerSetsQKNormToOne)
     EXPECT_TRUE(norms_are_one());
 }
 
+// A batch takes every sequence through the steps a lone one takes, with its
+// keys and values staged in slots instead of the KV cache.
+TEST(GroupedQueryAttentionTest, BatchedForwardMatchesSequenceBySequence)
+{
+    const Index batch = 2, seq = 5, hidden = 16;
+
+    Network network;
+    network.add_layer(make_unique<GroupedQueryAttention>(
+        Shape{seq, hidden}, 4, 2, 4, 1000000.0f, 1.0e-6f, true, "attn"));
+    network.compile();
+
+    mt19937 rng(5);
+    normal_distribution<float> distribution(0.0f, 0.2f);
+    for (auto& view : network.get_layer(Index(0))->get_parameter_views())
+        for (Index i = 0; i < view.size(); ++i)
+            view.as<float>()[i] = distribution(rng);
+
+    vector<float> inputs(size_t(batch * seq * hidden));
+    for (auto& value : inputs) value = distribution(rng);
+
+    ForwardPropagation batched(batch, &network);
+    network.forward_propagate({TensorView(inputs.data(), {batch, seq, hidden})},
+                              batched, ForwardPropagationMode::Inference);
+    const TensorView batched_outputs = batched.get_outputs();
+    ASSERT_EQ(batched_outputs.size(), batch * seq * hidden);
+
+    float largest = 0.0f;
+    for (Index b = 0; b < batch; ++b)
+    {
+        ForwardPropagation single(1, &network);
+        network.forward_propagate({TensorView(inputs.data() + b * seq * hidden, {1, seq, hidden})},
+                                  single, ForwardPropagationMode::Inference);
+        const TensorView single_outputs = single.get_outputs();
+
+        for (Index i = 0; i < seq * hidden; ++i)
+        {
+            const float expected = single_outputs.as<float>()[i];
+            largest = max(largest, abs(expected));
+            EXPECT_NEAR(batched_outputs.as<float>()[b * seq * hidden + i], expected, 1.0e-5f)
+                << "sequence " << b << " at " << i;
+        }
+    }
+    EXPECT_GT(largest, 1.0e-6f);
+}
+
 TEST(GroupedQueryAttentionTest, PrefillAfterDecodeRestartsCache)
 {
     const Index max_seq = 8, hidden = 16;
@@ -227,12 +315,15 @@ TEST(GroupedQueryAttentionTest, KvCacheIsIsolatedUntilExplicitlyShared)
     network.compile();
     network.set_parameters_random();
 
+    VectorR external_cache(2 * max_sequence * 8);
     ForwardPropagation first(
         1, &network, ForwardPropagationMode::Inference);
     ForwardPropagation second(
         1, &network, ForwardPropagationMode::Inference);
     ForwardPropagation shared(
         1, &network, ForwardPropagationMode::Inference);
+    first.layer_session_state_storage->at(0).set_view(
+        external_cache.data(), external_cache.size() * sizeof(float), Device::CPU);
     shared.share_session_state_from(first);
 
     vector<float> first_input(size_t(2 * hidden), 0.25f);
@@ -243,7 +334,7 @@ TEST(GroupedQueryAttentionTest, KvCacheIsIsolatedUntilExplicitlyShared)
     network.forward_propagate(
         {TensorView(second_input.data(), {1, 2, hidden})}, second, ForwardPropagationMode::Inference);
 
-    ASSERT_FALSE((*first.layer_session_state_storage)[0].empty());
+    EXPECT_EQ(shared.layer_session_state_storage->at(0).data(), external_cache.data());
     ASSERT_FALSE((*second.layer_session_state_storage)[0].empty());
     EXPECT_NE((*first.layer_session_state_storage)[0].data(),
               (*second.layer_session_state_storage)[0].data());
@@ -252,11 +343,9 @@ TEST(GroupedQueryAttentionTest, KvCacheIsIsolatedUntilExplicitlyShared)
               first.layer_session_state_storage);
 }
 
-// The batched cuDNN SDPA graph -- the one grouped_attention_sdpa_gpu builds --
-// is reached only with a batch above one, which skips the KV-cache path, and
-// only in BF16, the sole dtype it accepts. Nothing exercised it: a probe on
-// that call site counted zero executions across the whole suite, while the
-// prefill graph ran 74 times.
+// A batch above one stages each sequence's keys and values in slots rather
+// than the KV cache and runs the cuDNN prefill plan over them, in BF16, the
+// sole dtype the plan accepts.
 TEST(GroupedQueryAttentionTest, Bf16BatchedAttentionMatchesCpu)
 {
     if (!device::has_cuda_device())
@@ -316,13 +405,26 @@ TEST(GroupedQueryAttentionTest, Bf16BatchedAttentionMatchesCpu)
     // Guards the comparison below against being vacuously satisfied.
     ASSERT_GT(cpu_outputs.array().abs().maxCoeff(), 1.0e-6f);
 
+    const ScopeExit restore_configuration([] { Configuration::instance().set(Device::CPU, Type::FP32); });
     Configuration::instance().set(Device::CUDA, Type::BF16);
 
     const auto gpu_network = build();
     gpu_network->set_parameters(parameters);
-    const MatrixR gpu_outputs = gpu_network->calculate_outputs(inputs);
 
-    Configuration::instance().set(Device::CPU, Type::FP32);
+    // A plan that failed to build would fall back silently to the gemm path;
+    // the counters show which one each sequence took.
+    const bool profiler_was_enabled = profiler::is_enabled();
+    profiler::stats().clear();
+    profiler::set_enabled(true);
+    const MatrixR gpu_outputs = gpu_network->calculate_outputs(inputs);
+    profiler::set_enabled(profiler_was_enabled);
+
+    const long prefills = profiler::stats().call_count("gqa:prefill_sdpa");
+    const long fallbacks = profiler::stats().call_count("gqa:prefill_fallback");
+    profiler::stats().clear();
+
+    EXPECT_EQ(prefills, batch);
+    EXPECT_EQ(fallbacks, 0);
 
     ASSERT_EQ(cpu_outputs.rows(), gpu_outputs.rows());
     ASSERT_EQ(cpu_outputs.cols(), gpu_outputs.cols());
@@ -335,19 +437,26 @@ TEST(GroupedQueryAttentionTest, Bf16BatchedAttentionMatchesCpu)
     EXPECT_LT(max_difference, 1.0e-2f)
         << "Max FP32 CPU vs BF16 GPU forward output difference: "
         << max_difference;
+
+    // Without QK norm, fused QKV decode appends V separately to the cache.
+    ForwardPropagation decode(1, gpu_network.get(), ForwardPropagationMode::Inference);
+    decode.set_active_sequence_length(1);
+    MatrixR row;
+    for (Index t = 0; t < seq; ++t)
+    {
+        decode.past_length = t;
+        const TensorView token(inputs.data() + t * hidden, {1, 1, hidden});
+        gpu_network->calculate_outputs({token}, decode, row);
+        ASSERT_EQ(row.size(), hidden);
+        for (Index j = 0; j < hidden; ++j)
+            EXPECT_NEAR(row(0, j), cpu_outputs(0, t * hidden + j), 1.0e-2f) << "token " << t << ", feature " << j;
+    }
 }
 
 namespace
 {
 
-const GroupedQueryAttentionOperator& attention_operator(const Network& network)
-{
-    return *static_cast<const GroupedQueryAttentionOperator*>(
-        network.get_layer(Index(0))->get_operators().front());
-}
-
-// A one-layer network whose first forward pass makes the operator fetch its
-// RoPE tables from the shared registry.
+// The first forward pass fetches RoPE tables from the shared registry.
 struct RopeProbe
 {
     Index seq, hidden, head_dim;
@@ -373,7 +482,12 @@ struct RopeProbe
         outputs = network->calculate_outputs(inputs);
     }
 
-    const Buffer* tables() const { return attention_operator(*network).get_rope_tables(); }
+    GroupedQueryAttention& layer() const
+    {
+        return static_cast<GroupedQueryAttention&>(*network->get_layer(Index(0)));
+    }
+
+    const Buffer* tables() const { return layer().get_rope_tables(); }
 };
 
 }
@@ -424,7 +538,7 @@ TEST(GroupedQueryAttentionTest, RopeTablesOutliveTheirFirstOwner)
     EXPECT_EQ((before - second.outputs).array().abs().maxCoeff(), 0.0f);
 }
 
-TEST(GroupedQueryAttentionTest, RopeTablesFollowOperatorReconfiguration)
+TEST(GroupedQueryAttentionTest, RopeTablesFollowLayerReconfiguration)
 {
     Configuration::instance().set(Device::CPU, Type::FP32);
 
@@ -435,9 +549,7 @@ TEST(GroupedQueryAttentionTest, RopeTablesFollowOperatorReconfiguration)
     const Buffer* shared = keeper.tables();
     ASSERT_EQ(probe.tables(), shared);
 
-    auto& reconfigured = *static_cast<GroupedQueryAttentionOperator*>(
-        probe.network->get_layer(Index(0))->get_operators().front());
-    reconfigured.set(16, 16, 2, 1, 8, 1000000.0f, 1.0e-6f, true);
+    probe.layer().set({16, 16}, 2, 1, 8, 1000000.0f, 1.0e-6f, true, "attn");
     EXPECT_EQ(probe.tables(), nullptr);
 
     probe.forward();

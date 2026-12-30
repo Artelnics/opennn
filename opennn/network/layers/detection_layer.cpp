@@ -2,212 +2,128 @@
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
 #include "opennn/network/layers/detection_layer.h"
+#include "opennn/network/layers/detection_math.h"
 #include "opennn/network/layers/layer_registry.h"
 #include "opennn/core/enum_map.h"
 #include "opennn/core/json.h"
-#include "opennn/core/device_backend.h"
 #include "opennn/core/string_utilities.h"
 
-#include "opennn/core/tensor_operations.h"
 #include "opennn/network/forward_propagation.h"
 #include "opennn/network/back_propagation.h"
 #ifdef OPENNN_HAS_CUDA
 #include "opennn/network/layers/kernel_detection.cuh"
-#include <cuda_runtime.h>
 #endif
 
 namespace opennn
 {
 
-void DetectionOperator::set(const Shape& input_shape, const vector<array<float, 2>>& new_anchors)
+// The class count of a head of this shape with these anchors, 0 when either is missing.
+static Index anchor_classes_number(const Shape& input_shape, const vector<array<float, 2>>& anchors)
 {
-    throw_if(input_shape.get_rank() != 3,
-             "DetectionOperator: input shape must be rank 3.");
-    throw_if(new_anchors.empty(),
-             "DetectionOperator: anchors are empty.");
+    throw_if(ssize(anchors) > DETECTION_MAX_ANCHORS,
+             "Detection: a head takes at most {} anchors.", DETECTION_MAX_ANCHORS);
+    throw_if(ranges::any_of(anchors | views::join, [](float size) { return !(isfinite(size) && size > 0.0f); }),
+             "Detection: anchor sizes must be finite and positive.");
+    if (input_shape.empty() || anchors.empty()) return 0;
 
-    grid_size = input_shape[0];
-    grid_width = input_shape[1];
-    boxes_per_cell = ssize(new_anchors);
-    anchors = new_anchors;
-    device_anchors.resize_bytes(0, Device::CUDA);
+    const Index boxes = ssize(anchors);
+    throw_if(input_shape[2] % boxes != 0,
+             "Detection: channels must be divisible by boxes_per_cell.");
 
-    throw_if(input_shape[2] % boxes_per_cell != 0,
-             "DetectionOperator: channels must be divisible by boxes_per_cell.");
-
-    classes_number = input_shape[2] / boxes_per_cell - 5;
-    throw_if(classes_number <= 0,
-             "DetectionOperator: classes_number must be positive.");
+    const Index classes = input_shape[2] / boxes - 5;
+    throw_if(classes <= 0,
+             "Detection: classes_number must be positive.");
+    return classes;
 }
 
-void DetectionOperator::forward_propagate(ForwardPropagation& forward_propagation,
-                                          size_t layer,
-                                          ForwardPropagationMode)
-{
-    const TensorView& input = get_input(forward_propagation, layer);
-    TensorView& output = get_output(forward_propagation, layer);
-
 #ifdef OPENNN_HAS_CUDA
-
-    if(input.is_cuda())
-    {
-        throw_if(grid_size != grid_width,
-                 "DetectionOperator GPU: non-square grids not supported.");
-
-        const Index anchor_bytes = Index(anchors.size() * 2 * sizeof(float));
-
-        if(device_anchors.byte_size() < anchor_bytes)
-        {
-            device_anchors.resize_bytes(anchor_bytes, Device::CUDA);
-
-            vector<float> flat;
-            flat.reserve(anchors.size() * 2);
-            ranges::copy(anchors | views::join, back_inserter(flat));
-
-            device::copy_async(device_anchors.as<float>(),
-                               flat.data(),
-                               anchor_bytes,
-                               device::CopyKind::HostToDevice,
-                               device::get_compute_stream());
-            device::synchronize(device::get_compute_stream());
-        }
-
-        detection_forward_cuda(input.get_shape()[0],
-                               grid_size,
-                               boxes_per_cell,
-                               classes_number,
-                               static_cast<int>(class_activation),
-                               device_anchors.as<float>(),
-                               input.as<float>(),
-                               output.as<float>());
-
-        return;
-    }
-
+static DetectionAnchors pack_anchors(const vector<array<float, 2>>& anchors)
+{
+    DetectionAnchors packed;
+    ranges::copy(anchors | views::join, &packed.sizes[0][0]);
+    return packed;
+}
 #endif
 
-    const Index batch_size = input.get_shape()[0];
-    const Index channels = input.get_shape()[3];
+void Detection::forward_propagate(ForwardPropagation& forward_propagation, size_t layer, ForwardPropagationMode)
+{
+    throw_if(boxes_per_cell == 0, "Detection: missing input shape or anchors.");
+    const TensorView& input = forward_propagation.inputs[layer][Input];
+    TensorView& output = forward_propagation.slots[layer][Output];
+    const bool sigmoid_classes = class_activation == ClassActivation::Sigmoid;
     const Index values_per_box = 5 + classes_number;
+    throw_if(input.get_shape() != output.get_shape(), "Detection: logits and output must have the same shape.");
+    const Index boxes = output.size() / values_per_box;
 
+#ifdef OPENNN_HAS_CUDA
+    if (input.is_cuda())
+        return detection_forward_cuda(boxes, boxes_per_cell, classes_number, sigmoid_classes,
+                                      pack_anchors(anchors), input.as<float>(), output.as<float>());
+#endif
+
+    // Every value but a softmax class maps on its own.
+    const Index elementwise_values = sigmoid_classes ? values_per_box : 5;
     const float* src = input.as<float>();
     float* dst = output.as<float>();
 
-    const auto sigmoid = [](const float x)
-    {
-        return 1.0f / (1.0f + expf(-x));
-    };
-
-    const Index cells_count = batch_size * grid_size * grid_width;
-
     #pragma omp parallel for
-    for (Index cell_index = 0; cell_index < cells_count; ++cell_index)
+    for (Index slot = 0; slot < boxes; ++slot)
     {
-        const Index cell = cell_index * channels;
+        const array<float, 2>& anchor = anchors[size_t(slot % boxes_per_cell)];
+        const float* logits = src + slot * values_per_box;
+        float* box = dst + slot * values_per_box;
 
-        for (Index box = 0; box < boxes_per_cell; ++box)
-        {
-            const Index base = cell + box * values_per_box;
-            const float* box_src = src + base;
-            float* box_dst = dst + base;
+        for (Index value = 0; value < elementwise_values; ++value)
+            box[value] = detection_value_forward(logits[value], int(value), anchor[0], anchor[1]);
 
-            box_dst[0] = sigmoid(box_src[0]);
-            box_dst[1] = sigmoid(box_src[1]);
-            box_dst[2] = expf(clamp(box_src[2], -4.0f, 4.0f)) * anchors[size_t(box)][0];
-            box_dst[3] = expf(clamp(box_src[3], -4.0f, 4.0f)) * anchors[size_t(box)][1];
-            box_dst[4] = sigmoid(box_src[4]);
-
-            if (class_activation == ClassActivation::Sigmoid)
-            {
-                for (Index c = 0; c < classes_number; ++c)
-                    box_dst[5 + c] = sigmoid(box_src[5 + c]);
-
-                continue;
-            }
-
-            const float* logits = box_src + 5;
-            float* probabilities = box_dst + 5;
-
-            const float max_logit = *max_element(logits, logits + classes_number);
-
-            float sum = 0.0f;
-
-            for (Index c = 0; c < classes_number; ++c)
-            {
-                probabilities[c] = expf(logits[c] - max_logit);
-                sum += probabilities[c];
-            }
-
-            const float inv_sum = 1.0f / (sum + EPSILON);
-
-            for (Index c = 0; c < classes_number; ++c)
-                probabilities[c] *= inv_sum;
-        }
+        if (!sigmoid_classes)
+            detection_softmax_forward(logits + 5, box + 5, int(classes_number));
     }
 }
 
-void DetectionOperator::back_propagate(ForwardPropagation& forward_propagation, BackPropagation& back_propagation, size_t layer) const
+void Detection::back_propagate(ForwardPropagation& forward_propagation, BackPropagation& back_propagation,
+                               size_t layer) const
 {
-    const TensorView& output = get_output(forward_propagation, layer);
-    const TensorView& output_delta = get_output_delta(back_propagation, layer);
-    TensorView& input_delta = get_input_delta(back_propagation, layer);
-
+    TensorView& input_delta = back_propagation.slots[layer][InputDelta];
     if (input_delta.empty()) return;
+
+    const TensorView& output = forward_propagation.slots[layer][Output];
+    const TensorView& output_delta = back_propagation.output_deltas[layer];
+    const bool logit_deltas = back_propagation.logit_output_delta;
+    const bool sigmoid_classes = class_activation == ClassActivation::Sigmoid;
+    const Index values_per_box = 5 + classes_number;
+    const Index boxes = output.size() / values_per_box;
 
 #ifdef OPENNN_HAS_CUDA
     if (output_delta.is_cuda())
-        return detection_backward_cuda(output.get_shape()[0], grid_size, boxes_per_cell, classes_number,
-                                       static_cast<int>(class_activation),
-                                       output.as<float>(), output_delta.as<float>(), input_delta.as<float>());
+        return detection_backward_cuda(boxes, boxes_per_cell, classes_number, sigmoid_classes, logit_deltas,
+                                       pack_anchors(anchors), output.as<float>(), output_delta.as<float>(),
+                                       input_delta.as<float>());
 #endif
 
-    const Index batch_size = output.get_shape()[0];
-    const Index values_per_box = 5 + classes_number;
-
+    const Index elementwise_values = sigmoid_classes ? values_per_box : 5;
     const float* out = output.as<float>();
     const float* delta = output_delta.as<float>();
     float* in_delta = input_delta.as<float>();
 
-    const Index cells_count = batch_size * grid_size * grid_width;
-
     #pragma omp parallel for
-    for (Index cell_index = 0; cell_index < cells_count; ++cell_index)
+    for (Index slot = 0; slot < boxes; ++slot)
     {
-        const Index cell = cell_index * output.get_shape()[3];
+        const array<float, 2>& anchor = anchors[size_t(slot % boxes_per_cell)];
+        const Index base = slot * values_per_box;
 
-        for (Index box = 0; box < boxes_per_cell; ++box)
-        {
-            const Index base = cell + box * values_per_box;
+        for (Index value = 0; value < elementwise_values; ++value)
+            in_delta[base + value] = detection_value_backward(delta[base + value], out[base + value], int(value),
+                                                              anchor[0], anchor[1], logit_deltas);
 
-            in_delta[base] = delta[base] * out[base] * (1.0f - out[base]);
-            in_delta[base + 1] = delta[base + 1] * out[base + 1] * (1.0f - out[base + 1]);
-            in_delta[base + 2] = delta[base + 2] * out[base + 2];
-            in_delta[base + 3] = delta[base + 3] * out[base + 3];
-            in_delta[base + 4] = delta[base + 4] * out[base + 4] * (1.0f - out[base + 4]);
-
-            if (class_activation == ClassActivation::Sigmoid)
-            {
-                for (Index c = 0; c < classes_number; ++c)
-                {
-                    const float s = out[base + 5 + c];
-                    in_delta[base + 5 + c] = delta[base + 5 + c] * s * (1.0f - s);
-                }
-            }
-            else
-            {
-                const float dot =
-                    inner_product(delta + base + 5, delta + base + 5 + classes_number, out + base + 5, 0.0f);
-
-                for (Index c = 0; c < classes_number; ++c)
-                    in_delta[base + 5 + c] = out[base + 5 + c] * (delta[base + 5 + c] - dot);
-            }
-        }
+        if (!sigmoid_classes)
+            detection_softmax_backward(out + base + 5, delta + base + 5, in_delta + base + 5, int(classes_number));
     }
 }
 
-static const EnumMap<DetectionOperator::ClassActivation>& class_activation_map()
+static const EnumMap<Detection::ClassActivation>& class_activation_map()
 {
-    using ClassActivation = DetectionOperator::ClassActivation;
+    using ClassActivation = Detection::ClassActivation;
     static const EnumMap<ClassActivation> map{
         {ClassActivation::Softmax, "Softmax"},
         {ClassActivation::Sigmoid, "Sigmoid"}
@@ -243,8 +159,6 @@ Detection::Detection(const Shape& new_input_shape,
                      const string& new_label)
     : Layer(LayerType::Detection)
 {
-    operators = {&detection};
-
     set(new_input_shape, new_anchors, new_label);
 }
 
@@ -253,30 +167,37 @@ void Detection::set(const Shape& new_input_shape,
                     const string& new_label)
 {
     check_input_rank(new_input_shape);
+    const Index new_classes_number = anchor_classes_number(new_input_shape, new_anchors);
+
+    // The class count follows from the channels and the anchor count, so on the same input
+    // another anchor count would change it without a word.
+    throw_if(new_input_shape == input_shape && classes_number > 0 && new_classes_number > 0
+             && new_classes_number != classes_number,
+             "Detection: on the same input the anchors must keep the head's {} classes.", classes_number);
 
     input_shape = new_input_shape;
     set_label(new_label);
-    detection.anchors = new_anchors;
-    configure_operator();
-}
-
-void Detection::configure_operator()
-{
-    if (input_shape.empty() || detection.anchors.empty()) return;
-    detection.set(input_shape, detection.anchors);
+    anchors = new_anchors;
+    classes_number = new_classes_number;
+    boxes_per_cell = new_classes_number > 0 ? ssize(new_anchors) : 0;
 }
 
 void Detection::read_JSON_body(const Json* root)
 {
-    detection.anchors = string_to_anchors(read_json_string(root, "Anchors"));
-    detection.class_activation = class_activation_map().from_string(read_json_string(root, "ClassActivation"));
-    configure_operator();
+    const vector<array<float, 2>> new_anchors = string_to_anchors(require_json_field(root, "Anchors")->as_string());
+    throw_if(!input_shape.empty() && new_anchors.empty(),
+             "Detection: a head with an input shape needs anchors.");
+    const ClassActivation new_class_activation =
+        class_activation_map().from_string(read_json_string(root, "ClassActivation"));
+
+    set(input_shape, new_anchors, label);
+    class_activation = new_class_activation;
 }
 
 void Detection::write_JSON_body(Json& json) const
 {
-    json.set("Anchors", anchors_to_string(detection.anchors));
-    json.set("ClassActivation", class_activation_map().to_string(detection.class_activation));
+    json.set("Anchors", anchors_to_string(anchors));
+    json.set("ClassActivation", class_activation_map().to_string(class_activation));
 }
 
 }

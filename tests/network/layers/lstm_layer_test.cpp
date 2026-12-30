@@ -7,7 +7,9 @@
 
 #include <utility>
 
+#include "opennn/core/json.h"
 #include "opennn/core/tensor_types.h"
+#include "opennn/network/layers/activation_layer.h"
 #include "opennn/network/layers/lstm_layer.h"
 #include "opennn/dataset/tabular_dataset.h"
 #include "opennn/network/network.h"
@@ -236,12 +238,107 @@ TEST(LSTMLayerTest, BackPropagateReturnSequences)
     EXPECT_LT((gradient - numerical_gradient).array().abs().maxCoeff(), type(1.0e-3));
 }
 
+TEST(LSTMLayerTest, StackedBackPropagateThroughActivation)
+{
+    // The Tanh activation's backward reads its own output, and the first
+    // LSTM's reads its hidden states, so that LSTM's output is released once
+    // the activation has read it forward.
+    const Index samples_number = 4;
+    const Index inputs_number  = 3;
+    const Index neurons_number = 4;
+    const Index time_steps     = 3;
+
+    TabularDataset dataset(samples_number, {time_steps, inputs_number}, {2});
+    dataset.set_data_random();
+    dataset.set_sample_roles("Training");
+
+    Network network;
+    auto first = make_unique<LSTM>(Shape{time_steps, inputs_number}, Shape{neurons_number});
+    first->set_return_sequences(true);
+    network.add_layer(std::move(first));
+    network.add_layer(make_unique<Activation>(Shape{time_steps, neurons_number}, "Tanh"));
+    network.add_layer(make_unique<LSTM>(Shape{time_steps, neurons_number}, Shape{2}));
+    network.compile();
+
+    network.set_parameters_random();
+
+    Loss loss(&network, &dataset);
+    loss.set_error(Loss::Error::MeanSquaredError);
+
+    const VectorR gradient = calculate_gradient(loss);
+    const VectorR numerical_gradient = calculate_numerical_gradient(loss);
+
+    EXPECT_LT((gradient - numerical_gradient).array().abs().maxCoeff(), type(1.0e-3));
+}
+
 TEST(LSTMLayerTest, UnsupportedActivationThrows)
 {
     LSTM lstm_layer(Shape{3, 4}, Shape{5});
 
     EXPECT_THROW(lstm_layer.set_activation_function("Softmax"), runtime_error);
     EXPECT_THROW(lstm_layer.set_recurrent_activation_function("Softmax"), runtime_error);
+}
+
+TEST(LSTMLayerTest, InputShapeWithoutOutputShapeThrows)
+{
+    EXPECT_THROW({ LSTM lstm_layer(Shape{3, 4}, Shape{}); }, runtime_error);
+}
+
+TEST(LSTMLayerTest, OutputActivationIsIdentity)
+{
+    // The output o * act(c) is no activation of a combination of the inputs,
+    // whichever the cell activation is.
+    for (const char* activation : {"Tanh", "Sigmoid"})
+        EXPECT_EQ(LSTM(Shape{3, 4}, Shape{5}, activation).get_output_activation(),
+                  ActivationFunction::Identity) << activation;
+}
+
+// One LSTM as Neural Designer's editor writes it: the dimensions as text with a
+// trailing space, ReturnSequences as "1" or "0", and no Trainable. A null
+// return_sequences leaves the field out.
+static Json editor_lstm(const char* input_dimensions, const char* output_dimensions,
+                        const char* return_sequences)
+{
+    Json layer = Json::make_object();
+    layer.set({{"Label", "long_short_term_memory_layer"},
+               {"InputDimensions", input_dimensions},
+               {"OutputDimensions", output_dimensions},
+               {"Activation", "Tanh"},
+               {"RecurrentActivation", "Sigmoid"}});
+    if (return_sequences) layer.set("ReturnSequences", return_sequences);
+    return Json::wrap("LSTM", std::move(layer));
+}
+
+TEST(LSTMLayerTest, LoadsTheStackedLayersOfNeuralDesigner)
+{
+    LSTM first;
+    first.from_JSON(editor_lstm("5 3 ", "5 6 ", "1"));
+    EXPECT_TRUE(first.get_return_sequences());
+    EXPECT_EQ(first.get_output_shape(), Shape({5, 6}));
+
+    LSTM last;
+    last.from_JSON(editor_lstm("5 6 ", "4 ", "0"));
+    EXPECT_FALSE(last.get_return_sequences());
+    EXPECT_EQ(last.get_output_shape(), Shape({4}));
+
+    LSTM unflagged;
+    unflagged.from_JSON(editor_lstm("5 3 ", "5 6 ", nullptr));
+    EXPECT_TRUE(unflagged.get_return_sequences());
+    EXPECT_EQ(unflagged.get_output_shape(), Shape({5, 6}));
+}
+
+TEST(LSTMLayerTest, InconsistentJsonThrows)
+{
+    // A sequence with ReturnSequences off, one step with it on, and a sequence
+    // of another length than the input's.
+    for (const auto& [output_dimensions, return_sequences] :
+         {pair{"5 6 ", "0"}, pair{"6 ", "1"}, pair{"4 6 ", "1"}})
+    {
+        LSTM lstm_layer;
+        EXPECT_THROW(lstm_layer.from_JSON(editor_lstm("5 3 ", output_dimensions, return_sequences)),
+                     runtime_error)
+            << "OutputDimensions \"" << output_dimensions << "\", ReturnSequences " << return_sequences;
+    }
 }
 
 TEST(LSTMLayerTest, ForgetBiasInitialisedToOne)

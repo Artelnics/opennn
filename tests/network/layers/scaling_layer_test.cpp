@@ -31,26 +31,23 @@ TEST(ScalingLayerTest, GeneralConstructor)
               vector<ScalerMethod>(4, ScalerMethod::ImageMinMax));
 }
 
-TEST(ScalingLayerTest, ImplementsFeatureScalingEndpoint)
+TEST(ScalingLayerTest, ExposesItsFeatureScalingByRole)
 {
     Scaling scaling({1});
     Scaling unscaling(Scaling::Direction::Inverse, {1});
 
-    FeatureScalingEndpoint& input_endpoint = scaling;
-    FeatureScalingEndpoint& target_endpoint = unscaling;
+    EXPECT_EQ(scaling.get_scaling_role(), VariableRole::Input);
+    EXPECT_EQ(unscaling.get_scaling_role(), VariableRole::Target);
 
-    EXPECT_EQ(input_endpoint.get_scaling_role(), VariableRole::Input);
-    EXPECT_EQ(target_endpoint.get_scaling_role(), VariableRole::Target);
-
-    FeatureScaling configured = input_endpoint.get_feature_scaling();
+    FeatureScaling configured = scaling.get_feature_scaling();
     configured.descriptives = {Descriptives(1.0f, 3.0f, 2.0f, 1.0f)};
     configured.scalers = {ScalerMethod::MeanStandardDeviation};
     configured.min_range = 0.0f;
     configured.max_range = 1.0f;
     configured.keep_descriptives = true;
-    input_endpoint.set_feature_scaling(configured);
+    scaling.set_feature_scaling(configured);
 
-    const FeatureScaling& actual = input_endpoint.get_feature_scaling();
+    const FeatureScaling& actual = scaling.get_feature_scaling();
     EXPECT_EQ(&actual.scalers, &scaling.get_scalers());
     EXPECT_FALSE(actual.keep_descriptives);
     EXPECT_EQ(actual.scalers, configured.scalers);
@@ -95,21 +92,180 @@ TEST(ScalingLayerTest, ReshapingPreservesPredictionsAndSavedConfiguration)
     }
 }
 
+// Both directions keep a sequence shape, so a layer writes as many values as it reads.
 TEST(ScalingLayerTest, ConstructionAndReshapingUseTheLastDimensionForFeatures)
 {
     for (const Shape shape : {Shape{2, 5}, Shape{2, 3, 5}})
     {
-        Scaling direct(shape);
-        EXPECT_EQ(direct.get_input_shape(), shape);
-        EXPECT_EQ(direct.get_feature_scaling().size(), 5);
+        for (const auto direction : {Scaling::Direction::Direct, Scaling::Direction::Inverse})
+        {
+            Scaling layer(direction, shape);
+            EXPECT_EQ(layer.get_input_shape(), shape);
+            EXPECT_EQ(layer.get_output_shape(), shape);
+            EXPECT_EQ(layer.get_feature_scaling().size(), 5);
+        }
         Scaling inverse(Scaling::Direction::Inverse, shape);
-        EXPECT_EQ(inverse.get_input_shape(), Shape{5});
-        EXPECT_EQ(inverse.get_feature_scaling().size(), 5);
         inverse.set_input_shape({7, 5});
-        EXPECT_EQ(inverse.get_input_shape(), Shape{5});
+        EXPECT_EQ(inverse.get_output_shape(), (Shape{7, 5}));
+        EXPECT_EQ(inverse.get_feature_scaling().size(), 5);
         inverse.set_input_shape({});
-        EXPECT_EQ(inverse.get_input_shape(), Shape{0});
+        EXPECT_EQ(inverse.get_input_shape(), Shape{});
         EXPECT_EQ(inverse.get_feature_scaling().size(), 0);
+    }
+}
+
+TEST(ScalingLayerTest, UnscalingOfASequenceUnscalesEveryStep)
+{
+    Network network;
+    network.add_layer(make_unique<Scaling>(Scaling::Direction::Inverse, Shape{2, 3}));
+    network.compile(Device::CPU);
+
+    auto* unscaling = static_cast<Scaling*>(network.get_layer(0).get());
+    unscaling->set_feature_scaling({{Descriptives(0, 2, 1, 1), Descriptives(0, 4, 2, 1), Descriptives(0, 8, 4, 1)},
+                                    vector<ScalerMethod>(3, ScalerMethod::MinimumMaximum), 0, 1});
+
+    Tensor3 inputs(1, 2, 3);
+    inputs.setConstant(type(1));
+    ForwardPropagation forward_propagation(1, &network);
+    vector<TensorView> input_views = {TensorView(inputs.data(), {1, 2, 3})};
+    network.forward_propagate(input_views, forward_propagation, ForwardPropagationMode::Inference);
+
+    const TensorView output = forward_propagation.get_outputs();
+    ASSERT_EQ(output.get_shape(), (Shape{1, 2, 3}));
+    EXPECT_EQ(vector<float>(output.as<float>(), output.as<float>() + 6), (vector<float>{2, 4, 8, 2, 4, 8}));
+}
+
+// The forward pass follows its plan: an output slot is written even once every scaler is
+// None, and a plan without one reads the input directly.
+TEST(ScalingLayerTest, ForwardFollowsItsPlanWhenTheScalersChange)
+{
+    Network network;
+    network.add_layer(make_unique<Scaling>(Shape{2}, ScalerMethod::ImageMinMax));
+    network.compile(Device::CPU);
+    auto* scaling = static_cast<Scaling*>(network.get_layer(0).get());
+
+    Tensor2 inputs(1, 2);
+    inputs.setValues({{type(255), type(510)}});
+    vector<TensorView> input_views = {TensorView(inputs.data(), {1, 2})};
+    const auto outputs = [&](ForwardPropagation& forward_propagation)
+    {
+        network.forward_propagate(input_views, forward_propagation, ForwardPropagationMode::Inference);
+        const TensorView output = forward_propagation.get_outputs();
+        return vector<float>(output.as<float>(), output.as<float>() + 2);
+    };
+
+    ForwardPropagation planned_with_output(1, &network);
+    EXPECT_EQ(outputs(planned_with_output), (vector<float>{1, 2}));
+    scaling->set_scalers(ScalerMethod::None);
+    EXPECT_EQ(outputs(planned_with_output), (vector<float>{255, 510}));
+
+    ForwardPropagation planned_without_output(1, &network);
+    scaling->set_scalers(ScalerMethod::ImageMinMax);
+    EXPECT_EQ(outputs(planned_without_output), (vector<float>{255, 510}));
+}
+
+// The inverse writes the physical outputs, in FP32 whatever the compute dtype; the
+// forward direction writes the network's own dtype. Untrainable, set_is_trainable
+// leaves either one frozen, with the same plan.
+TEST(ScalingLayerTest, InversePlansAnFp32Output)
+{
+    for (const auto direction : {Scaling::Direction::Direct, Scaling::Direction::Inverse})
+    {
+        Scaling layer(direction, {3});
+        layer.set_compute_dtype(Type::BF16);
+        const Type dtype = layer.is_inverse() ? Type::FP32 : Type::BF16;
+        EXPECT_EQ(layer.get_forward_specs(2), (vector<TensorSpec>{{Shape{2, 3}, dtype}}));
+
+        layer.set_is_trainable(true);
+        EXPECT_FALSE(layer.get_is_trainable());
+        EXPECT_EQ(layer.get_forward_specs(2), (vector<TensorSpec>{{Shape{2, 3}, dtype}}));
+    }
+}
+
+TEST(ScalingLayerTest, LoadsFrozenWhateverItsSavedTrainableFlag)
+{
+    for (const auto direction : {Scaling::Direction::Direct, Scaling::Direction::Inverse})
+    {
+        Scaling saved(direction, {2});
+        Json document;
+        saved.to_JSON(document);
+        document[saved.get_name()].set("Trainable", true);
+
+        Scaling loaded(direction);
+        loaded.from_JSON(document);
+        EXPECT_FALSE(loaded.get_is_trainable());
+
+        Json written;
+        loaded.to_JSON(written);
+        EXPECT_FALSE(read_json_bool(&written[loaded.get_name()], "Trainable", true));
+    }
+}
+
+TEST(ScalingLayerTest, UnknownScalerNameLeavesTheScalersAsTheyWere)
+{
+    Scaling layer({2}, ScalerMethod::MinimumMaximum);
+    EXPECT_THROW(layer.set_scalers(vector<string>{"None", "UnknownMethod"}), runtime_error);
+    EXPECT_EQ(layer.get_scalers(), vector<ScalerMethod>(2, ScalerMethod::MinimumMaximum));
+}
+
+TEST(ScalingLayerTest, InvalidScalerMethodLeavesTheScalersAsTheyWere)
+{
+    Scaling layer({2}, ScalerMethod::MinimumMaximum);
+    auto config = layer.get_feature_scaling();
+    config.scalers[1] = static_cast<ScalerMethod>(42);
+    EXPECT_THROW(layer.set_feature_scaling(config), runtime_error);
+    EXPECT_EQ(layer.get_scalers(), vector<ScalerMethod>(2, ScalerMethod::MinimumMaximum));
+}
+
+// Descriptives are finite with the minimum at most the maximum, set directly or loaded. An
+// empty column, as running extremes leave it (+inf over -inf), reads as zeros.
+TEST(ScalingLayerTest, RejectsInvalidDescriptivesAndReadsEmptyColumnsAsZeros)
+{
+    const float infinity = numeric_limits<float>::infinity();
+    const float nan = numeric_limits<float>::quiet_NaN();
+    const Descriptives valid(1, 3, 2, 1);
+
+    for (const auto direction : {Scaling::Direction::Direct, Scaling::Direction::Inverse})
+    {
+        Scaling layer(direction, {1});
+        layer.set_descriptives({valid});
+
+        for (const Descriptives& invalid : {Descriptives(nan, 3, 2, 1), Descriptives(1, infinity, 2, 1),
+                                            Descriptives(1, 3, nan, 1), Descriptives(1, 3, 2, -infinity),
+                                            Descriptives(3, 1, 2, 1)})
+        {
+            EXPECT_THROW(layer.set_descriptives({invalid}), runtime_error);
+            EXPECT_FLOAT_EQ(layer.get_descriptives().front().minimum, valid.minimum);
+        }
+
+        const auto saved_with = [&](const string& minimum, const string& maximum)
+        {
+            Json document;
+            layer.to_JSON(document);
+            Json& body = document[layer.get_name()];
+            if (layer.is_inverse())
+                body["Neurons"].as_array().front().set("Descriptives", minimum + " " + maximum + " 0 0");
+            else
+            {
+                body.set("Minimums", minimum);
+                body.set("Maximums", maximum);
+            }
+            return document;
+        };
+
+        EXPECT_THROW(layer.from_JSON(saved_with("nan", "3")), runtime_error);
+        EXPECT_THROW(layer.from_JSON(saved_with("3", "1")), runtime_error);
+        EXPECT_FLOAT_EQ(layer.get_descriptives().front().minimum, valid.minimum);
+
+        layer.from_JSON(saved_with("inf", "-inf"));
+        const Descriptives& empty = layer.get_descriptives().front();
+        EXPECT_EQ(empty.minimum, 0.0f);
+        EXPECT_EQ(empty.maximum, 0.0f);
+        EXPECT_EQ(empty.mean, 0.0f);
+        EXPECT_EQ(empty.standard_deviation, 0.0f);
+
+        layer.set_descriptives({Descriptives(infinity, -infinity, 0, 0)});
+        EXPECT_EQ(layer.get_descriptives().front().maximum, 0.0f);
     }
 }
 
@@ -339,6 +495,46 @@ TEST(ScalingLayerTest, ValidatesRangeBeforeChangingConfiguration)
             EXPECT_FLOAT_EQ(layer.get_max_range(), EPSILON);
         }
     }
+}
+
+// scale_to_bf16 rounds what apply writes, value for value, across tiles of rows and of
+// features, for every scaler and a constant feature.
+TEST(ScalingLayerTest, ScaleToBf16RoundsWhatApplyWrites)
+{
+    const vector<ScalerMethod> methods = {ScalerMethod::None, ScalerMethod::MinimumMaximum,
+                                          ScalerMethod::MeanStandardDeviation, ScalerMethod::StandardDeviation,
+                                          ScalerMethod::Logarithm, ScalerMethod::ImageMinMax};
+
+    for (const auto direction : {Scaling::Direction::Direct, Scaling::Direction::Inverse})
+        for (const auto& [rows, features] : {pair<Index, Index>{70, 130}, pair<Index, Index>{2000, 3}})
+        {
+            Scaling layer(direction, {features});
+            auto config = layer.get_feature_scaling();
+            for (Index j = 0; j < features; ++j)
+            {
+                config.scalers[size_t(j)] = methods[size_t(j) % methods.size()];
+                config.descriptives[size_t(j)] = j == 1
+                    ? Descriptives(5.0f, 5.0f, 5.0f, 0.0f)
+                    : Descriptives(2000.0f - float(j), 2030.0f + float(j), 2015.0f, 10.0f + float(j));
+            }
+            layer.set_feature_scaling(config);
+
+            MatrixR inputs(rows, features);
+            for (Index i = 0; i < rows; ++i)
+                for (Index j = 0; j < features; ++j)
+                    inputs(i, j) = 2000.0f + 0.37f * float(i % 97) + 0.21f * float(j);
+
+            MatrixR scaled(rows, features);
+            TensorView scaled_view(scaled.data(), {rows, features});
+            layer.apply(TensorView(inputs.data(), {rows, features}), scaled_view);
+
+            vector<uint16_t> rounded(size_t(rows * features));
+            layer.scale_to_bf16(inputs.data(), rows * features, rounded.data());
+
+            for (Index k = 0; k < rows * features; ++k)
+                ASSERT_EQ(rounded[size_t(k)], float_to_bfloat16_host(scaled.data()[k])) << k;
+            EXPECT_THROW(layer.scale_to_bf16(inputs.data(), features + 1, rounded.data()), runtime_error);
+        }
 }
 
 TEST(ScalingLayerTest, SavedFormatsPreservePredictionsAndRejectPartialUpdates)

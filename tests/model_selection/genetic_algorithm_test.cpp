@@ -182,9 +182,17 @@ TEST(GeneticAlgorithmTest, CrossValidationKeepsPersistentRoles)
     genetic_algorithm.set_maximum_epochs(3);
     genetic_algorithm.set_folds_number(3);
 
+    Index fits = 0;
+    training.get_optimization_algorithm()->post_epoch_callback = [&](Index epoch, float, float, Network*)
+    {
+        if (epoch == 0) ++fits;
+    };
+
     const InputSelectionResult results = genetic_algorithm.perform_input_selection();
 
     EXPECT_GE(results.get_epochs_number(), 1);
+    EXPECT_EQ(fits, 3 * genetic_algorithm.get_individuals_number() * results.get_epochs_number() + 1);
+    EXPECT_EQ(results.optimal_input_variables_indices, dataset.get_variable_indices(VariableRole::Input));
     EXPECT_GE(results.optimum_validation_error, type(0));
     EXPECT_TRUE(results.optimal_inputs(0));
 

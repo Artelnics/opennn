@@ -8,6 +8,7 @@
 #include "opennn/training/loss.h"
 #include "opennn/training/adam.h"
 #include "opennn/training/quasi_newton.h"
+#include "opennn/training/levenberg_marquardt.h"
 #include "opennn/training/training_result.h"
 #include "gtest/gtest.h"
 
@@ -128,6 +129,13 @@ TEST(StoppingConditionTest, MinimumLossDecreaseNeedsAPreviousEpoch)
     quasi_newton.set_minimum_loss_decrease(numeric_limits<float>::max());
     quasi_newton.set_maximum_epochs(1000);
     expect_stopped(quasi_newton.train(), StoppingCondition::MinimumLossDecrease, 2);
+
+    Problem lm_problem(25);
+    LevenbergMarquardt lm(&lm_problem.loss);
+    lm.set_display(false);
+    lm.set_loss_goal(-1.0f);
+    lm.set_minimum_loss_decrease(numeric_limits<float>::max());
+    expect_stopped(lm.train(), StoppingCondition::MinimumLossDecrease, 2);
 }
 
 TEST(StoppingConditionTest, ZeroValidationFailureLimitMeansNoLimit)

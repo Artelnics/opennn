@@ -15,11 +15,13 @@ namespace opennn::network_detail
 
 // Whether, in inference, `next` can compute through the output of `producer`,
 // the layer before it, without that output being written: it reads the
-// producer's input at its own step instead.
+// producer's input at its own step instead, and may write the producer's
+// values into its own output.
 bool computes_through(const Layer& producer, const Layer& next);
 
 // The bytes the producer's output needs when the next layer computes through
-// it, by an earlier timing's verdict; 0 when it keeps its full room.
+// it: the smallest room when that layer writes the producer's values, or the
+// scratch an earlier timing's verdict asks for; 0 when it keeps its full room.
 Index computed_through_output_bytes(const Layer& producer, const Layer& next, size_t producer_layer,
                                     const TensorSpec& producer_output);
 

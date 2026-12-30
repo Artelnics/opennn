@@ -45,12 +45,15 @@ enum class LinearEpilogue
     Bias,
     ReluBias,
     ReluAuxBias,
-    DRelu,
     GeluAuxBias,
     BiasGradient
 };
 
 inline constexpr float LEAKY_RELU_SLOPE = 0.1f;
+
+// Without exported lengths, a token is padding when no feature is farther from
+// zero than this, on the host and on the device alike.
+inline constexpr float PADDING_EPSILON = 1e-7f;
 
 inline Type activation_dtype(Type type) { return make_precision_plan(type).activations; }
 

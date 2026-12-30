@@ -18,6 +18,7 @@
 #include "opennn/network/network.h"
 #include "opennn/network/forward_propagation.h"
 #include "opennn/training/loss.h"
+#include "opennn/training/training_context.h"
 #include "opennn/network/layers/recurrent_layer.h"
 #include "opennn/network/layers/flatten_layer.h"
 #include "opennn/network/layers/embedding_layer.h"
@@ -85,12 +86,14 @@ TEST(MeanSquaredErrorTest, GpuWorkspaceIsForwardPropagationOwned)
     network.forward_propagate(batch.get_inputs(), first, ForwardPropagationMode::Inference);
     network.forward_propagate(batch.get_inputs(), second, ForwardPropagationMode::Inference);
 
-    const Loss::EvaluationResult first_result = loss.calculate_error(batch, first);
-    const Loss::EvaluationResult second_result = loss.calculate_error(batch, second);
+    const Loss::EvaluationResult first_result = loss.evaluate(batch, first);
+    const Loss::EvaluationResult second_result = loss.evaluate(batch, second);
 
     ASSERT_FALSE(first.loss_workspace.empty());
     ASSERT_FALSE(second.loss_workspace.empty());
     EXPECT_NE(first.loss_workspace.data(), second.loss_workspace.data());
+    const auto residuals = 0.25f * data.col(0).array() + 0.25f - data.col(1).array();
+    EXPECT_FLOAT_EQ(first_result.error, 0.5f * residuals.square().mean());
     EXPECT_FLOAT_EQ(first_result.error, second_result.error);
 }
 
@@ -174,13 +177,48 @@ TEST(LossDeviceMetricsTest, MatchesHostMetricsAndAccumulatesAcrossBatches)
                     ForwardPropagation forward(Index(samples.size()), &network);
                     network.forward_propagate(batch.get_inputs(), forward, ForwardPropagationMode::Inference);
 
-                    const float expected = loss.calculate_error(batch, forward).error;
+                    const float expected = loss.evaluate(batch, forward).error;
+                    EXPECT_FALSE(loss.accumulate_device_metrics(batch, forward, nullptr, nullptr));
                     ASSERT_TRUE(std::isfinite(expected));
                     ASSERT_GT(expected, 0.0f);
                     expected_sum += expected;
-                    ASSERT_TRUE(loss.calculate_error_device_metrics(batch, forward, error_sum_device, nullptr));
+                    ASSERT_TRUE(loss.accumulate_device_metrics(batch, forward, nullptr, error_sum_device));
 
                     float actual_sum = 0.0f;
+                    copy_device_to_host_float(error_sum_device, Type::FP32, 1, &actual_sum, stream);
+                    device::synchronize(stream);
+                    EXPECT_NEAR(actual_sum, expected_sum, 2.0e-6f * max(1.0f, expected_sum));
+
+                    // Compare the same training pass with metrics returned to the host
+                    // and accumulated on the device, including fused output gradients.
+                    TrainingContext context(ssize(samples), loss);
+                    auto& backward = context.backward;
+                    const auto gradient = [&]
+                    {
+                        VectorR values(network.get_parameters_buffer_size());
+                        copy_device_to_host_float(backward.gradient.data(), Type::FP32, values.size(),
+                                                  values.data(), stream);
+                        device::synchronize(stream);
+                        return values;
+                    };
+
+                    network.forward_propagate(batch.get_inputs(), context.forward, ForwardPropagationMode::Training);
+                    const float expected_training = loss.evaluate(batch, context.forward).error;
+                    const float batch_error = loss.back_propagate(batch, context.forward, backward).error;
+                    EXPECT_NEAR(batch_error, expected_training, 2.0e-6f * max(1.0f, expected_training));
+                    const VectorR reference = gradient();
+
+                    backward.gradient.setZero();
+                    network.forward_propagate(batch.get_inputs(), context.forward, ForwardPropagationMode::Training);
+                    EXPECT_FALSE(loss.accumulate_device_metrics(batch, context.forward, &backward, nullptr));
+                    EXPECT_TRUE(gradient().isZero(0.0f));
+
+                    backward.gradient.setZero();
+                    network.forward_propagate(batch.get_inputs(), context.forward, ForwardPropagationMode::Training);
+                    ASSERT_TRUE(loss.accumulate_device_metrics(batch, context.forward, &backward, error_sum_device));
+                    EXPECT_TRUE(gradient().isApprox(reference, 2.0e-6f));
+                    expected_sum += batch_error;
+
                     copy_device_to_host_float(error_sum_device, Type::FP32, 1, &actual_sum, stream);
                     device::synchronize(stream);
                     EXPECT_NEAR(actual_sum, expected_sum, 2.0e-6f * max(1.0f, expected_sum));

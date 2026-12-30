@@ -3,8 +3,8 @@
 
 #include "tests/common/pch.h"
 
+#include "tests/common/test_helpers.h"
 #include "tests/response_optimization/synthetic_fixture.h"
-#include "opennn/core/profiler.h"
 #include "opennn/network/layers/clamping_layer.h"
 #include "opennn/network/layers/dense_layer.h"
 #include "opennn/response_optimization/feasibility_repair_system.h"
@@ -63,17 +63,7 @@ void open_clamping(Network& network)
 }
 
 
-template<typename Work>
-long count_forward_passes(Work&& work)
-{
-    const bool profiling_enabled = profiler::is_enabled();
-    profiler::set_enabled(true);
-    const long previous_calls = profiler::stats().call_count("fp:set");
-    work();
-    const long calls = profiler::stats().call_count("fp:set") - previous_calls;
-    profiler::set_enabled(profiling_enabled);
-    return calls;
-}
+using opennn_test::count_forward_passes;
 
 }
 
@@ -463,13 +453,8 @@ TEST_P(FeasibilitySolver, FallsBackForLogarithmicScaling)
     Repair one_step(&network, constraints, {VectorR::Constant(1, 0.1f), VectorR::Constant(1, 10.0f)},
                     1, GetParam() == Repair::Solver::LevenbergMarquardt ? 2 : 1);
     one_step.set_solver(GetParam());
-    const bool profiling_enabled = profiler::is_enabled();
-    profiler::set_enabled(true);
-    const long previous_calls = profiler::stats().call_count("fp:set");
     pair<VectorR, VectorR> result;
-    EXPECT_NO_THROW(result = one_step.solve(VectorR::Constant(1, 2.0001f)));
-    const long calls = profiler::stats().call_count("fp:set") - previous_calls;
-    profiler::set_enabled(profiling_enabled);
+    const long calls = count_forward_passes([&] { EXPECT_NO_THROW(result = one_step.solve(VectorR::Constant(1, 2.0001f))); });
     ASSERT_EQ(result.first.size(), 1);
     EXPECT_NEAR(result.first(0), 2.0f, 1e-5f);
     EXPECT_GT(calls, 0);
@@ -614,12 +599,8 @@ TEST_P(ProjectedStepSolver, BacktracksWithinTheCandidateEvaluationBudget)
         SCOPED_TRACE(budget);
         Repair repair(&network, constraints, {VectorR::Constant(1, -1.5f), VectorR::Constant(1, 1.5f)}, 1, budget);
         repair.set_solver(GetParam());
-        const bool profiling_enabled = profiler::is_enabled();
-        profiler::set_enabled(true);
-        const long previous_calls = profiler::stats().call_count("fp:set");
-        const auto result = repair.solve(VectorR::Constant(1, 1.4f));
-        const long calls = profiler::stats().call_count("fp:set") - previous_calls;
-        profiler::set_enabled(profiling_enabled);
+        pair<VectorR, VectorR> result;
+        const long calls = count_forward_passes([&] { result = repair.solve(VectorR::Constant(1, 1.4f)); });
         EXPECT_LE(calls, budget + 2);
         if (budget < 3) EXPECT_EQ(result.first.size(), 0);
         else

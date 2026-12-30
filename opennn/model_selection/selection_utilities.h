@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "opennn/core/opennn_types.h"
+#include "opennn/model_selection/cross_validation.h"
 #include "opennn/core/log.h"
 #include "opennn/core/scaling.h"
 #include "opennn/core/tensor_types.h"
@@ -14,25 +14,16 @@ namespace opennn
 class Training;
 class Network;
 class Dataset;
+class Scaling;
 
 void validate_selection_training(const Training*, Index folds_number, string_view algorithm);
 
 vector<vector<Index>> selection_folds(Training*, Index folds_number);
 
-struct CandidateEvaluation
-{
-    float training_error = MAX;
-    float validation_error = MAX;
-};
-
-// The history-minimum flag is retained for compatibility; returned-model metrics take precedence.
 CandidateEvaluation evaluate_candidate(Training*,
-                                       Network*,
-                                       Index folds_number,
                                        const vector<vector<Index>>& fold_partition,
                                        Index trials_number,
-                                       bool use_validation_history_minimum,
-                                       const function<void(Index, float, float, bool)>& on_trial,
+                                       const function<void(Index, float, float, bool)>& on_trial = {},
                                        const function<void(Index)>& initialize_trial = {});
 
 struct ParameterSnapshot
@@ -42,10 +33,8 @@ struct ParameterSnapshot
     bool empty() const noexcept { return layers.empty(); }
 };
 
-FeatureScaling capture_input_scaling(Dataset*);
-
 void apply_input_scaling(Network*, FeatureScaling);
-void apply_input_scaling(FeatureScalingEndpoint&, FeatureScaling);
+void apply_input_scaling(Scaling&, FeatureScaling);
 
 ParameterSnapshot capture_parameter_snapshot(Network*);
 
@@ -53,12 +42,9 @@ void seed_parameters_from_snapshot(Network*,
                                    const ParameterSnapshot&,
                                    const vector<Index>& input_row_map = {});
 
-void finalize_selected_model(Training*,
-                             Network*,
-                             const VectorR& optimal_parameters,
-                             Index folds_number,
-                             bool display,
-                             const char* selected_label);
+void capture_selected_model(const Network&, VectorR& parameters, VectorR& states);
+void finalize_selected_model(Training*, const VectorR& parameters, const VectorR& states,
+                             Index refit_epochs, bool display);
 
 float read_json_float_alias(const Json*, string_view primary, string_view legacy);
 long long read_json_index_alias(const Json*, string_view primary, string_view legacy);
@@ -68,7 +54,7 @@ struct StoppingCheck
 {
     bool fired;
     Condition condition;
-    string message;
+    string_view message;
 };
 
 template <typename Condition>

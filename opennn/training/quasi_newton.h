@@ -32,10 +32,8 @@ public:
 
 private:
 
-    void update_full_batch_parameters(const Batch&,
-                                      ForwardPropagation&,
-                                      BackPropagation&,
-                                      OptimizerData&);
+    void update_full_batch_parameters(Index, const Batch&, ForwardPropagation&,
+                                      BackPropagation&, OptimizerData&, EpochReport&);
 
     struct LineSearchState
     {
@@ -57,10 +55,7 @@ private:
         float slope = 0.0f;
     };
 
-    pair<float, float> backtrack_along_direction(const Batch&,
-                                                 ForwardPropagation&,
-                                                 BackPropagation&,
-                                                 float);
+    float backtrack_along_direction(const Batch&, ForwardPropagation&, EpochReport&);
 
     LineSearchState line_search;
 

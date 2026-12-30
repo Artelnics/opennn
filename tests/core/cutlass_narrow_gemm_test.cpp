@@ -1,24 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
-// A dense forward whose contraction is at most 32 takes a CUTLASS kernel
-// instantiated for that shape instead of cuBLASLt, which can only promise
-// two-element alignment on an input 28 wide and dispatches an `align2` kernel
-// for it. Measured 1.03x to 1.48x faster with bit-identical output.
+// A bf16 dense forward whose contraction is at most 32 does not go to
+// cuBLASLt, which can only promise two-element alignment on an input 28 wide
+// and dispatches an `align2` kernel for it. When the outputs are a multiple of
+// 64 the small-K kernel (kernel_linear.cu) runs it; the other multiples
+// of eight go to CUTLASS's narrow tiles (narrow_k_linear_forward_cutlass in
+// cutlass_linear.cu), one of three timed once per shape.
 //
-// Three things about that path need a test and none of them is the arithmetic.
-//
-// The threadblock tile is chosen by row count - three of them, with the
-// boundaries at 512 and 2,048 and 32,768 - so the rows here are picked to land
-// one in each. The kernel also declines shapes it does not cover, and every
-// build without CUTLASS declines all of them, so the same assertions have to
-// hold when cuBLASLt runs instead: this is a fast path, never a behaviour
-// change, and a test that only passed with CUTLASS present would be testing the
-// wrong promise.
+// What needs a test is not the arithmetic. Both kernels decline shapes they do
+// not cover, and every build without CUTLASS declines all of them, so the same
+// assertions have to hold when cuBLASLt runs instead: this is a fast path,
+// never a behaviour change, and a test that only passed with CUTLASS present
+// would be testing the wrong promise.
 //
 // And it composes with the row chunking above 16,384 rows, where the forward
-// calls the kernel once per chunk. The 20,000-row case crosses that gate, so it
-// exercises a whole chunk, a partial one, and the offsets between them.
+// calls the kernel once per chunk. The 20,000-row cases cross that gate, so
+// they exercise a whole chunk, a partial one, and the offsets between them.
 
 #include "tests/common/pch.h"
 
@@ -139,6 +137,22 @@ TEST(CutlassNarrowGemm, CrossesTheRowChunkGate)
     if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
 
     check_narrow_forward(20000, 256, Type::BF16, 4e-2f);
+}
+
+// 200 outputs, a multiple of eight but not of 64: the small-K kernel declines
+// them and CUTLASS's narrow tiles serve them, each timed on the first call.
+TEST(CutlassNarrowGemm, OutputsBetweenMultiplesOf64)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+
+    check_narrow_forward(1024, 200, Type::BF16, 4e-2f);
+}
+
+TEST(CutlassNarrowGemm, OutputsBetweenMultiplesOf64CrossTheRowChunkGate)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+
+    check_narrow_forward(20000, 200, Type::BF16, 4e-2f);
 }
 
 // fp32 is not a shape this path covers, so it must fall through to cuBLASLt and

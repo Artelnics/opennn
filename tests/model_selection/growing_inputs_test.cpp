@@ -117,8 +117,15 @@ TEST(GrowingInputsTest, CrossValidationKeepsPersistentRoles)
     growing_inputs.set_maximum_inputs_number(1);
     growing_inputs.set_folds_number(3);
 
+    Index fits = 0;
+    training.get_optimization_algorithm()->post_epoch_callback = [&](Index epoch, float, float, Network*)
+    {
+        if (epoch == 0) ++fits;
+    };
+
     InputSelectionResult results = growing_inputs.perform_input_selection();
 
+    EXPECT_EQ(fits, 4); // Three folds and one final fit.
     EXPECT_EQ(results.optimal_input_variables_indices.size(), size_t(1));
     if (results.optimal_input_variables_indices.size() == 1)
         EXPECT_EQ(results.optimal_input_variables_indices[0], Index(0));

@@ -45,9 +45,12 @@ private:
 
     int threads_number = 1;
     BlasLtHandle cublas_lt_handle = nullptr;
-    DnnOpTensorDescriptor op_tensor_add_descriptor = nullptr;
     std::mutex lane_mutex;
 #ifdef OPENNN_HAS_CUDA
+    void clear_cuda_resources() noexcept;
+    template<typename Handle, typename Create, typename Destroy>
+    Handle lane_handle(int, std::array<Handle, device::MAX_LANES>&, Create, Destroy);
+
     std::array<DeviceStream, device::MAX_LANES> lane_streams{};
     std::array<BlasHandle, device::MAX_LANES> cublas_handles{};
     std::array<DnnHandle, device::MAX_LANES> cudnn_handles{};
@@ -60,7 +63,6 @@ private:
     friend BlasHandle device::get_cublas_handle();
     friend BlasLtHandle device::get_cublas_lt_handle();
     friend DnnHandle device::get_cudnn_handle();
-    friend DnnOpTensorDescriptor device::get_op_tensor_add_descriptor();
     friend void device::refresh_blas_math_mode();
 };
 
@@ -73,10 +75,10 @@ static thread_local int active_lane_index = 0;
 
 #ifdef OPENNN_HAS_CUDA
 
-static DeviceStream create_stream_handle(unsigned flags)
+static DeviceStream create_stream_handle()
 {
     DeviceStream stream = nullptr;
-    CHECK_CUDA(cudaStreamCreateWithFlags(&stream, flags));
+    CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     return stream;
 }
 
@@ -141,13 +143,6 @@ DnnHandle get_cudnn_handle()
     return Backend::instance().cudnn(active_lane_index);
 }
 
-DnnOpTensorDescriptor get_op_tensor_add_descriptor()
-{
-    Backend& backend = Backend::instance();
-    backend.cudnn(0);
-    return backend.op_tensor_add_descriptor;
-}
-
 
 void refresh_blas_math_mode()
 {
@@ -208,16 +203,14 @@ void Backend::ensure_cuda()
         if (cudaDeviceSetLimit(cudaLimitStackSize, size_t(max(stack_bytes, 0LL))) != cudaSuccess)
             cudaGetLastError();
 
-        lane_streams[0] = device::create_stream_handle(cudaStreamNonBlocking);
-        transfer_stream = device::create_stream_handle(cudaStreamNonBlocking);
+        // call_once retries failed initialization. Do not retain partial resources.
+        ScopeExit rollback([this] { clear_cuda_resources(); });
+        lane_streams[0] = device::create_stream_handle();
+        transfer_stream = device::create_stream_handle();
 
         CHECK_CUBLAS(cublasLtCreate(&cublas_lt_handle));
-        CHECK_CUDNN(cudnnCreateOpTensorDescriptor(&op_tensor_add_descriptor));
-        CHECK_CUDNN(cudnnSetOpTensorDescriptor(op_tensor_add_descriptor,
-                                               CUDNN_OP_TENSOR_ADD,
-                                               CUDNN_DATA_FLOAT,
-                                               CUDNN_NOT_PROPAGATE_NAN));
         register_cuda_cleanup();
+        rollback.release();
     });
 #endif
 }
@@ -226,11 +219,9 @@ DeviceStream Backend::stream(int lane)
 {
 #ifdef OPENNN_HAS_CUDA
     ensure_cuda();
-    if (!lane_streams[0]) return nullptr;
-    if (lane == 0) return lane_streams[0];
+    if (lane == 0 || !lane_streams[0]) return lane_streams[0];
     std::lock_guard<std::mutex> lock(lane_mutex);
-    if (!lane_streams[lane])
-        lane_streams[lane] = device::create_stream_handle(cudaStreamNonBlocking);
+    if (!lane_streams[lane]) lane_streams[lane] = device::create_stream_handle();
     return lane_streams[lane];
 #else
     (void)lane;
@@ -238,56 +229,66 @@ DeviceStream Backend::stream(int lane)
 #endif
 }
 
-cublasHandle_t Backend::cublas(int lane)
-{
 #ifdef OPENNN_HAS_CUDA
-    DeviceStream lane_stream = stream(lane);
+
+template<typename Handle, typename Create, typename Destroy>
+Handle Backend::lane_handle(int lane, std::array<Handle, device::MAX_LANES>& handles,
+                            Create create, Destroy destroy)
+{
+    const DeviceStream lane_stream = stream(lane);
     if (!lane_stream) return nullptr;
-    std::lock_guard<std::mutex> lock(lane_mutex);
-    if (!cublas_handles[lane])
+
+    const std::lock_guard lock(lane_mutex);
+    Handle& handle = handles[lane];
+    if (!handle)
     {
-        CHECK_CUBLAS(cublasCreate(&cublas_handles[lane]));
-        CHECK_CUBLAS(cublasSetMathMode(cublas_handles[lane],
-                                       device::allow_tf32() ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH));
-        CHECK_CUBLAS(cublasSetStream(cublas_handles[lane], lane_stream));
+        ScopeExit rollback([&] { if (handle) destroy(std::exchange(handle, nullptr)); });
+        create(handle, lane_stream);
         register_cuda_cleanup();
+        rollback.release();
     }
-    return cublas_handles[lane];
-#else
-    (void)lane;
-    return nullptr;
-#endif
+    return handle;
+}
+
+static void set_blas_math_mode(BlasHandle handle)
+{
+    CHECK_CUBLAS(cublasSetMathMode(handle, device::allow_tf32() ? CUBLAS_TF32_TENSOR_OP_MATH
+                                                               : CUBLAS_DEFAULT_MATH));
+}
+
+BlasHandle Backend::cublas(int lane)
+{
+    return lane_handle(lane, cublas_handles, [](BlasHandle& handle, DeviceStream stream)
+    {
+        CHECK_CUBLAS(cublasCreate(&handle));
+        set_blas_math_mode(handle);
+        CHECK_CUBLAS(cublasSetStream(handle, stream));
+    }, cublasDestroy);
+}
+
+DnnHandle Backend::cudnn(int lane)
+{
+    return lane_handle(lane, cudnn_handles, [](DnnHandle& handle, DeviceStream stream)
+    {
+        CHECK_CUDNN(cudnnCreate(&handle));
+        CHECK_CUDNN(cudnnSetStream(handle, stream));
+    }, cudnnDestroy);
 }
 
 void Backend::set_math_mode_on_handles()
 {
-#ifdef OPENNN_HAS_CUDA
-    std::lock_guard<std::mutex> lock(lane_mutex);
-    for (cublasHandle_t handle : cublas_handles)
-        if (handle)
-            CHECK_CUBLAS(cublasSetMathMode(handle, device::allow_tf32() ? CUBLAS_TF32_TENSOR_OP_MATH
-                                                                       : CUBLAS_DEFAULT_MATH));
-#endif
+    const std::lock_guard lock(lane_mutex);
+    for (BlasHandle handle : cublas_handles)
+        if (handle) set_blas_math_mode(handle);
 }
 
-cudnnHandle_t Backend::cudnn(int lane)
-{
-#ifdef OPENNN_HAS_CUDA
-    DeviceStream lane_stream = stream(lane);
-    if (!lane_stream) return nullptr;
-    std::lock_guard<std::mutex> lock(lane_mutex);
-    if (!cudnn_handles[lane])
-    {
-        CHECK_CUDNN(cudnnCreate(&cudnn_handles[lane]));
-        CHECK_CUDNN(cudnnSetStream(cudnn_handles[lane], lane_stream));
-        register_cuda_cleanup();
-    }
-    return cudnn_handles[lane];
 #else
-    (void)lane;
-    return nullptr;
+
+BlasHandle Backend::cublas(int) { return nullptr; }
+DnnHandle Backend::cudnn(int) { return nullptr; }
+void Backend::set_math_mode_on_handles() {}
+
 #endif
-}
 
 Backend::~Backend()
 {
@@ -308,10 +309,13 @@ void Backend::release_cuda()
 {
 #ifdef OPENNN_HAS_CUDA
     device::begin_cuda_shutdown();
+    clear_cuda_resources();
+#endif
+}
 
-    if (op_tensor_add_descriptor)
-        cudnnDestroyOpTensorDescriptor(std::exchange(op_tensor_add_descriptor, nullptr));
-
+#ifdef OPENNN_HAS_CUDA
+void Backend::clear_cuda_resources() noexcept
+{
     if (cublas_lt_handle)
         cublasLtDestroy(std::exchange(cublas_lt_handle, nullptr));
 
@@ -324,8 +328,8 @@ void Backend::release_cuda()
     }
 
     device::destroy_stream_handle(std::exchange(transfer_stream, nullptr));
-#endif
 }
+#endif
 
 void Backend::set_threads_number(int num_threads)
 {

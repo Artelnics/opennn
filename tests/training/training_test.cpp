@@ -37,8 +37,8 @@ public:
     {
         FullBatchContext context;
         prepare_full_batch_training(context, "");
-        return tuple{context.training_forward_propagation->get_execution_start_layer(),
-                     context.validation_forward_propagation->get_execution_start_layer(),
+        return tuple{context.forward.get_execution_start_layer(),
+                     context.validation->get_execution_start_layer(),
                      context.training_batch->get_inputs().front().as<float>()[0],
                      context.validation_batch->get_inputs().front().as<float>()[0]};
     }
@@ -92,6 +92,202 @@ TEST(Training, ScalingIsDelegatedWhenABranchReadsTheOriginalInput)
         EXPECT_FLOAT_EQ(training, raw_branch ? 5 : 0);
         EXPECT_FLOAT_EQ(validation, raw_branch ? 7 : 1);
     }
+}
+
+TEST(Training, MiniBatchAndFullBatchKeepNamesAndFitScalingOnlyOnTrainingRows)
+{
+    for (const string method : {"Adam", "QuasiNewton"})
+    {
+        SCOPED_TRACE(method);
+        TabularDataset dataset(5, {1}, {1});
+        MatrixR data(5, 2);
+        data << 2, 12, 4, 14, 6, 16, 8, 18, 100, 120;
+        dataset.set_data(data);
+        dataset.set_variable_names({"flow", "pressure"});
+        dataset.set_variable_scalers("MeanStandardDeviation");
+        dataset.set_sample_roles(SampleRole::Training);
+        dataset.set_sample_role(4, SampleRole::Validation);
+
+        ApproximationNetwork network({1}, {2}, {1});
+        Training training(&network, &dataset);
+        training.set_optimization_algorithm(method);
+        Optimizer* optimizer = training.get_optimization_algorithm();
+        if (method == "Adam") optimizer->set_batch_size(2);
+        optimizer->set_maximum_epochs(1);
+        optimizer->set_display(false);
+        training.train();
+
+        EXPECT_EQ(network.get_input_feature_names(), (vector<string>{"flow"}));
+        EXPECT_EQ(network.get_output_feature_names(), (vector<string>{"pressure"}));
+        const Scaling* input = find_scaling_endpoint(network, VariableRole::Input);
+        const Scaling* target = find_scaling_endpoint(network, VariableRole::Target);
+        ASSERT_NE(input, nullptr);
+        ASSERT_NE(target, nullptr);
+        ASSERT_EQ(input->get_descriptives().size(), 1u);
+        ASSERT_EQ(target->get_descriptives().size(), 1u);
+        EXPECT_FLOAT_EQ(input->get_descriptives().front().mean, 5.0f);
+        EXPECT_FLOAT_EQ(target->get_descriptives().front().mean, 15.0f);
+
+        float raw_input = 0, raw_target = 0;
+        dataset.fill_inputs({0}, {0}, &raw_input, FillMode::Training);
+        dataset.fill_targets({0}, {1}, &raw_target, FillMode::Training);
+        EXPECT_FLOAT_EQ(raw_input, 2.0f);
+        EXPECT_FLOAT_EQ(raw_target, 12.0f);
+    }
+}
+
+TEST(Training, FullBatchStopsBeforeTheNextLevenbergMarquardtStep)
+{
+    TabularDataset dataset(3, {1}, {1});
+    MatrixR data(3, 2);
+    data << 0, 1, 0, 1, 0, 3;
+    dataset.set_data(data);
+    dataset.set_variable_scalers("None");
+    dataset.set_sample_roles(SampleRole::Training);
+    dataset.set_sample_role(2, SampleRole::Validation);
+
+    for (const bool newton : {false, true})
+    {
+        Network network;
+        network.add_layer(make_unique<opennn::Dense>(Shape{1}, Shape{1}, "Identity"));
+        network.compile(Device::CPU);
+        network.get_parameters_map().setZero();
+        Loss loss(&network, &dataset);
+        loss.set_error(Loss::Error::MeanSquaredError);
+        loss.set_regularization(Loss::Regularization::NoRegularization);
+        const auto optimizer = create_optimizer(newton ? "QuasiNewton" : "LevenbergMarquardt");
+        SCOPED_TRACE(optimizer->get_name());
+        optimizer->set(&loss);
+        optimizer->set_display(false);
+        optimizer->set_restore_best(false);
+        optimizer->set_maximum_epochs(1);
+        optimizer->set_maximum_time(0.0f);
+        optimizer->set_loss_goal(newton ? 0.25f : 2.0f);
+
+        // Quasi-Newton fits the bias to 1 before validation. LM stops at the initial weights.
+        const auto result = optimizer->train();
+        ASSERT_EQ(result.get_epochs_number(), 1);
+        EXPECT_FLOAT_EQ(result.get_training_error(), newton ? 0.5f : 1.0f);
+        EXPECT_FLOAT_EQ(result.loss, newton ? 0.0f : 1.0f);
+        EXPECT_FLOAT_EQ(result.get_validation_error(), newton ? 2.0f : 9.0f);
+        EXPECT_FLOAT_EQ(network.get_parameters_map().sum(), newton ? 1.0f : 0.0f);
+        EXPECT_EQ(result.stopping_condition, newton ? StoppingCondition::MaximumTime : StoppingCondition::LossGoal);
+    }
+}
+
+TEST(Training, OnlyMeasuredValidationTiesCountTowardsEarlyStopping)
+{
+    // A perfect fit to the training rows keeps the validation error constant.
+    TabularDataset dataset(5, {1}, {1});
+    MatrixR data = MatrixR::Zero(5, 2);
+    data(4, 1) = 1.0f;
+    dataset.set_data(data);
+    dataset.set_variable_scalers("None");
+    dataset.set_sample_roles(SampleRole::Training);
+    dataset.set_sample_role(4, SampleRole::Validation);
+
+    for (const string method : {"Adam", "QuasiNewton", "LevenbergMarquardt"})
+        for (const bool direct : {false, true})
+        for (const bool restore_best : {false, true})
+        {
+            SCOPED_TRACE(method + (direct ? " via Optimizer" : " via Training")
+                         + (restore_best ? " with restoration" : " without restoration"));
+            ApproximationNetwork network({1}, {}, {1});
+            network.get_parameters_map().setZero();
+
+            Training training(&network, &dataset);
+            training.set_optimization_algorithm(method);
+            Optimizer& optimizer = *training.get_optimization_algorithm();
+            optimizer.set_display(false);
+            optimizer.set_loss_goal(-1.0f);
+            optimizer.set_maximum_epochs(8);
+            optimizer.set_maximum_validation_failures(1);
+            optimizer.set_validation_period(2);
+            optimizer.set_restore_best(restore_best);
+            if (auto* newton = dynamic_cast<QuasiNewton*>(&optimizer))
+                newton->set_minimum_loss_decrease(-1.0f);
+            else if (auto* lm = dynamic_cast<LevenbergMarquardt*>(&optimizer))
+                lm->set_minimum_loss_decrease(-1.0f);
+            else
+                optimizer.set_batch_size(2);
+
+            const float validation_error = method == "LevenbergMarquardt" ? 1.0f : 0.5f;
+            Index callbacks = 0;
+            optimizer.post_epoch_callback = [&](Index epoch, float error, float validation, Network* model)
+            {
+                EXPECT_EQ(epoch, callbacks);
+                EXPECT_EQ(model, &network);
+                EXPECT_FLOAT_EQ(error, 0.0f);
+                // Between measurements the callback retains the last validation error.
+                EXPECT_FLOAT_EQ(validation, validation_error);
+                ++callbacks;
+            };
+            vector<pair<Index, float>> improvements;
+            optimizer.post_best_callback = [&](Index epoch, float error) { improvements.emplace_back(epoch, error); };
+            const TrainingResult result = direct ? optimizer.train() : training.train();
+
+            // Full-batch methods validate every epoch. Adam skips epoch 1.
+            const Index epochs = method == "Adam" ? 3 : 2;
+            EXPECT_EQ(result.stopping_condition, StoppingCondition::MaximumValidationErrorIncreases);
+            ASSERT_EQ(result.training_error_history.size(), epochs);
+            EXPECT_TRUE(result.training_error_history.isZero());
+            ASSERT_EQ(result.validation_error_history.size(), epochs);
+            EXPECT_FLOAT_EQ(result.validation_error_history(0), validation_error);
+            if (method == "Adam") EXPECT_TRUE(isnan(result.validation_error_history(1)));
+            EXPECT_FLOAT_EQ(result.validation_error_history(epochs - 1), validation_error);
+            EXPECT_EQ(callbacks, method == "Adam" ? epochs : 0);
+            EXPECT_EQ(improvements, (vector<pair<Index, float>>{{0, validation_error}}));
+            EXPECT_EQ(result.restored_epoch.has_value(), restore_best);
+            if (restore_best) EXPECT_EQ(result.restored_epoch, 0);
+        }
+}
+
+TEST(Training, ValidationImprovementResetsConsecutiveFailuresWithOrWithoutRestoration)
+{
+    TabularDataset dataset(2, {1}, {1});
+    MatrixR data(2, 2);
+    data << 0, 1, 0, 1.125f;
+    dataset.set_data(data);
+    dataset.set_sample_roles(SampleRole::Training);
+    dataset.set_sample_role(1, SampleRole::Validation);
+
+    Network network;
+    network.add_layer(make_unique<opennn::Dense>(Shape{1}, Shape{1}, "Identity"));
+    network.compile(Device::CPU);
+    Loss loss(&network, &dataset);
+    SGD optimizer(&loss);
+    optimizer.set_display(false);
+    optimizer.set_initial_learning_rate(1.5f);
+    optimizer.set_initial_decay(0.0f);
+    optimizer.set_maximum_epochs(6);
+    optimizer.set_maximum_validation_failures(2);
+
+    // Only the bias changes. The first two predictions (1.5 and 0.75) tie,
+    // then 1.125 fits validation exactly before two consecutive failures.
+    for (const bool restore_best : {false, true})
+    {
+        network.get_parameters_map().setZero();
+        optimizer.set_restore_best(restore_best);
+        vector<Index> improvements;
+        optimizer.post_best_callback = [&](Index epoch, float) { improvements.push_back(epoch); };
+        const auto result = optimizer.train();
+        EXPECT_EQ(improvements, (vector<Index>{0, 2}));
+        EXPECT_EQ(result.get_epochs_number(), 5);
+        EXPECT_EQ(result.stopping_condition, StoppingCondition::MaximumValidationErrorIncreases);
+        EXPECT_EQ(result.restored_epoch.has_value(), restore_best);
+        if (restore_best) EXPECT_EQ(result.restored_epoch, 2);
+        EXPECT_FLOAT_EQ(network.get_parameters_map().sum(), restore_best ? 1.125f : 1.03125f);
+    }
+
+    // Re-enabling restoration cannot recover a skipped snapshot or reuse the older one.
+    network.get_parameters_map().setZero();
+    optimizer.post_best_callback = [&](Index epoch, float) { optimizer.set_restore_best(epoch == 0); };
+    optimizer.post_epoch_callback = [&](Index epoch, float, float, Network*)
+    {
+        if (epoch == 2) optimizer.set_restore_best(true);
+    };
+    EXPECT_FALSE(optimizer.train().restored_epoch.has_value());
+    EXPECT_FLOAT_EQ(network.get_parameters_map().sum(), 1.03125f);
 }
 
 TEST(Training, DefaultConstructor)

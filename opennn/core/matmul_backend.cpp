@@ -108,19 +108,14 @@ namespace
              + watts_per_traffic * (clamp(traffic, lowest_traffic, highest_traffic) - lowest_traffic);
     }
 
-    // Where a candidate kernel comes from. This matters to the selection rule
-    // below and nowhere else: tile_traffic and tile_power_watts are a model of
-    // cuBLASLt's nvjet tiles, fitted on cuBLASLt's nvjet tiles, and they have
-    // nothing to say about an engine from another library.
-    enum class MatmulSource { CublasLt, Cudnn };
-
     struct MatmulCandidate
     {
         cublasLtMatmulAlgo_t algorithm{};
         size_t               workspace_bytes = 0;
         float                traffic = numeric_limits<float>::infinity();
-        MatmulSource         source = MatmulSource::CublasLt;
         int                  cudnn_candidate = -1;
+
+        bool is_cudnn() const noexcept { return cudnn_candidate >= 0; }
     };
 
     // Everything a plan's descriptor and layouts are built from, and nothing
@@ -142,6 +137,13 @@ namespace
         bool tf32;
 
         bool operator==(const MatmulPlanKey&) const noexcept = default;
+
+        cublasComputeType_t compute_type() const noexcept
+        {
+            if (problem.dtype_a == CUDA_R_16BF || problem.dtype_b == CUDA_R_16BF)
+                return CUBLAS_COMPUTE_32F_FAST_16BF;
+            return tf32 ? CUBLAS_COMPUTE_DTYPE : CUBLAS_COMPUTE_32F;
+        }
 
         // Version 3 persists and hashes fourteen ints, independent of the
         // in-memory representation of enums and flags in the provider.
@@ -172,7 +174,6 @@ namespace
         const void* bias;
         float alpha;
         float beta;
-        size_t destination_bytes;
         DeviceStream stream;
     };
 
@@ -224,30 +225,50 @@ namespace
                           "CuBLAS", location);
     }
 
+    // Both ordinary and strided products use the same cuBLASLt call. Batch
+    // count and strides live in the layouts, and C always has D's layout.
+    struct LtPlan
+    {
+        LtDescriptor descriptor;
+        LtLayout a, b, output;
+        cublasLtMatmulAlgo_t algorithm{};
+        bool has_algorithm = false;
+        size_t workspace_bytes = 0;
+
+        void select_algorithm(const cublasLtMatmulAlgo_t& selected, size_t bytes)
+        {
+            algorithm = selected;
+            has_algorithm = true;
+            workspace_bytes = bytes;
+        }
+
+        cublasStatus_t launch(const MatmulInvocation& call, const LtDescriptor& operation,
+                              const cublasLtMatmulAlgo_t* selected, void* workspace, size_t bytes) const
+        {
+            return cublasLtMatmul(device::get_cublas_lt_handle(), operation.get(),
+                                  &call.alpha, call.a, a.get(), call.b, b.get(),
+                                  &call.beta, call.c, output.get(), call.d, output.get(),
+                                  selected, workspace, bytes, call.stream);
+        }
+
+        void run(const MatmulInvocation& call) const
+        {
+            CHECK_CUBLAS(launch(call, descriptor, has_algorithm ? &algorithm : nullptr,
+                                ensure_shared_scratch(workspace_bytes), workspace_bytes));
+        }
+    };
+
     struct MatmulPlan
     {
-        MatmulPlanKey        key{};
-        LtDescriptor          matmul_descriptor;
-        LtLayout              a_matrix_layout;
-        LtLayout              b_matrix_layout;
-        LtLayout              output_matrix_layout;
-        cublasLtMatmulAlgo_t   algorithm{};
-        bool                   has_algorithm = false;
-        size_t                 workspace_bytes = 0;
+        MatmulPlanKey key{};
+        LtPlan lt;
 
-        // The cuDNN engine set for this same shape, when there is one, and the
-        // configuration the tuner chose out of it. These are an OVERLAY on the
-        // cuBLASLt fields above, never a replacement: algorithm and
-        // workspace_bytes always hold a usable cuBLASLt kernel, so "fall back
-        // to cuBLASLt" is a one-line branch at the call site and stays true
-        // even if a cuDNN execution fails at run time, years from now, on a
-        // driver nobody here has seen.
+        // Keep the cuBLASLt fallback even when the tuner selects cuDNN.
         MatmulHandle<matmul::cudnn::Plan*, matmul::cudnn::destroy> cudnn_plan;
         int                    cudnn_candidate = -1;
         size_t                 cudnn_workspace_bytes = 0;
 
         vector<MatmulCandidate> candidates;
-        bool                   tuned = true;
 
         MatmulPlan() = default;
         MatmulPlan(const MatmulPlan&) = delete;
@@ -273,15 +294,30 @@ namespace
             candidates.clear();
         }
 
-        cublasStatus_t launch_lt(const MatmulInvocation& call,
-                                 const cublasLtMatmulAlgo_t* selected_algorithm,
-                                 void* workspace, size_t bytes) const
+        bool launch_cudnn(const MatmulInvocation& call, int candidate, void* workspace) const
         {
-            return cublasLtMatmul(device::get_cublas_lt_handle(), matmul_descriptor.get(),
-                                  &call.alpha, call.a, a_matrix_layout.get(), call.b, b_matrix_layout.get(),
-                                  &call.beta, call.c, output_matrix_layout.get(),
-                                  call.d, output_matrix_layout.get(),
-                                  selected_algorithm, workspace, bytes, call.stream);
+            return matmul::cudnn::run(cudnn_plan.get(), candidate, call.a, call.b, call.bias, call.d, workspace);
+        }
+
+        bool try_cudnn(const MatmulInvocation& call, const void* aux)
+        {
+            // A different alpha or auxiliary output can reuse the same plan.
+            // The cuDNN graph only computes D = A B (+ bias).
+            if (!cudnn_plan || cudnn_candidate < 0 || call.alpha != 1.0f || call.beta != 0.0f || aux)
+                return false;
+
+            try
+            {
+                if (launch_cudnn(call, cudnn_candidate, ensure_shared_scratch(cudnn_workspace_bytes)))
+                    return true;
+            }
+            catch (const exception&)
+            {
+                // This lane could not provide the requested workspace.
+            }
+            // Avoid retrying a failed engine on every subsequent call.
+            release_cudnn();
+            return false;
         }
     };
 
@@ -314,80 +350,37 @@ namespace
     constexpr size_t cublas_lt_workspace_search_bytes = 32ull * 1024 * 1024;
     constexpr size_t cublas_lt_plan_cache_capacity = 1024;
 
-    // autotune_matmul_plan picks the fastest of up to eight heuristic candidates
-    // by timing each of them, and the timings overlap: on Qwen3-4B's
-    // gate projection at decode (9728x1x2560 bf16) the split-K=1 kernels swing
-    // 2.3x between processes while the winner moves 2%, so 30% of processes
-    // under GPU contention picked a different kernel, and three of the eight
-    // candidates round bf16 differently. Same operands, three output bit
-    // patterns, and a greedy decode that disagreed with itself across runs.
-    //
-    // OPENNN_LT_DETERMINISTIC=1 takes the heuristic's first candidate for
-    // every shape and never times anything -- 40 of 40 contended processes
-    // gave one hash. It costs 26% on that GEMM (0.109 ms against 0.086), so
-    // it is for tests and CI gates, not for the numbers that get published.
-    bool lt_deterministic_selection()
-    {
-        static const bool deterministic = env_flag_enabled("OPENNN_LT_DETERMINISTIC", false);
-        return deterministic;
-    }
+    // The tuner's own rules, fixed by measurement: eight heuristic candidates
+    // timed; a cuBLASLt kernel up to 10% slower than the fastest taken when its
+    // tile traffic is lower and within 0.0120 and it spends less energy; a
+    // cuDNN engine taken over cuBLASLt's pick only when 2% faster than that pick.
+    constexpr int lt_heuristic_candidates = 8;
+    constexpr int lt_tile_tolerance_percent = 10;
+    constexpr int lt_traffic_budget_per_10000 = 120;
+    constexpr int cross_source_gain_percent = 2;
 
-    // The default keeps the tuner and makes its verdict outlive the process:
-    // the first process to see a shape times the candidates and writes the
-    // winner below the temp directory, every later one loads it and skips the
-    // timing. Mirrors the cuDNN plan cache in cudnn_frontend_utilities.h --
-    // OPENNN_LT_PLAN_CACHE=0 turns it off, OPENNN_LT_PLAN_CACHE_DIR moves it.
-    // The directory names the card, its architecture and the cuBLASLt build,
-    // because a serialised cublasLtMatmulAlgo_t is only promised to mean the
-    // same thing under the library that produced it. Empty when the cache is
-    // off or has nowhere to go.
+    // The tuner's verdict outlives the process: the first process to see a
+    // shape times the candidates and writes the winner below the temp
+    // directory, every later one loads it and skips the timing, as the cuDNN
+    // plan cache in cudnn_frontend_utilities.cpp does. OPENNN_LT_PLAN_CACHE_DIR
+    // moves it. cuDNN's version is in the directory's name beside cuBLASLt's: a
+    // cached plan may name a cuDNN matmul engine by its position in that
+    // library's heuristic list. Both are the versions of the libraries loaded,
+    // which a runtime upgrade changes without a rebuild. Empty when the cache
+    // has nowhere to go.
     const filesystem::path& lt_plan_cache_path()
     {
-        static const filesystem::path directory = []
-        {
-            if (!env_flag_enabled("OPENNN_LT_PLAN_CACHE", true)) return filesystem::path{};
-
-            const char* override_path = getenv("OPENNN_LT_PLAN_CACHE_DIR");
-
-            filesystem::path root;
-
-            if (override_path && *override_path)
-                root = filesystem::path(override_path);
-            else
-            {
-                error_code error;
-                const filesystem::path temporary = filesystem::temp_directory_path(error);
-                if (error) return filesystem::path{};
-                root = temporary / "opennn-lt-plans";
-            }
-
-            cudaDeviceProp properties{};
-            if (cudaGetDeviceProperties(&properties, 0) != cudaSuccess)
-            {
-                cudaGetLastError();
-                return filesystem::path{};
-            }
-
-            string card(properties.name);
-            for (char& character : card)
-                if (!isalnum(static_cast<unsigned char>(character))) character = '-';
-
-            // cuDNN is in the name too: a cached plan may name a cuDNN matmul
-            // engine by its position in that library's heuristic list. Both
-            // versions are those of the libraries loaded, which a runtime
-            // upgrade changes without a rebuild.
-            return root / format("{}-sm{}{}-cublaslt{}-cudnn{}", card, properties.major, properties.minor,
-                                 cublasLtGetVersion(), cudnnGetVersion());
-        }();
-
+        static const filesystem::path directory = device::tuning_cache_directory(
+            "OPENNN_LT_PLAN_CACHE_DIR", "opennn-lt-plans",
+            format("cublaslt{}-cudnn{}", cublasLtGetVersion(), cudnnGetVersion()));
         return directory;
     }
 
     // One cached plan: the key it was tuned for, every knob that steered the
     // tuner, and the winner. The knobs are stored and compared, not merely
     // hashed into the file name, so a name collision cannot hand a plan tuned
-    // under one OPENNN_CUDNN_MATMUL_MIN_DIM to a process running another, nor
-    // one tuned by a build with other rules to this one.
+    // by a build with other rules to this one. anchor_on_fastest is a knob no
+    // build has set since it stopped being one; it stays for the layout.
     struct MatmulPlanCacheRecord
     {
         uint32_t magic = 0x4c50544fu;   // "OTPL"
@@ -443,66 +436,24 @@ namespace
     static_assert(is_trivially_copyable_v<MatmulPlanCacheRecord>,
                   "MatmulPlanCacheRecord is written to disk as raw bytes.");
 
-    // The knobs, read once, in a record that names no key or winner yet. The
-    // tuner reads them from here too, so the record always says what it used.
-    const MatmulPlanCacheRecord& tuning_settings()
-    {
-        static const MatmulPlanCacheRecord settings = []
-        {
-            MatmulPlanCacheRecord record;
-            // The tuner's own rules, fixed by measurement: eight heuristic
-            // candidates timed; a cuBLASLt kernel up to 10% slower than the
-            // fastest taken when its tile traffic is lower and within 0.0120
-            // and it spends less energy; a cuDNN engine taken over cuBLASLt's
-            // pick only when 2% faster than that pick.
-            record.candidates = 8;
-            record.tile_tolerance = 10;
-            record.traffic_budget = 120;
-            record.cross_source_gain = 2;
-            record.anchor_on_fastest = 0;
-            // The same defaults and clamps as matmul_cudnn.cpp applies to them.
-            record.cudnn_enabled = env_flag_enabled("OPENNN_CUDNN_MATMUL", true);
-            record.cudnn_workspace_mb = clamp(env_int_or("OPENNN_CUDNN_MATMUL_WORKSPACE_MB", 32), 0LL, 4096LL);
-            record.cudnn_min_gflop = clamp(env_int_or("OPENNN_CUDNN_MATMUL_MIN_GFLOP", 8), 0LL, 1000000LL);
-            record.cudnn_min_dim = clamp(env_int_or("OPENNN_CUDNN_MATMUL_MIN_DIM", 128), 1LL, 1000000LL);
-            record.cudnn_candidates = clamp(env_int_or("OPENNN_CUDNN_MATMUL_CANDIDATES", 0), 0LL, 4096LL);
-            record.workspace_search_bytes = cublas_lt_workspace_search_bytes;
-            return record;
-        }();
-
-        return settings;
-    }
-
+    // A record that names no key or winner yet: the tuner's rules above, then
+    // what matmul::cudnn::create() admits (the constants of matmul_cudnn.cpp:
+    // on, a 32 MiB workspace, 8 GFLOP, 128 per extent, every configuration).
     MatmulPlanCacheRecord matmul_plan_cache_record(const MatmulPlanKey& key)
     {
-        MatmulPlanCacheRecord record = tuning_settings();
+        MatmulPlanCacheRecord record;
         record.key = key.cache_fields();
+        record.candidates = lt_heuristic_candidates;
+        record.tile_tolerance = lt_tile_tolerance_percent;
+        record.traffic_budget = lt_traffic_budget_per_10000;
+        record.cross_source_gain = cross_source_gain_percent;
+        record.cudnn_enabled = 1;
+        record.cudnn_workspace_mb = 32;
+        record.cudnn_min_gflop = 8;
+        record.cudnn_min_dim = 128;
+        record.cudnn_candidates = 0;
+        record.workspace_search_bytes = cublas_lt_workspace_search_bytes;
         return record;
-    }
-
-    // Written aside and renamed, so that a reader never sees half a file.
-    void write_plan_cache_file(const filesystem::path& file, string_view bytes)
-    {
-        if (lt_plan_cache_path().empty()) return;
-
-        error_code failed;
-        filesystem::create_directories(lt_plan_cache_path(), failed);
-        if (failed) return;
-
-        static atomic<uint64_t> sequence{0};
-
-        const filesystem::path pending = file.string()
-            + format(".{:x}-{}.tmp", std::hash<thread::id>{}(this_thread::get_id()), sequence++);
-
-        {
-            ofstream stream(pending, ios::binary | ios::trunc);
-            if (!stream) return;
-            stream.write(bytes.data(), streamsize(bytes.size()));
-            if (!stream) { filesystem::remove(pending, failed); return; }
-        }
-
-        filesystem::rename(pending, file, failed);
-        if (failed) filesystem::remove(pending, failed);
     }
 
     // One line holding the name, so that a hash collision reads as absent,
@@ -528,10 +479,9 @@ namespace
                                              const cublasLtMatmulAlgo_t& algorithm)
     {
         cublasLtMatmulHeuristicResult_t check{};
-        if(cublasLtMatmulAlgoCheck(device::get_cublas_lt_handle(),
-                                   plan.matmul_descriptor.get(),
-                                   plan.a_matrix_layout.get(), plan.b_matrix_layout.get(),
-                                   plan.output_matrix_layout.get(), plan.output_matrix_layout.get(),
+        const LtPlan& lt = plan.lt;
+        if(cublasLtMatmulAlgoCheck(device::get_cublas_lt_handle(), lt.descriptor.get(),
+                                   lt.a.get(), lt.b.get(), lt.output.get(), lt.output.get(),
                                    &algorithm, &check) != CUBLAS_STATUS_SUCCESS
            || check.state != CUBLAS_STATUS_SUCCESS
            || check.workspaceSize > cublas_lt_workspace_search_bytes)
@@ -566,10 +516,7 @@ namespace
         const optional<size_t> workspace = checked_matmul_workspace(plan, record.algorithm);
         if (!workspace) return false;
 
-        plan.algorithm = record.algorithm;
-        plan.has_algorithm = true;
-        plan.workspace_bytes = *workspace;
-        plan.tuned = true;
+        plan.lt.select_algorithm(record.algorithm, *workspace);
 
         // The tuner preferred a cuDNN engine: rebuild that one engine, which
         // becomes the plan's only cuDNN candidate. If cuDNN no longer offers
@@ -601,32 +548,24 @@ namespace
         if (lt_plan_cache_path().empty()) return;
 
         MatmulPlanCacheRecord record = matmul_plan_cache_record(plan.key);
-        record.algorithm = plan.algorithm;
-        record.workspace_bytes = plan.workspace_bytes;
+        record.algorithm = plan.lt.algorithm;
+        record.workspace_bytes = plan.lt.workspace_bytes;
         record.cudnn_candidate = plan.cudnn_candidate;
         record.cudnn_workspace_bytes = plan.cudnn_workspace_bytes;
         record.cudnn_plan_index = matmul::cudnn::candidate(
             plan.cudnn_plan.get(), plan.cudnn_candidate).plan_index;
 
-        write_plan_cache_file(matmul_plan_cache_file(record),
-                              string_view(reinterpret_cast<const char*>(&record), sizeof(record)));
+        device::write_tuning_cache_file(matmul_plan_cache_file(record),
+                                        string_view(reinterpret_cast<const char*>(&record), sizeof(record)));
     }
 
-    cublasComputeType_t matmul_compute_type(cudaDataType_t a_type,
-                                            cudaDataType_t b_type = CUDA_R_32F)
+    // Only the tuner needs the destination size, for scratch and verification.
+    size_t destination_bytes(const matmul::cudnn::Problem& problem)
     {
-        if (a_type == CUDA_R_16BF || b_type == CUDA_R_16BF) return CUBLAS_COMPUTE_32F_FAST_16BF;
-        return device::allow_tf32() ? CUBLAS_COMPUTE_DTYPE : CUBLAS_COMPUTE_32F;
-    }
-
-    // Only used to size the tuner's scratch destination, so an unrecognised
-    // type is rounded up rather than guessed: too large wastes a few bytes of
-    // a block that is already megabytes, too small is a write past its end.
-    size_t matmul_dtype_bytes(cudaDataType_t type)
-    {
-        if (type == CUDA_R_8I) return 1;
-        if (type == CUDA_R_16F || type == CUDA_R_16BF) return 2;
-        return 4;
+        const size_t rows = problem.ldd ? problem.ldd : problem.m;
+        const auto type = problem.out_dtype;
+        const size_t bytes = type == CUDA_R_8I ? 1 : (type == CUDA_R_16F || type == CUDA_R_16BF) ? 2 : 4;
+        return rows * size_t(problem.n) * bytes;
     }
 
     vector<int> cublas_algorithm_ids(
@@ -750,7 +689,7 @@ namespace
 
                 cublasLtMatmulAlgo_t algorithm{};
                 if (cublasLtMatmulAlgoInit(device::get_cublas_lt_handle(),
-                                           matmul_compute_type(dtype_a, dtype_b), CUDA_R_32F,
+                                           plan.key.compute_type(), CUDA_R_32F,
                                            dtype_a, dtype_b, out_dtype, out_dtype,
                                            id, &algorithm) != CUBLAS_STATUS_SUCCESS)
                 {
@@ -827,66 +766,91 @@ namespace
             const auto info = matmul::cudnn::candidate(plan.cudnn_plan.get(), candidate);
             MatmulCandidate entry;
             entry.workspace_bytes = info.workspace_bytes;
-            entry.traffic = numeric_limits<float>::infinity();
-            entry.source = MatmulSource::Cudnn;
             entry.cudnn_candidate = candidate;
             plan.candidates.push_back(entry);
         }
     }
 
-    void create_matmul_descriptors(MatmulPlan& plan)
+    // Rows and columns of an operand as stored, when op(X) is rows x columns.
+    pair<int, int> stored_extent(cublasOperation_t operation, int rows, int columns)
     {
-        const auto& problem = plan.key.problem;
-        plan.matmul_descriptor = create_lt_resource<LtDescriptor>(
-            cublasLtMatmulDescCreate, matmul_compute_type(problem.dtype_a, problem.dtype_b), CUDA_R_32F);
+        return operation == CUBLAS_OP_N ? pair{rows, columns} : pair{columns, rows};
+    }
 
-        const LtDescriptor& descriptor = plan.matmul_descriptor;
-        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_TRANSA, problem.transA);
-        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_TRANSB, problem.transB);
-        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_EPILOGUE, problem.epilogue);
-        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, problem.out_dtype);
+    // cuBLASLt's heuristic answers for D = op(A) op(B) (+ C, laid out as D)
+    // that fit in the workspace, the failed ones already dropped.
+    cublasStatus_t query_lt_heuristics(const LtPlan& plan, const LtDescriptor& descriptor,
+                                       uint64_t workspace_limit, int requested,
+                                       vector<cublasLtMatmulHeuristicResult_t>& results)
+    {
+        auto preference = create_lt_resource<LtPreference>(cublasLtMatmulPreferenceCreate);
+        set_attribute(preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, workspace_limit);
 
-        if(is_one_of(problem.epilogue, CUBLASLT_EPILOGUE_RELU_AUX_BIAS,
-                     CUBLASLT_EPILOGUE_DRELU))
-            throw_if(problem.m % 128 != 0,
-                     "cuBLASLt ReLU bitmask problem.epilogue requires m % 128 == 0, got {}.",
-                     problem.m);
-        if(is_one_of(problem.epilogue, CUBLASLT_EPILOGUE_GELU_AUX_BIAS,
-                     CUBLASLT_EPILOGUE_RELU_AUX_BIAS, CUBLASLT_EPILOGUE_DRELU))
-            set_attribute(descriptor, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD, int64_t(problem.m));
+        results.assign(size_t(requested), {});
+        int returned = 0;
+        const cublasStatus_t status = cublasLtMatmulAlgoGetHeuristic(
+            device::get_cublas_lt_handle(), descriptor.get(), plan.a.get(), plan.b.get(),
+            plan.output.get(), plan.output.get(),
+            preference.get(), requested, results.data(), &returned);
 
-        const int a_rows = problem.transA == CUBLAS_OP_N ? problem.m : problem.k;
-        const int a_cols = problem.transA == CUBLAS_OP_N ? problem.k : problem.m;
-        const int b_rows = problem.transB == CUBLAS_OP_N ? problem.k : problem.n;
-        const int b_cols = problem.transB == CUBLAS_OP_N ? problem.n : problem.k;
-        plan.a_matrix_layout = create_lt_resource<LtLayout>(
+        results.resize(status == CUBLAS_STATUS_SUCCESS ? size_t(max(returned, 0)) : 0);
+        erase_if(results, [](const auto& result) { return result.state != CUBLAS_STATUS_SUCCESS; });
+        return status;
+    }
+
+    LtDescriptor lt_descriptor(cublasComputeType_t compute, cublasOperation_t transa, cublasOperation_t transb)
+    {
+        auto descriptor = create_lt_resource<LtDescriptor>(cublasLtMatmulDescCreate, compute, CUDA_R_32F);
+        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_TRANSA, transa);
+        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_TRANSB, transb);
+        return descriptor;
+    }
+
+    void create_matmul_layouts(LtPlan& lt, const matmul::cudnn::Problem& problem)
+    {
+        const auto [a_rows, a_cols] = stored_extent(problem.transA, problem.m, problem.k);
+        const auto [b_rows, b_cols] = stored_extent(problem.transB, problem.k, problem.n);
+        lt.a = create_lt_resource<LtLayout>(
             cublasLtMatrixLayoutCreate, problem.dtype_a, a_rows, a_cols, problem.lda ? problem.lda : a_rows);
-        plan.b_matrix_layout = create_lt_resource<LtLayout>(
+        lt.b = create_lt_resource<LtLayout>(
             cublasLtMatrixLayoutCreate, problem.dtype_b, b_rows, b_cols, problem.ldb ? problem.ldb : b_rows);
-        plan.output_matrix_layout = create_lt_resource<LtLayout>(
+        lt.output = create_lt_resource<LtLayout>(
             cublasLtMatrixLayoutCreate, problem.out_dtype, problem.m, problem.n, problem.ldd ? problem.ldd : problem.m);
     }
 
-    vector<cublasLtMatmulHeuristicResult_t> collect_cublas_candidates(MatmulPlan& plan)
+    void create_matmul_descriptors(MatmulPlan& plan)
     {
-        auto preference = create_lt_resource<LtPreference>(cublasLtMatmulPreferenceCreate);
-        set_attribute(preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, cublas_lt_workspace_search_bytes);
+        const auto& problem = plan.key.problem;
+        LtPlan& lt = plan.lt;
+        lt.descriptor = lt_descriptor(plan.key.compute_type(), problem.transA, problem.transB);
 
-        const int requested = int(tuning_settings().candidates);
-        vector<cublasLtMatmulHeuristicResult_t> results(static_cast<size_t>(requested));
-        int returned = 0;
-        const cublasStatus_t status = cublasLtMatmulAlgoGetHeuristic(
-            device::get_cublas_lt_handle(), plan.matmul_descriptor.get(),
-            plan.a_matrix_layout.get(), plan.b_matrix_layout.get(),
-            plan.output_matrix_layout.get(), plan.output_matrix_layout.get(),
-            preference.get(), requested, results.data(), &returned);
-        preference.reset();
-        CHECK_CUBLAS(status);
+        const LtDescriptor& descriptor = lt.descriptor;
+        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_EPILOGUE, problem.epilogue);
+        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, problem.out_dtype);
 
-        results.resize(size_t(max(returned, 0)));
-        erase_if(results, [](const auto& result) {
-            return result.state != CUBLAS_STATUS_SUCCESS;
-        });
+        if(problem.epilogue == CUBLASLT_EPILOGUE_RELU_AUX_BIAS)
+            throw_if(problem.m % 128 != 0,
+                     "cuBLASLt ReLU bitmask problem.epilogue requires m % 128 == 0, got {}.",
+                     problem.m);
+        if(is_one_of(problem.epilogue, CUBLASLT_EPILOGUE_GELU_AUX_BIAS, CUBLASLT_EPILOGUE_RELU_AUX_BIAS))
+            set_attribute(descriptor, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD, int64_t(problem.m));
+
+        create_matmul_layouts(lt, problem);
+    }
+
+    void select_matmul_candidates(MatmulPlan& plan, bool tune)
+    {
+        vector<cublasLtMatmulHeuristicResult_t> results;
+        CHECK_CUBLAS(query_lt_heuristics(plan.lt, plan.lt.descriptor,
+                                         cublas_lt_workspace_search_bytes, lt_heuristic_candidates,
+                                         results));
+
+        // The first valid heuristic serves deterministic calls and remains
+        // the fallback until a faster kernel has been measured.
+        if (!results.empty())
+            plan.lt.select_algorithm(results.front().algo, results.front().workspaceSize);
+        if (!tune) return;
+
         for(const auto& result : results)
         {
             int tile = CUBLASLT_MATMUL_TILE_UNDEFINED;
@@ -901,7 +865,9 @@ namespace
             plan.candidates.push_back(
                 {result.algo, result.workspaceSize, tile_traffic(tile, split_k)});
         }
-        return results;
+        add_wide_tile_candidates(plan, results);
+        add_cudnn_candidates(plan);
+        if (plan.candidates.size() <= 1) plan.drop_candidates();
     }
 
     MatmulPlan& get_matmul_plan(const MatmulPlanKey& key)
@@ -919,42 +885,10 @@ namespace
         plan.key = key;
         create_matmul_descriptors(plan);
 
-        const bool tune = !lt_deterministic_selection();
+        const bool tune = !device::deterministic_algorithms();
 
-        // A winner another process already timed is taken as it stands, so
-        // every process on this card runs the same kernel for this shape and
-        // the heuristic query below is not even made.
-        if (tune && load_cached_matmul_plan(plan))
-            return plans.emplace(key, std::move(plan)).first->second;
-
-        const vector<cublasLtMatmulHeuristicResult_t> heuristics =
-            collect_cublas_candidates(plan);
-
-        // The wide tiles exist to give the tuner something to time; with the
-        // tuner off they would only be enumerated to be discarded.
-        if (tune)
-            add_wide_tile_candidates(plan, heuristics);
-
-        // The untuned default is the heuristic's first cuBLASLt algorithm,
-        // exactly as before. cuDNN candidates are appended after it and are
-        // never the default: cuDNN's own heuristic puts a 226 us engine first
-        // for the shape this path was added for, where the best configuration
-        // runs at 189.6, so an untimed cuDNN pick would be a downgrade. They
-        // are only ever selected by autotune_matmul_plan, on measured time.
-        if (!plan.candidates.empty())
-        {
-            plan.algorithm = plan.candidates.front().algorithm;
-            plan.has_algorithm = true;
-            plan.workspace_bytes = plan.candidates.front().workspace_bytes;
-        }
-
-        // cuDNN engines, like the wide tiles, are only ever chosen on measured
-        // time, so with the tuner off there is nothing for them to be.
-        if (tune)
-            add_cudnn_candidates(plan);
-
-        plan.tuned = plan.candidates.size() <= 1 || !tune;
-        if (plan.tuned) plan.drop_candidates();
+        if (!tune || !load_cached_matmul_plan(plan))
+            select_matmul_candidates(plan, tune);
 
         return plans.emplace(key, std::move(plan)).first->second;
     }
@@ -1050,23 +984,19 @@ namespace
     struct CandidateRunner
     {
         MatmulPlan& plan;
-        const MatmulInvocation& invocation;
+        MatmulInvocation invocation;
         void* workspace;
-        void* destination;
 
         cublasStatus_t launch_lt(size_t index) const
         {
             const MatmulCandidate& candidate = plan.candidates[index];
-            MatmulInvocation call = invocation;
-            call.d = destination;
-            return plan.launch_lt(call, &candidate.algorithm, workspace, candidate.workspace_bytes);
+            return plan.lt.launch(invocation, plan.lt.descriptor, &candidate.algorithm,
+                                  workspace, candidate.workspace_bytes);
         }
 
         bool launch_cudnn(size_t index) const
         {
-            return matmul::cudnn::run(plan.cudnn_plan.get(),
-                                     plan.candidates[index].cudnn_candidate,
-                                     invocation.a, invocation.b, invocation.bias, invocation.d, workspace);
+            return plan.launch_cudnn(invocation, plan.candidates[index].cudnn_candidate, workspace);
         }
     };
 
@@ -1076,14 +1006,13 @@ namespace
         float milliseconds;
     };
 
-    template<typename Launch>
-    optional<float> time_candidate(Launch&& launch,
-                                   const device::CudaEvent& start,
-                                   const device::CudaEvent& stop,
-                                   DeviceStream stream,
-                                   int timed_runs)
+    // One untimed launch first, so a launch that fails, or that builds a plan
+    // of its own on first use, is not what gets timed. The events are this
+    // call's own: a plan built inside that first launch times its own.
+    optional<float> time_candidate(const function<bool()>& launch, DeviceStream stream, int timed_runs)
     {
         if(!launch()) return nullopt;
+        const device::CudaEvent start(cudaEventDefault), stop(cudaEventDefault);
         return device::time_on_device(stream, launch, timed_runs, start, stop);
     }
 
@@ -1095,13 +1024,12 @@ namespace
     // decides rests on two readings taken at opposite ends of the drift. A
     // launch that returns false stays at infinity.
     void time_launches(span<float> times, const function<bool(size_t)>& launch,
-                       const device::CudaEvent& start, const device::CudaEvent& stop,
                        DeviceStream stream, int timed_runs)
     {
         const auto measure = [&](size_t index)
         {
             const optional<float> milliseconds = time_candidate(
-                [&] { return launch(index); }, start, stop, stream, timed_runs);
+                [&] { return launch(index); }, stream, timed_runs);
             if(!milliseconds)
             {
                 device::reset_last_error();
@@ -1119,17 +1047,13 @@ namespace
             if(times[index] <= limit) measure(index);
     }
 
-    TimingResult time_lt_candidates(const CandidateRunner& call,
-                                        vector<float>& times,
-                                        const device::CudaEvent& start,
-                                        const device::CudaEvent& stop,
-                                        int timed_runs)
+    TimingResult time_lt_candidates(const CandidateRunner& call, vector<float>& times, int timed_runs)
     {
         time_launches(times, [&](size_t index)
         {
-            return call.plan.candidates[index].source == MatmulSource::CublasLt
+            return !call.plan.candidates[index].is_cudnn()
                 && call.launch_lt(index) == CUBLAS_STATUS_SUCCESS;
-        }, start, stop, call.invocation.stream, timed_runs);
+        }, call.invocation.stream, timed_runs);
 
         TimingResult best{call.plan.candidates.size(), numeric_limits<float>::infinity()};
         for(size_t index = 0; index < times.size(); ++index)
@@ -1137,31 +1061,30 @@ namespace
         return best;
     }
 
+    // cuDNN candidates are checked against the fastest cuBLASLt answer, then
+    // timed; the result is the fastest of either library.
     TimingResult time_cudnn_candidates(const CandidateRunner& call,
-                                           vector<float>& times,
-                                           TimingResult best,
-                                           size_t reference_index,
-                                           size_t destination_bytes,
-                                           bool destination_is_operand,
-                                           const device::CudaEvent& start,
-                                           const device::CudaEvent& stop,
-                                           int timed_runs)
+                                       vector<float>& times,
+                                       TimingResult fastest_lt,
+                                       bool destination_is_operand,
+                                       int timed_runs)
     {
+        TimingResult best = fastest_lt;
         if(!call.plan.cudnn_plan) return best;
 
-        const size_t elements = destination_bytes / sizeof(uint16_t);
+        const size_t elements = destination_bytes(call.plan.key.problem) / sizeof(uint16_t);
         vector<uint16_t> reference;
         vector<uint16_t> candidate;
-        const bool comparable = reference_index < call.plan.candidates.size()
+        const bool comparable = fastest_lt.index < call.plan.candidates.size()
             && !destination_is_operand && elements > 0
-            && call.launch_lt(reference_index) == CUBLAS_STATUS_SUCCESS
+            && call.launch_lt(fastest_lt.index) == CUBLAS_STATUS_SUCCESS
             && read_verification_windows(call.invocation.d, elements, reference, call.invocation.stream);
         if(!comparable) device::reset_last_error();
 
         for(size_t index = 0; comparable && index < call.plan.candidates.size(); ++index)
         {
             const MatmulCandidate& option = call.plan.candidates[index];
-            if(option.source != MatmulSource::Cudnn || !call.launch_cudnn(index)) continue;
+            if(!option.is_cudnn() || !call.launch_cudnn(index)) continue;
             if(cudaStreamSynchronize(call.invocation.stream) != cudaSuccess)
             {
                 device::reset_last_error();
@@ -1178,8 +1101,7 @@ namespace
             }
 
             const optional<float> milliseconds = time_candidate(
-                [&] { return call.launch_cudnn(index); },
-                start, stop, call.invocation.stream, timed_runs);
+                [&] { return call.launch_cudnn(index); }, call.invocation.stream, timed_runs);
             if(!milliseconds)
             {
                 device::reset_last_error();
@@ -1191,14 +1113,15 @@ namespace
         return best;
     }
 
-    size_t select_energy_aware_lt(const MatmulPlan& plan,
-                                  span<const float> times,
-                                  TimingResult fastest,
-                                  float tolerance,
-                                  float traffic_budget)
+    // The energy model is valid only within cuBLASLt. Cross-library selection
+    // uses measured time because cuDNN does not expose tile traffic.
+    size_t select_energy_aware_lt(const MatmulPlan& plan, span<const float> times, TimingResult fastest)
     {
+        constexpr float tolerance = float(lt_tile_tolerance_percent) / 100.0f;
+        constexpr float traffic_budget = float(lt_traffic_budget_per_10000) / 10000.0f;
+
         size_t best = fastest.index;
-        if(tolerance <= 0.0f || best >= plan.candidates.size()) return best;
+        if(best >= plan.candidates.size()) return best;
 
         const float allowed_ms = fastest.milliseconds * (1.0f + tolerance);
         const float allowed_energy = fastest.milliseconds
@@ -1207,7 +1130,7 @@ namespace
         for(size_t index = 0; index < plan.candidates.size(); ++index)
         {
             const MatmulCandidate& candidate = plan.candidates[index];
-            if(candidate.source != MatmulSource::CublasLt
+            if(candidate.is_cudnn()
                || candidate.traffic > traffic_budget
                || candidate.traffic > least_traffic
                || times[index] > allowed_ms
@@ -1224,45 +1147,93 @@ namespace
         return best;
     }
 
-    size_t select_cross_source(const MatmulPlan& plan,
-                               span<const float> times,
-                               size_t best_lt,
-                               TimingResult fastest_any,
-                               float tolerance)
+    size_t select_cross_source(const MatmulPlan& plan, span<const float> times,
+                               size_t best_lt, TimingResult fastest_any)
     {
-        if(tolerance <= 0.0f) return fastest_any.index;
         if(fastest_any.index >= plan.candidates.size()
-           || plan.candidates[fastest_any.index].source != MatmulSource::Cudnn
+           || !plan.candidates[fastest_any.index].is_cudnn()
            || best_lt >= plan.candidates.size())
             return best_lt;
 
-        const float gain = float(tuning_settings().cross_source_gain) / 100.0f;
+        constexpr float gain = float(cross_source_gain_percent) / 100.0f;
         return fastest_any.milliseconds * (1.0f + gain) < times[best_lt]
              ? fastest_any.index : best_lt;
     }
 
+    // One trace line for a cuBLASLt tuning (device::log_kernel_choice), whose
+    // `totals` hold each candidate's time over `timed_runs` calls. The problem
+    // is the product's shape as cuBLASLt sees it, column-major: m, n, k, the
+    // operations on A and B, the three types and the epilogue, then `flags`.
+    // A winning cuBLASLt kernel, `algorithm`, is named by its algorithm, its
+    // tile, by shape when lt_known_tiles has it, and its split, and `winner`
+    // follows; without one `winner` is the whole name.
+    void log_lt_choice(string_view site, const matmul::cudnn::Problem& problem, bool tf32, string_view flags,
+                       const cublasLtMatmulAlgo_t* algorithm, string_view winner,
+                       span<const float> totals, int timed_runs)
+    {
+        if (!logging::enabled(logging::Level::Debug)) return;
+
+        string name;
+        if (algorithm)
+        {
+            const auto config = [algorithm](cublasLtMatmulAlgoConfigAttributes_t attribute)
+            {
+                int value = 0;
+                size_t written = 0;
+                cublasLtMatmulAlgoConfigGetAttribute(algorithm, attribute, &value, sizeof(value), &written);
+                return value;
+            };
+            const int tile = config(CUBLASLT_ALGO_CONFIG_TILE_ID);
+            const LtTile* const known = ranges::find(lt_known_tiles, tile, &LtTile::id);
+            name = format("cuBLASLt algo {} tile ", config(CUBLASLT_ALGO_CONFIG_ID));
+            name += known == ranges::end(lt_known_tiles) ? format("id {}", tile)
+                                                         : format("{}x{}", known->rows, known->columns);
+            if (const int split = config(CUBLASLT_ALGO_CONFIG_SPLITK_NUM); split > 1)
+                name += format(" split-k {}", split);
+        }
+        name += winner;
+
+        const auto named = [](const auto& names, int value) -> string_view
+        {
+            for (const auto& [listed, label] : names)
+                if (listed == value) return label;
+            return " other";
+        };
+        constexpr pair<int, string_view> types[] = {
+            {CUDA_R_32F, " fp32"}, {CUDA_R_16BF, " bf16"}, {CUDA_R_16F, " fp16"}, {CUDA_R_8I, " int8"}};
+        constexpr pair<int, string_view> epilogues[] = {
+            {CUBLASLT_EPILOGUE_DEFAULT, ""}, {CUBLASLT_EPILOGUE_RELU, " relu"}, {CUBLASLT_EPILOGUE_BIAS, " bias"},
+            {CUBLASLT_EPILOGUE_RELU_BIAS, " bias relu"}, {CUBLASLT_EPILOGUE_RELU_AUX_BIAS, " bias relu mask"},
+            {CUBLASLT_EPILOGUE_GELU_AUX_BIAS, " bias gelu aux"}, {CUBLASLT_EPILOGUE_BGRADA, " bias gradient"}};
+        constexpr string_view operations = "NTC";
+
+        string text = format("m={} n={} k={} {}{}{}{} to{}{}{}{}{}", problem.m, problem.n, problem.k,
+                             operations[size_t(problem.transA)], operations[size_t(problem.transB)],
+                             named(types, problem.dtype_a), named(types, problem.dtype_b),
+                             named(types, problem.out_dtype), named(epilogues, problem.epilogue),
+                             problem.beta_is_zero ? "" : " accumulate", tf32 ? " tf32" : "", flags);
+        if (problem.lda || problem.ldb || problem.ldd)
+            text += format(" ld {} {} {}", problem.lda, problem.ldb, problem.ldd);
+
+        vector<float> milliseconds;
+        for (const float total : totals) milliseconds.push_back(total / float(timed_runs));
+        device::log_kernel_choice(site, text, name, milliseconds);
+    }
+
+    // Nothing can be timed on a stream being captured into a graph; the plan
+    // stays untuned until a call outside the capture. A plan is never left
+    // untuned in deterministic mode (get_matmul_plan).
     void autotune_matmul_plan(MatmulPlan& plan, const MatmulInvocation& invocation)
     {
         PROFILE_SCOPE_HOST("lt:autotune");
-        if(plan.candidates.size() <= 1)
-        {
-            plan.drop_candidates();
-            plan.tuned = true;
-            return;
-        }
-
-        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-        if(cudaStreamIsCapturing(invocation.stream, &capture) != cudaSuccess
-           || capture != cudaStreamCaptureStatusNone)
-            return device::reset_last_error();
-        plan.tuned = true;
+        if(device::stream_capturing(invocation.stream)) return;
 
         // A cuDNN graph has no alpha node, so only alpha == 1 is comparable.
         if(plan.cudnn_plan && invocation.alpha != 1.0f)
         {
             plan.release_cudnn();
             erase_if(plan.candidates, [](const MatmulCandidate& candidate) {
-                return candidate.source == MatmulSource::Cudnn;
+                return candidate.is_cudnn();
             });
             if(plan.candidates.size() <= 1) return plan.drop_candidates();
         }
@@ -1272,68 +1243,65 @@ namespace
         for(const MatmulCandidate& candidate : plan.candidates)
             workspace_bytes = max(workspace_bytes, candidate.workspace_bytes);
 
-        // When D is also C, tune into scratch to avoid repeated beta accumulation.
+        // When D is also C, the timed runs write a destination of their own, so
+        // that C is added once. It skips the block cache and is freed on return:
+        // in the shared scratch or the cache, which only grow, it would stay
+        // resident for good. The scratch is ensured first, through the cache.
         const bool destination_is_operand =
             invocation.beta != 0.0f && invocation.c == invocation.d;
-        constexpr size_t alignment = 256;
-        const size_t destination_offset =
-            (workspace_bytes + alignment - 1) / alignment * alignment;
+        optional<device::CudaBlockCacheBypass> release_destination;
+        Buffer destination(Device::CUDA);
         void* workspace = nullptr;
         try
         {
-            workspace = ensure_shared_scratch(destination_is_operand
-                      ? destination_offset + invocation.destination_bytes : workspace_bytes);
+            workspace = ensure_shared_scratch(workspace_bytes);
+            if (destination_is_operand) release_destination.emplace();
+            if (destination_is_operand) destination.grow_to(Index(destination_bytes(plan.key.problem)));
         }
         catch(const exception&)
         {
             return plan.drop_candidates();
         }
 
-        void* destination = destination_is_operand
-                          ? static_cast<char*>(workspace) + destination_offset : invocation.d;
-        CandidateRunner call{plan, invocation, workspace, destination};
-        const device::CudaEvent start(cudaEventDefault), stop(cudaEventDefault);
+        CandidateRunner call{plan, invocation, workspace};
+        if (destination_is_operand)
+            call.invocation.d = destination.data();
         constexpr int timed_runs = 7;
         vector<float> times(plan.candidates.size(), numeric_limits<float>::infinity());
 
-        const TimingResult fastest_lt =
-            time_lt_candidates(call, times, start, stop, timed_runs);
-        const TimingResult fastest_any = time_cudnn_candidates(
-            call, times, fastest_lt, fastest_lt.index, invocation.destination_bytes,
-            destination_is_operand, start, stop, timed_runs);
+        const TimingResult fastest_lt = time_lt_candidates(call, times, timed_runs);
+        const TimingResult fastest_any =
+            time_cudnn_candidates(call, times, fastest_lt, destination_is_operand, timed_runs);
 
-        // The energy model is valid only within cuBLASLt. Cross-library
-        // selection uses measured time because cuDNN does not expose tile traffic.
-        const float tolerance = float(tuning_settings().tile_tolerance) / 100.0f;
-        const float traffic_budget = float(tuning_settings().traffic_budget) / 10000.0f;
-        const size_t best_lt = select_energy_aware_lt(
-            plan, times, fastest_lt, tolerance, traffic_budget);
+        const size_t best_lt = select_energy_aware_lt(plan, times, fastest_lt);
 
         if(best_lt < plan.candidates.size())
-        {
-            plan.algorithm = plan.candidates[best_lt].algorithm;
-            plan.workspace_bytes = plan.candidates[best_lt].workspace_bytes;
-            plan.has_algorithm = true;
-        }
+            plan.lt.select_algorithm(plan.candidates[best_lt].algorithm, plan.candidates[best_lt].workspace_bytes);
 
-        const size_t chosen = select_cross_source(plan, times, best_lt, fastest_any, tolerance);
-        if(chosen < plan.candidates.size()
-           && plan.candidates[chosen].source == MatmulSource::Cudnn)
+        const size_t chosen = select_cross_source(plan, times, best_lt, fastest_any);
+        const bool cudnn_chosen = chosen < plan.candidates.size()
+                               && plan.candidates[chosen].is_cudnn();
+        if(cudnn_chosen)
         {
             plan.cudnn_candidate = plan.candidates[chosen].cudnn_candidate;
             plan.cudnn_workspace_bytes = plan.candidates[chosen].workspace_bytes;
-            if(matmul::cudnn::verbose())
-                logging::warning() << "cudnn matmul: chose "
-                    << matmul::cudnn::candidate(
-                           plan.cudnn_plan.get(), plan.cudnn_candidate).name
-                    << " at " << times[chosen] * 1000.0f / timed_runs
-                    << " us against cuBLASLt's "
-                    << (best_lt < plan.candidates.size()
-                        ? times[best_lt] * 1000.0f / timed_runs : 0.0f)
-                    << " us\n";
         }
         else
             plan.release_cudnn();
+
+        // The times are every candidate's in the order they were gathered: the
+        // heuristic's ranking, the wide tiles, then cuDNN's engines. A tuning
+        // has no baseline. "by energy" marks a cuBLASLt kernel that the energy
+        // rule took over the fastest one.
+        const bool lt_chosen = !cudnn_chosen && best_lt < plan.candidates.size();
+        log_lt_choice("cuBLASLt autotune", plan.key.problem, plan.key.tf32, "",
+                      lt_chosen ? &plan.candidates[best_lt].algorithm : nullptr,
+                      cudnn_chosen ? format("cuDNN engine {}",
+                                            matmul::cudnn::candidate(plan.cudnn_plan.get(),
+                                                                     plan.cudnn_candidate).name)
+                      : !lt_chosen ? "cuBLASLt heuristic default"
+                      : best_lt != fastest_lt.index ? " by energy" : "",
+                      times, timed_runs);
 
         plan.candidates.clear();
         if(fastest_lt.milliseconds < numeric_limits<float>::infinity())
@@ -1352,23 +1320,11 @@ namespace
     // shape it serves best keeps it.
     struct BatchedGemmKey
     {
-        int transa;
-        int transb;
-        int m;
-        int n;
-        int k;
-        int a_type;
-        int b_type;
-        int c_type;
-        int lda;
-        int ldb;
-        int ldc;
+        MatmulPlanKey product;
         long long stride_a;
         long long stride_b;
         long long stride_c;
         int batch;
-        int tf32;
-        int epilogue = CUBLASLT_EPILOGUE_DEFAULT;
         long long stride_bias = 0;
 
         bool operator==(const BatchedGemmKey&) const noexcept = default;
@@ -1378,32 +1334,10 @@ namespace
     {
         size_t operator()(const BatchedGemmKey& key) const noexcept
         {
-            return hash_combine(key.transa, key.transb, key.m, key.n, key.k,
-                                key.a_type, key.b_type, key.c_type,
-                                key.lda, key.ldb, key.ldc,
-                                key.stride_a, key.stride_b, key.stride_c,
-                                key.batch, key.tf32, key.epilogue, key.stride_bias);
+            return hash_combine(MatmulPlanKeyHash{}(key.product), key.stride_a, key.stride_b,
+                                key.stride_c, key.batch, key.stride_bias);
         }
     };
-
-    // Without a descriptor the plan is cuBLAS's default kernel.
-    struct BatchedGemmPlan
-    {
-        LtDescriptor         descriptor;
-        LtLayout             a_layout;
-        LtLayout             b_layout;
-        LtLayout             c_layout;
-        cublasLtMatmulAlgo_t algorithm{};
-        size_t               workspace_bytes = 0;
-    };
-
-    using BatchedGemmPlans = unordered_map<BatchedGemmKey, BatchedGemmPlan, BatchedGemmKeyHash>;
-
-    BatchedGemmPlans& batched_gemm_plans()
-    {
-        thread_local BatchedGemmPlans plans;
-        return plans;
-    }
 
     // The bytes the shared scratch already holds on this lane. Only kernels
     // that fit in them are candidates, so tuning never raises the footprint.
@@ -1413,54 +1347,39 @@ namespace
                           [size_t(device::GraphWorkspaceKind::SharedScratch)].byte_size());
     }
 
-    // A bias epilogue adds a vector per product, stride_bias elements apart;
-    // its pointer is set on every launch, since the descriptor outlives it.
-    LtDescriptor batched_descriptor(cublasComputeType_t compute, const BatchedGemmKey& key)
+    cublasStatus_t launch_batched_default(const BatchedGemmKey& key, const MatmulInvocation& call)
     {
-        LtDescriptor descriptor = create_lt_resource<LtDescriptor>(
-            cublasLtMatmulDescCreate, compute, CUDA_R_32F);
-        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_TRANSA, cublasOperation_t(key.transa));
-        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_TRANSB, cublasOperation_t(key.transb));
-        if (key.epilogue == CUBLASLT_EPILOGUE_DEFAULT) return descriptor;
+        const auto& p = key.product.problem;
+        if (p.epilogue != CUBLASLT_EPILOGUE_DEFAULT) return CUBLAS_STATUS_NOT_SUPPORTED;
 
-        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_EPILOGUE, cublasLtEpilogue_t(key.epilogue));
-        set_attribute(descriptor, CUBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE, int64_t(key.stride_bias));
-        return descriptor;
+        return cublasGemmStridedBatchedEx(device::get_cublas_handle(), p.transA, p.transB,
+                                          p.m, p.n, p.k, &call.alpha,
+                                          call.a, p.dtype_a, p.lda, key.stride_a,
+                                          call.b, p.dtype_b, p.ldb, key.stride_b,
+                                          &call.beta, call.d, p.out_dtype, p.ldd, key.stride_c,
+                                          key.batch, key.product.compute_type(), CUBLAS_GEMM_DEFAULT);
     }
-
-    LtLayout batched_layout(cudaDataType_t type, int rows, int columns, int ld,
-                            int batch, long long stride)
-    {
-        LtLayout layout = create_lt_resource<LtLayout>(cublasLtMatrixLayoutCreate,
-                                                       type, rows, columns, ld);
-        set_attribute(layout, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, batch);
-        set_attribute(layout, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, int64_t(stride));
-        return layout;
-    }
-
-    struct BatchedGemmOperands
-    {
-        const void* a;
-        const void* b;
-        void* c;
-        float alpha;
-        float beta;
-        const void* bias = nullptr;
-    };
 
     // Times the default and the cuBLASLt candidates on the call's own
     // operands; beta is 0, so the repeated runs only rewrite the output the
     // caller is about to write. A bias epilogue has no default to time: with
     // no candidate the plan stays empty and the caller takes its other path.
-    template<typename LaunchDefault>
-    void tune_batched_gemm(const BatchedGemmKey& key, const BatchedGemmOperands& operands,
-                           LaunchDefault&& launch_default, BatchedGemmPlan& plan)
+    void tune_batched_gemm(const BatchedGemmKey& key, const MatmulInvocation& call, LtPlan& plan)
     {
+        const auto& problem = key.product.problem;
+        create_matmul_layouts(plan, problem);
+        const auto set_batch = [&](const LtLayout& layout, int64_t stride)
+        {
+            set_attribute(layout, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, key.batch);
+            set_attribute(layout, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, stride);
+        };
+        set_batch(plan.a, key.stride_a);
+        set_batch(plan.b, key.stride_b);
+        set_batch(plan.output, key.stride_c);
+
         PROFILE_SCOPE_HOST("lt:batched_autotune");
 
-        const cublasComputeType_t primary =
-            matmul_compute_type(cudaDataType_t(key.a_type), cudaDataType_t(key.b_type));
-
+        const auto primary = key.product.compute_type();
         vector<cublasComputeType_t> computes{primary};
         if (primary == CUBLAS_COMPUTE_32F_FAST_TF32) computes.push_back(CUBLAS_COMPUTE_32F);
 
@@ -1473,108 +1392,87 @@ namespace
 
         vector<LtDescriptor> descriptors;
         vector<Candidate> candidates;
-        auto preference = create_lt_resource<LtPreference>(cublasLtMatmulPreferenceCreate);
         const uint64_t workspace_limit = shared_scratch_bytes();
-        set_attribute(preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, workspace_limit);
 
         constexpr int requested = 16;
         for (size_t index = 0; index < computes.size(); ++index)
         {
-            descriptors.push_back(batched_descriptor(computes[index], key));
-            if (key.epilogue != CUBLASLT_EPILOGUE_DEFAULT)
-                set_attribute(descriptors.back(), CUBLASLT_MATMUL_DESC_BIAS_POINTER, operands.bias);
-            array<cublasLtMatmulHeuristicResult_t, requested> results{};
-            int returned = 0;
-            if (cublasLtMatmulAlgoGetHeuristic(device::get_cublas_lt_handle(), descriptors.back().get(),
-                                               plan.a_layout.get(), plan.b_layout.get(),
-                                               plan.c_layout.get(), plan.c_layout.get(),
-                                               preference.get(), requested, results.data(), &returned)
-                != CUBLAS_STATUS_SUCCESS)
+            auto& descriptor = descriptors.emplace_back(lt_descriptor(computes[index], problem.transA, problem.transB));
+            if (problem.epilogue != CUBLASLT_EPILOGUE_DEFAULT)
+            {
+                set_attribute(descriptor, CUBLASLT_MATMUL_DESC_EPILOGUE, problem.epilogue);
+                set_attribute(descriptor, CUBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE, int64_t(key.stride_bias));
+                set_attribute(descriptor, CUBLASLT_MATMUL_DESC_BIAS_POINTER, call.bias);
+            }
+            vector<cublasLtMatmulHeuristicResult_t> results;
+            if (query_lt_heuristics(plan, descriptor,
+                                    workspace_limit, requested, results) != CUBLAS_STATUS_SUCCESS)
                 continue;
-            for (int result = 0; result < returned; ++result)
-                if (results[size_t(result)].state == CUBLAS_STATUS_SUCCESS)
-                    candidates.push_back({index, results[size_t(result)].algo,
-                                          results[size_t(result)].workspaceSize});
+            for (const auto& result : results)
+                candidates.push_back({index, result.algo, result.workspaceSize});
         }
 
-        const DeviceStream stream = device::get_compute_stream();
         void* const workspace = workspace_limit > 0 ? ensure_shared_scratch(workspace_limit) : nullptr;
-        const device::CudaEvent start(cudaEventDefault), stop(cudaEventDefault);
         constexpr int timed_runs = 7;
 
         // Index candidates.size() is cuBLAS's default.
         const auto launch = [&](size_t index)
         {
-            if (index == candidates.size()) return launch_default() == CUBLAS_STATUS_SUCCESS;
+            if (index == candidates.size()) return launch_batched_default(key, call) == CUBLAS_STATUS_SUCCESS;
             const Candidate& candidate = candidates[index];
-            return cublasLtMatmul(device::get_cublas_lt_handle(), descriptors[candidate.compute].get(),
-                                  &operands.alpha, operands.a, plan.a_layout.get(),
-                                  operands.b, plan.b_layout.get(),
-                                  &operands.beta, operands.c, plan.c_layout.get(),
-                                  operands.c, plan.c_layout.get(),
-                                  &candidate.algorithm, workspace, candidate.workspace_bytes, stream)
+            return plan.launch(call, descriptors[candidate.compute], &candidate.algorithm,
+                               workspace, candidate.workspace_bytes)
                    == CUBLAS_STATUS_SUCCESS;
         };
 
         vector<float> times(candidates.size() + 1, numeric_limits<float>::infinity());
-        time_launches(times, launch, start, stop, stream, timed_runs);
+        time_launches(times, launch, call.stream, timed_runs);
 
         // Index candidates.size() is the default, which needs no plan.
         const size_t best = size_t(min_element(times.begin(), times.end()) - times.begin());
-        if (times[best] == numeric_limits<float>::infinity() || best >= candidates.size()) return;
+        const bool served = times[best] < numeric_limits<float>::infinity();
+
+        // The times are each cuBLASLt candidate's, in the heuristic's order for
+        // the key's compute type and then, under TF32, for full fp32, and last
+        // the default kernel's, infinite with a bias epilogue, which has none.
+        const bool lt_chosen = served && best < candidates.size();
+        log_lt_choice("strided-batched GEMM", problem, key.product.tf32,
+                      format(" batch {} stride {} {} {} {}", key.batch, key.stride_a, key.stride_b,
+                             key.stride_c, key.stride_bias),
+                      lt_chosen ? &candidates[best].algorithm : nullptr,
+                      !served ? "no batched kernel"
+                      : !lt_chosen ? "cuBLAS default"
+                      : candidates[best].compute > 0 ? " full fp32" : "",
+                      times, timed_runs);
+
+        if (!lt_chosen) return;
 
         plan.descriptor = std::move(descriptors[candidates[best].compute]);
-        plan.algorithm = candidates[best].algorithm;
-        plan.workspace_bytes = candidates[best].workspace_bytes;
+        plan.select_algorithm(candidates[best].algorithm, candidates[best].workspace_bytes);
     }
 
-    // nullptr: run cuBLAS's default this time. That is every call the tuner
-    // cannot time -- under capture, once warm-up has frozen plan creation,
-    // with beta reading C -- and every call when the selection must be
-    // deterministic, exactly as all of them ran before.
-    template<typename LaunchDefault>
-    const BatchedGemmPlan* batched_gemm_plan(const BatchedGemmKey& key,
-                                             const BatchedGemmOperands& operands,
-                                             LaunchDefault&& launch_default)
+    // Both entry points share the cache. An empty descriptor records a win
+    // for the default kernel, or the absence of a usable bias epilogue.
+    bool try_batched_lt(const BatchedGemmKey& key, const MatmulInvocation& call)
     {
-        BatchedGemmPlans& plans = batched_gemm_plans();
-        if (const auto found = plans.find(key); found != plans.end()) return &found->second;
+        thread_local unordered_map<BatchedGemmKey, LtPlan, BatchedGemmKeyHash> plans;
+        auto found = plans.find(key);
+        if (found == plans.end())
+        {
+            if (!device::variant_timing_allowed()) return false;
+            LtPlan plan;
+            tune_batched_gemm(key, call, plan);
+            detail::make_bounded_cache_room(plans, cublas_lt_plan_cache_capacity);
+            found = plans.emplace(key, std::move(plan)).first;
+        }
 
-        if (lt_deterministic_selection() || operands.beta != 0.0f
-            || !device::variant_timing_allowed())
-            return nullptr;
-
-        const auto transa = cublasOperation_t(key.transa);
-        const auto transb = cublasOperation_t(key.transb);
-
-        BatchedGemmPlan plan;
-        plan.a_layout = batched_layout(cudaDataType_t(key.a_type),
-                                       transa == CUBLAS_OP_N ? key.m : key.k,
-                                       transa == CUBLAS_OP_N ? key.k : key.m,
-                                       key.lda, key.batch, key.stride_a);
-        plan.b_layout = batched_layout(cudaDataType_t(key.b_type),
-                                       transb == CUBLAS_OP_N ? key.k : key.n,
-                                       transb == CUBLAS_OP_N ? key.n : key.k,
-                                       key.ldb, key.batch, key.stride_b);
-        plan.c_layout = batched_layout(cudaDataType_t(key.c_type), key.m, key.n,
-                                       key.ldc, key.batch, key.stride_c);
-
-        tune_batched_gemm(key, operands, launch_default, plan);
-
-        detail::make_bounded_cache_room(plans, cublas_lt_plan_cache_capacity);
-        return &plans.emplace(key, std::move(plan)).first->second;
-    }
-
-    // A tuned plan only ever serves products that overwrite their output.
-    void launch_batched_gemm_plan(const BatchedGemmPlan& plan, float alpha,
-                                  const void* a, const void* b, void* c)
-    {
-        constexpr float beta = 0.0f;
-        CHECK_CUBLAS(cublasLtMatmul(device::get_cublas_lt_handle(), plan.descriptor.get(),
-                                    &alpha, a, plan.a_layout.get(), b, plan.b_layout.get(),
-                                    &beta, c, plan.c_layout.get(), c, plan.c_layout.get(),
-                                    &plan.algorithm, ensure_shared_scratch(plan.workspace_bytes),
-                                    plan.workspace_bytes, device::get_compute_stream()));
+        const LtPlan& plan = found->second;
+        if (!plan.descriptor) return false;
+        // The layout is cached, but a new batch may have a different bias buffer.
+        if (key.product.problem.epilogue != CUBLASLT_EPILOGUE_DEFAULT)
+            set_attribute(plan.descriptor, CUBLASLT_MATMUL_DESC_BIAS_POINTER, call.bias);
+        plan.run(call);
+        return true;
     }
 }
 
@@ -1623,7 +1521,7 @@ string device::lt_plan_cache_directory() noexcept
 
 optional<int> device::remembered_choice(const string& name)
 {
-    if (lt_plan_cache_path().empty()) return nullopt;
+    if (deterministic_algorithms() || lt_plan_cache_path().empty()) return nullopt;
 
     ifstream stream(remembered_choice_file(name));
     string stored_name;
@@ -1634,7 +1532,8 @@ optional<int> device::remembered_choice(const string& name)
 
 void device::remember_choice(const string& name, int choice)
 {
-    write_plan_cache_file(remembered_choice_file(name), format("{}\n{}\n", name, choice));
+    if (deterministic_algorithms() || lt_plan_cache_path().empty()) return;
+    write_tuning_cache_file(remembered_choice_file(name), format("{}\n{}\n", name, choice));
 }
 
 static cublasLtEpilogue_t native_epilogue(const LinearEpilogue epilogue)
@@ -1646,7 +1545,6 @@ static cublasLtEpilogue_t native_epilogue(const LinearEpilogue epilogue)
     case LinearEpilogue::Bias:         return CUBLASLT_EPILOGUE_BIAS;
     case LinearEpilogue::ReluBias:     return CUBLASLT_EPILOGUE_RELU_BIAS;
     case LinearEpilogue::ReluAuxBias:  return CUBLASLT_EPILOGUE_RELU_AUX_BIAS;
-    case LinearEpilogue::DRelu:        return CUBLASLT_EPILOGUE_DRELU;
     case LinearEpilogue::GeluAuxBias:  return CUBLASLT_EPILOGUE_GELU_AUX_BIAS;
     case LinearEpilogue::BiasGradient: return CUBLASLT_EPILOGUE_BGRADA;
     }
@@ -1683,10 +1581,10 @@ void run_lt_matmul_cached(
     };
     MatmulPlan& plan = get_matmul_plan(key);
 
-    set_attribute(plan.matmul_descriptor, CUBLASLT_MATMUL_DESC_BIAS_POINTER, bias_pointer);
+    set_attribute(plan.lt.descriptor, CUBLASLT_MATMUL_DESC_BIAS_POINTER, bias_pointer);
 
     if (aux_pointer)
-        set_attribute(plan.matmul_descriptor, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER, aux_pointer);
+        set_attribute(plan.lt.descriptor, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER, aux_pointer);
 
     // C is the addend when there is one and the destination otherwise; at
     // beta 0 the kernel reads neither, which is why aliasing it to D was
@@ -1695,51 +1593,11 @@ void run_lt_matmul_cached(
 
     const MatmulInvocation invocation{
         a_data, b_data, c_data, d_data, bias_pointer, alpha, beta,
-        size_t(ldd ? ldd : m) * size_t(n) * matmul_dtype_bytes(out_dtype),
         device::get_compute_stream()
     };
-    if (!plan.tuned) autotune_matmul_plan(plan, invocation);
+    if (!plan.candidates.empty()) autotune_matmul_plan(plan, invocation);
 
-    // The cuDNN overlay, when the tuner chose one. Three things are checked
-    // here rather than trusted from the plan, because none of them is part of
-    // MatmulPlanKey and so none of them is guaranteed to match the call that
-    // tuned this plan: the cuDNN graph has no alpha node, no beta node and no
-    // second output, so alpha must be 1, the epilogue must not be writing an
-    // auxiliary tensor, and beta is already pinned by the key. A plan reached
-    // with any other combination silently falls through to cuBLASLt below,
-    // which is the same kernel it would have run yesterday.
-    //
-    // matmul::cudnn::run returns false instead of throwing, so an engine that
-    // stops working -- a driver change, a workspace that could not be raised
-    // -- costs one wasted launch attempt and then the cuBLASLt kernel, not an
-    // exception in the middle of a training step.
-    if (plan.cudnn_plan && plan.cudnn_candidate >= 0
-        && alpha == 1.0f && beta == 0.0f && !aux_pointer)
-    {
-        void* cudnn_workspace = nullptr;
-        bool have_workspace = true;
-        try
-        {
-            cudnn_workspace = ensure_shared_scratch(plan.cudnn_workspace_bytes);
-        }
-        catch (const exception&)
-        {
-            have_workspace = false;
-        }
-
-        if (have_workspace
-            && matmul::cudnn::run(plan.cudnn_plan.get(), plan.cudnn_candidate,
-                                 a_data, b_data, bias_pointer, d_data, cudnn_workspace))
-            return;
-
-        // It declined once; it will decline again. Give the shape back to
-        // cuBLASLt for the life of the plan rather than pay the failed launch
-        // on every forward pass.
-        plan.release_cudnn();
-    }
-
-    CHECK_CUBLAS(plan.launch_lt(invocation, plan.has_algorithm ? &plan.algorithm : nullptr,
-                                ensure_shared_scratch(plan.workspace_bytes), plan.workspace_bytes));
+    if (!plan.try_cudnn(invocation, aux_pointer)) plan.lt.run(invocation);
 }
 
 void gemm_strided_batched_cuda(cublasOperation_t transa, cublasOperation_t transb,
@@ -1750,37 +1608,14 @@ void gemm_strided_batched_cuda(cublasOperation_t transa, cublasOperation_t trans
                                int batch_count,
                                float alpha, float beta)
 {
-    const cublasComputeType_t compute = matmul_compute_type(Atype, Btype);
-    const auto launch_default = [&]
-    {
-        return cublasGemmStridedBatchedEx(device::get_cublas_handle(),
-                                          transa, transb,
-                                          m, n, k,
-                                          &alpha,
-                                          A, Atype, lda, stride_a,
-                                          B, Btype, ldb, stride_b,
-                                          &beta,
-                                          C, Ctype, ldc, stride_c,
-                                          batch_count,
-                                          compute,
-                                          CUBLAS_GEMM_DEFAULT);
-    };
+    const MatmulPlanKey product{{m, n, k, transa, transb, CUBLASLT_EPILOGUE_DEFAULT,
+                                 Atype, Btype, Ctype, lda, ldb, ldc, beta == 0.0f}, device::allow_tf32()};
+    const BatchedGemmKey key{product, stride_a, stride_b, stride_c, batch_count};
+    const MatmulInvocation call{A, B, C, C, nullptr, alpha, beta, device::get_compute_stream()};
 
-    const BatchedGemmKey key{int(transa), int(transb), m, n, k,
-                             int(Atype), int(Btype), int(Ctype), lda, ldb, ldc,
-                             stride_a, stride_b, stride_c, batch_count,
-                             int(device::allow_tf32())};
-
-    const BatchedGemmPlan* const plan =
-        batched_gemm_plan(key, {A, B, C, alpha, beta}, launch_default);
-
-    if (!plan || !plan->descriptor || beta != 0.0f)
-    {
-        CHECK_CUBLAS(launch_default());
-        return;
-    }
-
-    launch_batched_gemm_plan(*plan, alpha, A, B, C);
+    // A nonzero beta reads C, so repeated tuning launches would accumulate.
+    if (beta != 0.0f || !try_batched_lt(key, call))
+        CHECK_CUBLAS(launch_batched_default(key, call));
 }
 
 bool gemm_strided_batched_bias_cuda(int m, int n, int k,
@@ -1790,34 +1625,45 @@ bool gemm_strided_batched_bias_cuda(int m, int n, int k,
                                     const void* bias, long long stride_bias,
                                     cudaDataType_t type, int batch_count)
 {
-    constexpr float alpha = 1.0f;
-    constexpr float beta = 0.0f;
+    const MatmulPlanKey product{{m, n, k, CUBLAS_OP_N, CUBLAS_OP_N, CUBLASLT_EPILOGUE_BIAS,
+                                 type, type, type, m, k, m}, device::allow_tf32()};
+    const BatchedGemmKey key{product, stride_a, 0, stride_d, batch_count, stride_bias};
+    return try_batched_lt(key, {A, B, D, D, bias, 1.0f, 0.0f, device::get_compute_stream()});
+}
 
-    const BatchedGemmKey key{int(CUBLAS_OP_N), int(CUBLAS_OP_N), m, n, k,
-                             int(type), int(type), int(type), m, k, m,
-                             stride_a, 0, stride_d, batch_count,
-                             int(device::allow_tf32()), int(CUBLASLT_EPILOGUE_BIAS), stride_bias};
-
-    const BatchedGemmPlan* const plan = batched_gemm_plan(
-        key, {A, B, D, alpha, beta, bias}, [] { return CUBLAS_STATUS_NOT_SUPPORTED; });
-    if (!plan || !plan->descriptor) return false;
-
-    set_attribute(plan->descriptor, CUBLASLT_MATMUL_DESC_BIAS_POINTER, bias);
-    launch_batched_gemm_plan(*plan, alpha, A, B, D);
-    return true;
+bool device::stream_capturing(DeviceStream stream)
+{
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if(cudaStreamIsCapturing(stream, &capture) != cudaSuccess)
+    {
+        reset_last_error();
+        return true;
+    }
+    return capture != cudaStreamCaptureStatusNone;
 }
 
 bool device::variant_timing_allowed()
 {
-    if (cuda_matmul_plan_creation_forbidden()) return false;
+    return !deterministic_algorithms() && !cuda_matmul_plan_creation_forbidden()
+        && !stream_capturing(get_compute_stream());
+}
 
-    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(get_compute_stream(), &capture) != cudaSuccess)
+void device::log_kernel_choice(string_view site, string_view problem, string_view winner,
+                               span<const float> milliseconds)
+{
+    if (!logging::enabled(logging::Level::Debug)) return;
+
+    // '|' separates the fields, so that a parser can split the line on it.
+    const auto field = [](string_view text) { string clean(text); ranges::replace(clean, '|', '/'); return clean; };
+
+    string line = format("kernel choice: {} | {} | {}", field(site), field(problem), field(winner));
+    if (!milliseconds.empty())
     {
-        reset_last_error();
-        return false;
+        line += " |";
+        for (const float time : milliseconds) line += format(" {:.4g}", time);
+        line += " ms";
     }
-    return capture == cudaStreamCaptureStatusNone;
+    logging::write(logging::Level::Debug, line + '\n');
 }
 
 optional<float> device::time_on_device(DeviceStream stream, const function<bool()>& launch, int runs,
@@ -1850,12 +1696,12 @@ optional<float> device::time_on_device(DeviceStream stream, const function<bool(
 
 int device::fastest_variant(const function<void()>& run_baseline,
                             const function<bool(int)>& run_variant, int variants,
-                            float margin)
+                            float margin, vector<float>* milliseconds)
 {
+    if (milliseconds) milliseconds->clear();
     if (variants <= 0) return -1;
 
     constexpr int timed_runs = 3;
-    const CudaEvent start(cudaEventDefault), stop(cudaEventDefault);
     constexpr float unserved = numeric_limits<float>::infinity();
 
     // Index `variants` is the baseline, timed only when some variant served.
@@ -1869,7 +1715,10 @@ int device::fastest_variant(const function<void()>& run_baseline,
         if (!served()) return false;
         run_baseline();
         return true;
-    }, start, stop, get_compute_stream(), timed_runs);
+    }, get_compute_stream(), timed_runs);
+
+    if (milliseconds)
+        for (const float time : times) milliseconds->push_back(time / float(timed_runs));
 
     const int best = int(min_element(times.begin(), times.end() - 1) - times.begin());
     return times[size_t(best)] < times.back() * margin ? best : -1;
@@ -1883,13 +1732,6 @@ namespace opennn
 {
 
 string device::lt_plan_cache_directory() noexcept { return {}; }
-
-bool gemm_strided_batched_bias_cuda(int, int, int,
-                                    const void*, long long,
-                                    const void*,
-                                    void*, long long,
-                                    const void*, long long,
-                                    cudaDataType_t, int) { return false; }
 
 }
 

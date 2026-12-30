@@ -13,7 +13,7 @@
 #include "opennn/models/models.h"
 #include "opennn/network/network.h"
 #include "opennn/network/layers/dense_layer.h"
-#include "opennn/network/operators/layer_normalization_operator.h"
+#include "opennn/network/layers/normalization_layer_3d.h"
 #include "opennn/core/configuration.h"
 #include "opennn/network/layers/layer_registry.h"
 #include "opennn/training/loss.h"
@@ -96,6 +96,33 @@ TEST(Int8InferenceTest, Int8CpuConfigurationThrows)
 
 #ifdef OPENNN_HAS_CUDA
 
+TEST(PrecisionStorageTest, CompactDeploymentRejectsResizedLayersGpu)
+{
+    if (!device::has_cuda_device() || device::cuda_compute_capability() < 80)
+        GTEST_SKIP() << "An Ampere or newer CUDA device is required.";
+    const ScopeExit reset_configuration([] { Configuration::instance().set(Device::CPU, Type::FP32); });
+    Configuration::instance().set(Device::CUDA, Type::BF16);
+
+    Network network;
+    network.add_layer(make_unique<opennn::Dense>(Shape{4}, Shape{4}, "Identity"));
+    network.compile();
+    for (const Index width : {3, 64})
+    {
+        network.get_layer(0)->set_output_shape({width});
+        EXPECT_THROW(network.upload_parameters_for_inference(), runtime_error);
+        EXPECT_EQ(network.get_parameter_storage(), Network::ParameterStorage::Host);
+    }
+
+    network.compile();
+    network.copy_parameters_device();
+    for (const Index width : {63, 128})
+    {
+        network.get_layer(0)->set_output_shape({width});
+        EXPECT_THROW(network.release_bf16_fp32_parameter_master_for_inference(), runtime_error);
+        EXPECT_EQ(network.get_parameter_storage(), Network::ParameterStorage::DeviceMasterWithMirror);
+    }
+}
+
 TEST(PrecisionStorageTest, Bf16MasterReleasePreservesSharedFp32SlotsGpu)
 {
     if (!device::has_cuda_device() || device::cuda_compute_capability() < 80)
@@ -112,9 +139,6 @@ TEST(PrecisionStorageTest, Bf16MasterReleasePreservesSharedFp32SlotsGpu)
             : Layer(LayerType::Normalization3d), source(new_source)
         {
             input_shape = {1, 4};
-            normalization.set(4);
-            normalization.output_slots = {1, 2, 3, 4};
-            operators = {&normalization};
         }
         Shape get_output_shape() const override { return {1, 4}; }
         TiedWeight get_tied_weight() const override { return {source, 0, 0}; }
@@ -123,9 +147,22 @@ TEST(PrecisionStorageTest, Bf16MasterReleasePreservesSharedFp32SlotsGpu)
             return {{{batch, 1}, Type::FP32}, {{batch, 1}, Type::FP32},
                     {{}, compute_dtype}, {{batch, 1, 4}, compute_dtype}};
         }
+        vector<ParameterSlot> parameter_slots() override
+        {
+            return {{&gamma, nullptr, {{4}, Type::FP32}},
+                    {&beta, nullptr, {{4}, Type::FP32}}};
+        }
+        void forward_propagate(ForwardPropagation& fp, size_t layer, ForwardPropagationMode) override
+        {
+            auto& slots = fp.slots[layer];
+            layer_normalization_forward(fp.inputs[layer][Input], gamma, beta, slots[Means], slots[StandardDeviations],
+                                        slots[Output], 1.0e-6f);
+        }
     private:
+        enum Forward {Input, Means, StandardDeviations, NormalizedInput, Output};
         const Layer* source;
-        LayerNormalizationOperator normalization;
+        TensorView gamma;
+        TensorView beta;
     };
     const auto build = [](Network& network)
     {
@@ -151,7 +188,7 @@ TEST(PrecisionStorageTest, Bf16MasterReleasePreservesSharedFp32SlotsGpu)
     EXPECT_EQ(released.get_parameter_storage(), Network::ParameterStorage::DeviceMasterWithMirror);
     released.release_bf16_fp32_parameter_master_for_inference();
     released.release_bf16_fp32_parameter_master_for_inference(); // Releasing twice is harmless.
-    uploaded.upload_parameters_bf16_inference();
+    uploaded.upload_parameters_for_inference();
     for (Network* network : {&released, &uploaded})
     {
         EXPECT_TRUE(network->fp32_master_released());
@@ -167,6 +204,18 @@ TEST(PrecisionStorageTest, Bf16MasterReleasePreservesSharedFp32SlotsGpu)
         EXPECT_THROW(network->copy_parameters_host(), exception);
         EXPECT_THROW(network->set_parameters(parameters), exception);
     }
+
+    // Recompiling replaces the compact view with a writable FP32 master.
+    released.compile(Device::CPU);
+    ASSERT_EQ(released.get_parameter_storage(), Network::ParameterStorage::Host);
+    ASSERT_EQ(released.get_parameters_buffer_size(), parameters.size());
+    EXPECT_TRUE(released.get_parameters_map().isZero(0.0f));
+    released.set_parameters(parameters);
+    const auto& gamma = released.get_layer(0)->get_parameter_views().at(0);
+    ASSERT_EQ(gamma.get_device(), Device::CPU);
+    ASSERT_NE(gamma.get_data(), nullptr);
+    EXPECT_EQ(released.get_layer(1)->get_parameter_views().at(0).get_data(), gamma.get_data());
+    EXPECT_TRUE(released.calculate_outputs(inputs).isApprox(expected, 1.0e-2f));
 }
 
 TEST(Int8InferenceTest, Int8TrainingThrowsGpu)
@@ -190,7 +239,7 @@ TEST(Int8InferenceTest, DirectLogicalBf16WeightsMatchUploadGpuInt8)
         / "opennn_qwen3_logical_bf16_int8.bin";
     write_logical_bf16_parameters(*uploaded, path);
     direct->load_parameters_bf16_inference_binary(path);
-    uploaded->upload_parameters_int8_inference();
+    uploaded->upload_parameters_for_inference();
 
     vector<float> uploaded_window(size_t(TINY.seq), 0.0f);
     vector<float> direct_window(size_t(TINY.seq), 0.0f);
@@ -213,8 +262,8 @@ TEST(Int8InferenceTest, Int8MultiTurnPrefillRestartsCacheGpu)
     unique_ptr<Qwen3> fresh = make_qwen(TINY);
     fill_parameters(*used);
     fill_parameters(*fresh);
-    used->upload_parameters_int8_inference();
-    fresh->upload_parameters_int8_inference();
+    used->upload_parameters_for_inference();
+    fresh->upload_parameters_for_inference();
 
     vector<float> window(size_t(TINY.seq), 0.0f);
     mt19937 id_rng(3);
@@ -248,8 +297,8 @@ TEST(Int8InferenceTest, Int8ChunkedPrefillAndDecodeEqualFullPassGpu)
     unique_ptr<Qwen3> chunked_network = make_qwen(WIDE);
     fill_parameters(*full_network);
     fill_parameters(*chunked_network);
-    full_network->upload_parameters_int8_inference();
-    chunked_network->upload_parameters_int8_inference();
+    full_network->upload_parameters_for_inference();
+    chunked_network->upload_parameters_for_inference();
 
     vector<Index> ids(size_t(WIDE.prompt2));
     for (Index i = 0; i < WIDE.prompt2; ++i)
@@ -294,13 +343,13 @@ TEST(Int8InferenceTest, Int8MatchesFakeQuantBf16ReferenceGpu)
     Configuration::instance().set(Device::CUDA, Type::INT8);
     unique_ptr<Qwen3> quantized = make_qwen(TINY);
     fill_parameters(*quantized);
-    quantized->upload_parameters_int8_inference();
+    quantized->upload_parameters_for_inference();
 
     Configuration::instance().set(Device::CUDA, Type::BF16);
     unique_ptr<Qwen3> reference = make_qwen(TINY);
     fill_parameters(*reference);
     fake_quantize_parameters(*reference);
-    reference->upload_parameters_bf16_inference();
+    reference->upload_parameters_for_inference();
 
     vector<float> quantized_window(size_t(TINY.seq), 0.0f);
     vector<float> reference_window(size_t(TINY.seq), 0.0f);

@@ -189,6 +189,9 @@ TEST(ModelSelectionTest, InvalidPartitionsAreRejectedBeforeTraining)
     }
 }
 
+// Neural Designer stores the result of evaluate_folds as a FoldEvaluation.
+static_assert(is_same_v<decltype(evaluate_folds(nullptr, {})), FoldEvaluation>);
+
 TEST(ModelSelectionTest, SmallCrossValidationMeasuresEveryFold)
 {
     TabularDataset dataset(4, {1}, {1});
@@ -221,6 +224,54 @@ TEST(ModelSelectionTest, SmallCrossValidationMeasuresEveryFold)
     EXPECT_EQ(dataset.get_samples_number(SampleRole::Validation), 0);
 }
 
+TEST(ModelSelectionTest, CrossValidationRefitsOnceWithTheWinningCandidatesMeanEpochs)
+{
+    TabularDataset dataset(5, {1}, {1});
+    dataset.set_data_constant(0.0f);
+    dataset.set_variable_scalers("None");
+    dataset.set_sample_roles(SampleRole::Training);
+    dataset.set_sample_role(3, SampleRole::Validation);
+    dataset.set_sample_role(4, SampleRole::Testing);
+
+    ApproximationNetwork network({1}, {1}, {1});
+    Training training(&network, &dataset);
+    auto* optimizer = training.get_optimization_algorithm();
+    optimizer->set_display(false);
+    optimizer->set_batch_size(4);
+    optimizer->set_maximum_epochs(4);
+    optimizer->set_loss_goal(-1.0f);
+
+    // One batch per epoch. The first candidate fits exactly at epochs 1 and 3
+    // of its two folds. The second ties its own first epoch throughout.
+    Index step = 0;
+    optimizer->post_batch_callback = [&](Network* model)
+    {
+        ++step;
+        const float value = step == 1 || step == 7 ? 0.0f : 0.25f;
+        model->set_parameters(VectorR::Constant(model->get_parameters_buffer_size(), value));
+    };
+    vector<Index> epochs_per_fit;
+    optimizer->post_epoch_callback = [&](Index epoch, float, float, Network*)
+    {
+        if (epoch == 0) epochs_per_fit.push_back(0);
+        ++epochs_per_fit.back();
+        if (epochs_per_fit.size() == 5)
+            EXPECT_EQ(dataset.get_sample_indices(SampleRole::Training), (vector<Index>{0, 1, 2, 3}));
+    };
+
+    GrowingNeurons selection(&training);
+    selection.set_display(false);
+    selection.set_folds_number(2);
+    selection.set_maximum_neurons(2);
+    selection.set_validation_error_goal(-1.0f);
+    EXPECT_EQ(selection.perform_neurons_selection().optimal_neurons_number, 1);
+    EXPECT_EQ(epochs_per_fit, (vector<Index>{4, 4, 4, 4, 2}));
+    EXPECT_EQ(optimizer->get_maximum_epochs(), 4);
+    EXPECT_EQ(dataset.get_sample_indices(SampleRole::Training), (vector<Index>{0, 1, 2}));
+    EXPECT_EQ(dataset.get_sample_indices(SampleRole::Validation), (vector<Index>{3}));
+    EXPECT_EQ(dataset.get_sample_indices(SampleRole::Testing), (vector<Index>{4}));
+}
+
 TEST(ModelSelectionTest, MissingValidationCannotWinACandidateTrial)
 {
     TabularDataset dataset(4, {1}, {1});
@@ -232,7 +283,7 @@ TEST(ModelSelectionTest, MissingValidationCannotWinACandidateTrial)
     training.get_optimization_algorithm()->set_maximum_epochs(1);
     training.get_optimization_algorithm()->set_display(false);
     bool observed = false;
-    const auto result = evaluate_candidate(&training, &network, 1, {}, 1, false,
+    const auto result = evaluate_candidate(&training, {}, 1,
         [&](Index, float, float validation_error, bool improved)
         {
             observed = true;
@@ -250,63 +301,61 @@ void expect_candidate_scores_returned_model(Device device)
     Configuration::instance().set(device, Type::FP32);
     const ScopeExit reset_configuration([] { Configuration::instance().set(Device::CPU, Type::FP32); });
     for (bool restore_best : {false, true})
-        for (bool legacy_history_minimum : {false, true})
+    {
+        SCOPED_TRACE(testing::Message() << "restore=" << restore_best);
+        TabularDataset dataset(6, {1}, {1});
+        MatrixR values(6, 2);
+        values << 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0;
+        dataset.set_data(values);
+        dataset.set_variable_scalers("None");
+        dataset.set_sample_roles(vector<string>{"Training", "Training", "Training",
+                                                "Validation", "Validation", "Validation"});
+        ApproximationNetwork network({1}, {}, {1});
+        Training training(&network, &dataset);
+        training.set_loss("MeanSquaredError");
+        training.set_optimization_algorithm("SGD");
+        auto* optimizer = dynamic_cast<SGD*>(training.get_optimization_algorithm());
+        ASSERT_NE(optimizer, nullptr);
+        optimizer->set_initial_learning_rate(0.1f);
+        optimizer->set_initial_decay(0.0f);
+        optimizer->set_batch_size(2);
+        optimizer->set_maximum_epochs(5);
+        optimizer->set_validation_period(2);
+        optimizer->set_display(false);
+        optimizer->set_shuffle(false);
+        optimizer->set_restore_best(restore_best);
+        optimizer->set_cuda_graph(device == Device::CUDA);
+        vector<float> training_errors;
+        vector<float> validation_errors;
+        optimizer->post_epoch_callback = [&](Index, float error, float validation_error, Network*)
         {
-            SCOPED_TRACE(testing::Message() << "restore=" << restore_best
-                                           << " legacy_minimum=" << legacy_history_minimum);
-            TabularDataset dataset(6, {1}, {1});
-            MatrixR values(6, 2);
-            values << 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0;
-            dataset.set_data(values);
-            dataset.set_variable_scalers("None");
-            dataset.set_sample_roles(vector<string>{"Training", "Training", "Training",
-                                                    "Validation", "Validation", "Validation"});
-            ApproximationNetwork network({1}, {}, {1});
-            Training training(&network, &dataset);
-            training.set_loss("MeanSquaredError");
-            training.set_optimization_algorithm("SGD");
-            auto* optimizer = dynamic_cast<SGD*>(training.get_optimization_algorithm());
-            ASSERT_NE(optimizer, nullptr);
-            optimizer->set_initial_learning_rate(0.1f);
-            optimizer->set_initial_decay(0.0f);
-            optimizer->set_batch_size(2);
-            optimizer->set_maximum_epochs(5);
-            optimizer->set_validation_period(2);
-            optimizer->set_display(false);
-            optimizer->set_shuffle(false);
-            optimizer->set_restore_best(restore_best);
-            optimizer->set_cuda_graph(device == Device::CUDA);
-            vector<float> training_errors;
-            vector<float> validation_errors;
-            optimizer->post_epoch_callback = [&](Index, float error, float validation_error, Network*)
+            training_errors.push_back(error);
+            validation_errors.push_back(validation_error);
+        };
+        Index trials = 0;
+        const CandidateEvaluation result = evaluate_candidate(
+            &training, {}, 1,
+            [&](Index trial, float error, float validation_error, bool improved)
             {
-                training_errors.push_back(error);
-                validation_errors.push_back(validation_error);
-            };
-            Index trials = 0;
-            const CandidateEvaluation result = evaluate_candidate(
-                &training, &network, 1, {}, 1, legacy_history_minimum,
-                [&](Index trial, float error, float validation_error, bool improved)
-                {
-                    ++trials;
-                    EXPECT_EQ(trial, 0);
-                    EXPECT_TRUE(improved);
-                    EXPECT_TRUE(isfinite(error));
-                    EXPECT_TRUE(isfinite(validation_error));
-                },
-                [&](Index) { network.set_parameters(VectorR::Zero(network.get_parameters_buffer_size())); });
+                ++trials;
+                EXPECT_EQ(trial, 0);
+                EXPECT_TRUE(improved);
+                EXPECT_TRUE(isfinite(error));
+                EXPECT_TRUE(isfinite(validation_error));
+            },
+            [&](Index) { network.set_parameters(VectorR::Zero(network.get_parameters_buffer_size())); });
 
-            ASSERT_EQ(training_errors.size(), 5u);
-            ASSERT_EQ(validation_errors.size(), 5u);
-            EXPECT_EQ(trials, 1);
-            EXPECT_GT(validation_errors.back(), validation_errors.front());
-            const size_t reported_epoch = restore_best ? 0 : 4;
-            EXPECT_FLOAT_EQ(result.training_error, training_errors[reported_epoch]);
-            EXPECT_FLOAT_EQ(result.validation_error, validation_errors[reported_epoch]);
-            const float prediction = network.calculate_outputs(MatrixR::Zero(1, 1))(0, 0);
-            EXPECT_NEAR(result.validation_error, 0.5f * prediction * prediction, 1.0e-5f);
-            EXPECT_FALSE(optimizer->get_cuda_graph_capture_failed());
-        }
+        ASSERT_EQ(training_errors.size(), 5u);
+        ASSERT_EQ(validation_errors.size(), 5u);
+        EXPECT_EQ(trials, 1);
+        EXPECT_GT(validation_errors.back(), validation_errors.front());
+        const size_t reported_epoch = restore_best ? 0 : 4;
+        EXPECT_FLOAT_EQ(result.training_error, training_errors[reported_epoch]);
+        EXPECT_FLOAT_EQ(result.validation_error, validation_errors[reported_epoch]);
+        const float prediction = network.calculate_outputs(MatrixR::Zero(1, 1))(0, 0);
+        EXPECT_NEAR(result.validation_error, 0.5f * prediction * prediction, 1.0e-5f);
+        EXPECT_FALSE(optimizer->get_cuda_graph_capture_failed());
+    }
 }
 }
 
@@ -319,6 +368,34 @@ TEST(ModelSelectionTest, CandidateScoringMatchesRestorationWithSparseValidationC
 {
     if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
     expect_candidate_scores_returned_model(Device::CUDA);
+}
+
+TEST(ModelSelectionTest, GrowingInputsRestoresBatchNormStatesAfterRecompile)
+{
+    TabularDataset dataset(4, {1}, {1});
+    MatrixR data(4, 2);
+    data << 0, 0, 1, 1, 2, 2, 3, 3;
+    dataset.set_data(data);
+    dataset.set_sample_roles(SampleRole::Training);
+    dataset.set_sample_role(3, SampleRole::Validation);
+
+    Network network;
+    network.add_layer(make_unique<opennn::Dense>(Shape{1}, Shape{1}, "Identity", BatchNormalization::Yes));
+    network.compile();
+    const VectorR states = VectorR::LinSpaced(network.get_states_buffer_size(), 2.0f, 4.0f);
+    ASSERT_GT(states.size(), 0);
+
+    Training training(&network, &dataset);
+    auto* optimizer = training.get_optimization_algorithm();
+    optimizer->set_maximum_epochs(1);
+    optimizer->post_batch_callback = [&](Network* model) { model->set_states(states); };
+
+    GrowingInputs selection(&training);
+    selection.set_display(false);
+    selection.set_trials_number(1);
+    selection.perform_input_selection();
+    ASSERT_EQ(network.get_states_buffer_size(), states.size());
+    EXPECT_TRUE(Eigen::Map<const VectorR>(network.get_states_data(), states.size()).isApprox(states, 0.0f));
 }
 
 TEST(ModelSelectionTest, GrowingSelectorsRequireValidationBeforeChangingTheModel)
@@ -371,7 +448,7 @@ TEST(ModelSelectionTest, ConfiguresForecastingInputsThroughDatasetContract)
 TEST(ModelSelectionTest, AppliesInputScalingThroughEndpointContract)
 {
     ApproximationNetwork network({2}, {}, {1});
-    auto* const endpoint = dynamic_cast<FeatureScalingEndpoint*>(
+    auto* const endpoint = dynamic_cast<Scaling*>(
         network.get_layers().front().get());
     ASSERT_NE(endpoint, nullptr);
 

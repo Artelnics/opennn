@@ -11,7 +11,7 @@
 
 template<typename TIn, typename TOut>
 void scaled_diff_cuda_typed(const Index n, const TIn* input, const float* target,
-                            float scale, TOut* output);
+                            float scale, TOut* output, float* residual = nullptr);
 
 template<typename TIn, typename TOut>
 void mean_squared_error_metrics_gradient_cuda(const Index n, const Index batch,
@@ -21,8 +21,8 @@ void mean_squared_error_metrics_gradient_cuda(const Index n, const Index batch,
 template<typename T>
 void minkowski_error_cuda(const Index, float*, const float*, const T*, const float);
 
-template<typename T>
-void minkowski_error_gradient_cuda(const Index, T*, const float*, const T*, const float, const float);
+template<typename TIn, typename TOut>
+void minkowski_error_gradient_cuda(const Index, TOut*, const float*, const TIn*, const float, const float);
 
 template<typename T>
 void binary_cross_entropy_cuda(const Index, float*, const float*, const T*, const float);
@@ -46,11 +46,9 @@ void categorical_cross_entropy_gradient_cuda(const Index, T*, const float*, cons
 template<typename T>
 void weighted_cross_entropy_gradient_cuda(const Index, T*, const float*, const T*, const float*, const int, const float);
 
-template<typename T>
-void weighted_squared_error_cuda(const Index, float*, const float*, const T*, const float, const float);
-
-template<typename T>
-void weighted_squared_error_gradient_cuda(const Index, T*, const float*, const T*, const float, const float, const float);
+template<typename TIn, typename TOut = float>
+void weighted_squared_error_cuda(Index n, float* terms, const float* targets, const TIn* outputs,
+                                 float positives, float negatives, TOut* delta = nullptr, float scale = 0.0f);
 
 template<typename T>
 void cross_entropy_3d_metrics_cuda(const Index, const int, const T*, const float*, float*);
@@ -67,11 +65,11 @@ void accumulate_scaled_metric_cuda(const float*, float, float*);
 bool accumulate_metric_terms_cuda(const float* terms, Index n, bool squared, float scale, float* error_sum);
 
 // The same for binary cross-entropy from the logits, its terms never stored.
-template<typename T>
-bool accumulate_binary_cross_entropy_logits_cuda(const Index n, const float* targets, const T* logits,
-                                                 const float scale, float* error_sum);
+template<typename TIn, typename TOut = float>
+bool accumulate_binary_cross_entropy_logits_cuda(Index n, const float* targets, const TIn* logits,
+                                                 float scale, float* error_sum, TOut* delta = nullptr);
 
-void accumulate_cross_entropy_3d_metrics_cuda(const float*, float*, float*);
+void accumulate_cross_entropy_3d_metrics_cuda(const float*, float*, float*, double* token_sums = nullptr);
 
 template<typename T>
 void l1_gradient_cuda(const Index, T*, const T*, const float);
@@ -88,6 +86,17 @@ void yolo_gradient_cuda(const float* output, const float* target, float* delta,
 void yolo_assemble_head_target_cuda(const float* target_flat, float* head_target,
                                     Index batch, Index per_sample_floats,
                                     Index head_offset, Index head_floats);
+
+// The workspace of yolo_v8_loss_cuda; it depends only on the batch and the heads' grids.
+Index yolo_v8_workspace_bytes(const opennn::YoloV8Head* heads, int count);
+
+// The YOLOv8 loss of the anchor-free heads, all of one batch and the [batch, slots, 5] targets,
+// on the compute stream: error_sum[0] += the lambda-weighted error over the batch, and the
+// gradient of every channel of the heads whose deltas are given. The error lies at the start of
+// the 16-byte aligned workspace, which error_sum may name.
+void yolo_v8_loss_cuda(const opennn::YoloV8Head* heads, const float* const* outputs, float* const* deltas,
+                       int count, const float* targets, void* workspace,
+                       const opennn::YoloLambdas& lambdas, float* error_sum);
 
 #endif
 

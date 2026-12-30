@@ -2,11 +2,11 @@
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
 #include "opennn/network/forward_propagation.h"
-#include "opennn/network/training_arena_plan.h"
 #include "opennn/network/layers/layer_registry.h"
 #include "opennn/network/network.h"
 #include "opennn/network/network_internal.h"
 #include "opennn/network/layers/dense_layer.h"
+#include "opennn/core/log.h"
 #include "opennn/core/memory_debug.h"
 #include "opennn/core/device_backend.h"
 #include "opennn/core/memory_pool.h"
@@ -17,14 +17,8 @@
 #include "opennn/network/layers/grouped_query_attention_layer.h"
 #endif
 
-#include <atomic>
-
 namespace opennn
 {
-
-// Training forward passes that own their arena and are alive now. While there
-// is one, it alone sets the automatic convolution workspace cap.
-static atomic<int> conv_workspace_cap_holders{0};
 
 bool ForwardPropagation::reserve_kv_cache(const Index required, const Index preserved_tokens)
 {
@@ -42,11 +36,13 @@ bool ForwardPropagation::reserve_kv_cache(const Index required, const Index pres
              || preserved_tokens > required,
              "ForwardPropagation::reserve_kv_cache: invalid capacity/prefix {}/{} (limit {}).",
              required, preserved_tokens, limit);
-    Index capacity = min(Index(256), limit);
-    while (capacity < required) capacity = min(capacity * 2, limit);
 
+    // The cache being grown is owned out here, and the list grows before it
+    // takes the cache, so a failure is synchronized before it or any
+    // replacement is released, and none is committed.
     struct Replacement { size_t layer; Buffer storage{Device::CUDA}; };
     vector<Replacement> replacements;
+    Buffer grown{Device::CUDA};
     const auto& layers = network->get_layers();
     const DeviceStream stream = device::get_compute_stream();
     try
@@ -54,30 +50,14 @@ bool ForwardPropagation::reserve_kv_cache(const Index required, const Index pres
         for (size_t i = 0; i < layers.size(); ++i)
         {
             const auto* attention = dynamic_cast<const GroupedQueryAttention*>(layers[i].get());
-            if (!attention || !attention->uses_compact_inference()
-                || attention->get_compute_dtype() != Type::BF16) continue;
+            if (!attention || !attention->grows_kv_cache(attention->get_compute_dtype())
+                || !attention->grow_kv_cache((*layer_session_state_storage)[i], grown,
+                                             required, preserved_tokens, stream))
+                continue;
 
-            const Index row_bytes = attention->get_kv_heads() * attention->get_head_dim()
-                * Index(sizeof(uint16_t));
-            Buffer& old = (*layer_session_state_storage)[i];
-            const Index old_half = old.byte_size() / 2;
-            throw_if(old.byte_size() % (2 * row_bytes) != 0
-                     || preserved_tokens * row_bytes > old_half,
-                     "ForwardPropagation::reserve_kv_cache: invalid preserved prefix at layer {}.", i);
-            if (old_half >= capacity * row_bytes) continue;
-
-            replacements.push_back({i, Buffer{Device::CUDA}});
-            Buffer& next = replacements.back().storage;
-            next.resize_bytes(2 * capacity * row_bytes, Device::CUDA);
-            device::set_zero_async(next.data(), next.byte_size(), stream);
-            if (preserved_tokens > 0)
-            {
-                device::copy_async(next.data(), old.data(), preserved_tokens * row_bytes,
-                                   device::CopyKind::DeviceToDevice, stream);
-                device::copy_async(next.as<char>() + capacity * row_bytes,
-                                   old.as<char>() + old_half, preserved_tokens * row_bytes,
-                                   device::CopyKind::DeviceToDevice, stream);
-            }
+            Replacement& replacement = replacements.emplace_back();
+            replacement.layer = i;
+            replacement.storage = std::move(grown);
         }
         if (replacements.empty()) return false;
         device::synchronize(stream);
@@ -87,8 +67,9 @@ bool ForwardPropagation::reserve_kv_cache(const Index required, const Index pres
         device::synchronize(stream);
         const device::CudaBlockCacheBypass release_failed_growth;
         replacements.clear();
-        throw runtime_error(format("Qwen KV growth to {} tokens failed; previous cache retained: {}",
-                                   capacity, error.what()));
+        grown = Buffer{Device::CUDA};
+        throw runtime_error(format("Qwen KV growth for {} tokens failed; previous cache retained: {}",
+                                   required, error.what()));
     }
     reset_cuda_graph();
     for (auto& replacement : replacements)
@@ -115,9 +96,10 @@ void ForwardPropagation::release_inference_storage()
     layer_state_storage.clear();
     layer_session_state_storage.reset();
     layer_pinned_storage.clear();
-    device_valid_length_storage.clear();
+    length_sources.clear();
+    valid_lengths.clear();
     output_window.reset();
-    for (Buffer& buffer : inference_graph_workspaces)
+    for (Buffer& buffer : graph_workspaces)
         buffer.resize_bytes(0, Device::CUDA);
     position_device.resize_bytes(0, Device::CUDA);
     position_pinned = {};
@@ -129,60 +111,78 @@ void ForwardPropagation::release_inference_storage()
     past_length = 0;
 }
 
-static Index resolve_producer(const vector<vector<TensorSpec>>& forward_specs,
-                              const vector<vector<Index>>& source_layers,
-                              Index source_layer)
+// For each layer, the layer that holds its output in this pass: itself or, for
+// a layer planned without slots, whose output is a view of its first input, what
+// holds that input; -k - 1 for external input k. The backward's passthrough
+// layers (find_passthrough_layers) are those without storage in either pass.
+static vector<Index> resolve_producers(const vector<vector<TensorSpec>>& forward_specs,
+                                       const vector<vector<Index>>& source_layers)
 {
-    Index resolved = source_layer;
-    while (resolved >= 0 && forward_specs[size_t(resolved)].empty())
+    vector<Index> producers(forward_specs.size());
+
+    for (size_t i = 0; i < forward_specs.size(); ++i)
     {
-        const auto& upstream = source_layers[size_t(resolved)];
-        if (upstream.empty())
-        {
-            resolved = -1;
-            break;
-        }
-        resolved = upstream.front();
+        const Index source = source_layers[i].empty() ? Index(-1) : source_layers[i].front();
+        producers[i] = !forward_specs[i].empty() ? Index(i)
+                     : source < 0 ? source
+                     : producers[size_t(source)];
     }
-    return resolved;
+
+    return producers;
 }
 
+static Index resolve_producer(const vector<Index>& producers, Index layer)
+{
+    return layer < 0 ? layer : producers[size_t(layer)];
+}
+
+// The step after which a training pass no longer reads each layer's output, or
+// -1 to keep it until the layer's backward. The readers of an output are the
+// consumers of every layer resolving to it. A layer ahead of the first trainable
+// one runs in inference mode and is never back-propagated, so its output goes
+// once its last reader is done with it: a frozen reader at its forward step, a
+// trainable one whose backward reads that input at its backward step. A
+// trainable layer's output is kept when its own backward or a reader's reads
+// it, and goes after its last reader otherwise. An output nothing reads is kept.
 static vector<Index> find_early_output_release_steps(
     const vector<unique_ptr<Layer>>& layers,
-    const vector<vector<pair<size_t, size_t>>>& consumers,
+    const vector<vector<pair<size_t, size_t>>>& consumer_edges,
+    const vector<Index>& producers,
     const vector<vector<TensorSpec>>& forward_specs,
+    Index first_trainable,
     Index& released_bytes)
 {
+    throw_if(consumer_edges.size() != layers.size(),
+             "ForwardPropagation::set: the network has consumer edges for {} of its {} layers; load or compile it again.",
+             consumer_edges.size(), layers.size());
+
     vector<Index> release_steps(layers.size(), Index(-1));
-    released_bytes = 0;
+    vector<bool> read_in_backward(layers.size(), false);
 
-    for (size_t producer_index = 0; producer_index < layers.size(); ++producer_index)
+    for (size_t layer = 0; layer < layers.size(); ++layer)
     {
-        const auto& output_consumers = consumers[producer_index];
-        if (output_consumers.empty()) continue;
+        const Index producer = producers[layer];
+        if (producer < 0) continue;
 
-        Index release_step = -1;
-        if (!layers[producer_index]->backward_uses_forward_output())
+        for (const auto& [consumer, input] : consumer_edges[layer])
         {
-            const bool releasable = ranges::all_of(
-                output_consumers,
-                [&](const auto& edge)
-                {
-                    const auto [consumer_index, input_position] = edge;
-                    return !layers[consumer_index]->backward_uses_input(
-                        input_position);
-                });
-
-            if (releasable)
-                for (const auto& edge : output_consumers)
-                    release_step = max(release_step, Index(edge.first));
+            const bool backward_read = Index(consumer) >= first_trainable
+                                    && layers[consumer]->backward_uses_input(input);
+            if (backward_read) read_in_backward[size_t(producer)] = true;
+            release_steps[size_t(producer)] = max(release_steps[size_t(producer)], backward_read
+                ? backward_step(Index(layers.size()), Index(consumer)) : Index(consumer));
         }
+    }
 
-        if (release_step < 0) continue;
+    released_bytes = 0;
+    for (size_t i = 0; i < layers.size(); ++i)
+    {
+        if (Index(i) >= first_trainable
+            && (read_in_backward[i] || layers[i]->backward_uses_forward_output()))
+            release_steps[i] = -1;
 
-        release_steps[producer_index] = release_step;
-        if (!forward_specs[producer_index].empty())
-            released_bytes += get_aligned_bytes(forward_specs[producer_index].back());
+        if (release_steps[i] >= 0 && !forward_specs[i].empty())
+            released_bytes += get_aligned_bytes(forward_specs[i].back());
     }
 
     return release_steps;
@@ -195,8 +195,77 @@ struct ForwardCapacities
     Index output_layer = -1;
 };
 
+// Each output follows the sequence of its first input. Cross-attention can
+// still read the encoder lengths through its second input.
+static vector<Index> find_length_sources(const Network& network)
+{
+    if (!network.has(LayerType::Embedding)) return {};
+
+    const auto& layers = network.get_layers();
+    const auto& sources = network.get_source_layers();
+    vector<Index> origins(layers.size(), -1);
+    for (size_t i = 0; i < layers.size(); ++i)
+    {
+        if (layers[i]->get_type() == LayerType::Embedding)
+        {
+            origins[i] = Index(i);
+            continue;
+        }
+        if (sources[i].empty()) continue;
+        const Index source = sources[i].front();
+        if (source < 0 || origins[source] < 0) continue;
+
+        const Shape input = layers[source]->get_output_shape();
+        const Shape output = layers[i]->get_output_shape();
+        if (input.get_rank() >= 2 && output.get_rank() >= 2 && input[0] == output[0])
+            origins[i] = origins[source];
+    }
+    return origins;
+}
+
+// The values of ForwardPropagation::sequence_axis besides 0.
+static constexpr uint8_t READS_SEQUENCE = 1;
+static constexpr uint8_t KEEPS_SEQUENCE = 2;
+
+// The sequence axis is dimension 1 of a batched shape. A network input carries
+// it, and a layer with an input that carries it keeps it on its output unless
+// that output has fewer dimensions than the input, as a pooling or a flatten
+// gives, or does not start with the sequence length. Only a layer with such an
+// input has internal slots that run along the sequence, whatever its output.
+static vector<uint8_t> find_sequence_axis(const Network& network)
+{
+    const auto& layers = network.get_layers();
+    const auto& source_layers = network.get_source_layers();
+    const Shape input_shape = network.get_input_shape();
+    const Index model_sequence = input_shape.empty() ? 0 : input_shape[0];
+
+    vector<uint8_t> axis(layers.size(), uint8_t{0});
+
+    for(size_t i = 0; i < layers.size(); ++i)
+    {
+        if(ranges::none_of(source_layers[i], [&](const Index source)
+           { return source < 0 || axis[size_t(source)] == KEEPS_SEQUENCE; }))
+            continue;
+
+        const size_t input_rank = layers[i]->get_input_shape().get_rank();
+        const Shape output = layers[i]->get_output_shape();
+        axis[i] = output.get_rank() >= max(input_rank, size_t(1)) && output[0] == model_sequence
+            ? KEEPS_SEQUENCE : READS_SEQUENCE;
+    }
+
+    return axis;
+}
+
+// Whether a layer's slot follows the sequence axis: an internal slot when the
+// layer reads the axis, its output, the last slot, when it keeps it.
+static bool follows_sequence(const uint8_t axis, const size_t slot, const size_t slots)
+{
+    return axis >= (slot + 1 == slots ? KEEPS_SEQUENCE : READS_SEQUENCE);
+}
+
 static ForwardCapacities apply_inference_shape_policy(
     vector<vector<TensorSpec>>& specs,
+    const vector<uint8_t>& sequence_axis,
     const Shape& input_shape,
     const InferenceShapePolicy& policy)
 {
@@ -209,10 +278,14 @@ static ForwardCapacities apply_inference_shape_policy(
              policy.sequence_capacity, model_sequence);
 
     if(policy.sequence_capacity > 0)
-        for(auto& layer_specs : specs)
-            for(TensorSpec& spec : layer_specs)
-                if(spec.shape.get_rank() >= 2 && spec.shape[1] == model_sequence)
-                    spec.shape.set_dimension(1, result.sequence);
+        for(size_t i = 0; i < specs.size(); ++i)
+            for(size_t j = 0; j < specs[i].size(); ++j)
+            {
+                Shape& shape = specs[i][j].shape;
+                if(follows_sequence(sequence_axis[i], j, specs[i].size())
+                   && shape.get_rank() >= 2 && shape[1] == model_sequence)
+                    shape.set_dimension(1, result.sequence);
+            }
 
     for(const size_t i : views::iota(size_t(0), specs.size()) | views::reverse)
         if(!specs[i].empty())
@@ -234,7 +307,8 @@ static ForwardCapacities apply_inference_shape_policy(
     if(policy.final_output_capacity > 0 && result.output_layer >= 0)
     {
         TensorSpec& output = specs[size_t(result.output_layer)].back();
-        throw_if(output.shape.get_rank() < 2 || output.shape[1] != result.sequence,
+        throw_if(sequence_axis[size_t(result.output_layer)] != KEEPS_SEQUENCE
+                 || output.shape.get_rank() < 2 || output.shape[1] != result.sequence,
                  "ForwardPropagation::set: final output does not expose a sequence dimension compatible with compact inference.");
         output.shape.set_dimension(1, result.output);
     }
@@ -242,27 +316,32 @@ static ForwardCapacities apply_inference_shape_policy(
     return result;
 }
 
-static void elide_inference_slots(const vector<unique_ptr<Layer>>& layers,
-                                  vector<vector<TensorSpec>>& specs,
-                                  Device device,
-                                  Index batch_size)
+// Frozen layers before the trainable range only use their inference slots.
+// Identify each trainable layer's recomputable slot before dropping unused specs.
+static size_t prepare_forward_slots(vector<vector<TensorSpec>>& specs, ForwardPropagationMode mode,
+                                    Index first_trainable, bool recompute, vector<size_t>& recomputable_slots)
 {
-    for(size_t i = 0; i < layers.size(); ++i)
+    size_t recomputed_layers = 0;
+    recomputable_slots.assign(specs.size(), SIZE_MAX);
+    for (size_t i = 0; i < specs.size(); ++i)
     {
-#ifndef OPENNN_NO_VISION
-        const auto* attention = dynamic_cast<const GroupedQueryAttention*>(layers[i].get());
-#endif
-        for(size_t j = 0; j < specs[i].size(); ++j)
+        const bool training = is_training(mode) && Index(i) >= first_trainable;
+        if (training && recompute)
         {
-            bool elidable = layers[i]->get_forward_slot_kind(j + 1) == ForwardSlotKind::TrainingOnly
-                         || layers[i]->is_forward_slot_inference_elidable(j + 1, device);
-#ifndef OPENNN_NO_VISION
-            elidable = elidable
-                    || (attention && attention->is_forward_slot_inference_elidable(j + 1, device, batch_size));
-#endif
-            if(elidable) specs[i][j] = {};
+            const auto slot = ranges::find_if(specs[i], &TensorSpec::recomputable);
+            if (slot != specs[i].end())
+            {
+                recomputable_slots[i] = size_t(slot - specs[i].begin());
+                ++recomputed_layers;
+            }
         }
+
+        const ForwardSlotKind unused = training ? ForwardSlotKind::InferenceOnly : ForwardSlotKind::TrainingOnly;
+        for (TensorSpec& spec : specs[i])
+            if (spec.kind == unused || (!training && spec.inference_elidable))
+                spec = {};
     }
+    return recomputed_layers;
 }
 
 // The step after which each layer's output is no longer read, the last for an
@@ -272,13 +351,13 @@ static void elide_inference_slots(const vector<unique_ptr<Layer>>& layers,
 // until then, and the two ways can be timed against each other on it.
 static vector<Index> find_inference_output_release_steps(
     const vector<unique_ptr<Layer>>& layers,
-    const vector<vector<TensorSpec>>& specs,
+    const vector<Index>& producers,
     const vector<vector<Index>>& sources,
     span<const Index> retained_outputs,
     Index last_trainable_layer,
     vector<uint8_t>& passed_on)
 {
-    const size_t layers_number = specs.size();
+    const size_t layers_number = producers.size();
     const Index final_step = layers_number == 0 ? 0 : Index(layers_number - 1);
     vector<Index> last_consumers(layers_number);
     vector<Index> reads(layers_number, 0);
@@ -287,7 +366,7 @@ static vector<Index> find_inference_output_release_steps(
     for(size_t consumer = 0; consumer < layers_number; ++consumer)
         for(const Index source : sources[consumer])
         {
-            const Index producer = resolve_producer(specs, sources, source);
+            const Index producer = resolve_producer(producers, source);
             if(producer < 0) continue;
             ++reads[size_t(producer)];
             last_consumers[size_t(producer)] = max(last_consumers[size_t(producer)], Index(consumer));
@@ -300,7 +379,7 @@ static vector<Index> find_inference_output_release_steps(
     const auto retain = [&](Index layer)
     {
         if(layer < 0 || size_t(layer) >= layers_number) return;
-        const Index producer = resolve_producer(specs, sources, layer);
+        const Index producer = resolve_producer(producers, layer);
         if(producer >= 0) observable[size_t(producer)] = true;
     };
 
@@ -314,17 +393,18 @@ static vector<Index> find_inference_output_release_steps(
         retain(retained);
     }
 
-    passed_on.assign(layers_number, uint8_t{0});
     for(size_t i = 0; i + 1 < layers_number; ++i)
     {
+        // The joined step skips the next layer's own, which binds its network inputs.
         if(!network_detail::computes_through(*layers[i], *layers[i + 1])
-           || observable[i] || reads[i] != 1 || last_consumers[i] != Index(i + 1))
+           || observable[i] || reads[i] != 1 || last_consumers[i] != Index(i + 1)
+           || ranges::min(sources[i + 1]) < 0)
             continue;
 
         passed_on[i] = 1;
         for(const Index source : sources[i])
         {
-            const Index producer = resolve_producer(specs, sources, source);
+            const Index producer = resolve_producer(producers, source);
             if(producer >= 0)
                 last_consumers[size_t(producer)] = max(last_consumers[size_t(producer)], Index(i + 1));
         }
@@ -358,97 +438,57 @@ struct PooledForwardSlots
     Index transient_bytes = 0;
 };
 
-static bool is_transient_forward_slot(
-    const ForwardPropagationMode mode,
-    const vector<unique_ptr<Layer>>& layers,
-    const vector<size_t>& recomputable_slots,
-    const size_t layer,
-    const size_t slot)
-{
-    return is_training(mode)
-        && (layers[layer]->get_forward_slot_kind(slot + 1)
-                == ForwardSlotKind::Transient
-            || recomputable_slots[layer] == slot);
-}
-
-static ForwardPoolLayout initialize_forward_pool_layout(
-    const vector<unique_ptr<Layer>>& layers,
-    const vector<vector<TensorSpec>>& specs,
-    const vector<size_t>& recomputable_slots,
-    const ForwardPropagationMode mode)
-{
-    ForwardPoolLayout layout;
-    layout.slot_offsets.resize(specs.size());
-    layout.transient_slot_offsets.resize(specs.size());
-
-    for(size_t i = 0; i < specs.size(); ++i)
-    {
-        layout.slot_offsets[i].assign(specs[i].size(), Index(-1));
-        layout.transient_slot_offsets[i].assign(specs[i].size(), Index(-1));
-        throw_if(recomputable_slots[i] != SIZE_MAX
-                 && recomputable_slots[i] >= specs[i].size(),
-                 "ForwardPropagation::set: invalid recomputable slot for layer {}.", i);
-
-        for(size_t j = 0; j < specs[i].size(); ++j)
-        {
-            if(specs[i][j].shape.empty()) continue;
-            const Index bytes = get_aligned_bytes(specs[i][j]);
-            layout.logical_bytes += bytes;
-            if(is_transient_forward_slot(mode, layers, recomputable_slots, i, j))
-                throw_if(j + 1 == specs[i].size(),
-                         "ForwardPropagation::set: a layer output cannot be a transient slot.");
-            else
-                layout.logical_persistent_bytes += bytes;
-        }
-    }
-    return layout;
-}
-
+// Build the offset tables, lifetimes and scratch list in the same slot order.
 static PooledForwardSlots collect_forward_slots(
-    const vector<unique_ptr<Layer>>& layers,
+    ForwardPoolLayout& layout,
+    const ForwardPropagation& forward,
     const vector<vector<TensorSpec>>& specs,
-    const vector<size_t>& recomputable_slots,
-    const ForwardPropagationMode mode,
     const vector<Index>& output_release_steps,
+    span<const size_t> recomputable_slots,
     span<const Index> output_bytes = {})
 {
     PooledForwardSlots pooled;
-    const bool training = is_training(mode);
+    const bool training = is_training(forward.mode);
+    const Index first_trainable = forward.get_first_trainable_layer();
     const Index backward_base = backward_step(Index(specs.size()), 0);
+    layout.slot_offsets.resize(specs.size());
+    if (training) layout.transient_slot_offsets.resize(specs.size());
 
-    for(size_t i = 0; i < specs.size(); ++i)
-        for(size_t j = 0; j < specs[i].size(); ++j)
+    for (size_t i = 0; i < specs.size(); ++i)
+    {
+        layout.slot_offsets[i].assign(specs[i].size(), Index(-1));
+        if (training) layout.transient_slot_offsets[i].assign(specs[i].size(), Index(-1));
+
+        for (size_t j = 0; j < specs[i].size(); ++j)
         {
             const TensorSpec& spec = specs[i][j];
-            if(spec.shape.empty()
-               || is_transient_forward_slot(mode, layers, recomputable_slots, i, j))
-                continue;
+            if (spec.shape.empty()) continue;
 
             const bool output = j + 1 == specs[i].size();
-            const Index last_step = training
-                ? (output && output_release_steps[i] >= 0
-                    ? output_release_steps[i] : backward_base - Index(i))
-                : (output ? output_release_steps[i] : Index(i));
-            const Index bytes = output && i < output_bytes.size() && output_bytes[i] > 0
-                ? get_aligned_bytes(output_bytes[i]) : get_aligned_bytes(spec);
-            pooled.persistent.emplace_back(i, j);
-            pooled.lifetimes.push_back({bytes, Index(i), last_step});
-        }
-
-    if(!training) return pooled;
-    for(size_t i = 0; i < specs.size(); ++i)
-        for(size_t j = 0; j < specs[i].size(); ++j)
-        {
-            const TensorSpec& spec = specs[i][j];
-            if(spec.shape.empty()
-               || !is_transient_forward_slot(mode, layers, recomputable_slots, i, j)
-               || recomputable_slots[i] == j)
-                continue;
-
             const Index bytes = get_aligned_bytes(spec);
-            pooled.transient.emplace_back(i, j);
-            pooled.transient_bytes += bytes;
+            layout.logical_bytes += bytes;
+            if (training && (spec.kind == ForwardSlotKind::Transient || recomputable_slots[i] == j))
+            {
+                throw_if(output, "ForwardPropagation::set: a layer output cannot be a transient slot.");
+                // Recomputed slots are placed after ordinary scratch.
+                if (recomputable_slots[i] != j)
+                {
+                    pooled.transient.emplace_back(i, j);
+                    pooled.transient_bytes += bytes;
+                }
+                continue;
+            }
+
+            layout.logical_persistent_bytes += bytes;
+            Index last_step = output ? output_release_steps[i] : Index(i);
+            if (training && (output ? last_step < 0 : Index(i) >= first_trainable))
+                last_step = backward_base - Index(i);
+            const Index storage = output && i < output_bytes.size() && output_bytes[i] > 0
+                ? get_aligned_bytes(output_bytes[i]) : bytes;
+            pooled.persistent.emplace_back(i, j);
+            pooled.lifetimes.push_back({storage, Index(i), last_step});
         }
+    }
     return pooled;
 }
 
@@ -466,51 +506,54 @@ static void apply_forward_pool_plan(
     layout.fragmentation_bytes = plan.fragmentation_bytes();
 }
 
-static Index place_unplanned_transient_slots(
-    ForwardPoolLayout& layout,
-    const vector<unique_ptr<Layer>>& layers,
-    const vector<vector<TensorSpec>>& specs,
-    const vector<size_t>& recomputable_slots,
-    const ForwardPropagationMode mode)
+// Scratch that did not fit in the activation arena shares one suffix across layers.
+static Index place_unplanned_transient_slots(ForwardPoolLayout& layout,
+                                             const vector<vector<TensorSpec>>& specs,
+                                             span<const size_t> recomputable_slots)
 {
     Index block_bytes = 0;
-    for(size_t i = 0; i < specs.size(); ++i)
+    for (size_t i = 0; i < specs.size(); ++i)
     {
         Index layer_bytes = 0;
-        for(size_t j = 0; j < specs[i].size(); ++j)
+        for (size_t j = 0; j < specs[i].size(); ++j)
         {
-            if(!is_transient_forward_slot(mode, layers, recomputable_slots, i, j)
-               || specs[i][j].shape.empty()
-               || layout.transient_slot_offsets[i][j] >= 0)
+            const TensorSpec& spec = specs[i][j];
+            if (spec.shape.empty() || layout.transient_slot_offsets[i][j] >= 0
+                || (spec.kind != ForwardSlotKind::Transient && recomputable_slots[i] != j))
                 continue;
             layout.transient_slot_offsets[i][j] = layout.activation_bytes + layer_bytes;
-            layer_bytes += get_aligned_bytes(specs[i][j]);
+            layer_bytes += get_aligned_bytes(spec);
         }
         block_bytes = max(block_bytes, layer_bytes);
     }
     return block_bytes;
 }
 
-static void plan_training_forward_pool(
+static vector<Index> plan_training_forward_pool(
     ForwardPoolLayout& layout,
-    PooledForwardSlots pooled,
+    const Network& network,
+    const ForwardPropagation& forward,
     const vector<vector<TensorSpec>>& specs,
+    const vector<Index>& producers,
     const vector<size_t>& recomputable_slots,
-    const span<const MemoryPoolEntry> co_planned_lifetimes,
-    const bool exhaustive_training_plan,
-    const size_t early_release_outputs,
-    const Index early_release_logical_bytes,
-    const Index batch_size,
-    vector<Index>& co_planned_offsets)
+    span<const MemoryPoolEntry> co_planned_lifetimes,
+    bool exhaustive_training_plan)
 {
+    const Index batch_size = forward.batch_size;
+    Index early_release_logical_bytes = 0;
+    const auto release_steps = find_early_output_release_steps(
+        network.get_layers(), network.get_consumer_edges(), producers, specs,
+        forward.get_first_trainable_layer(), early_release_logical_bytes);
+    const size_t early_release_outputs = ranges::count_if(release_steps, [](Index step) { return step >= 0; });
+    auto pooled = collect_forward_slots(layout, forward, specs, release_steps, recomputable_slots);
+
     memory_debug::record_pool_lifetimes(
         "forward", pooled.lifetimes,
         format("layers={},batch={}", specs.size(), batch_size));
-    const size_t forward_entry_count = pooled.lifetimes.size();
     pooled.lifetimes.insert(pooled.lifetimes.end(),
                             co_planned_lifetimes.begin(), co_planned_lifetimes.end());
 
-    const MemoryPoolPlan plan = [&]
+    MemoryPoolPlan plan = [&]
     {
         PROFILE_SCOPE_HOST("fp:set:plan");
         return exhaustive_training_plan
@@ -524,8 +567,6 @@ static void plan_training_forward_pool(
 
     if(!co_planned_lifetimes.empty())
     {
-        co_planned_offsets.assign(plan.byte_offsets.begin() + forward_entry_count,
-                                  plan.byte_offsets.end());
         const Index bytes = accumulate(co_planned_lifetimes.begin(), co_planned_lifetimes.end(),
                                        Index(0), [](const Index total, const MemoryPoolEntry& entry)
                                        { return total + entry.bytes; });
@@ -544,30 +585,28 @@ static void plan_training_forward_pool(
     // backward (for example the encoder-memory delta in cross-attention).
     // Reuse a hole only when it is free at both calls; otherwise the existing
     // shared scratch suffix supplies storage outside the activation arena.
-    vector<MemoryPoolEntry> overlay_lifetimes = pooled.lifetimes;
-    MemoryPoolPlan overlay_plan = plan;
-    vector<pair<size_t, size_t>> transient_slots = pooled.transient;
+    const size_t planned_entries = plan.byte_offsets.size();
     for(size_t i = 0; i < specs.size(); ++i)
         if(recomputable_slots[i] != SIZE_MAX)
-            transient_slots.emplace_back(i, recomputable_slots[i]);
+            pooled.transient.emplace_back(i, recomputable_slots[i]);
 
     const Index backward_base = backward_step(Index(specs.size()), 0);
-    for(const auto& [i, slot] : transient_slots)
+    for(const auto& [i, slot] : pooled.transient)
     {
         if(specs[i][slot].shape.empty()) continue;
         const Index bytes = get_aligned_bytes(specs[i][slot]);
         const Index second_step = backward_base - Index(i);
         const Index offset = find_memory_pool_overlay(
-            overlay_lifetimes, overlay_plan, bytes, Index(i), second_step);
+            pooled.lifetimes, plan, bytes, Index(i), second_step);
         if(offset >= 0)
         {
             layout.transient_slot_offsets[i][slot] = offset;
             // Multiple scratch slots of the same layer can be live together.
             // Reserve both calls so a later slot cannot reuse this hole.
-            overlay_lifetimes.push_back({bytes, Index(i), Index(i)});
-            overlay_plan.byte_offsets.push_back(offset);
-            overlay_lifetimes.push_back({bytes, second_step, second_step});
-            overlay_plan.byte_offsets.push_back(offset);
+            pooled.lifetimes.push_back({bytes, Index(i), Index(i)});
+            plan.byte_offsets.push_back(offset);
+            pooled.lifetimes.push_back({bytes, second_step, second_step});
+            plan.byte_offsets.push_back(offset);
             if(recomputable_slots[i] == slot)
             {
                 ++layout.overlaid_recompute_slots;
@@ -590,6 +629,86 @@ static void plan_training_forward_pool(
                              format("batch={},lower_bound_mib={:.2f}", batch_size,
                                     double(layout.lower_bound_bytes) / (1024.0 * 1024.0)));
     }
+
+    layout.transient_bytes = place_unplanned_transient_slots(layout, specs, recomputable_slots);
+
+    // Only the original entries belong to the caller. Scratch reservations are local.
+    if (co_planned_lifetimes.empty()) return {};
+    plan.byte_offsets.resize(planned_entries);
+    return std::move(plan.byte_offsets);
+}
+
+static void plan_inference_forward_pool(
+    ForwardPoolLayout& layout,
+    const Network& network,
+    const ForwardPropagation& forward,
+    const vector<vector<TensorSpec>>& specs,
+    const vector<Index>& producers,
+    const InferenceShapePolicy& policy,
+    vector<uint8_t>& unwritten_outputs,
+    uint8_t only_scratch)
+{
+    const auto& layers = network.get_layers();
+    const auto& sources = network.get_source_layers();
+    unwritten_outputs.assign(layers.size(), 0);
+    const auto release_steps = find_inference_output_release_steps(
+        layers, producers, sources, policy.retained_output_layers,
+        network.get_last_trainable_layer_index(), unwritten_outputs);
+
+    // Gathering a compact output window requires the last layer's inputs.
+    const Index last = forward.get_final_output_layer();
+    if (policy.final_output_capacity > 0 && last >= 0)
+        for (Index source : sources[size_t(last)])
+            if (source >= 0) unwritten_outputs[size_t(source)] = 0;
+
+    // Leave the common forward loop free of checks for individual fusions.
+    if (ranges::none_of(unwritten_outputs, [](uint8_t flag) { return flag != 0; }))
+        unwritten_outputs.clear();
+
+    // If the next layer computes through this output, reserve only its scratch.
+    vector<Index> output_bytes;
+    if (!policy.capture_binary_logits)
+        for (size_t i = 0; i + 1 < unwritten_outputs.size(); ++i)
+        {
+            if (!unwritten_outputs[i] || specs[i].empty()) continue;
+            const TensorSpec& output = specs[i].back();
+            const Index bytes = network_detail::computed_through_output_bytes(*layers[i], *layers[i + 1], i, output);
+            if (bytes <= 0 || get_aligned_bytes(bytes) >= get_aligned_bytes(output)) continue;
+            if (output_bytes.empty()) output_bytes.resize(layers.size());
+            output_bytes[i] = bytes;
+            unwritten_outputs[i] = only_scratch;
+        }
+
+    const auto pooled = collect_forward_slots(layout, forward, specs, release_steps, {}, output_bytes);
+    const auto plan = [&]
+    {
+        PROFILE_SCOPE_HOST("fp:set:plan");
+        return plan_memory_pool(pooled.lifetimes, MemoryPoolStrategy::Compact);
+    }();
+    apply_forward_pool_plan(layout, pooled, plan);
+}
+
+static void allocate_forward_arena(ForwardPropagation& forward, Device device,
+                                   const ForwardPoolLayout& layout, Buffer* external_storage)
+{
+    Buffer& arena = forward.arena;
+    const Index bytes = layout.activation_bytes + layout.transient_bytes;
+    if (external_storage && external_storage->get_device() == device && external_storage->byte_size() >= bytes)
+        arena.set_view(external_storage->data(), bytes, device);
+    else
+    {
+        PROFILE_SCOPE_HOST("fp:set:alloc");
+        arena.resize_bytes(bytes, device);
+    }
+    {
+        PROFILE_SCOPE_HOST("fp:set:zero");
+        arena.setZero();
+    }
+
+    memory_debug::record(arena.owns_memory() ? "forward" : "forward.aliased",
+                         "ForwardPropagation::arena", arena.owns_memory() ? bytes : 0,
+                         format("batch={},mode={}", forward.batch_size,
+                                is_training(forward.mode) ? "training" : "inference"));
 }
 
 static void record_forward_pool_metrics(
@@ -637,37 +756,23 @@ ForwardPropagation::ForwardPropagation(const Index new_batch_size,
                                        Network* new_network,
                                        const ForwardPropagationMode new_mode,
                                        InferenceShapePolicy new_shape_policy,
-                                       const bool new_inputs_pre_scaled)
+                                       const bool new_inputs_pre_scaled,
+                                       const Index new_last_layer)
 {
     set(new_batch_size, new_network, nullptr, new_mode,
-        std::move(new_shape_policy), new_inputs_pre_scaled);
+        std::move(new_shape_policy), new_inputs_pre_scaled, new_last_layer);
 }
 
 ForwardPropagation::~ForwardPropagation()
 {
     PROFILE_SCOPE_HOST("fp:dtor");
-    if(sets_conv_workspace_cap)
-        conv_workspace_cap_holders.fetch_sub(1, memory_order_relaxed);
 }
 
-// Without an explicit cap, cuDNN plans every convolution under one process-wide
-// workspace cap: the largest layer of the propagation that set it. Convolution
-// graphs are planned lazily, at their first pass, so "last propagation built"
-// used to win: the validation pass the optimizer builds right after the
-// training one, often for fewer samples, shrank the cap the training
-// convolutions were then planned under. The training pass that owns its arena
-// now holds the cap while it lives; inference passes set it only when no such
-// training pass is alive.
+// A graph is planned at the first pass that runs it, so the cap it is planned
+// under is that pass's propagation's, whichever propagations are alive.
 void ForwardPropagation::update_conv_workspace_cap(const Index largest_layer_bytes)
 {
-    const bool holds = is_training(mode) && arena.owns_memory();
-
-    if(holds != sets_conv_workspace_cap)
-        conv_workspace_cap_holders.fetch_add(holds ? 1 : -1, memory_order_relaxed);
-    sets_conv_workspace_cap = holds;
-
-    if(holds || conv_workspace_cap_holders.load(memory_order_relaxed) == 0)
-        device::set_conv_workspace_auto_limit_bytes(largest_layer_bytes);
+    conv_workspace_cap = device::conv_workspace_auto_limit_bytes(largest_layer_bytes);
 }
 
 void ForwardPropagation::set(const Index new_batch_size,
@@ -675,10 +780,11 @@ void ForwardPropagation::set(const Index new_batch_size,
                              Buffer* external_storage,
                              const ForwardPropagationMode new_mode,
                              InferenceShapePolicy new_shape_policy,
-                             const bool new_inputs_pre_scaled)
+                             const bool new_inputs_pre_scaled,
+                             const Index new_last_layer)
 {
     set(new_batch_size, new_network, external_storage, new_mode,
-        std::move(new_shape_policy), new_inputs_pre_scaled, nullptr);
+        std::move(new_shape_policy), new_inputs_pre_scaled, new_last_layer, {}, false);
 }
 
 void ForwardPropagation::stage_position(DeviceStream stream)
@@ -708,14 +814,8 @@ void ForwardPropagation::enable_binary_logits(Buffer* shared_storage)
     if (!network || network->get_layers_number() == 0) return;
     const Index index = network->get_last_trainable_layer_index();
     if (index < 0) return;
-    auto* dense = dynamic_cast<Dense*>(network->get_layers()[size_t(index)].get());
-    if (!dense || dense->get_output_shape().back() != 1
-        || dense->get_output_activation() != ActivationFunction::Sigmoid
-        || dense->get_gated() || dense->get_batch_normalization()
-        || dense->get_tied_weight().source || dense->get_transposed_inference()) return;
-    for (Operator* op : dense->get_operators())
-        if (const auto* dropout = dynamic_cast<const DropoutOperator*>(op);
-            dropout && dropout->active()) return;
+    const auto* dense = dynamic_cast<const Dense*>(network->get_layers()[size_t(index)].get());
+    if (!dense || !dense->exposes_binary_logits()) return;
 
     const Shape shape = Shape{batch_size}.append(dense->get_output_shape());
     const Type type = network->is_gpu() ? dense->get_compute_dtype() : Type::FP32;
@@ -729,34 +829,28 @@ void ForwardPropagation::enable_binary_logits(Buffer* shared_storage)
     binary_logits_layer = index;
 }
 
-void ForwardPropagation::set(
+vector<Index> ForwardPropagation::set(
     const Index new_batch_size,
     Network* new_network,
     Buffer* external_storage,
     const ForwardPropagationMode new_mode,
     const InferenceShapePolicy new_shape_policy,
     const bool new_inputs_pre_scaled,
-    TrainingArenaPlan* const plan)
+    const Index new_last_layer,
+    span<const MemoryPoolEntry> backward_entries,
+    const bool joint_gradients)
 {
-    throw_if(!new_network,
-             "neural network is not set.");
+    throw_if(!new_network, "neural network is not set.");
+    if (is_training(new_mode))
+    {
+        throw_if(new_shape_policy.sequence_capacity > 0 || new_shape_policy.final_output_capacity > 0,
+                 "ForwardPropagation::set: compact capacities are inference-only.");
+        throw_if(!new_shape_policy.retained_output_layers.empty(),
+                 "ForwardPropagation::set: retained outputs are inference-only; "
+                 "training keeps every activation alive for the backward pass.");
+    }
 
-    throw_if(new_mode != ForwardPropagationMode::Inference
-             && (new_shape_policy.sequence_capacity > 0
-                 || new_shape_policy.final_output_capacity > 0),
-             "ForwardPropagation::set: compact capacities are inference-only.");
-
-    throw_if(new_mode != ForwardPropagationMode::Inference
-             && !new_shape_policy.retained_output_layers.empty(),
-             "ForwardPropagation::set: retained outputs are inference-only; "
-             "training keeps every activation alive for the backward pass.");
-
-    // The CPU threading setup (one OpenMP team size, and MKL told to use it
-    // without varying it) is applied when the runtime is first asked for. A
-    // CPU network can reach MKL through Eigen before anything else asks:
-    // MKL then shrinks its team for small products, libgomp rebuilds its pool
-    // between each of them and the next OpenMP region, and the scalar LSTM
-    // tests ran more than ten times slower.
+    // Set OpenMP and MKL team sizes before Eigen can initialize them implicitly.
     (void)get_threads_number();
 
     PROFILE_SCOPE_HOST("fp:set");
@@ -769,55 +863,43 @@ void ForwardPropagation::set(
     past_length = 0;
     binary_logits = {};
     binary_logits_layer = -1;
-    binary_logits_storage.resize_bytes(0, network->get_device());
-
-    const auto& layers = network->get_layers();
-    const size_t layers_number = layers.size();
-
-    position_staging_required = ranges::any_of(
-        layers, [](const unique_ptr<Layer>& layer)
-        {
-            return layer && layer->uses_sequence_position();
-        });
+    const Device device = network->get_device();
+    binary_logits_storage.resize_bytes(0, device);
 
     staged_input_storage.clear();
-    layer_state_storage.clear();
-    layer_session_state_storage = make_shared<vector<Buffer>>();
-    layer_pinned_storage.clear();
     staged_inputs.clear();
     host_bf16_input_scratch.clear();
-    passthrough_overrides.clear();
-    device_valid_length_storage.clear();
+    external_inputs.clear();
     output_window.reset();
     restored_outputs.clear();
 
+    const auto& layers = network->get_layers();
+    const size_t layers_number = layers.size();
     inputs.assign(layers_number, {});
     slots.assign(layers_number, {});
-    drelu_fused_by_layer.assign(layers_number, uint8_t{0});
-    unwritten_outputs.assign(layers_number, uint8_t{0});
-    layer_state_storage.reserve(layers_number);
-    layer_session_state_storage->reserve(layers_number);
-    for (size_t i = 0; i < layers_number; ++i)
-    {
-        layer_state_storage.emplace_back(network->get_device());
-        layer_session_state_storage->emplace_back(
-            network->get_device());
-    }
+    relu_backward_by_layer.assign(layers_number, ReluBackward::Pending);
+    unwritten_outputs.clear();
+    layer_pinned_storage.clear();
     layer_pinned_storage.resize(layers_number);
-    valid_lengths.assign(layers_number, {});
-    device_valid_lengths.assign(layers_number, nullptr);
-    device_valid_length_storage.resize(layers_number);
+
+    position_staging_required = false;
+    layer_state_storage.clear();
+    layer_state_storage.reserve(layers_number);
+    layer_session_state_storage = make_shared<vector<Buffer>>();
+    layer_session_state_storage->reserve(layers_number);
+    for (const auto& layer : layers)
+    {
+        if (!position_staging_required && layer && layer->uses_sequence_position())
+            position_staging_required = true;
+        layer_state_storage.emplace_back(device);
+        layer_session_state_storage->emplace_back(device);
+    }
 
     auto forward_specs = [&]
     {
         PROFILE_SCOPE_HOST("fp:set:specs");
         return network->get_forward_specs(batch_size);
     }();
-
-    throw_if(forward_specs.size() != layers_number,
-             "ForwardPropagation::set: forward specs size ({}) does not match layers number ({}).",
-             forward_specs.size(),
-             layers_number);
 
     const auto& source_layers = network->get_source_layers();
 
@@ -829,124 +911,44 @@ void ForwardPropagation::set(
     execution_start_layer = new_inputs_pre_scaled && !layers.empty() && layers.front()->skip_for_pre_scaled_input()
                           ? 1 : 0;
 
-    for (Index i = 0; i < execution_start_layer; ++i)
-        forward_specs[size_t(i)].clear();
+    throw_if(new_last_layer >= Index(layers_number),
+             "ForwardPropagation::set: last layer {} is out of range (network has {} layers).",
+             new_last_layer, layers_number);
+    // A pass for a loss stops at the last layer the loss reads.
+    execution_end_layer = new_last_layer >= 0 ? new_last_layer : Index(layers_number) - 1;
 
+    if (execution_start_layer) forward_specs.front().clear();
+    for (size_t i = size_t(execution_end_layer + 1); i < layers_number; ++i)
+        forward_specs[i].clear();
+
+    length_sources = find_length_sources(*network);
+    valid_lengths.assign(device == Device::CPU ? length_sources.size() : 0, {});
+    sequence_axis = find_sequence_axis(*network);
     const ForwardCapacities capacities = apply_inference_shape_policy(
-        forward_specs, network->get_input_shape(), new_shape_policy);
+        forward_specs, sequence_axis, network->get_input_shape(), new_shape_policy);
     sequence_capacity = capacities.sequence;
     final_output_capacity = capacities.output;
     final_output_layer = capacities.output_layer;
 
-    recomputable_slots.assign(layers_number, SIZE_MAX);
+    plan_frozen_prefix();
+    const size_t recomputed_layers = prepare_forward_slots(
+        forward_specs, mode, first_trainable_layer, network->get_training_activation_recomputation(), recomputable_slots);
+    const auto producers = resolve_producers(forward_specs, source_layers);
 
-    if(is_training(mode)
-       && network->get_training_activation_recomputation())
-    {
-        ranges::transform(
-            layers,
-            recomputable_slots.begin(),
-            [](const auto& layer)
-            {
-                const size_t slot = layer->get_recomputable_forward_slot();
-                return slot == SIZE_MAX ? SIZE_MAX : slot - 1;
-            });
-    }
-
-    if(!is_training(mode))
-        elide_inference_slots(layers, forward_specs, network->get_device(), batch_size);
+    ForwardPoolLayout pool;
+    vector<Index> offsets;
+    if (is_training(mode))
+        offsets = plan_training_forward_pool(pool, *network, *this, forward_specs, producers,
+                                             recomputable_slots, backward_entries, joint_gradients);
     else
-        for(size_t i = 0; i < layers_number; ++i)
-            for(size_t j = 0; j < forward_specs[i].size(); ++j)
-                if(layers[i]->get_forward_slot_kind(j + 1) == ForwardSlotKind::InferenceOnly)
-                    forward_specs[i][j] = {};
+        plan_inference_forward_pool(pool, *network, *this, forward_specs, producers,
+                                    new_shape_policy, unwritten_outputs, only_scratch);
 
-    Index early_release_logical_bytes = 0;
-    const vector<Index> output_release_steps = is_training(mode)
-        ? find_early_output_release_steps(layers, network->get_consumer_edges(),
-                                          forward_specs, early_release_logical_bytes)
-        : vector<Index>(layers_number, Index(-1));
-    const size_t early_release_outputs = ranges::count_if(
-        output_release_steps, [](const Index step) { return step >= 0; });
-
-    ForwardPoolLayout pool = initialize_forward_pool_layout(
-        layers, forward_specs, recomputable_slots, mode);
-    if(is_training(mode))
-    {
-        PooledForwardSlots pooled = collect_forward_slots(
-            layers, forward_specs, recomputable_slots, mode, output_release_steps);
-        vector<Index> co_planned_offsets;
-        plan_training_forward_pool(
-            pool, std::move(pooled), forward_specs, recomputable_slots,
-            plan ? plan->co_planned_lifetimes() : span<const MemoryPoolEntry>{},
-            plan && plan->uses_joint_gradient(),
-            early_release_outputs, early_release_logical_bytes,
-            batch_size, co_planned_offsets);
-        if(plan)
-            plan->bind_offsets(co_planned_offsets);
-        pool.transient_bytes = place_unplanned_transient_slots(
-            pool, layers, forward_specs, recomputable_slots, mode);
-    }
-    else
-    {
-        const vector<Index> release_steps = find_inference_output_release_steps(
-            layers, forward_specs, source_layers, new_shape_policy.retained_output_layers,
-            network->get_last_trainable_layer_index(), unwritten_outputs);
-        // The output window gathers the final layer's input before it runs.
-        if(new_shape_policy.final_output_capacity > 0 && final_output_layer >= 0)
-            for(const Index source : source_layers[size_t(final_output_layer)])
-                if(source >= 0) unwritten_outputs[size_t(source)] = 0;
-        // An output the next layer computes through, when an earlier process
-        // timed that faster, keeps only the room for the next layer's scratch.
-        vector<Index> output_bytes(layers_number, 0);
-        if(!new_shape_policy.capture_binary_logits)
-            for(size_t i = 0; i + 1 < layers_number; ++i)
-            {
-                if(!unwritten_outputs[i] || forward_specs[i].empty()) continue;
-                const TensorSpec& output = forward_specs[i].back();
-                const Index bytes = network_detail::computed_through_output_bytes(
-                    *layers[i], *layers[i + 1], i, output);
-                if(bytes <= 0 || get_aligned_bytes(bytes) >= get_aligned_bytes(output)) continue;
-                output_bytes[i] = bytes;
-                unwritten_outputs[i] = only_scratch;
-            }
-        const PooledForwardSlots pooled = collect_forward_slots(
-            layers, forward_specs, recomputable_slots, mode, release_steps, output_bytes);
-        const MemoryPoolPlan plan = [&]
-        {
-            PROFILE_SCOPE_HOST("fp:set:plan");
-            return plan_memory_pool(pooled.lifetimes, MemoryPoolStrategy::Compact);
-        }();
-        apply_forward_pool_plan(pool, pooled, plan);
-    }
-
-    const Index total_bytes = pool.activation_bytes + pool.transient_bytes;
-    if(external_storage
-       && external_storage->get_device() == network->get_device()
-       && external_storage->byte_size() >= total_bytes)
-        arena.set_view(external_storage->data(), total_bytes,
-                       external_storage->get_device());
-    else
-    {
-        PROFILE_SCOPE_HOST("fp:set:alloc");
-        arena.resize_bytes(total_bytes, network->get_device());
-    }
-    {
-        PROFILE_SCOPE_HOST("fp:set:zero");
-        arena.setZero();
-    }
-
-    memory_debug::record(
-        arena.owns_memory() ? "forward" : "forward.aliased",
-        "ForwardPropagation::arena", arena.owns_memory() ? total_bytes : 0,
-        format("batch={},mode={}", batch_size,
-               is_training(mode) ? "training" : "inference"));
-    const size_t recomputed_layers = ranges::count_if(
-        recomputable_slots, [](const size_t slot) { return slot != SIZE_MAX; });
+    allocate_forward_arena(*this, device, pool, external_storage);
     record_forward_pool_metrics(pool, mode, batch_size, recomputed_layers);
 
     update_conv_workspace_cap(bind_slots(
-        forward_specs, pool.slot_offsets, pool.transient_slot_offsets));
+        forward_specs, producers, pool.slot_offsets, pool.transient_slot_offsets));
 
     capacity_inputs = inputs;
     capacity_slots = slots;
@@ -959,6 +961,8 @@ void ForwardPropagation::set(
         set_active_sequence_length(sequence_capacity);
     if (new_shape_policy.capture_binary_logits)
         enable_binary_logits();
+
+    return offsets;
 }
 
 void ForwardPropagation::restore_full_output(size_t layer)
@@ -986,6 +990,7 @@ void ForwardPropagation::restore_full_output(size_t layer)
 
 Index ForwardPropagation::bind_slots(
     const vector<vector<TensorSpec>>& forward_specs,
+    const vector<Index>& producers,
     const vector<vector<Index>>& slot_offsets,
     const vector<vector<Index>>& transient_slot_offsets)
 {
@@ -995,7 +1000,7 @@ Index ForwardPropagation::bind_slots(
 
     Index max_layer_bytes = 0;
 
-    for (size_t i = 0; i < forward_specs.size(); ++i)
+    for (size_t i = 0; i < size_t(execution_end_layer + 1); ++i)
     {
         const auto& specs = forward_specs[i];
         max_layer_bytes = max(max_layer_bytes, get_aligned_bytes(specs));
@@ -1008,7 +1013,7 @@ Index ForwardPropagation::bind_slots(
             const auto& [shape, dtype] = specs[j];
             if (shape.empty()) continue;
 
-            const bool transient = transient_slot_offsets[i][j] >= 0;
+            const bool transient = is_training(mode) && transient_slot_offsets[i][j] >= 0;
             const Index offset = transient ? transient_slot_offsets[i][j]
                                            : slot_offsets[i][j];
             throw_if(offset < 0,
@@ -1032,28 +1037,18 @@ Index ForwardPropagation::bind_slots(
 
         for (size_t j = 0; j < sources.size(); ++j)
         {
-            const Index source_layer = sources[j];
-            if (source_layer < 0) continue;
-
-            if (!forward_specs[source_layer].empty())
+            const Index source = sources[j];
+            const bool passthrough = source >= 0 && forward_specs[source].empty();
+            const Index producer = passthrough ? producers[size_t(source)] : source;
+            if (producer < 0)
             {
-                inputs[i][j] = slots[source_layer].back();
+                external_inputs.emplace_back(i, j, size_t(-(producer + 1)));
                 continue;
             }
 
-            const Index resolved =
-                resolve_producer(forward_specs, source_layers, source_layer);
-
-            if (resolved < 0)
-            {
-                passthrough_overrides.emplace_back(i, j, size_t(-resolved - 1));
-                continue;
-            }
-
-            TensorView view = slots[resolved].back();
-            if (!view.empty())
-                view = view.reshape(Shape{view.get_shape()[0]}
-                    .append(layers[source_layer]->get_output_shape()));
+            TensorView view = slots[producer].back();
+            if (passthrough && !view.empty())
+                view = view.reshape(Shape{view.get_shape()[0]}.append(layers[source]->get_output_shape()));
             inputs[i][j] = view;
         }
     }
@@ -1066,15 +1061,46 @@ uint64_t ForwardPropagation::get_parameters_version() const
     return network ? network->get_parameters_version() : 0;
 }
 
-void ForwardPropagation::recompute_for_backward(Index layer_index)
+uint64_t ForwardPropagation::get_states_version() const
 {
-    if (layer_index < 0
-        || size_t(layer_index) >= recomputable_slots.size()
-        || recomputable_slots[size_t(layer_index)] == SIZE_MAX)
-        return;
+    return network ? network->get_states_version() : 0;
+}
 
-    network->get_layers()[size_t(layer_index)]
-        ->recompute_forward_slot(*this, size_t(layer_index));
+void ForwardPropagation::plan_frozen_prefix()
+{
+    first_trainable_layer = is_training(mode) ? network->get_first_trainable_layer_index() : 0;
+    training_run_versions = {};
+}
+
+void ForwardPropagation::start_training_run()
+{
+    training_run_versions = {get_parameters_version(), get_states_version()};
+}
+
+bool ForwardPropagation::cache_holds(size_t layer, const array<uint64_t, 2>& built) const noexcept
+{
+    if (!network || built[0] == 0) return false;
+
+    // A layer unfrozen since the run began fails a training pass
+    // (Network::forward_propagate) but not an inference one, which holds it
+    // to the current versions.
+    if (training_run_versions[0] != 0 && Index(layer) < first_trainable_layer
+        && !network->get_layers()[layer]->get_is_trainable())
+        return built[0] >= training_run_versions[0] && built[1] >= training_run_versions[1];
+
+    return built == array<uint64_t, 2>{network->get_parameters_version(), network->get_states_version()};
+}
+
+static atomic<uint64_t> cache_invalidations{0};
+
+uint64_t ForwardPropagation::get_cache_invalidations() noexcept
+{
+    return cache_invalidations.load(memory_order_relaxed);
+}
+
+void ForwardPropagation::count_cache_invalidation() noexcept
+{
+    cache_invalidations.fetch_add(1, memory_order_relaxed);
 }
 
 void ForwardPropagation::set_active_sequence_length(Index length)
@@ -1101,11 +1127,19 @@ void ForwardPropagation::set_active_sequence_length(Index length)
         view = view.reshape_prefix(active_shape);
     };
 
-    for (auto& layer_slots : slots)
-        for (auto& slot : layer_slots) shrink_sequence(slot);
+    // Only the slots that follow the sequence axis shrink, and the inputs whose
+    // source keeps it: another dimension 1 may equal the capacity by chance.
+    const auto& source_layers = network->get_source_layers();
+    for (size_t i = 0; i < slots.size(); ++i)
+    {
+        for (size_t j = 0; j < slots[i].size(); ++j)
+            if (follows_sequence(sequence_axis[i], j, slots[i].size()))
+                shrink_sequence(slots[i][j]);
 
-    for (auto& layer_inputs : inputs)
-        for (auto& view : layer_inputs) shrink_sequence(view);
+        for (size_t j = 0; j < inputs[i].size(); ++j)
+            if (source_layers[i][j] < 0 || sequence_axis[size_t(source_layers[i][j])] == KEEPS_SEQUENCE)
+                shrink_sequence(inputs[i][j]);
+    }
 
     if (output_window)
     {
@@ -1227,7 +1261,7 @@ void ForwardPropagation::gather_output_window()
 
 TensorView ForwardPropagation::get_layer_outputs(const Index layer) const
 {
-    if (!network || layer < 0 || size_t(layer) >= slots.size())
+    if (!network || layer < 0 || layer > execution_end_layer || size_t(layer) >= slots.size())
         return {};
 
     const auto& layer_slots = slots[size_t(layer)];
@@ -1251,76 +1285,20 @@ TensorView ForwardPropagation::get_last_trainable_layer_outputs() const
         : TensorView{};
 }
 
-Index ForwardPropagation::valid_lengths_source(const size_t layer, const size_t input_ordinal) const
+SequenceLengths ForwardPropagation::input_sequence_lengths(size_t layer, size_t input_ordinal) const
 {
-    if (!network) return -1;
-
-    const auto& source_layers = network->get_source_layers();
-    if (layer >= source_layers.size()) return -1;
-
-    const vector<Index>& sources = source_layers[layer];
-    if (input_ordinal >= sources.size()) return -1;
+    if (length_sources.empty() || layer >= network->get_source_layers().size()) return {};
+    const auto& sources = network->get_source_layers()[layer];
+    if (input_ordinal >= sources.size()) return {};
 
     const Index source = sources[input_ordinal];
-    return (source < 0 || size_t(source) >= valid_lengths.size()) ? -1 : source;
-}
-
-const vector<Index>* ForwardPropagation::input_valid_lengths(const size_t layer,
-                                                             const size_t input_ordinal) const
-{
-    const Index source = valid_lengths_source(layer, input_ordinal);
-    if (source < 0) return nullptr;
-
-    const vector<Index>& lengths = valid_lengths[size_t(source)];
-
-    return lengths.empty() ? nullptr : &lengths;
-}
-
-const int* ForwardPropagation::input_device_valid_lengths(const size_t layer,
-                                                          const size_t input_ordinal) const
-{
-    const Index source = valid_lengths_source(layer, input_ordinal);
-    return source < 0 ? nullptr : device_valid_lengths[size_t(source)];
-}
-
-SequenceLengths ForwardPropagation::input_sequence_lengths(const size_t layer,
-                                                          const size_t input_ordinal) const
-{
-    return {input_valid_lengths(layer, input_ordinal),
-            input_device_valid_lengths(layer, input_ordinal)};
-}
-
-int* ForwardPropagation::device_valid_lengths_slot(const size_t layer, const Index requested_batch_size)
-{
-    Buffer& storage = device_valid_length_storage[layer];
-    if (storage.get_device() != Device::CUDA)
-        storage.resize_bytes(requested_batch_size * Index(sizeof(int)), Device::CUDA);
-    else
-        storage.grow_to(requested_batch_size * Index(sizeof(int)));
-
-    device_valid_lengths[layer] = storage.as<int>();
-    return storage.as<int>();
-}
-
-void ForwardPropagation::inherit_valid_lengths(const size_t layer)
-{
-    if (layer >= valid_lengths.size()) return;
-
-    const vector<Index>* source_lengths = input_valid_lengths(layer, 0);
-    const int* device_source_lengths = input_device_valid_lengths(layer, 0);
-    if (!source_lengths && !device_source_lengths) return;
-
-    const auto& layers = network->get_layers();
-    const Index source = network->get_source_layers()[layer][0];
-
-    const Shape output_shape = layers[layer]->get_output_shape();
-    const Shape source_shape = layers[size_t(source)]->get_output_shape();
-
-    if (output_shape.get_rank() < 2 || source_shape.get_rank() < 2) return;
-    if (output_shape[0] != source_shape[0]) return;
-
-    if (source_lengths) valid_lengths[layer] = *source_lengths;
-    device_valid_lengths[layer] = device_source_lengths;
+    if (source < 0 || size_t(source) >= length_sources.size()) return {};
+    const Index embedding = length_sources[source];
+    if (embedding < 0) return {};
+    const Buffer& state = layer_state_storage[embedding];
+    if (state.get_device() == Device::CUDA) return {nullptr, state.as<int>()};
+    const auto& lengths = valid_lengths[embedding];
+    return {lengths.empty() ? nullptr : &lengths, nullptr};
 }
 
 TensorView ForwardPropagation::get_outputs() const
@@ -1341,50 +1319,122 @@ void ForwardPropagation::set_cuda_graph(bool enabled)
 
 void ForwardPropagation::reset_cuda_graph() noexcept
 {
-    inference_graph_exec.reset();
-    captured_input_pointers.clear();
-    cuda_graph_warmup_calls = 0;
-    inference_graph_workspace_requirements = {};
+    graph_exec.reset();
+    captured_inputs.clear();
+    captured_versions = {};
+    graph_warmed_up = false;
+    graph_requirements = {};
 }
 
-void ForwardPropagation::prepare_cuda_graph_workspaces()
+const char* ForwardPropagation::get_cuda_graph_status() const noexcept
 {
-    for(size_t i = 0; i < inference_graph_workspaces.size(); ++i)
-    {
-        Buffer& buffer = inference_graph_workspaces[i];
-        const Index growth = inference_graph_workspace_requirements[i] - buffer.byte_size();
+    if (!use_cuda_graph) return "off";
+    if (cuda_graph_failed) return "failed";
+    return graph_exec ? "captured" : "warming";
+}
 
-        if(growth <= 0) continue;
-
-        buffer.grow_to(inference_graph_workspace_requirements[i]);
-
-        memory_debug::record("forward.graph_workspace",
-                             device::graph_workspace_labels[i],
-                             growth,
-                             format("batch={}", batch_size));
-    }
+Index ForwardPropagation::get_cuda_graph_workspace_bytes() const noexcept
+{
+    Index bytes = 0;
+    for (const Buffer& buffer : graph_workspaces) bytes += buffer.byte_size();
+    return bytes;
 }
 
 bool ForwardPropagation::cuda_graph_workspaces_need_growth() const noexcept
 {
-    for (size_t i = 0; i < inference_graph_workspaces.size(); ++i)
-        if (inference_graph_workspace_requirements[i]
-            > inference_graph_workspaces[i].byte_size())
-            return true;
-
+    for (size_t i = 0; i < graph_workspaces.size(); ++i)
+        if (graph_requirements[i] > graph_workspaces[i].byte_size()) return true;
     return false;
 }
 
-device::GraphWorkspaceViews 
-ForwardPropagation::get_cuda_graph_workspace_views() const noexcept
+#ifdef OPENNN_HAS_CUDA
+
+void ForwardPropagation::run_resident(const vector<TensorView>& gpu_inputs)
+{
+    // Folded normalization and packed recurrent weights depend on these versions.
+    if (graph_exec && captured_versions != array<uint64_t, 2>{get_parameters_version(), get_states_version()})
+        graph_exec.reset();
+
+    // Host staging synchronizes the stream and must run outside capture.
+    if (!graph_exec && use_cuda_graph && !cuda_graph_failed && ranges::all_of(gpu_inputs, &TensorView::is_cuda))
+        return warm_up_and_capture(gpu_inputs);
+
+    const auto same_view = [](const TensorView& a, const TensorView& b)
+    {
+        return a.get_data() == b.get_data() && a.get_type() == b.get_type()
+            && a.get_device() == b.get_device() && a.get_shape() == b.get_shape();
+    };
+
+    // A one-off input can run eagerly without discarding the usual graph.
+    if (!graph_exec || !ranges::equal(gpu_inputs, captured_inputs, same_view))
+        return network->forward_propagate(gpu_inputs, *this, ForwardPropagationMode::Inference);
+
+    PROFILE_SCOPE_HOST("inference:graph_launch");
+    // The copy from this pinned slot is already part of the graph.
+    if (position_pinned) *position_pinned.as<int>() = int(past_length);
+    device::launch_graph(graph_exec, device::get_compute_stream());
+}
+
+void ForwardPropagation::warm_up_and_capture(const vector<TensorView>& gpu_inputs)
+{
+    const auto run = [&] { network->forward_propagate(gpu_inputs, *this, ForwardPropagationMode::Inference); };
+    {
+        device::CudaGraphWorkspaceScope measure(graph_requirements);
+        run();
+    }
+    if (!exchange(graph_warmed_up, true)) return;
+
+    const auto restore_profiler = profiler::pause();
+    // Release the warmup buffers before allocating stable ones to avoid doubling peak memory.
+    release_thread_workspaces();
+    const auto views = prepare_cuda_graph_workspaces();
+    const DeviceStream stream = device::get_compute_stream();
+    try
+    {
+        device::synchronize(stream);
+        device::CudaAllocationGrowthGuard guard(true);
+        device::CudaGraphWorkspaceScope stable(graph_requirements, &views);
+
+        // Let vendor libraries initialize on these exact addresses outside capture.
+        run();
+        device::synchronize(stream);
+        device::capture_graph(graph_exec, stream, run);
+        captured_inputs = gpu_inputs;
+        captured_versions = {get_parameters_version(), get_states_version()};
+    }
+    catch (const exception& error)
+    {
+        // Keep the larger requirements and retry on the next call.
+        graph_exec.reset();
+        if (cuda_graph_workspaces_need_growth()) return;
+
+        reset_cuda_graph();
+        cuda_graph_failed = true;
+        logging::warning() << "Network::calculate_outputs_resident: cuda graph capture "
+                           "unavailable (" << error.what() << "); continuing eager.\n";
+        return;
+    }
+    release_thread_workspaces();
+}
+
+device::GraphWorkspaceViews ForwardPropagation::prepare_cuda_graph_workspaces()
 {
     device::GraphWorkspaceViews views{};
-
     for (size_t i = 0; i < views.size(); ++i)
-        views[i] = {inference_graph_workspaces[i].data(),
-                    inference_graph_workspaces[i].byte_size()};
-
+    {
+        Buffer& buffer = graph_workspaces[i];
+        const Index growth = graph_requirements[i] - buffer.byte_size();
+        if (growth > 0)
+        {
+            buffer.grow_to(graph_requirements[i]);
+            memory_debug::record("forward.graph_workspace", device::graph_workspace_labels[i],
+                                 growth, format("batch={}", batch_size));
+        }
+        views[i] = {buffer.data(), buffer.byte_size()};
+    }
     return views;
 }
+
+#endif
 
 }

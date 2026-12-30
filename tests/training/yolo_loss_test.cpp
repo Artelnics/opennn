@@ -13,7 +13,9 @@
 #include "opennn/network/layers/concatenation_layer.h"
 #include "opennn/network/layers/non_max_suppression_layer.h"
 #include "opennn/network/network.h"
+#include "opennn/dataset/batch.h"
 #include "opennn/training/loss.h"
+#include "opennn/training/training_context.h"
 
 #include "tests/common/test_helpers.h"
 
@@ -327,6 +329,54 @@ TEST(YoloLoss, V8UsesDetectionContractWithGenericDataset)
     }
 }
 
+// At logit 20 a sigmoid rounds to 1 in FP32, where a probability gradient times p(1 - p)
+// is 0: a background objectness, or a v8 absent class, that sure of itself must still get
+// its logit gradient p - 0.
+TEST(YoloLoss, SaturatedWrongPredictionKeepsItsGradient)
+{
+    constexpr Index grid = 2;
+
+    for (Device backend : {Device::CPU, Device::CUDA})
+    {
+        if (backend == Device::CUDA && !device::has_cuda_device()) continue;
+        Configuration::instance().set(backend, Type::FP32);
+
+        for (const bool v8 : {false, true})
+        {
+            SCOPED_TRACE(string(v8 ? "DetectionV8" : "Detection") + (backend == Device::CUDA ? " CUDA" : " CPU"));
+
+            const Index channels = v8 ? 5 : 6;
+            const Index targets = v8 ? 5 : grid * grid * channels;
+            TabularDataset dataset(2, Shape{grid, grid, 3}, Shape{targets});
+            dataset.set_data(MatrixR::Zero(2, grid * grid * 3 + targets));
+            dataset.set_sample_roles(SampleRole::Training);
+
+            Network network;
+            network.add_layer(make_unique<Convolutional>(Shape{grid, grid, 3}, Shape{1, 1, 3, channels},
+                                                         "Identity", Shape{1, 1}, "Same", BatchNormalization::No,
+                                                         "logits"));
+            if (v8)
+                network.add_layer(make_unique<DetectionV8>(Shape{grid, grid, channels}, "detection"));
+            else
+                network.add_layer(make_unique<Detection>(Shape{grid, grid, channels},
+                                                         vector<std::array<float, 2>>{{0.5f, 0.5f}}, "detection"));
+            network.compile();
+
+            // Zero inputs leave every logit at its bias.
+            network.get_parameters_map().setConstant(20.0f);
+            if (backend == Device::CUDA) network.copy_parameters_device();
+
+            Loss loss(&network, &dataset);
+            loss.set_error(Loss::Error::Yolo);
+            loss.set_regularization(Loss::Regularization::NoRegularization);
+
+            EXPECT_GT(calculate_gradient(loss).cwiseAbs().maxCoeff(), 0.1f);
+        }
+    }
+
+    Configuration::instance().set(Device::CPU, Type::FP32);
+}
+
 TEST(YoloLoss, V8WithObjectGradientMatchesNumericalGradient)
 {
 
@@ -476,4 +526,69 @@ TEST(YoloLoss, V8DFLGradientMatchesNumerical)
     const VectorR numerical_gradient = calculate_numerical_gradient(loss_fn);
 
     EXPECT_LT((gradient - numerical_gradient).array().abs().maxCoeff(), 0.5f);
+}
+
+// The deltas pass reports the error of the assignment it differentiates, which must be
+// the error pass's to the bit.
+TEST(YoloLoss, V8FusedPassMatchesErrorPass)
+{
+    constexpr Index grid = 4;
+    constexpr Index classes = 2;
+    constexpr Index samples = 2;
+    constexpr Index max_gt_boxes = 3;
+    constexpr Index inputs = grid * grid * 3;
+
+    for (Device backend : {Device::CPU, Device::CUDA})
+    {
+        if (backend == Device::CUDA && !device::has_cuda_device()) continue;
+        Configuration::instance().set(backend, Type::FP32);
+
+        for (const Index bins : {Index(1), Index(4)})
+        {
+            SCOPED_TRACE(string(backend == Device::CUDA ? "CUDA" : "CPU") + " bins " + to_string(bins));
+            const Index channels = 4 * bins + classes;
+
+            TabularDataset dataset(samples, Shape{grid, grid, 3}, Shape{max_gt_boxes * 5});
+            MatrixR data = MatrixR::Random(samples, inputs + max_gt_boxes * 5);
+            data.rightCols(max_gt_boxes * 5)
+                << 0.30f, 0.30f, 0.50f, 0.40f, 1.0f, 0.70f, 0.60f, 0.40f, 0.50f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                   0.50f, 0.50f, 0.90f, 0.90f, 2.0f, 0.40f, 0.40f, 0.30f, 0.30f, 1.0f, 0.60f, 0.70f, 0.40f, 0.30f, 1.0f;
+            dataset.set_data(data);
+            dataset.set_sample_roles(SampleRole::Training);
+
+            Network network;
+            network.add_layer(make_unique<Convolutional>(Shape{grid, grid, 3}, Shape{1, 1, 3, channels},
+                                                         "Identity", Shape{1, 1}, "Same", BatchNormalization::No,
+                                                         "logits"));
+            network.add_layer(make_unique<DetectionV8>(Shape{grid, grid, channels}, bins, "detection"));
+            network.compile();
+            network.set_parameters_random();
+            if (backend == Device::CUDA) network.copy_parameters_device();
+
+            Loss loss(&network, &dataset);
+            loss.set_error(Loss::Error::Yolo);
+            loss.set_regularization(Loss::Regularization::NoRegularization);
+
+            Batch batch(samples, &dataset, network.get_config());
+            batch.fill(dataset.get_sample_indices("Training"), dataset.get_feature_selection());
+#ifdef OPENNN_HAS_CUDA
+            if (backend == Device::CUDA)
+            {
+                batch.upload_to_device_batch_async(batch, device::get_compute_stream());
+                batch.wait_h2d_on_compute_stream();
+            }
+#endif
+            TrainingContext context(samples, loss);
+            network.forward_propagate(batch.get_inputs(), context.forward, ForwardPropagationMode::Training);
+
+            const float error = loss.evaluate(batch, context.forward).error;
+            const auto result = loss.back_propagate(batch, context.forward, context.backward);
+
+            EXPECT_TRUE(std::isfinite(error));
+            EXPECT_GT(error, 0.0f);
+            EXPECT_EQ(result.error, error);
+        }
+    }
+
+    Configuration::instance().set(Device::CPU, Type::FP32);
 }

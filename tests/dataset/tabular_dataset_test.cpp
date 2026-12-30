@@ -46,6 +46,30 @@ TEST(TabularDataset, DimensionsConstructor)
     EXPECT_EQ(dataset.get_variables_number("Target"), 1);
 }
 
+TEST(TabularDataset, TemporalCorrelationsKeepLagDirectionAndSkipUnusedColumns)
+{
+    TabularDataset dataset(6, {2}, {1});
+    dataset.set_display(false);
+    dataset.set_variable_role(1, VariableRole::None);
+    MatrixR data(6, 3);
+    data << 2, 0, 7,
+            4, 0, 2,
+            9, 0, 4,
+            5, 0, 9,
+            8, 0, 5,
+            7, 0, 8;
+    dataset.set_data(data);
+
+    const MatrixR self = dataset.calculate_autocorrelations(2);
+    const Tensor3 cross = dataset.calculate_cross_correlations(2);
+    ASSERT_EQ(self.rows(), 2);
+    ASSERT_EQ(cross.dimension(0), 2);
+    EXPECT_FLOAT_EQ(cross(0, 1, 1), 1.0f);
+    EXPECT_LT(cross(1, 0, 1), 0.9f);
+    EXPECT_FLOAT_EQ(cross(0, 0, 1), self(0, 1));
+    EXPECT_FLOAT_EQ(cross(1, 1, 1), self(1, 1));
+}
+
 TEST(TabularDataset, SetResetsPreviousRolesAndScalers)
 {
     TabularDataset dataset(4, {1}, {1});
@@ -1146,6 +1170,15 @@ TEST(TabularDataset, BinaryFileStorageStreamsCsvToCache)
 
         EXPECT_EQ(dataset.get_variable_type(2), VariableType::Binary);
 
+        dataset.set_variable_indices({0, 1}, {2});
+        MatrixR expected(4, 2);
+        expected << 1, 10, 2, 20, 3, 30, 4, 40;
+        EXPECT_EQ(dataset.get_feature_data("Input"), expected);
+        EXPECT_EQ(dataset.get_variable_data(1), expected.col(1));
+        EXPECT_EQ(dataset.get_variable_data(0, {3, 1}), (VectorR(2) << 4, 2).finished());
+        EXPECT_EQ(dataset.get_data_from_indices({2, 0}, {1, 0}), (MatrixR(2, 2) << 30, 3, 10, 1).finished());
+        EXPECT_EQ(dataset.get_data().size(), 0);
+
         vector<float> inputs(4);
         dataset.fill_inputs({0, 2}, {0, 1}, inputs.data(), FillMode::Inference);
 
@@ -1205,6 +1238,7 @@ TEST(TabularDataset, RefittingTargetScalingKeepsTheFittedInputStatistics)
         EXPECT_FLOAT_EQ(value, 0.5f);
         dataset.fill_inputs({2}, {0}, &value, FillMode::Inference);
         EXPECT_FLOAT_EQ(value, 20.0f);
+        EXPECT_FLOAT_EQ(dataset.get_data("Validation", "Input")(0, 0), 100.0f);
 
         // Both storage modes refit on every training row: x in [0, 100].
         dataset.clear_training_scaling();
@@ -1324,6 +1358,7 @@ TEST(TabularDataset, AppendCsvAddsRowsAndKeepsExistingRoles)
     EXPECT_EQ(dataset.append_csv(batch_path), 3);
 
     ASSERT_EQ(dataset.get_samples_number(), 9);
+    EXPECT_EQ(dataset.get_missing_values_number(), 1);
     EXPECT_EQ(dataset.get_data().cols(), columns);
     EXPECT_TRUE(dataset.get_data().topRows(6).isApprox(before, 0.0f));
 
@@ -1356,10 +1391,11 @@ TEST(TabularDataset, AppendCsvVerifiesTheRowsOfAGrownFile)
     const string grown_path = "temp_append_grown.csv";
     const string rewritten_path = "temp_append_rewritten.csv";
 
-    create_temp_csv_file(base_path, plant_csv);
-    create_temp_csv_file(grown_path, plant_csv + "70,A,7.5,700\n" "80,B,8.5,800\n");
+    const string base = plant_csv + "70,A,NA,700\n";
+    create_temp_csv_file(base_path, base);
+    create_temp_csv_file(grown_path, base + "80,B,NA,NA\n");
 
-    string rewritten = plant_csv + "70,A,7.5,700\n";
+    string rewritten = base;
     rewritten.replace(rewritten.find("4.5"), 3, "4.6");
     create_temp_csv_file(rewritten_path, rewritten);
 
@@ -1367,17 +1403,20 @@ TEST(TabularDataset, AppendCsvVerifiesTheRowsOfAGrownFile)
     read_plant_csv(dataset, base_path);
     set_plant_roles(dataset);
 
-    EXPECT_THROW(dataset.append_csv(rewritten_path, 6), runtime_error);
-    EXPECT_EQ(dataset.get_samples_number(), 6);
+    EXPECT_THROW(dataset.append_csv(rewritten_path, 7), runtime_error);
+    EXPECT_EQ(dataset.get_samples_number(), 7);
+    EXPECT_EQ(dataset.get_missing_values_number(), 1);
 
-    EXPECT_EQ(dataset.append_csv(grown_path, 6), 2);
+    EXPECT_EQ(dataset.append_csv(grown_path, 7), 1);
     EXPECT_EQ(dataset.get_samples_number(), 8);
+    EXPECT_EQ(dataset.get_missing_values_number(), 3);
     EXPECT_EQ(dataset.get_sample_roles()[1], SampleRole::Testing);
     EXPECT_FLOAT_EQ(dataset.get_data()(7, dataset.get_feature_indices(Index(0))[0]), 80.0f);
 
     // Nothing new: the file holds only the rows already loaded.
     EXPECT_EQ(dataset.append_csv(grown_path, 8), 0);
     EXPECT_EQ(dataset.get_samples_number(), 8);
+    EXPECT_EQ(dataset.get_missing_values_number(), 3);
 
     remove(base_path.c_str());
     remove(grown_path.c_str());

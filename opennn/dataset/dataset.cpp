@@ -31,27 +31,25 @@ vector<Index> filter_indices(const vector<Item>& items, Index reserve_size, Pred
 }
 
 template<typename Predicate>
-vector<Index> collect_feature_indices(const vector<Variable>& variables, Index count, Predicate include)
+vector<Index> collect_feature_indices(const vector<Variable>& variables, Predicate include)
 {
-    vector<Index> indices(count);
+    Index count = 0;
+    for (const Variable& variable : variables)
+        if (include(variable)) count += variable.get_feature_count();
 
-    Index feature_index = 0;
-    Index output_index = 0;
-
+    vector<Index> indices(size_t(count), 0);
+    auto output = indices.begin();
+    Index first = 0;
     for (const Variable& variable : variables)
     {
-        const Index features = variable.get_feature_count();
-
-        if (!include(variable))
+        const Index width = variable.get_feature_count();
+        if (include(variable))
         {
-            feature_index += features;
-            continue;
+            iota(output, output + width, first);
+            output += width;
         }
-
-        for (Index j = 0; j < features; ++j)
-            indices[output_index++] = feature_index++;
+        first += width;
     }
-
     return indices;
 }
 
@@ -65,9 +63,10 @@ vector<Index> Dataset::get_sample_indices(SampleRole role_type) const
 
 vector<Index> Dataset::get_augmented_sample_indices() const
 {
-    const vector<Index> training_indices = get_sample_indices(SampleRole::Training);
-    const Index samples_number = get_samples_number();
+    vector<Index> training_indices = get_sample_indices(SampleRole::Training);
     const Index copies_number = 1 + get_augmentation_factor();
+    if (copies_number == 1) return training_indices;
+    const Index samples_number = get_samples_number();
 
     vector<Index> indices;
     indices.reserve(training_indices.size() * size_t(copies_number));
@@ -160,8 +159,16 @@ void Dataset::record_memory(const string& stage) const
 
 }
 
+static void check_indices(span<const Index> indices, Index count, string_view kind)
+{
+    for (const Index i : indices)
+        throw_if(i < 0 || i >= count, "Dataset: {} index {} is outside [0, {}).", kind, i, count);
+}
+
 void Dataset::set_fold_split(const vector<Index>& training, const vector<Index>& validation)
 {
+    check_indices(training, ssize(sample_roles), "sample");
+    check_indices(validation, ssize(sample_roles), "sample");
     on_sample_roles_changed();
     fold_split_roles = sample_roles;
     vector<SampleRole>& roles = *fold_split_roles;
@@ -243,7 +250,7 @@ void Dataset::set_storage_mode(const string& new_storage_mode)
     set_storage_mode(storage_mode_map().from_string(new_storage_mode));
 }
 
-void Dataset::set_data(const MatrixR& new_data)
+void Dataset::prepare_data_update(const MatrixR& new_data)
 {
     throw_if(new_data.rows() != get_samples_number(),
              "Rows number is not equal to samples number");
@@ -251,18 +258,18 @@ void Dataset::set_data(const MatrixR& new_data)
              "Columns number is not equal to variables number");
 
     invalidate_data();
+}
+
+void Dataset::set_data(const MatrixR& new_data)
+{
+    prepare_data_update(new_data);
     data = new_data;
     set_storage_mode(StorageMode::Matrix);
 }
 
 void Dataset::set_data(MatrixR&& new_data)
 {
-    throw_if(new_data.rows() != get_samples_number(),
-             "Rows number is not equal to samples number");
-    throw_if(new_data.cols() != get_features_number(),
-             "Columns number is not equal to variables number");
-
-    invalidate_data();
+    prepare_data_update(new_data);
     data = std::move(new_data);
     set_storage_mode(StorageMode::Matrix);
 }
@@ -334,64 +341,53 @@ void Dataset::upload_device_matrix(const MatrixR& matrix)
     device::synchronize(stream);
 }
 
-void Dataset::set_sample_roles(SampleRole role_type)
+static bool is_used(SampleRole role)
 {
-    on_sample_roles_changed();
-    const bool used_samples_changed = ranges::any_of(sample_roles,
-        [role_type](SampleRole role)
-        {
-            return (role == SampleRole::None) != (role_type == SampleRole::None);
-        });
-    ranges::fill(sample_roles, role_type);
-    if (used_samples_changed) on_used_samples_changed();
+    return role != SampleRole::None;
 }
 
-void Dataset::set_sample_role(const Index index, SampleRole new_role)
+void Dataset::set_sample_roles(SampleRole role)
 {
-    throw_if(index < 0 || index >= ssize(sample_roles),
-             "Dataset::set_sample_role: sample index {} is out of range for {} samples.",
-             index, ssize(sample_roles));
-
     on_sample_roles_changed();
-    const bool used_samples_changed = (sample_roles[index] == SampleRole::None)
-                                   != (new_role == SampleRole::None);
-    sample_roles[index] = new_role;
-    if (used_samples_changed) on_used_samples_changed();
+    const bool changed = ranges::find(sample_roles, !is_used(role), is_used) != sample_roles.end();
+    ranges::fill(sample_roles, role);
+    if (changed) on_used_samples_changed();
 }
 
-void Dataset::set_sample_roles(const vector<string>& new_roles)
+void Dataset::set_sample_role(Index index, SampleRole role)
 {
-    throw_if(ssize(new_roles) != ssize(sample_roles),
-             "Dataset::set_sample_roles: {} roles given for {} samples.",
-             ssize(new_roles), ssize(sample_roles));
+    assign_sample_roles({&index, 1}, role);
+}
 
+void Dataset::set_sample_roles(const vector<Index>& indices, SampleRole role)
+{
+    assign_sample_roles(indices, role);
+}
+
+void Dataset::assign_sample_roles(span<const Index> indices, SampleRole role)
+{
+    check_indices(indices, ssize(sample_roles), "sample");
     on_sample_roles_changed();
-    bool used_samples_changed = false;
-    for (Index i = 0; i < ssize(new_roles); ++i)
+    bool changed = false;
+    for (const Index i : indices)
     {
-        const SampleRole new_role = string_to_sample_role(new_roles[size_t(i)]);
-        used_samples_changed |= (sample_roles[i] == SampleRole::None)
-                              != (new_role == SampleRole::None);
-        sample_roles[i] = new_role;
+        changed |= is_used(sample_roles[i]) != is_used(role);
+        sample_roles[i] = role;
     }
-    if (used_samples_changed) on_used_samples_changed();
+    if (changed) on_used_samples_changed();
 }
 
-void Dataset::set_sample_roles(const vector<Index>& indices, SampleRole role_type)
+void Dataset::set_sample_roles(const vector<string>& names)
 {
-    on_sample_roles_changed();
-    bool used_samples_changed = false;
-    for (const auto& i : indices)
-    {
-        throw_if(i < 0 || i >= ssize(sample_roles),
-                 "Dataset::set_sample_roles: sample index {} is out of range for {} samples.",
-                 i, ssize(sample_roles));
+    throw_if(names.size() != sample_roles.size(),
+             "Dataset::set_sample_roles: {} roles given for {} samples.", names.size(), sample_roles.size());
 
-        used_samples_changed |= (sample_roles[i] == SampleRole::None)
-                              != (role_type == SampleRole::None);
-        sample_roles[i] = role_type;
-    }
-    if (used_samples_changed) on_used_samples_changed();
+    vector<SampleRole> roles(names.size());
+    ranges::transform(names, roles.begin(), string_to_sample_role);
+    const bool changed = !ranges::equal(sample_roles, roles, ranges::equal_to{}, is_used, is_used);
+    on_sample_roles_changed();
+    ranges::copy(roles, sample_roles.begin());
+    if (changed) on_used_samples_changed();
 }
 
 VectorI Dataset::filter_data(const VectorR& minimums, const VectorR& maximums)
@@ -483,31 +479,9 @@ void Dataset::split_samples_sequential(const float training_ratio,
 
 void Dataset::set_default_variable_roles()
 {
-    const Index variables_number = variables.size();
-
-    if (variables_number == 0)
-        return;
-
-    if (variables_number == 1)
-    {
-        variables[0].set_role("None");
-        return;
-    }
-
-    set_variable_roles(VariableRole::Input);
-
-    for (Index i = variables_number - 1; i >= 0; i--)
-    {
-        Variable& variable = variables[i];
-
-        if (is_one_of(variable.type, VariableType::Constant, VariableType::DateTime))
-            variable.set_role("None");
-        else
-        {
-            variable.set_role("Target");
-            break;
-        }
-    }
+    set_variable_roles(variables.size() > 1 ? VariableRole::Input : VariableRole::None);
+    const auto last_input = ranges::find(variables | views::reverse, VariableRole::Input, &Variable::role);
+    if (last_input != variables.rend()) last_input->role = VariableRole::Target;
 }
 
 void Dataset::set_default_variable_names()
@@ -550,7 +524,7 @@ void Dataset::set_shape(VariableRole role, const Shape& new_shape)
 
 vector<Index> Dataset::get_feature_indices(VariableRole role_type) const
 {
-    return collect_feature_indices(variables, get_features_number(role_type),
+    return collect_feature_indices(variables,
         [role_type](const Variable& variable) { return role_applies_to(variable.role, role_type); });
 }
 
@@ -624,11 +598,7 @@ Index Dataset::get_features_number(VariableRole role_type) const
 
 vector<Index> Dataset::get_used_feature_indices() const
 {
-    return collect_feature_indices(variables,
-        get_features_number() - get_features_number(VariableRole::None)
-                              - get_features_number(VariableRole::Time)
-                              - get_features_number(VariableRole::Evaluation),
-        [](const Variable& variable) { return variable.is_used(); });
+    return collect_feature_indices(variables, [](const Variable& v) { return v.is_used(); });
 }
 
 void Dataset::set_variable_roles(const vector<string>& new_variables_roles)
@@ -645,16 +615,20 @@ void Dataset::set_variable_roles(const vector<string>& new_variables_roles)
 }
 
 void Dataset::set_variable_indices(const vector<Index>& input_variables,
-                                       const vector<Index>& target_variables)
+                                   const vector<Index>& target_variables)
 {
+    check_indices(input_variables, ssize(variables), "variable");
+    check_indices(target_variables, ssize(variables), "variable");
     set_variable_roles(VariableRole::None);
 
     for (const Index index : input_variables)
-        set_variable_role(index, VariableRole::Input);
+        variables[index].role = VariableRole::Input;
 
     for (const Index index : target_variables)
-        set_variable_role(index, variables[index].role == VariableRole::Input
-            ? VariableRole::InputTarget : VariableRole::Target);
+    {
+        auto& role = variables[index].role;
+        role = role_applies_to(role, VariableRole::Input) ? VariableRole::InputTarget : VariableRole::Target;
+    }
 
     resize_input_shape(get_features_number(VariableRole::Input));
     resize_target_shape(get_features_number(VariableRole::Target));
@@ -1001,92 +975,65 @@ void Dataset::read_data_file_preview(const vector<string_view>& all_lines, char 
 // wrong separator: Excel quotes only the fields that hold the separator itself.
 // Another delimiter on every line checked, the first included, is: "1,5;2,5"
 // read with commas.
-void Dataset::check_separators(const vector<string_view>& lines, const filesystem::path& path) const
+static char conflicting_separator(string_view line, char expected, string_view alternatives)
 {
-    const string separator_string = get_separator_string();
-    const char expected_character = separator_string.empty() ? ',' : separator_string.front();
-
-    const auto is_foreign_delimiter = [this](const Separator candidate, const string& text)
+    bool quoted = false, found = false, foreign = false;
+    char conflict = '\0';
+    for (size_t i = 0; i < line.size(); ++i)
     {
-        return candidate != separator && candidate != Separator::Space && !text.empty();
-    };
+        const char c = line[i];
+        if (c == '"') quoted = !quoted;
+        if (quoted) continue;
+        if (c == expected) found = true;
+        if (alternatives.find(c) == string_view::npos) continue;
 
-    string delimiter_characters;
-
-    for (const auto& [sep, str, name] : separator_map)
-        if (is_foreign_delimiter(sep, str))
-            delimiter_characters.push_back(str.front());
-
-    constexpr size_t maximum_lines_to_check = 100;
-    const size_t lines_number = lines.size();
-    const size_t lines_to_check = min(maximum_lines_to_check, lines_number);
-
-    size_t lines_with_conflict = 0;
-    char conflicting_character = '\0';
-
-    for (size_t checked = 0; checked < lines_to_check; ++checked)
-    {
-        const string_view line = lines[checked * lines_number / lines_to_check];
-
-        bool inside_quotes = false;
-        bool expected_found = false;
-        bool decimal_comma_found = false;
-        char conflict = '\0';
-
-        for (size_t i = 0; i < line.size(); ++i)
-        {
-            const char character = line[i];
-
-            if (character == '"')
-            {
-                inside_quotes = !inside_quotes;
-                continue;
-            }
-
-            if (inside_quotes) continue;
-
-            if (character == expected_character)
-            {
-                expected_found = true;
-                continue;
-            }
-
-            if (delimiter_characters.find(character) == string::npos) continue;
-
-            const bool between_digits = character == ',' && i > 0 && i + 1 < line.size()
-                && isdigit(static_cast<unsigned char>(line[i - 1]))
-                && isdigit(static_cast<unsigned char>(line[i + 1]));
-
-            if (between_digits)
-                decimal_comma_found = true;
-            else if (conflict == '\0')
-                conflict = character;
-        }
-
-        throw_if(!expected_found && (conflict != '\0' || decimal_comma_found),
-                 "Separator '{}' not found in line {}.\n",
-                 separator_string, line);
-
-        if (conflict != '\0' && lines_with_conflict++ == 0)
-            conflicting_character = conflict;
+        // A decimal comma can explain a missing delimiter, but is no conflict on its own.
+        foreign = true;
+        if (c == ',' && i > 0 && i + 1 < line.size()
+            && isdigit(static_cast<unsigned char>(line[i - 1]))
+            && isdigit(static_cast<unsigned char>(line[i + 1]))) continue;
+        if (!conflict) conflict = c;
     }
-
-    if (lines_to_check == 0 || lines_with_conflict < lines_to_check) return;
-
-    string_view conflicting_name;
-
-    for (const auto& [sep, str, name] : separator_map)
-        if (is_foreign_delimiter(sep, str) && str.front() == conflicting_character)
-            conflicting_name = name;
-
-    throw runtime_error(format("Found {} ('{}') in data file {}, but separator is {} ('{}').",
-                               conflicting_name, conflicting_character, path.string(),
-                               get_separator_name(), separator_string));
+    throw_if(!found && foreign, "Separator '{}' not found in line {}.\n", expected, line);
+    return conflict;
 }
 
-void Dataset::fill_inputs(const vector<Index>&, const vector<Index>&, float*, FillMode, ColumnContiguity) const
+void Dataset::check_separators(const vector<string_view>& lines, const filesystem::path& path) const
 {
-    throw runtime_error("Dataset::fill_inputs must be implemented by a concrete dataset.");
+    const string delimiter = get_separator_string();
+    const char expected = delimiter.empty() ? ',' : delimiter.front();
+    string alternatives;
+    for (const auto& [sep, str, name] : separator_map)
+        if (sep != separator && sep != Separator::Space) alternatives += str;
+
+    const size_t count = min<size_t>(100, lines.size());
+    size_t conflicts = 0;
+    char first = '\0';
+    for (size_t i = 0; i < count; ++i)
+    {
+        const char conflict = conflicting_separator(lines[i * lines.size() / count], expected, alternatives);
+        if (conflict && conflicts++ == 0) first = conflict;
+    }
+
+    if (!first || conflicts < count) return;
+    for (const auto& [sep, str, name] : separator_map)
+        if (str.front() == first)
+            throw runtime_error(format("Found {} ('{}') in data file {}, but separator is {} ('{}').",
+                                       name, first, path.string(), get_separator_name(), delimiter));
+}
+
+void Dataset::fill_matrix(const vector<Index>& samples, const vector<Index>& features,
+                          float* output, ColumnContiguity contiguity) const
+{
+    if (samples.empty() || features.empty()) return;
+    throw_if(data.size() == 0 || !output, "Dataset: filling a matrix requires data and an output buffer.");
+    fill_tensor_data(data, samples, features, span<float>(output, samples.size() * features.size()), contiguity);
+}
+
+void Dataset::fill_inputs(const vector<Index>& samples, const vector<Index>& features,
+                          float* output, FillMode, ColumnContiguity contiguity) const
+{
+    fill_matrix(samples, features, output, contiguity);
 }
 
 void Dataset::fill_decoder(const vector<Index>&, const vector<Index>&, float*, FillMode, ColumnContiguity) const
@@ -1094,9 +1041,10 @@ void Dataset::fill_decoder(const vector<Index>&, const vector<Index>&, float*, F
     throw runtime_error("Dataset::fill_decoder must be implemented by a concrete dataset.");
 }
 
-void Dataset::fill_targets(const vector<Index>&, const vector<Index>&, float*, FillMode, ColumnContiguity) const
+void Dataset::fill_targets(const vector<Index>& samples, const vector<Index>& features,
+                           float* output, FillMode, ColumnContiguity contiguity) const
 {
-    throw runtime_error("Dataset::fill_targets must be implemented by a concrete dataset.");
+    fill_matrix(samples, features, output, contiguity);
 }
 
 pair<Index, Index> Dataset::count_binary_targets(const string& sample_role) const
@@ -1105,8 +1053,11 @@ pair<Index, Index> Dataset::count_binary_targets(const string& sample_role) cons
     if (sample_indices.empty()) sample_indices = get_used_sample_indices();
     if (sample_indices.empty()) return {0, 0};
 
+    const auto features = get_feature_indices(VariableRole::Target);
+    throw_if(features.size() != 1 || target_shape.size() != 1,
+             "Dataset::count_binary_targets requires one target value per sample.");
     vector<float> targets(sample_indices.size());
-    fill_targets(sample_indices, get_feature_indices(VariableRole::Target), targets.data(), FillMode::Inference);
+    fill_targets(sample_indices, features, targets.data(), FillMode::Inference);
 
     Index negatives = 0;
     Index positives = 0;
@@ -1131,7 +1082,9 @@ void Dataset::fill_batch(Batch& batch,
 {
     if (can_device_gather(batch, features))
     {
-        start_device_gather(batch, sample_indices, features);
+        auto& gather = start_device_gather(batch, sample_indices, features);
+        gather.input_window = {};
+        gather.target_window = {};
         return;
     }
 
@@ -1141,8 +1094,9 @@ void Dataset::fill_batch(Batch& batch,
 bool Dataset::can_device_gather(const Batch& batch,
                                 const FeatureSelection& features) const
 {
-    return batch.uses_cuda() && is_device_resident() && batch.decoder.shape.empty()
-        && is_contiguous(features.inputs) && is_contiguous(features.targets);
+    return batch.uses_cuda() && batch.gather_indices_host && is_device_resident() && batch.decoder.shape.empty()
+        && resolve_column_contiguity(batch.input.column_contiguity, features.inputs)
+        && resolve_column_contiguity(batch.target.column_contiguity, features.targets);
 }
 
 DeviceGather& Dataset::start_device_gather(Batch& batch,
@@ -1161,8 +1115,15 @@ DeviceGather& Dataset::start_device_gather(Batch& batch,
         throw_if(row < 0 || row >= rows, "Resident batch sample index {} is outside the dataset.", row);
         return int(row);
     });
-    gather.input_col_offset = features.inputs.empty() ? 0 : features.inputs.front();
-    gather.target_col_offset = features.targets.empty() ? 0 : features.targets.front();
+    const auto offset = [this](const vector<Index>& columns) -> Index
+    {
+        if (columns.empty()) return 0;
+        throw_if(columns.front() < 0 || columns.back() >= device_data_columns,
+                 "Selected columns exceed the resident matrix.");
+        return columns.front();
+    };
+    gather.input_col_offset = offset(features.inputs);
+    gather.target_col_offset = offset(features.targets);
 
     return gather;
 }
@@ -1173,38 +1134,15 @@ void Dataset::fill_batch_host(Batch& batch,
                               FillMode mode) const
 {
     throw_if(ssize(sample_indices) != batch.batch_size, "fill_batch sample count does not match the batch size.");
-    const vector<Index>& input_indices = features.inputs;
-    const vector<Index>& decoder_indices = features.decoder;
-    const vector<Index>& target_indices = features.targets;
-
-    const bool on_gpu = batch.uses_cuda();
-
     batch.device_gather.reset();
 
-    float* const input_buffer = on_gpu
-        ? batch.input.host.as<float>()
-        : batch.input.buffer.as<float>();
-    float* const decoder_buffer = on_gpu
-        ? batch.decoder.host.as<float>()
-        : batch.decoder.buffer.as<float>();
-    float* const target_buffer = on_gpu
-        ? batch.target.host.as<float>()
-        : batch.target.buffer.as<float>();
+    const bool cuda = batch.uses_cuda();
+    const auto output = [cuda](BatchSlot& slot) { return cuda ? slot.host.as<float>() : slot.buffer.as<float>(); };
 
-    if (batch.input.column_contiguity == ColumnContiguity::Unknown && !input_indices.empty())
-        batch.input.column_contiguity = classify_column_contiguity(input_indices);
-    if (batch.decoder.column_contiguity == ColumnContiguity::Unknown && !decoder_indices.empty())
-        batch.decoder.column_contiguity = classify_column_contiguity(decoder_indices);
-    if (batch.target.column_contiguity == ColumnContiguity::Unknown && !target_indices.empty())
-        batch.target.column_contiguity = classify_column_contiguity(target_indices);
-
-    fill_inputs(sample_indices, input_indices, input_buffer, mode, batch.input.column_contiguity);
-
+    fill_inputs(sample_indices, features.inputs, output(batch.input), mode, batch.input.column_contiguity);
     if (!batch.decoder.shape.empty())
-        fill_decoder(sample_indices, decoder_indices, decoder_buffer, mode, batch.decoder.column_contiguity);
-
-    fill_targets(sample_indices, target_indices, target_buffer, mode, batch.target.column_contiguity);
-
+        fill_decoder(sample_indices, features.decoder, output(batch.decoder), mode, batch.decoder.column_contiguity);
+    fill_targets(sample_indices, features.targets, output(batch.target), mode, batch.target.column_contiguity);
 }
 
 void Dataset::samples_from_JSON(const Json *samples_element)

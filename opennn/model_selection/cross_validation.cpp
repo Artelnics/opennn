@@ -4,7 +4,6 @@
 #include "opennn/model_selection/cross_validation.h"
 
 #include <cmath>
-#include <limits>
 #include <random>
 #include <set>
 
@@ -16,6 +15,14 @@
 namespace opennn
 {
 
+static vector<Index> development_samples(const Dataset& dataset)
+{
+    auto samples = dataset.get_sample_indices(SampleRole::Training);
+    const auto validation = dataset.get_sample_indices(SampleRole::Validation);
+    samples.insert(samples.end(), validation.begin(), validation.end());
+    return samples;
+}
+
 vector<vector<Index>> build_fold_partition(Training* training, Index folds_number, Index folds_seed)
 {
     throw_if(!training || !training->get_dataset(),
@@ -23,9 +30,7 @@ vector<vector<Index>> build_fold_partition(Training* training, Index folds_numbe
     Dataset* dataset = training->get_dataset();
     const Index k = folds_number;
 
-    vector<Index> development = dataset->get_sample_indices(SampleRole::Training);
-    const vector<Index> validation = dataset->get_sample_indices(SampleRole::Validation);
-    development.insert(development.end(), validation.begin(), validation.end());
+    auto development = development_samples(*dataset);
 
     throw_if(k < 2 || k > ssize(development),
              "Cross-validation requires between 2 and {} nonempty folds; requested {}.",
@@ -88,7 +93,7 @@ vector<vector<Index>> build_fold_partition(Training* training, Index folds_numbe
     return folds;
 }
 
-FoldEvaluation evaluate_folds(Training* training, const vector<vector<Index>>& fold_partition)
+CandidateEvaluation evaluate_folds(Training* training, const vector<vector<Index>>& fold_partition)
 {
     throw_if(!training || !training->get_dataset() || !training->get_network()
              || !training->get_optimization_algorithm(),
@@ -98,81 +103,59 @@ FoldEvaluation evaluate_folds(Training* training, const vector<vector<Index>>& f
     const Index k = ssize(fold_partition);
     throw_if(k < 2, "Cross-validation requires at least two nonempty folds.");
 
-    vector<Index> eligible = dataset->get_sample_indices(SampleRole::Training);
-    const vector<Index> validation = dataset->get_sample_indices(SampleRole::Validation);
-    eligible.insert(eligible.end(), validation.begin(), validation.end());
-    const std::set<Index> eligible_set(eligible.begin(), eligible.end());
-    std::set<Index> seen;
-
-    vector<Index> development;
-    for (const vector<Index>& fold : fold_partition)
+    const auto eligible = development_samples(*dataset);
+    std::set<Index> remaining(eligible.begin(), eligible.end());
+    for (const auto& fold : fold_partition)
     {
         throw_if(fold.empty(), "Cross-validation folds cannot be empty.");
-        for (const Index sample : fold)
-        {
-            throw_if(!eligible_set.contains(sample),
-                     "Cross-validation sample {} is not a training or validation sample.", sample);
-            throw_if(!seen.insert(sample).second,
-                     "Cross-validation sample {} appears more than once.", sample);
-            development.push_back(sample);
-        }
+        for (Index sample : fold)
+            throw_if(!remaining.erase(sample),
+                     "Cross-validation sample {} is ineligible or repeated.", sample);
     }
-    throw_if(seen.size() != eligible_set.size(),
-             "Cross-validation folds must cover every training and validation sample.");
+    throw_if(!remaining.empty(), "Cross-validation folds must cover every training and validation sample.");
 
     double validation_error_sum = 0.0;
     double training_error_sum = 0.0;
-    bool valid_validation_errors = true;
-    bool valid_training_errors = true;
     Index epochs_sum = 0;
 
-    for (Index f = 0; f < k; ++f)
+    vector<Index> training_indices;
+    training_indices.reserve(eligible.size());
+    for (Index held_out = 0; held_out < k; ++held_out)
     {
-        const vector<Index>& validation_indices = fold_partition[size_t(f)];
-        const std::set<Index> validation_set(validation_indices.begin(), validation_indices.end());
+        training_indices.clear();
+        for (Index i = 0; i < k; ++i)
+        {
+            if (i == held_out) continue;
+            const auto& fold = fold_partition[i];
+            training_indices.insert(training_indices.end(), fold.begin(), fold.end());
+        }
 
-        vector<Index> training_indices;
-        training_indices.reserve(development.size());
-        ranges::copy_if(development, back_inserter(training_indices),
-                        [&validation_set](const Index sample) { return !validation_set.contains(sample); });
-
-        FoldScope scope(*dataset, training_indices, validation_indices);
-
+        FoldScope scope(*dataset, training_indices, fold_partition[held_out]);
         network->set_parameters_random();
         const TrainingResult training_results = training->train();
 
-        const float validation_error = training_results.get_validation_error();
-        const float training_error = training_results.get_training_error();
-        valid_validation_errors = valid_validation_errors && isfinite(validation_error);
-        valid_training_errors = valid_training_errors && isfinite(training_error);
+        validation_error_sum += training_results.get_validation_error();
+        training_error_sum += training_results.get_training_error();
 
         const Index fold_epochs = training_results.restored_epoch
             ? *training_results.restored_epoch + 1
             : training_results.get_epochs_number();
 
-        if (isfinite(validation_error)) validation_error_sum += double(validation_error);
-        if (isfinite(training_error)) training_error_sum += double(training_error);
         epochs_sum += max<Index>(fold_epochs, Index(1));
     }
 
-    FoldEvaluation evaluation;
-    evaluation.validation_error = valid_validation_errors ? float(validation_error_sum / double(k)) : MAX;
-    evaluation.training_error = valid_training_errors ? float(training_error_sum / double(k)) : MAX;
-    evaluation.epochs = max<Index>(epochs_sum / k, Index(1));
-    return evaluation;
+    return {isfinite(training_error_sum) ? float(training_error_sum / k) : MAX,
+            isfinite(validation_error_sum) ? float(validation_error_sum / k) : MAX,
+            max<Index>(epochs_sum / k, 1)};
 }
 
-void refit_final_model_on_development(Training* training, Index folds_number, Index folds_seed)
+void refit_on_development(Training* training, Index final_epochs)
 {
     Dataset* dataset = training->get_dataset();
-    Network* network = training->get_loss()->get_network();
+    Network* network = training->get_network();
     Optimizer* optimizer = training->get_optimization_algorithm();
 
-    const Index final_epochs = evaluate_folds(training, build_fold_partition(training, folds_number, folds_seed)).epochs;
-
-    vector<Index> development = dataset->get_sample_indices(SampleRole::Training);
-    const vector<Index> validation = dataset->get_sample_indices(SampleRole::Validation);
-    development.insert(development.end(), validation.begin(), validation.end());
+    const auto development = development_samples(*dataset);
 
     const Index saved_epochs = optimizer->get_maximum_epochs();
     optimizer->set_maximum_epochs(final_epochs);

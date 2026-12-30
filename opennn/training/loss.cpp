@@ -16,7 +16,6 @@
 #include "opennn/network/detection_head.h"
 #include "opennn/network/forward_propagation.h"
 #include "opennn/network/network.h"
-#include "opennn/network/operators/activation_operator.h"
 #include "opennn/training/error_functions.h"
 #include "opennn/training/kernel_losses.cuh"
 
@@ -25,12 +24,22 @@ namespace opennn
 
 #ifndef OPENNN_NO_VISION
 
+// The YOLO losses index cells as row * grid + column and normalize both centre offsets by
+// the one grid size.
+static void check_square_grid(Index rows, Index columns)
+{
+    throw_if(rows != columns, "YOLO loss requires square detection grids (height == width).");
+}
+
 static DetectionHeadMetadata get_detection_head_metadata(const Network& network,
                                                          Index layer_index)
 {
     const auto* const head = dynamic_cast<const DetectionHeadEndpoint*>(
         network.get_layer(layer_index).get());
     throw_if(!head, "YOLO loss requires detection-head endpoints.");
+
+    const Shape shape = network.get_layer(layer_index)->get_output_shape();
+    if (shape.get_rank() == 3) check_square_grid(shape[0], shape[1]);
 
     const DetectionHeadMetadata metadata = head->get_detection_head_metadata();
     throw_if(metadata.classes_number <= 0,
@@ -80,6 +89,7 @@ float yolo_error_kernel(const TensorView& output,
     const Index grid_width = output.get_shape()[2];
     const Index channels   = output.get_shape()[3];
     const float cells = float(grid_size);
+    check_square_grid(grid_size, grid_width);
 
     const float* out = output.as<float>();
     const float* tgt = target.as<float>();
@@ -148,6 +158,7 @@ void yolo_gradient_kernel(const TensorView& output,
     const Index grid_width = output.get_shape()[2];
     const Index channels   = output.get_shape()[3];
     const float cells = float(grid_size);
+    check_square_grid(grid_size, grid_width);
 
     const float* out = output.as<float>();
     const float* tgt = target.as<float>();
@@ -178,725 +189,6 @@ void yolo_gradient_kernel(const TensorView& output,
 #pragma optimize("", on)
 #endif
 
-namespace
-{
-
-vector<float> assemble_head_target(const float* tgt,
-                                   Index batch_size,
-                                   Index per_sample_floats,
-                                   Index head_offset,
-                                   Index head_floats)
-{
-    vector<float> head_target(size_t(batch_size) * size_t(head_floats));
-    for (Index n = 0; n < batch_size; ++n)
-        copy_n(tgt + n * per_sample_floats + head_offset,
-               head_floats,
-               head_target.data() + n * head_floats);
-    return head_target;
-}
-
-template <typename LayoutFn>
-void for_each_yolo_head_layout(const Network* network,
-                               const vector<Index>& detection_indices,
-                               LayoutFn&& fn)
-{
-    Index per_sample_floats = 0;
-    for (Index idx : detection_indices)
-    {
-        const Shape head_shape = network->get_layer(idx)->get_output_shape();
-        per_sample_floats += head_shape[0] * head_shape[1] * head_shape[2];
-    }
-
-    Index head_offset = 0;
-    for (Index detection_idx : detection_indices)
-    {
-        const Shape head_shape = network->get_layer(detection_idx)->get_output_shape();
-        const Index channels = head_shape[2];
-        const Index head_floats = head_shape[0] * head_shape[1] * channels;
-
-        fn(detection_idx, head_shape, channels, per_sample_floats, head_offset, head_floats);
-
-        head_offset += head_floats;
-    }
-}
-
-template <typename HeadFn>
-void for_each_yolo_head(const ForwardPropagation& forward_propagation,
-                        const Network* network,
-                        const vector<Index>& detection_indices,
-                        const float* tgt,
-                        Index batch_size,
-                        HeadFn&& fn)
-{
-    for_each_yolo_head_layout(network, detection_indices,
-        [&](Index detection_idx, const Shape& head_shape, Index channels,
-            Index per_sample_floats, Index head_offset, Index head_floats)
-        {
-            const TensorView head_output = forward_propagation.slots[size_t(detection_idx)].back();
-
-            const Shape target_shape({batch_size, head_shape[0], head_shape[1], channels});
-
-            if (head_floats == per_sample_floats)
-            {
-                const TensorView whole(const_cast<float*>(tgt), target_shape, Type::FP32);
-
-                fn(detection_idx, head_output, whole);
-                return;
-            }
-
-            vector<float> head_target = assemble_head_target(tgt, batch_size, per_sample_floats,
-                                                             head_offset, head_floats);
-            const TensorView head_target_view(head_target.data(), target_shape, Type::FP32);
-
-            fn(detection_idx, head_output, head_target_view);
-        });
-}
-
-Loss::EvaluationResult yolo_error_cpu_multi(const ForwardPropagation& forward_propagation,
-                                            const TensorView& target_flat,
-                                            const Network* network,
-                                            const vector<Index>& detection_indices,
-                                            const DetectionHeadMetadata& head,
-                                            YoloLambdas lam)
-{
-    const Index batch_size = target_flat.get_shape()[0];
-    const bool sigmoid_classes = head.uses_sigmoid_classes();
-
-    float total_error = 0.0f;
-    for_each_yolo_head(forward_propagation, network, detection_indices,
-                       target_flat.as<float>(), batch_size,
-        [&](Index, const TensorView& head_output, const TensorView& head_target)
-        {
-            total_error += yolo_error_kernel(head_output, head_target,
-                                             head.boxes_per_cell,
-                                             head.classes_number,
-                                             sigmoid_classes,
-                                             lam);
-        });
-
-    return {.error = total_error / float(batch_size)};
-}
-
-void yolo_gradient_cpu_multi(const ForwardPropagation& forward_propagation,
-                             const TensorView& target_flat,
-                             BackPropagation& back_propagation,
-                             const Network* network,
-                             const vector<Index>& detection_indices,
-                             const DetectionHeadMetadata& head,
-                             YoloLambdas lam)
-{
-    const Index batch_size = target_flat.get_shape()[0];
-    const float inv_batch = 1.0f / float(batch_size);
-    const bool sigmoid_classes = head.uses_sigmoid_classes();
-
-    for_each_yolo_head(forward_propagation, network, detection_indices,
-                       target_flat.as<float>(), batch_size,
-        [&](Index detection_idx, const TensorView& head_output, const TensorView& head_target)
-        {
-            TensorView& head_delta = back_propagation.output_deltas[size_t(detection_idx)];
-            yolo_gradient_kernel(head_output, head_target, head_delta,
-                                 head.boxes_per_cell,
-                                 head.classes_number,
-                                 sigmoid_classes,
-                                 inv_batch,
-                                 lam);
-        });
-}
-
-static constexpr float TAL_ALPHA = 0.0f;
-static constexpr float TAL_BETA  = 6.0f;
-static constexpr Index TAL_TOP_K = 10;
-
-struct TalResult {
-    vector<Index> assign;
-    vector<float> iou_map;
-};
-
-static float iou_cxcywh(float cx1, float cy1, float w1, float h1,
-                         float cx2, float cy2, float w2, float h2)
-{
-    const float iw = max(0.0f, min(cx1+w1*0.5f, cx2+w2*0.5f) - max(cx1-w1*0.5f, cx2-w2*0.5f));
-    const float ih = max(0.0f, min(cy1+h1*0.5f, cy2+h2*0.5f) - max(cy1-h1*0.5f, cy2-h2*0.5f));
-    const float inter = iw * ih;
-    return inter / (w1*h1 + w2*h2 - inter + 1e-7f);
-}
-
-static TalResult tal_assign_head(const TensorView& output,
-                                  const float* gt_list,
-                                  Index batch_size, Index G, Index C,
-                                  Index max_gt_boxes,
-                                  Index reg_max = 1)
-{
-    const Index cells  = G * G;
-    const float inv_g  = 1.0f / float(G);
-    const Index box_ch = 4 * reg_max;
-    const Index ch_out = box_ch + C;
-
-    TalResult res;
-    res.assign.assign(size_t(batch_size * cells), 0);
-    res.iou_map.assign(size_t(batch_size * cells), 0.0f);
-
-    for (Index n = 0; n < batch_size; ++n)
-    {
-        const float* gt    = gt_list + n * max_gt_boxes * 5;
-        const float* out_n = output.as<float>() + n * cells * ch_out;
-
-        vector<float> assign_iou(size_t(cells), -1.0f);
-
-        for (Index gi = 0; gi < max_gt_boxes; ++gi)
-        {
-            if (gt[gi*5 + 4] < 0.5f) continue;
-
-            const float gt_cx  = gt[gi*5 + 0];
-            const float gt_cy  = gt[gi*5 + 1];
-            const float gt_w   = gt[gi*5 + 2];
-            const float gt_h   = gt[gi*5 + 3];
-            const Index gt_cls = Index(gt[gi*5 + 4]) - 1;
-
-            const float gt_x0 = gt_cx - gt_w*0.5f, gt_x1 = gt_cx + gt_w*0.5f;
-            const float gt_y0 = gt_cy - gt_h*0.5f, gt_y1 = gt_cy + gt_h*0.5f;
-
-            struct CellScore { float score; Index cell; float iou; };
-            vector<CellScore> cands;
-            cands.reserve(size_t(cells));
-
-            for (Index row = 0; row < G; ++row)
-                for (Index col = 0; col < G; ++col)
-                {
-                    const float cx_c = (float(col) + 0.5f) * inv_g;
-                    const float cy_c = (float(row) + 0.5f) * inv_g;
-                    if (cx_c <= gt_x0 || cx_c >= gt_x1 || cy_c <= gt_y0 || cy_c >= gt_y1) continue;
-
-                    const Index base_o = (row * G + col) * ch_out;
-                    const auto [pred_cx, pred_cy, pred_w, pred_h] = dfl_decode_box(out_n + base_o, reg_max, col, row, G);
-                    const float cls_p = (gt_cls < C) ? out_n[base_o + box_ch + gt_cls] : 0.0f;
-                    const float iou   = iou_cxcywh(pred_cx, pred_cy, pred_w, pred_h,
-                                                    gt_cx,   gt_cy,   gt_w,   gt_h);
-                    const float score = powf(cls_p + EPSILON, TAL_ALPHA) *
-                                        powf(iou   + EPSILON, TAL_BETA);
-                    cands.push_back({score, row*G + col, iou});
-                }
-
-            ranges::sort(cands, greater<>{}, &CellScore::score);
-
-            const Index k = min<Index>(TAL_TOP_K, ssize(cands));
-            for (Index i = 0; i < k; ++i)
-            {
-                const Index cell = cands[size_t(i)].cell;
-                const float iou  = cands[size_t(i)].iou;
-                if (iou > assign_iou[size_t(cell)])
-                {
-                    assign_iou[size_t(cell)] = iou;
-                    res.assign [size_t(n * cells + cell)] = gi + 1;
-                    res.iou_map[size_t(n * cells + cell)] = iou;
-                }
-            }
-        }
-    }
-    return res;
-}
-
-// The DFL targets a cell owes its assigned box: the four distances from the
-// cell centre to the box edges, in grid units, clamped to the bin range. The
-// loss and its gradient both need them, and each derived them itself -- eleven
-// identical lines that had to stay identical, or the gradient would descend a
-// different objective than the one being reported.
-struct DflTargets { float distance[4]; };
-
-static DflTargets dfl_targets(const float* box, Index col, Index row,
-                              Index G, float inv_g, Index reg_max)
-{
-    const float gt_cx = box[0], gt_cy = box[1];
-    const float gt_w  = box[2], gt_h  = box[3];
-    const float cell_cx = (float(col) + 0.5f) * inv_g;
-    const float cell_cy = (float(row) + 0.5f) * inv_g;
-    const float rm1     = float(reg_max - 1);
-
-    return {{
-        clamp((cell_cx - (gt_cx - gt_w*0.5f)) * float(G), 0.0f, rm1),
-        clamp((cell_cy - (gt_cy - gt_h*0.5f)) * float(G), 0.0f, rm1),
-        clamp(((gt_cx + gt_w*0.5f) - cell_cx) * float(G), 0.0f, rm1),
-        clamp(((gt_cy + gt_h*0.5f) - cell_cy) * float(G), 0.0f, rm1)
-    }};
-}
-
-static float yolo_v8_error_kernel_tal(const TensorView& output,
-                                       const float* gt_list,
-                                       Index batch_size, Index G, Index C,
-                                       Index max_gt_boxes,
-                                       const TalResult& tal,
-                                       YoloLambdas lam,
-                                       Index reg_max = 1)
-{
-    const float* out   = output.as<float>();
-    const float inv_g  = 1.0f / float(G);
-    const Index cells  = G * G;
-    const Index box_ch = 4 * reg_max;
-    const Index ch_out = box_ch + C;
-
-    float coord_loss = 0.0f;
-    float dfl_loss   = 0.0f;
-    float cls_loss   = 0.0f;
-
-    for (Index n = 0; n < batch_size; ++n)
-    {
-        const float* gt = gt_list + n * max_gt_boxes * 5;
-        for (Index row = 0; row < G; ++row)
-            for (Index col = 0; col < G; ++col)
-            {
-                const Index cell   = row * G + col;
-                const Index base_o = (n * cells + cell) * ch_out;
-                const Index gt_id1 = tal.assign [size_t(n * cells + cell)];
-                const float q      = tal.iou_map[size_t(n * cells + cell)];
-
-                Index gt_cls = -1;
-                if (gt_id1 > 0)
-                {
-                    const float* gr    = gt + (gt_id1 - 1) * 5;
-                    gt_cls = Index(gr[4]) - 1;
-
-                    const auto predicted_box = dfl_decode_box(out + base_o, reg_max, col, row, G);
-                    coord_loss += 1.0f - yolo_ciou(predicted_box.data(), gr);
-
-                    if (reg_max > 1)
-                    {
-                        const DflTargets targets =
-                            dfl_targets(gr, col, row, G, inv_g, reg_max);
-                        const float* const d_tgts = targets.distance;
-                        for (Index g = 0; g < 4; ++g)
-                        {
-                            const float* logits = out + base_o + g * reg_max;
-                            const float  dt     = d_tgts[g];
-                            const Index  df     = min(Index(dt), reg_max - 2);
-                            const Index  dc     = df + 1;
-                            const float  wl     = float(dc) - dt;
-                            const float  wu     = dt - float(df);
-                            float max_l = *max_element(logits, logits + reg_max);
-                            float sum   = 0.0f;
-                            for (Index i = 0; i < reg_max; ++i) sum += expf(logits[i] - max_l);
-                            const float pf = expf(logits[df] - max_l) / sum;
-                            const float pc = expf(logits[dc] - max_l) / sum;
-                            dfl_loss -= wl * logf(pf + EPSILON) + wu * logf(pc + EPSILON);
-                        }
-                    }
-                }
-
-                for (Index c = 0; c < C; ++c)
-                {
-                    const float p = out[base_o + box_ch + c];
-                    if (c == gt_cls)
-                        cls_loss -= q * logf(p + EPSILON);
-                    else
-                        cls_loss -= powf(p, lam.focal_gamma) * logf(1.0f - p + EPSILON);
-                }
-            }
-    }
-    return lam.giou * coord_loss + lam.dfl * dfl_loss + lam.cls * cls_loss;
-}
-
-static void yolo_v8_gradient_kernel_tal(const TensorView& output,
-                                         const float* gt_list,
-                                         const TensorView& output_delta,
-                                         Index batch_size, Index G, Index C,
-                                         Index max_gt_boxes,
-                                         const TalResult& tal,
-                                         float inv_batch,
-                                         YoloLambdas lam,
-                                         Index reg_max = 1)
-{
-    const float* out   = output.as<float>();
-    float*       delta = output_delta.as<float>();
-    const float inv_g  = 1.0f / float(G);
-    const Index cells  = G * G;
-    const Index box_ch = 4 * reg_max;
-    const Index ch_out = box_ch + C;
-
-    fill_n(delta, output_delta.size(), 0.0f);
-
-    for (Index n = 0; n < batch_size; ++n)
-    {
-        const float* gt = gt_list + n * max_gt_boxes * 5;
-        for (Index row = 0; row < G; ++row)
-            for (Index col = 0; col < G; ++col)
-            {
-                const Index cell   = row * G + col;
-                const Index base_o = (n * cells + cell) * ch_out;
-                const Index gt_id1 = tal.assign [size_t(n * cells + cell)];
-                const float q      = tal.iou_map[size_t(n * cells + cell)];
-
-                const float cls_s = lam.cls  * inv_batch;
-                const float box_s = lam.giou * inv_batch;
-                const float gam   = lam.focal_gamma;
-
-                Index gt_cls = -1;
-                if (gt_id1 > 0)
-                {
-                    const float* gr    = gt + (gt_id1 - 1) * 5;
-                    gt_cls = Index(gr[4]) - 1;
-
-                    const auto predicted_box = dfl_decode_box(out + base_o, reg_max, col, row, G);
-                    const YoloBoxGradient box_gradient = yolo_ciou_gradient(predicted_box.data(), gr);
-
-                    if (reg_max > 1)
-                    {
-
-                        const DflTargets targets =
-                            dfl_targets(gr, col, row, G, inv_g, reg_max);
-                        const float* const d_tgts = targets.distance;
-
-                        const float cx_g = yolo_clip_gradient(box_gradient.cx);
-                        const float cy_g = yolo_clip_gradient(box_gradient.cy);
-                        const float w_g  = yolo_clip_gradient(box_gradient.w);
-                        const float h_g  = yolo_clip_gradient(box_gradient.h);
-                        const float d_ciou_dd[4] = {
-                            cx_g * (-inv_g * 0.5f) + w_g * inv_g,
-                            cy_g * (-inv_g * 0.5f) + h_g * inv_g,
-                            cx_g * (inv_g * 0.5f)  + w_g * inv_g,
-                            cy_g * (inv_g * 0.5f)  + h_g * inv_g,
-                        };
-
-                        float d_g[4] = {};
-                        vector<float> all_probs(size_t(4 * reg_max));
-                        for (Index g = 0; g < 4; ++g)
-                        {
-                            const float* logits = out + base_o + g * reg_max;
-                            float max_l = *max_element(logits, logits + reg_max);
-                            float sum   = 0.0f;
-                            for (Index i = 0; i < reg_max; ++i) sum += expf(logits[i] - max_l);
-                            for (Index i = 0; i < reg_max; ++i)
-                            {
-                                const float p = expf(logits[i] - max_l) / sum;
-                                all_probs[size_t(g * reg_max + i)] = p;
-                                d_g[g] += float(i) * p;
-                            }
-                        }
-
-                        const float dfl_s = lam.dfl * inv_batch;
-                        for (Index g = 0; g < 4; ++g)
-                        {
-                            float*      dlogit = delta + base_o + g * reg_max;
-                            const float dt     = d_tgts[g];
-                            const Index df     = min(Index(dt), reg_max - 2);
-                            const Index dc     = df + 1;
-                            const float wl     = float(dc) - dt;
-                            const float wu     = dt - float(df);
-                            for (Index i = 0; i < reg_max; ++i)
-                            {
-                                const float p = all_probs[size_t(g * reg_max + i)];
-                                float w_tgt = 0.0f;
-                                if (i == df) w_tgt += wl;
-                                if (i == dc) w_tgt += wu;
-                                dlogit[i] = dfl_s * (p - w_tgt)
-                                          + box_s * d_ciou_dd[g] * p * (float(i) - d_g[g]);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        delta[base_o+0] = box_s * inv_g * yolo_clip_gradient(box_gradient.cx);
-                        delta[base_o+1] = box_s * inv_g * yolo_clip_gradient(box_gradient.cy);
-                        delta[base_o+2] = box_s * yolo_clip_gradient(box_gradient.w);
-                        delta[base_o+3] = box_s * yolo_clip_gradient(box_gradient.h);
-                    }
-                }
-
-                for (Index c = 0; c < C; ++c)
-                {
-                    const float p = out[base_o + box_ch + c];
-                    float d;
-                    if (c == gt_cls)
-                        d = -q / (p + EPSILON);
-                    else
-                    {
-                        d = (gam > 0.0f ? -gam * powf(p, gam-1.0f) * logf(1.0f-p+EPSILON) : 0.0f)
-                            + powf(p, gam) / (1.0f-p+EPSILON);
-                    }
-                    delta[base_o + box_ch + c] = cls_s * d;
-                }
-            }
-    }
-}
-
-template<typename HeadFn>
-static void for_each_v8_head(const ForwardPropagation& forward_propagation,
-                             const TensorView& target_flat,
-                             BackPropagation* back_propagation,
-                             const Network* network,
-                             const vector<Index>& detection_indices,
-                             HeadFn&& fn)
-{
-    const bool on_device = target_flat.is_cuda();
-
-    const float* tgt = nullptr;
-    vector<float> tgt_cpu;
-#ifdef OPENNN_HAS_CUDA
-    if (on_device)
-    {
-        tgt_cpu.resize(size_t(target_flat.size()));
-        device::copy_async(tgt_cpu.data(), target_flat.as<float>(),
-                           Index(target_flat.size()) * Index(sizeof(float)),
-                           device::CopyKind::DeviceToHost, device::get_compute_stream());
-        device::synchronize(device::get_compute_stream());
-        tgt = tgt_cpu.data();
-    }
-#endif
-    if (!on_device) tgt = target_flat.as<float>();
-
-    for (Index detection_idx : detection_indices)
-    {
-        const TensorView head_view = forward_propagation.slots[size_t(detection_idx)].back();
-        const DetectionHeadMetadata metadata =
-            get_detection_head_metadata(*network, detection_idx);
-        throw_if(!metadata.is_anchor_free(),
-                 "YOLO v8 loss requires anchor-free detection heads.");
-        const Index G       = network->get_layer(detection_idx)->get_output_shape()[0];
-        const Index reg_max = metadata.regression_bins;
-
-        TensorView head_output = head_view;
-        vector<float> out_cpu;
-        vector<float> delta_cpu;
-        TensorView staged_delta;
-        TensorView* head_delta = nullptr;
-
-#ifdef OPENNN_HAS_CUDA
-        if (on_device)
-        {
-            out_cpu.resize(size_t(head_view.size()));
-            device::copy_async(out_cpu.data(), head_view.as<float>(),
-                               Index(head_view.size()) * Index(sizeof(float)),
-                               device::CopyKind::DeviceToHost, device::get_compute_stream());
-            device::synchronize(device::get_compute_stream());
-            head_output = TensorView(out_cpu.data(), head_view.get_shape(), Type::FP32);
-        }
-#endif
-        if (back_propagation)
-        {
-            TensorView& device_delta = back_propagation->output_deltas[size_t(detection_idx)];
-            if (on_device)
-            {
-                delta_cpu.assign(size_t(head_view.size()), 0.0f);
-                staged_delta = TensorView(delta_cpu.data(), device_delta.get_shape(), Type::FP32);
-                head_delta = &staged_delta;
-            }
-            else
-                head_delta = &device_delta;
-        }
-
-        fn(head_output, tgt, head_delta, G, reg_max);
-
-#ifdef OPENNN_HAS_CUDA
-        // Both statements belong to the device case: an unguarded
-        // synchronize would reach for the compute stream, and with it a CUDA
-        // context, from a CPU-only process.
-        if (back_propagation && on_device)
-        {
-            device::copy_async(back_propagation->output_deltas[size_t(detection_idx)].as<float>(),
-                               delta_cpu.data(),
-                               Index(head_view.size()) * Index(sizeof(float)),
-                               device::CopyKind::HostToDevice, device::get_compute_stream());
-            device::synchronize(device::get_compute_stream());
-        }
-#endif
-    }
-}
-
-Index get_max_gt_boxes(const TensorView& target_flat, Index batch_size)
-{
-    constexpr Index values_per_box = 5;
-    throw_if(batch_size <= 0
-             || target_flat.size() % (batch_size * values_per_box) != 0,
-             "YOLO v8 targets must contain five values per ground-truth box.");
-    const Index max_gt_boxes = target_flat.size() / (batch_size * values_per_box);
-    throw_if(max_gt_boxes <= 0,
-             "YOLO v8 targets must reserve at least one ground-truth box.");
-    return max_gt_boxes;
-}
-
-Loss::EvaluationResult yolo_v8_error_multi(const ForwardPropagation& forward_propagation,
-                                           const TensorView& target_flat,
-                                           const Network* network,
-                                           const vector<Index>& detection_indices,
-                                           Index classes_number,
-                                           YoloLambdas lam)
-{
-    const Index batch_size = target_flat.get_shape()[0];
-    const Index max_gt_boxes = get_max_gt_boxes(target_flat, batch_size);
-
-    float total_error = 0.0f;
-    for_each_v8_head(forward_propagation, target_flat, nullptr, network, detection_indices,
-        [&](const TensorView& head_output, const float* tgt, TensorView*, Index G, Index reg_max)
-        {
-            const TalResult tal = tal_assign_head(head_output, tgt, batch_size, G,
-                                                  classes_number, max_gt_boxes, reg_max);
-            total_error += yolo_v8_error_kernel_tal(head_output, tgt, batch_size, G,
-                                                    classes_number, max_gt_boxes,
-                                                    tal, lam, reg_max);
-        });
-    return {.error = total_error / float(batch_size)};
-}
-
-void yolo_v8_gradient_multi(const ForwardPropagation& forward_propagation,
-                            const TensorView& target_flat,
-                            BackPropagation& back_propagation,
-                            const Network* network,
-                            const vector<Index>& detection_indices,
-                            Index classes_number,
-                            YoloLambdas lam)
-{
-    const Index batch_size = target_flat.get_shape()[0];
-    const float inv_batch = 1.0f / float(batch_size);
-    const Index max_gt_boxes = get_max_gt_boxes(target_flat, batch_size);
-
-    for_each_v8_head(forward_propagation, target_flat, &back_propagation, network, detection_indices,
-        [&](const TensorView& head_output, const float* tgt, TensorView* head_delta, Index G, Index reg_max)
-        {
-            const TalResult tal = tal_assign_head(head_output, tgt, batch_size, G,
-                                                  classes_number, max_gt_boxes, reg_max);
-            yolo_v8_gradient_kernel_tal(head_output, tgt, *head_delta, batch_size, G,
-                                        classes_number, max_gt_boxes,
-                                        tal, inv_batch, lam, reg_max);
-        });
-}
-
-#ifdef OPENNN_HAS_CUDA
-
-template <typename HeadFn>
-void for_each_yolo_head_gpu(const ForwardPropagation& forward_propagation,
-                            const Network* network,
-                            const vector<Index>& detection_indices,
-                            const TensorView& target_flat,
-                            Buffer& target_device,
-                            HeadFn&& fn)
-{
-    const Index batch_size = target_flat.get_shape()[0];
-
-    if (target_flat.is_cuda())
-    {
-        const float* tgt = target_flat.as<float>();
-        for_each_yolo_head_layout(network, detection_indices,
-            [&](Index detection_idx, const Shape& head_shape, Index channels,
-                Index per_sample_floats, Index head_offset, Index head_floats)
-            {
-                const float* head_target = tgt;
-                if (per_sample_floats != head_floats)
-                {
-                    target_device.grow_to(batch_size * head_floats * Index(sizeof(float)));
-                    yolo_assemble_head_target_cuda(tgt, target_device.as<float>(),
-                                                   batch_size, per_sample_floats,
-                                                   head_offset, head_floats);
-                    head_target = target_device.as<float>();
-                }
-
-                fn(detection_idx,
-                   forward_propagation.slots[size_t(detection_idx)].back(),
-                   TensorView(const_cast<float*>(head_target),
-                              Shape({batch_size, head_shape[0], head_shape[1], channels}),
-                              Type::FP32, Device::CUDA));
-            });
-        return;
-    }
-
-    for_each_yolo_head(forward_propagation, network, detection_indices,
-                       target_flat.as<float>(), batch_size,
-        [&](Index detection_idx, const TensorView& head_output, const TensorView& head_target)
-        {
-            const Index target_bytes = head_target.size() * Index(sizeof(float));
-            target_device.grow_to(target_bytes);
-            device::copy_async(target_device.as<float>(), head_target.as<float>(),
-                               Index(target_bytes),
-                               device::CopyKind::HostToDevice, device::get_compute_stream());
-
-            fn(detection_idx, head_output,
-               TensorView(target_device.as<float>(), head_target.get_shape(),
-                          Type::FP32, Device::CUDA));
-        });
-}
-
-void yolo_error_gpu_accumulate(const ForwardPropagation& forward_propagation,
-                               const TensorView& target_flat,
-                               const Network* network,
-                               const vector<Index>& detection_indices,
-                               const DetectionHeadMetadata& head,
-                               Buffer& target_device,
-                               float* error_accum,
-                               YoloLambdas lam)
-{
-    const Index boxes_per_head = head.boxes_per_cell;
-    const Index classes_number = head.classes_number;
-    const bool sigmoid_classes = head.uses_sigmoid_classes();
-    const Index values_per_box = 5 + classes_number;
-    const Index batch_size = target_flat.get_shape()[0];
-
-    device::set_zero_async(error_accum, Index(sizeof(float)), device::get_compute_stream());
-
-    for_each_yolo_head_gpu(forward_propagation, network, detection_indices, target_flat, target_device,
-        [&](Index, const TensorView& head_output, const TensorView& head_target)
-        {
-            const Index grid_size = head_target.get_shape()[1];
-            yolo_error_cuda(head_output.as<float>(), head_target.as<float>(), error_accum,
-                            to_int(batch_size), to_int(grid_size), to_int(boxes_per_head),
-                            to_int(values_per_box), to_int(classes_number),
-                            sigmoid_classes ? 1 : 0, lam);
-        });
-}
-
-Loss::EvaluationResult yolo_error_gpu_multi(const ForwardPropagation& forward_propagation,
-                                            const TensorView& target_flat,
-                                            const Network* network,
-                                            const vector<Index>& detection_indices,
-                                            const DetectionHeadMetadata& head,
-                                            Buffer& target_device,
-                                            Buffer& error_device,
-                                            YoloLambdas lam)
-{
-    const Index batch_size = target_flat.get_shape()[0];
-
-    error_device.grow_to(Index(sizeof(float)));
-    yolo_error_gpu_accumulate(forward_propagation, target_flat, network,
-                              detection_indices, head, target_device,
-                              error_device.as<float>(), lam);
-
-    device::synchronize(device::get_compute_stream());
-    float total_error = 0.0f;
-    device::copy_async(&total_error, error_device.as<float>(), Index(sizeof(float)),
-                       device::CopyKind::DeviceToHost, device::get_compute_stream());
-    device::synchronize(device::get_compute_stream());
-
-    return {.error = total_error / float(batch_size)};
-}
-
-void yolo_gradient_gpu_multi(const ForwardPropagation& forward_propagation,
-                             const TensorView& target_flat,
-                             BackPropagation& back_propagation,
-                             const Network* network,
-                             const vector<Index>& detection_indices,
-                             const DetectionHeadMetadata& head,
-                             Buffer& target_device,
-                             YoloLambdas lam)
-{
-    const Index boxes_per_head = head.boxes_per_cell;
-    const Index classes_number = head.classes_number;
-    const bool sigmoid_classes = head.uses_sigmoid_classes();
-    const Index values_per_box = 5 + classes_number;
-    const Index batch_size = target_flat.get_shape()[0];
-    const float inv_batch = 1.0f / float(batch_size);
-
-    for_each_yolo_head_gpu(forward_propagation, network, detection_indices, target_flat, target_device,
-        [&](Index detection_idx, const TensorView& head_output, const TensorView& head_target)
-        {
-            TensorView& head_delta = back_propagation.output_deltas[size_t(detection_idx)];
-            const Index grid_size = head_target.get_shape()[1];
-            yolo_gradient_cuda(head_output.as<float>(), head_target.as<float>(),
-                               head_delta.as<float>(),
-                               to_int(batch_size), to_int(grid_size), to_int(boxes_per_head),
-                               to_int(values_per_box), to_int(classes_number),
-                               sigmoid_classes ? 1 : 0, inv_batch, lam);
-        });
-}
-
-#endif
-
-}
 #endif
 
 Loss::Loss(Network* new_network, Dataset* new_dataset)
@@ -908,9 +200,8 @@ void Loss::set(Network* new_network, Dataset* new_dataset)
 {
     network = new_network;
     dataset = new_dataset;
-
+    weighted_samples_number = 0;
     set_error(Error::MeanSquaredError);
-
 }
 
 vector<Index> Loss::get_output_delta_layer_indices() const
@@ -946,6 +237,12 @@ vector<Index> Loss::get_output_delta_layer_indices() const
     return {network->get_last_trainable_layer_index()};
 }
 
+Index Loss::get_last_read_layer_index() const
+{
+    const vector<Index> layers = get_output_delta_layer_indices();
+    return layers.empty() ? -1 : max(network->get_last_trainable_layer_index(), ranges::max(layers));
+}
+
 // Balanced weights N / (K n_k), as in the weighted squared error: every class present in
 // training carries the same total weight and the mean weight per training sample is one.
 static VectorR calculate_class_weights(const Dataset& dataset)
@@ -960,6 +257,12 @@ static VectorR calculate_class_weights(const Dataset& dataset)
     const auto present = counts.array() > 0.0f;
 
     return present.select(float(training_indices.size()) / (float(present.count()) * counts.array()), 1.0f).matrix();
+}
+
+static const Layer* last_trainable_layer(const Network* network)
+{
+    const Index index = network ? network->get_last_trainable_layer_index() : -1;
+    return index >= 0 ? network->get_layer(index).get() : nullptr;
 }
 
 void Loss::set_normalization_coefficient()
@@ -981,7 +284,8 @@ void Loss::set_normalization_coefficient()
 
         if (training_indices.empty() || target_shape.empty()) return;
 
-        MatrixR targets(training_indices.size(), target_shape.size());
+        weighted_samples_number = ssize(training_indices);
+        MatrixR targets(weighted_samples_number, target_shape.size());
         dataset->fill_targets(training_indices,
                               dataset->get_feature_indices(VariableRole::Target),
                               targets.data(),
@@ -996,16 +300,17 @@ void Loss::set_normalization_coefficient()
 
     if (error == Error::WeightedSquaredError)
     {
-        const Index targets_number = dataset->get_features_number(VariableRole::Target);
-        if (targets_number != 1) return;
+        const auto [negatives, positives] = dataset->get_features_number(VariableRole::Target) == 1
+            ? dataset->count_binary_targets("Training") : pair<Index, Index>{};
 
-        const auto [negatives, positives] = dataset->count_binary_targets("Training");
-
-        if (positives == 0 || negatives == 0) return;
+        if (positives == 0 || negatives == 0)
+        {
+            weighted_samples_number = dataset->get_samples_number(SampleRole::Training);
+            return;
+        }
 
         weighted_samples_number = positives + negatives;
-
-        const float total = float(positives + negatives);
+        const float total = float(weighted_samples_number);
         positives_weight = total / (2.0f * float(positives));
         negatives_weight = total / (2.0f * float(negatives));
 
@@ -1019,56 +324,30 @@ void Loss::set_normalization_coefficient()
         normalization_coefficient = (baseline_error < EPSILON) ? 1.0f : baseline_error;
     }
 
-    if (error == Error::CrossEntropy && network
-        && dataset->get_features_number(VariableRole::Target) > 1)
+    if (!is_one_of(error, Error::CrossEntropy, Error::WeightedCrossEntropy)) return;
+
+    const Layer* output = last_trainable_layer(network);
+    const Index targets = dataset->get_features_number(VariableRole::Target);
+    if (error == Error::CrossEntropy)
     {
-        const auto& layers = network->get_layers();
-        const Index last_trainable = network->get_last_trainable_layer_index();
-        const ActivationFunction activation = layers[last_trainable]->get_output_activation();
+        if (!output || targets <= 1) return;
+        const auto activation = output->get_output_activation();
         throw_if(activation != ActivationFunction::Softmax && activation != ActivationFunction::Sigmoid,
                  "Cross-entropy error with multiple target features requires a softmax or sigmoid output layer.");
     }
-
-    if (error == Error::WeightedCrossEntropy)
+    else
     {
-        throw_if(dataset->get_features_number(VariableRole::Target) < 2
-                 || (network && network->get_layers()[network->get_last_trainable_layer_index()]->get_output_activation()
-                                != ActivationFunction::Softmax),
+        throw_if(targets < 2 || (output && output->get_output_activation() != ActivationFunction::Softmax),
                  "Weighted cross-entropy error requires one-hot targets and a softmax output layer; "
                  "use the weighted squared error for a single binary target.");
-
         class_weights = calculate_class_weights(*dataset);
     }
-}
-
-void Loss::back_propagate(const Batch& batch,
-                          ForwardPropagation& forward_propagation,
-                          BackPropagation& back_propagation) const
-{
-    if (batch.is_empty()) return;
-
-    back_propagation.link_parameter_gradients();
-
-    {
-        PROFILE_SCOPE("loss:calculate_error");
-        const EvaluationResult evaluation_result = calculate_error(batch, forward_propagation);
-        back_propagation.metrics.error                = evaluation_result.error;
-        back_propagation.metrics.accuracy             = evaluation_result.accuracy;
-        back_propagation.metrics.active_tokens_count  = evaluation_result.active_tokens_count;
-    }
-
-    calculate_layers_error_gradient(batch, forward_propagation, back_propagation);
-
-    back_propagation.metrics.regularization = 0.0f;
-    back_propagation.metrics.loss_value = back_propagation.metrics.error;
-
-    add_regularization_gradient(back_propagation);
 }
 
 float Loss::get_batch_scale(const Batch& batch) const
 {
     const Index total = weighted_samples_number > 0 ? weighted_samples_number
-                      : dataset                     ? dataset->get_samples_number("Training")
+                      : dataset                     ? dataset->get_samples_number(SampleRole::Training)
                                                     : batch.get_batch_size();
     const Index samples = batch.get_batch_size();
 
@@ -1077,49 +356,265 @@ float Loss::get_batch_scale(const Batch& batch) const
 
 #ifndef OPENNN_NO_VISION
 
+static_assert(YOLO_V8_LOG_EPSILON == EPSILON, "The YOLOv8 logarithms take the library's epsilon.");
+
+// One image of one head: the boxes of the cells inside a target box, the only ones read, the
+// task-aligned assignment, then every cell's terms in cell order, summed in double.
+static double yolo_v8_image(const YoloV8Head& head, const float* output, const float* targets, float* delta,
+                            const YoloLambdas& lambdas, float inv_batch, unsigned char* candidate, DflBox* boxes,
+                            unsigned long long* owners)
+{
+    const int cells = head.cells();
+    const Index channels = head.channels();
+
+    for (int slot = 0; slot < head.slots; ++slot)
+        yolo_tal_candidates(head, targets + slot * 5, [&](int cell) { candidate[cell] = 1; });
+
+    for (int cell = 0; cell < cells; ++cell)
+        if (candidate[cell])
+            boxes[cell] = dfl_cell_box(output + cell * channels, head.bins, cell % head.grid, cell / head.grid,
+                                       head.grid);
+
+    // The slots go in order; the packed keys make the owner the maximum.
+    for (int slot = 0; slot < head.slots; ++slot)
+    {
+        const YoloTalTop top = yolo_tal_top(head, boxes, targets + slot * 5);
+        for (int k = 0; k < top.count; ++k)
+        {
+            unsigned long long& owner = owners[yolo_tal_key_index(top.key[k])];
+            owner = max(owner, yolo_tal_key(yolo_tal_key_iou(top.key[k]), slot));
+        }
+    }
+
+    double error = 0.0;
+    for (int cell = 0; cell < cells; ++cell)
+        error += yolo_v8_cell_loss(head, output + cell * channels, boxes[cell], targets, owners[cell], cell, lambdas,
+                                   inv_batch, delta ? delta + cell * channels : nullptr);
+    return error;
+}
+
+// One parallel region for the batch, with one task per image of each head: a region ends in a
+// barrier that waits for every thread of the team, and a thread that another program keeps off
+// its core holds the barrier for a time slice. The tasks' errors add in order, so the error is
+// the same for any number of threads. yolo_v8_loss_cuda runs the same functions.
+float yolo_v8_kernel(const YoloV8Head* heads, const float* const* outputs, float* const* deltas, int count,
+                     const float* targets, const YoloLambdas& lambdas)
+{
+    const int images = heads[0].batch;
+    const float inv_batch = 1.0f / float(images);
+    vector<Index> first_cell(size_t(count) + 1, 0);
+    for (int h = 0; h < count; ++h)
+        first_cell[size_t(h) + 1] = first_cell[size_t(h)] + Index(images) * heads[h].cells();
+    const Index cells = first_cell.back();
+    const int tasks = count * images;
+
+    vector<unsigned char> candidate(size_t(cells), 0);
+    vector<DflBox> boxes(static_cast<size_t>(cells));
+    vector<unsigned long long> owners(size_t(cells), 0);
+    vector<double> errors(size_t(tasks), 0.0);
+
+    // A single task, or at most 256 cells, runs on the calling thread, where a team would cost
+    // more than its terms.
+#pragma omp parallel for schedule(dynamic, 1) if (tasks > 1 && cells > 256)
+    for (int task = 0; task < tasks; ++task)
+    {
+        const int h = task / images;
+        const int image = task % images;
+        const YoloV8Head& head = heads[h];
+        const Index cell = first_cell[size_t(h)] + Index(image) * head.cells();
+        const Index offset = Index(image) * head.cells() * head.channels();
+        float* const delta = deltas && deltas[h] ? deltas[h] + offset : nullptr;
+        errors[size_t(task)] = yolo_v8_image(head, outputs[h] + offset, targets + Index(image) * head.slots * 5,
+                                             delta, lambdas, inv_batch, candidate.data() + cell,
+                                             boxes.data() + cell, owners.data() + cell);
+    }
+
+    double error = 0.0;
+    for (const double task_error : errors) error += task_error;
+    return float(error);
+}
+
+// The anchor-free heads the loss reads, for the batch and target slots of target.
+static vector<YoloV8Head> get_v8_heads(const Network& network, const vector<Index>& detection_indices,
+                                       const TensorView& target, Index classes_number)
+{
+    constexpr Index values_per_box = 5;
+    const Index batch_size = target.get_shape()[0];
+    throw_if(batch_size <= 0 || target.size() % (batch_size * values_per_box) != 0,
+             "YOLO v8 targets must contain five values per ground-truth box.");
+    const Index slots = target.size() / (batch_size * values_per_box);
+    throw_if(slots <= 0, "YOLO v8 targets must reserve at least one ground-truth box.");
+
+    vector<YoloV8Head> heads;
+    heads.reserve(detection_indices.size());
+    for (const Index detection_idx : detection_indices)
+        heads.push_back({to_int(batch_size), to_int(network.get_layer(detection_idx)->get_output_shape()[0]),
+                         to_int(get_detection_head_metadata(network, detection_idx).regression_bins),
+                         to_int(classes_number), to_int(slots)});
+    return heads;
+}
+
+// The error of the anchor-free heads and, given back_propagation, the deltas of those with a
+// delta buffer. On CUDA the heads run on the device and the host reads the error alone.
+static Loss::EvaluationResult yolo_v8_loss(const ForwardPropagation& forward_propagation,
+                                           const TensorView& target,
+                                           BackPropagation* back_propagation,
+                                           const Network& network,
+                                           const vector<Index>& detection_indices,
+                                           Index classes_number,
+                                           const YoloLambdas& lambdas)
+{
+    const vector<YoloV8Head> heads = get_v8_heads(network, detection_indices, target, classes_number);
+    const bool on_gpu = target.is_cuda();
+    const auto check = [on_gpu](const TensorView& view, Index values)
+    {
+        throw_if(!view.is_fp32() || view.is_cuda() != on_gpu || view.size() != values,
+                 "YOLO v8 loss needs FP32 targets, and head outputs and deltas of square grids, on one device.");
+    };
+    check(target, target.size());
+
+    vector<const float*> outputs(heads.size());
+    vector<float*> deltas(heads.size(), nullptr);
+    for (size_t h = 0; h < heads.size(); ++h)
+    {
+        const size_t layer = size_t(detection_indices[h]);
+        const Index values = Index(heads[h].batch) * heads[h].cells() * heads[h].channels();
+        const TensorView& output = forward_propagation.slots[layer].back();
+        check(output, values);
+        outputs[h] = output.as<float>();
+        if (!back_propagation || back_propagation->output_deltas[layer].empty()) continue;
+        check(back_propagation->output_deltas[layer], values);
+        deltas[h] = back_propagation->output_deltas[layer].as<float>();
+    }
+
+#ifdef OPENNN_HAS_CUDA
+    if (on_gpu)
+    {
+        Buffer& workspace = forward_propagation.loss_workspace;
+        workspace.grow_to(yolo_v8_workspace_bytes(heads.data(), int(heads.size())));
+        yolo_v8_loss_cuda(heads.data(), outputs.data(), deltas.data(), int(heads.size()), target.as<float>(),
+                          workspace.data(), lambdas, workspace.as<float>());
+
+        float error = 0.0f;
+        device::copy_async(&error, workspace.as<float>(), Index(sizeof(float)), device::CopyKind::DeviceToHost,
+                           device::get_compute_stream());
+        device::synchronize(device::get_compute_stream());
+        return {.error = error};
+    }
+#endif
+
+    const float error = yolo_v8_kernel(heads.data(), outputs.data(), deltas.data(), int(heads.size()),
+                                       target.as<float>(), lambdas);
+    return {.error = error / float(heads.front().batch)};
+}
+
+// Multiple anchor heads share one sample-major target tensor. Pack a head
+// once and use it for both kernels before reusing the storage.
+static float* yolo_head_target(const TensorView& target, Index stride, Index offset, Index size,
+                               vector<float>& packed, Buffer* device_workspace)
+{
+    const Index batch = target.get_shape()[0];
+    float* data = target.as<float>();
+#ifdef OPENNN_HAS_CUDA
+    if (target.is_cuda())
+    {
+        throw_if(!device_workspace, "YOLO loss requires CUDA outputs for CUDA targets.");
+        if (stride == size) return data;
+        float* head = device_workspace->ensure<float>(batch * size);
+        yolo_assemble_head_target_cuda(data, head, batch, stride, offset, size);
+        return head;
+    }
+#endif
+
+    if (size != stride)
+    {
+        packed.resize(size_t(batch * size));
+        for (Index n = 0; n < batch; ++n)
+            copy_n(data + n * stride + offset, size, packed.data() + n * size);
+        data = packed.data();
+    }
+    if (!device_workspace) return data;
+
+    float* head = device_workspace->ensure<float>(batch * size);
+    device::copy_async(head, data, batch * size * Index(sizeof(float)),
+                       device::CopyKind::HostToDevice, device::get_compute_stream());
+    return head;
+}
+
+// The error of the detection heads and, given back_propagation, their deltas.
 Loss::EvaluationResult Loss::calculate_yolo(const ForwardPropagation& forward_propagation,
                                             const TensorView& target,
                                             BackPropagation* back_propagation) const
 {
-    const bool is_gradient = back_propagation != nullptr;
-    const YoloLambdas lam{yolo_lambda_giou, yolo_lambda_dfl, yolo_lambda_noobj, yolo_lambda_class, yolo_focal_gamma, yolo_obj_focal_gamma};
+    const YoloLambdas lam{yolo_lambda_giou, yolo_lambda_dfl, yolo_lambda_noobj,
+                          yolo_lambda_class, yolo_focal_gamma, yolo_obj_focal_gamma};
     const vector<Index> detection_indices = get_output_delta_layer_indices();
     const DetectionHeadMetadata head =
         get_loss_head_metadata(*network, detection_indices);
 
     if (head.is_anchor_free())
+        return yolo_v8_loss(forward_propagation, target, back_propagation, *network,
+                            detection_indices, head.classes_number, lam);
+
+    const Index batch = target.get_shape()[0];
+    const float inv_batch = 1.0f / float(batch);
+    const bool sigmoid = head.uses_sigmoid_classes();
+    Index stride = 0;
+    for (const Index layer : detection_indices)
+        stride += network->get_layer(layer)->get_output_shape().size();
+
+    float total_error = 0.0f;
+    vector<float> packed;
+    Buffer* device_target = runs_on_gpu() ? &forward_propagation.loss_target_workspace : nullptr;
+#ifdef OPENNN_HAS_CUDA
+    float* device_error = nullptr;
+    if (device_target)
     {
-        if (!is_gradient)
-            return yolo_v8_error_multi(forward_propagation, target, network,
-                                       detection_indices, head.classes_number, lam);
-        yolo_v8_gradient_multi(forward_propagation, target, *back_propagation,
-                               network, detection_indices, head.classes_number, lam);
-        return {};
+        device_error = forward_propagation.loss_workspace.ensure<float>(1);
+        device::set_zero_async(device_error, sizeof(float), device::get_compute_stream());
+    }
+#endif
+
+    Index offset = 0;
+    for (const Index layer : detection_indices)
+    {
+        const TensorView& output = forward_propagation.slots[size_t(layer)].back();
+        const TensorView* delta = back_propagation ? &back_propagation->output_deltas[size_t(layer)] : nullptr;
+        if (delta && delta->empty()) delta = nullptr;
+        const Index size = network->get_layer(layer)->get_output_shape().size();
+        float* data = yolo_head_target(target, stride, offset, size, packed, device_target);
+        offset += size;
+
+#ifdef OPENNN_HAS_CUDA
+        if (device_error)
+        {
+            const int grid = to_int(output.get_shape()[1]);
+            const int boxes = to_int(head.boxes_per_cell);
+            const int classes = to_int(head.classes_number);
+            yolo_error_cuda(output.as<float>(), data, device_error, to_int(batch), grid,
+                            boxes, 5 + classes, classes, sigmoid, lam);
+            if (delta)
+                yolo_gradient_cuda(output.as<float>(), data, delta->as<float>(), to_int(batch), grid,
+                                   boxes, 5 + classes, classes, sigmoid, inv_batch, lam);
+            continue;
+        }
+#endif
+        const TensorView head_target(data, output.get_shape(), Type::FP32);
+        total_error += yolo_error_kernel(output, head_target, head.boxes_per_cell, head.classes_number, sigmoid, lam);
+        if (delta)
+            yolo_gradient_kernel(output, head_target, *delta, head.boxes_per_cell, head.classes_number,
+                                 sigmoid, inv_batch, lam);
     }
 
 #ifdef OPENNN_HAS_CUDA
-    const bool on_gpu = runs_on_gpu();
-    if (on_gpu)
+    if (device_error)
     {
-
-        if (!is_gradient)
-            return yolo_error_gpu_multi(forward_propagation, target, network,
-                                        detection_indices, head,
-                                        forward_propagation.loss_target_workspace,
-                                        forward_propagation.loss_workspace, lam);
-        yolo_gradient_gpu_multi(forward_propagation, target, *back_propagation,
-                                network, detection_indices, head,
-                                back_propagation->execution_workspace, lam);
-        return {};
+        const auto stream = device::get_compute_stream();
+        device::copy_async(&total_error, device_error, sizeof(float), device::CopyKind::DeviceToHost, stream);
+        device::synchronize(stream);
     }
 #endif
-    if (!is_gradient)
-        return yolo_error_cpu_multi(forward_propagation, target, network,
-                                    detection_indices, head, lam);
-
-    yolo_gradient_cpu_multi(forward_propagation, target, *back_propagation,
-                            network, detection_indices, head, lam);
-    return {};
+    return {.error = total_error / float(batch)};
 }
 
 #endif
@@ -1129,9 +624,8 @@ bool Loss::uses_binary_cross_entropy(const TensorView& input) const
     if (input.get_shape().back() == 1)
         return true;
 
-    return network
-        && network->get_layers()[network->get_last_trainable_layer_index()]->get_output_activation()
-           == ActivationFunction::Sigmoid;
+    const Layer* output = last_trainable_layer(network);
+    return output && output->get_output_activation() == ActivationFunction::Sigmoid;
 }
 
 TensorView Loss::get_class_weights(const TensorView& input) const
@@ -1158,429 +652,206 @@ TensorView Loss::get_class_weights(const TensorView& input) const
     return TensorView(class_weights_device.data(), {classes_number}, Type::FP32, Device::CUDA);
 }
 
-// Per-element scratch of the error, before its reduction floats. The 3-D
-// cross-entropy needs none: its kernel reduces straight into those floats.
-Index Loss::error_workspace_floats(const TensorView& input) const
+float* Loss::ensure_error_workspace(Buffer& storage, const TensorView& input,
+                                    const TensorView* delta, const float* error_sum) const
 {
-    return error == Error::CrossEntropy3d ? 0 : input.size();
-}
+    if (!runs_on_gpu() || error == Error::Yolo) return nullptr;
+    if (error == Error::MeanSquaredError && delta && error_sum) return nullptr;
 
-float* Loss::ensure_error_workspace(Buffer& storage,
-                                    const TensorView& input,
-                                    Index batch_samples,
-                                    Index reduction_floats) const
-{
-    const Index workspace_floats = error_workspace_floats(input);
-    storage.grow_to((workspace_floats + reduction_floats)
-                    * Index(sizeof(float)));
+    // The token kernel reduces directly into loss, active count and correct count.
+    // Other kernels may need one reduction result after the per-element terms.
+    const Index floats = error == Error::CrossEntropy3d ? 3 : input.size() + Index(error_sum != nullptr);
+    const Index bytes = floats * Index(sizeof(float));
+    storage.grow_to(bytes);
     if (memory_debug::enabled())
-        memory_debug::record("loss", "ForwardPropagation::loss_workspace",
-                             (workspace_floats + reduction_floats)
-                                 * Index(sizeof(float)),
-                             format("batch={}", batch_samples));
+        memory_debug::record("loss", "ForwardPropagation::loss_workspace", bytes, format("batch={}", input.get_shape()[0]));
     return storage.as<float>();
 }
 
-Loss::EvaluationResult Loss::calculate_error(const Batch& batch,
-                                              const ForwardPropagation& forward_propagation) const
+Loss::EvaluationResult Loss::evaluate(const Batch& batch, const ForwardPropagation& forward) const
 {
-    const TensorView input = forward_propagation.get_last_trainable_layer_outputs();
-    const TensorView target = batch.get_targets();
-
     EvaluationResult result;
+    evaluate(batch, forward, result);
+    return result;
+}
 
-    float* workspace_device = nullptr;
-    const bool device_on_gpu = runs_on_gpu();
-    if (device_on_gpu && error != Error::Yolo)
-        workspace_device = ensure_error_workspace(
-            forward_propagation.loss_workspace,
-            input,
-            batch.get_batch_size(),
-            error == Error::CrossEntropy3d ? 3 : 0);
-
-    using enum Error;
-    switch (error)
-    {
-    case MeanSquaredError:
-        mean_squared_error(input, target, result.error, workspace_device);
-        break;
-    case MeanAbsoluteError:
-        mean_absolute_error(input, target, result.error, workspace_device);
-        break;
-    case NormalizedSquaredError:
-        normalized_squared_error(input, target, normalization_coefficient, result.error, workspace_device);
-        result.error *= get_batch_scale(batch);
-        break;
-    case WeightedSquaredError:
-        weighted_squared_error(input, target, positives_weight, negatives_weight, result.error, workspace_device);
-        result.error *= get_weighted_coefficient(batch);
-        break;
-    case CrossEntropy:
-        if (!forward_propagation.binary_logits.empty())
-            binary_cross_entropy_logits(forward_propagation.binary_logits, target, result.error, workspace_device);
-        else cross_entropy(input, target, result.error, workspace_device, uses_binary_cross_entropy(input));
-        break;
-    case WeightedCrossEntropy:
-        weighted_cross_entropy(input, target, get_class_weights(input), result.error, workspace_device);
-        break;
-    case CrossEntropy3d:
-    {
-        Index correct_tokens = 0;
-        cross_entropy_3d(input, target, result.error,
-                         result.active_tokens_count, correct_tokens,
-                         workspace_device);
-        result.accuracy = result.active_tokens_count > 0
-            ? float(correct_tokens) / float(result.active_tokens_count)
-            : 0.0f;
-        break;
-    }
-    case MinkowskiError:
-        minkowski_error(input, target, minkowski_parameter, result.error, workspace_device);
-        break;
-    case Yolo:
-#ifndef OPENNN_NO_VISION
-        result = calculate_yolo(forward_propagation, target, nullptr);
-#else
-        throw runtime_error("YOLO loss not available: opennn was built with OpenNN_BUILD_VISION=OFF.");
-#endif
-        break;
-    }
-
+Loss::EvaluationResult Loss::back_propagate(const Batch& batch, ForwardPropagation& forward,
+                                           BackPropagation& backward) const
+{
+    EvaluationResult result;
+    if (!batch.is_empty()) evaluate_gradient(batch, forward, backward, result);
     return result;
 }
 
 bool Loss::supports_device_epoch_metrics() const
 {
-    if (error == Error::Yolo) return false;
-    return runs_on_gpu();
+    return error != Error::Yolo && runs_on_gpu();
 }
 
+bool Loss::accumulate_device_metrics(const Batch& batch, ForwardPropagation& forward, BackPropagation* backward,
+                                     float* error_sum, float* accuracy_sum, double* token_sums) const
+{
+    if (token_sums ? (error != Error::CrossEntropy3d || error_sum || accuracy_sum) : !error_sum) return false;
+    EvaluationResult result;
+    return backward
+        ? evaluate_gradient(batch, forward, *backward, result, error_sum, accuracy_sum, token_sums)
+        : evaluate(batch, forward, result, nullptr, error_sum, accuracy_sum, token_sums);
+}
+
+bool Loss::evaluate(const Batch& batch, const ForwardPropagation& forward, EvaluationResult& result,
+                    BackPropagation* backward, float* error_sum, float* accuracy_sum, double* token_sums) const
+{
+    PROFILE_SCOPE("loss:calculate_error");
+    const bool device_metrics = error_sum || token_sums;
+    if (device_metrics && !supports_device_epoch_metrics()) return false;
+
+    const TensorView input = forward.get_last_trainable_layer_outputs();
+    const TensorView target = batch.get_targets();
+    if (device_metrics && (input.empty() || target.empty())) return false;
+
+    TensorView* delta = nullptr;
+    if (backward && error != Error::Yolo)
+    {
+        delta = &backward->get_output_delta();
+        if (output_delta_overwrites_outputs()) *delta = input;
+        if (device_metrics && delta->empty()) return false;
+    }
+
+    float* workspace = ensure_error_workspace(forward.loss_workspace, input, delta, error_sum);
+    using enum Error;
+    switch (error)
+    {
+    case MeanSquaredError:
+        result.error = mean_squared_error_batch(input, target, delta, workspace, error_sum);
+        break;
+    case MeanAbsoluteError:
+        result.error = mean_absolute_error_batch(input, target, delta, workspace, error_sum);
+        break;
+    case NormalizedSquaredError:
+        result.error = normalized_squared_error_batch(input, target, normalization_coefficient,
+                                                       get_batch_scale(batch), delta, workspace, error_sum);
+        break;
+    case WeightedSquaredError:
+        result.error = weighted_squared_error_batch(input, target, positives_weight, negatives_weight,
+            get_batch_scale(batch) / (normalization_coefficient + EPSILON), delta, workspace, error_sum);
+        break;
+    case CrossEntropy:
+        if (!forward.binary_logits.empty())
+            result.error = binary_cross_entropy_logits_batch(forward.binary_logits, target, delta, workspace, error_sum);
+        else
+            result.error = cross_entropy_batch(input, target, uses_binary_cross_entropy(input), {},
+                                               delta, workspace, error_sum);
+        break;
+    case WeightedCrossEntropy:
+        result.error = cross_entropy_batch(input, target, false, get_class_weights(input), delta, workspace, error_sum);
+        break;
+    case CrossEntropy3d:
 #ifdef OPENNN_HAS_CUDA
-
-// Reduces the per-element terms in the workspace, scaled, into the epoch's
-// error sum: one fused kernel when it runs, else a cuBLAS reduction into
-// results_device and a scaled add.
-static void accumulate_metric_terms(float* workspace, Index size, bool squared, float scale,
-                                    float* results_device, float* error_sum_device)
-{
-    if (accumulate_metric_terms_cuda(workspace, size, squared, scale, error_sum_device))
-        return;
-
-    cublasHandle_t handle = device::get_cublas_handle();
-    {
-        device::CublasPointerModeGuard pointer_mode(handle, CUBLAS_POINTER_MODE_DEVICE);
-        if (squared)
-            CHECK_CUBLAS(cublasSdot(handle, to_int(size), workspace, 1, workspace, 1, results_device));
+        if (token_sums)
+            cross_entropy_3d_device(input, target, delta, workspace, nullptr, nullptr, token_sums);
         else
-            CHECK_CUBLAS(cublasSasum(handle, to_int(size), workspace, 1, results_device));
-    }
-    accumulate_scaled_metric_cuda(results_device, scale, error_sum_device);
-}
-
-bool Loss::calculate_error_device_metrics(const Batch& batch,
-                                          const ForwardPropagation& forward_propagation,
-                                          float* error_sum_device,
-                                          float* accuracy_sum_device) const
-{
-    if (!supports_device_epoch_metrics() || !error_sum_device) return false;
-
-    const TensorView input = forward_propagation.get_last_trainable_layer_outputs();
-    const TensorView target = batch.get_targets();
-    if (input.empty() || target.empty()) return false;
-
-    // Every error writes its per-element terms and reduces them into the three floats after them.
-    float* const workspace = ensure_error_workspace(forward_propagation.loss_workspace,
-                                                    input, batch.get_batch_size(), 3);
-    float* const results_device = workspace + error_workspace_floats(input);
-
-    enum class Reduction { Absolute, Squared };
-    auto reduce_and_accumulate = [&](float scale, Reduction reduction = Reduction::Absolute)
-    {
-        accumulate_metric_terms(workspace, input.size(), reduction == Reduction::Squared, scale,
-                                results_device, error_sum_device);
-    };
-
-    using enum Error;
-    switch (error)
-    {
-    case MeanAbsoluteError:
-    case MeanSquaredError:
-    case NormalizedSquaredError:
-        input.dispatch([&]<typename TIn>()
-        {
-            scaled_diff_cuda_typed<TIn, float>(input.size(), input.as<TIn>(), target.as<float>(),
-                                               1.0f, workspace);
-        });
-        if (error == MeanAbsoluteError)
-            reduce_and_accumulate(1.0f / static_cast<float>(input.size()));
-        else
-            reduce_and_accumulate(error == MeanSquaredError
-                                      ? 1.0f / static_cast<float>(2 * input.get_shape()[0])
-                                      : get_weighted_coefficient(batch), Reduction::Squared);
-        return true;
-
-    case WeightedSquaredError:
-        input.dispatch([&]<typename T>()
-        {
-            weighted_squared_error_cuda<T>(input.size(), workspace, target.as<float>(), input.as<T>(),
-                                           positives_weight, negatives_weight);
-        });
-        reduce_and_accumulate(0.5f * get_weighted_coefficient(batch));
-        return true;
-
-    case CrossEntropy:
-    case WeightedCrossEntropy:
-        if (!forward_propagation.binary_logits.empty())
-        {
-            const TensorView logits = forward_propagation.binary_logits;
-            const float scale = 1.0f / static_cast<float>(input.get_shape()[0]);
-            bool accumulated = false;
-            logits.dispatch([&]<typename T>() {
-                accumulated = accumulate_binary_cross_entropy_logits_cuda<T>(
-                    logits.size(), target.as<float>(), logits.as<T>(), scale, error_sum_device);
-                if (!accumulated)
-                    binary_cross_entropy_logits_cuda<T>(logits.size(), workspace, target.as<float>(), logits.as<T>());
-            });
-            if (!accumulated) reduce_and_accumulate(scale);
-            return true;
-        }
-        input.dispatch([&]<typename T>()
-        {
-            const float* weights = error == WeightedCrossEntropy ? get_class_weights(input).as<float>() : nullptr;
-            if (!weights && uses_binary_cross_entropy(input))
-                binary_cross_entropy_cuda<T>(input.size(), workspace, target.as<float>(), input.as<T>(), EPSILON);
-            else
-                categorical_cross_entropy_cuda<T>(input.size(), workspace, target.as<float>(), input.as<T>(), EPSILON,
-                                                  weights, to_int(input.get_shape().back()));
-        });
-        reduce_and_accumulate(1.0f / static_cast<float>(input.get_shape()[0]));
-        return true;
-
-    case CrossEntropy3d:
-    {
-        const Index vocabulary_size = input.get_shape().back();
-        const Index token_count = input.size() / vocabulary_size;
-
-        device::set_zero_async(results_device, 3 * Index(sizeof(float)), device::get_compute_stream());
-        input.dispatch([&]<typename T>()
-        {
-            cross_entropy_3d_metrics_cuda<T>(token_count, to_int(vocabulary_size),
-                input.as<T>(), target.as<float>(), results_device);
-        });
-
-        accumulate_cross_entropy_3d_metrics_cuda(results_device, error_sum_device, accuracy_sum_device);
-        return true;
-    }
-
-    case MinkowskiError:
-        input.dispatch([&]<typename T>()
-        {
-            minkowski_error_cuda<T>(input.size(), workspace, target.as<float>(), input.as<T>(), minkowski_parameter);
-        });
-        reduce_and_accumulate(1.0f / (minkowski_parameter * static_cast<float>(input.get_shape()[0])));
-        return true;
-
-    case Yolo:
-        return false;
-    }
-
-    return false;
-}
-
-bool Loss::back_propagate_device_metrics(const Batch& batch,
-                                         ForwardPropagation& forward_propagation,
-                                         BackPropagation& back_propagation,
-                                         float* error_sum_device,
-                                         float* accuracy_sum_device) const
-{
-    if (!supports_device_epoch_metrics()) return false;
-
-    bool output_delta_ready = false;
-    if (error == Error::MeanSquaredError && error_sum_device)
-    {
-        const TensorView input = forward_propagation.get_last_trainable_layer_outputs();
-        const TensorView target = batch.get_targets();
-        const TensorView input_delta = back_propagation.get_output_delta();
-
-        if (input.empty() || target.empty() || input_delta.empty()) return false;
-
-        visit_type_pair<Type::FP32, Type::BF16>(
-            input.get_type(), input_delta.get_type(),
-            [&]<typename TIn, typename TOut>()
-            {
-                mean_squared_error_metrics_gradient_cuda<TIn, TOut>(
-                    input.size(), batch.get_batch_size(),
-                    input.as<TIn>(), target.as<float>(),
-                    input_delta.as<TOut>(), error_sum_device);
-            });
-        output_delta_ready = true;
-    }
-    else if (!calculate_error_device_metrics(batch, forward_propagation,
-                                              error_sum_device,
-                                              accuracy_sum_device))
-        return false;
-
-    back_propagation.link_parameter_gradients();
-
-    if (error == Error::CrossEntropy3d)
-    {
-        const TensorView input = forward_propagation.get_last_trainable_layer_outputs();
-        const TensorView target = batch.get_targets();
-
-        if (output_delta_overwrites_outputs())
-            back_propagation.get_output_delta() = input;
-
-        TensorView& input_delta = back_propagation.get_output_delta();
-
-        const float* const results_device =
-            forward_propagation.loss_workspace.as<float>();
-        cross_entropy_3d_gradient_device_count(input, target, input_delta,
-                                               results_device + 1);
-    }
-    else if (!output_delta_ready)
-        calculate_output_deltas(batch, forward_propagation, back_propagation);
-
-    back_propagation.metrics.reset();
-
-    back_propagate_layers(forward_propagation, back_propagation);
-    add_regularization_gradient(back_propagation);
-
-    return true;
-}
-
-#else
-
-bool Loss::calculate_error_device_metrics(const Batch&,
-                                          const ForwardPropagation&,
-                                          float*,
-                                          float*) const
-{
-    return false;
-}
-
-bool Loss::back_propagate_device_metrics(const Batch&,
-                                         ForwardPropagation&,
-                                         BackPropagation&,
-                                         float*,
-                                         float*) const
-{
-    return false;
-}
-
 #endif
-
-bool Loss::output_delta_overwrites_outputs() const
-{
-    // The 3-D cross-entropy backward writes softmax(logits) - onehot(target) over the very
-    // row it reads, so the output delta can alias the outputs and the separate delta tensor
-    // need never be allocated (see back_propagation.cpp:289).
-    //
-    // This used to require a Softmax output layer, back when the loss consumed probabilities.
-    // The softmax is now fused into the loss and the head emits logits, so the activation is
-    // Identity and that predicate would silently switch the optimization off.
-    //
-    // But that Softmax test was doing a second job: it also guaranteed the last layer's
-    // backward never reads its own forward output, since activation_backward returns early
-    // for both Identity and Softmax. Dropping it outright would let the aliasing fire on a
-    // head whose backward DOES need its forward output - Tanh, Sigmoid, GELU, a gated or
-    // batch-normalized Dense - which would then read p - y where it expected y, on GPU only
-    // and with no error. backward_uses_forward_output() is that condition stated directly,
-    // and it covers the gated and batch-norm cases an activation test would miss.
-    if (error != Error::CrossEntropy3d || !network || !network->is_gpu())
-        return false;
-
-    const auto& layers = network->get_layers();
-    return !layers[network->get_last_trainable_layer_index()]->backward_uses_forward_output();
-}
-
-void Loss::calculate_output_deltas(const Batch& batch, const ForwardPropagation& forward_propagation, BackPropagation& back_propagation) const
-{
-    const TensorView input = forward_propagation.get_last_trainable_layer_outputs();
-    const TensorView target = batch.get_targets();
-
-    if (output_delta_overwrites_outputs())
-        back_propagation.get_output_delta() = input;
-
-    const TensorView input_delta = back_propagation.get_output_delta();
-
-    using enum Error;
-    switch (error)
-    {
-    case MeanSquaredError:
-        mean_squared_error_gradient(input, target, input_delta);
-        break;
-    case MeanAbsoluteError:
-        mean_absolute_error_gradient(input, target, input_delta);
-        break;
-    case NormalizedSquaredError:
-        normalized_squared_error_gradient(input, target,
-                                          normalization_coefficient / get_batch_scale(batch),
-                                          input_delta);
-        break;
-    case WeightedSquaredError:
-        weighted_squared_error_gradient(input, target, positives_weight, negatives_weight, get_weighted_coefficient(batch), input_delta);
-        break;
-    case CrossEntropy:
-        // The saved sigmoid head lets the loss differentiate with respect to
-        // logits directly, avoiding division by a saturated probability.
-        if (!forward_propagation.binary_logits.empty())
-            binary_cross_entropy_logits_gradient(forward_propagation.binary_logits, target, input_delta);
-        else cross_entropy_gradient(input, target, input_delta, uses_binary_cross_entropy(input));
-        break;
-    case WeightedCrossEntropy:
-        weighted_cross_entropy_gradient(input, target, get_class_weights(input), input_delta);
-        break;
-    case CrossEntropy3d:
-        cross_entropy_3d_gradient(input, target, input_delta, back_propagation.metrics.active_tokens_count);
+            result.error = cross_entropy_3d_batch(input, target, result.active_tokens_count, result.accuracy,
+                                                  delta, workspace, error_sum, accuracy_sum);
         break;
     case MinkowskiError:
-        minkowski_error_gradient(input, target, minkowski_parameter, input_delta);
+        result.error = minkowski_error_batch(input, target, minkowski_parameter, delta, workspace, error_sum);
         break;
     case Yolo:
 #ifndef OPENNN_NO_VISION
-        calculate_yolo(forward_propagation, target, &back_propagation);
+        // Detection heads share the same assignment for the error and all deltas.
+        result = calculate_yolo(forward, target, backward);
 #else
-        throw runtime_error("YOLO gradient not available: opennn was built with OpenNN_BUILD_VISION=OFF.");
+        throw runtime_error("YOLO loss not available: opennn was built with OpenNN_BUILD_VISION=OFF.");
 #endif
         break;
     }
+    return true;
 }
 
-void Loss::back_propagate_layers(ForwardPropagation& forward_propagation,
-                                 BackPropagation& back_propagation) const
+bool Loss::output_delta_overwrites_outputs() const
+{
+    // Token gradients can overwrite logits row by row only if the head's
+    // backward pass never reads the forward outputs (including gates and batch norm).
+    if (error != Error::CrossEntropy3d || !runs_on_gpu()) return false;
+    const Layer* output = last_trainable_layer(network);
+    return output && !output->backward_uses_forward_output();
+}
+
+// Whether the loss writes the deltas of its output layers with respect to their logits:
+// cross-entropy into a softmax or, from the captured logits, a sigmoid head, and YOLO for
+// the objectness and class logits of its heads. The other errors differentiate the outputs,
+// the binary cross-entropy of the probabilities and the 3-D cross-entropy among them: the
+// latter applies a softmax of its own to the outputs.
+static bool writes_logit_deltas(Loss::Error error, const Layer& output_layer,
+                                const ForwardPropagation& forward_propagation)
+{
+    using enum Loss::Error;
+    return error == Yolo
+        || (error == CrossEntropy && !forward_propagation.binary_logits.empty())
+        || (is_one_of(error, CrossEntropy, WeightedCrossEntropy)
+            && output_layer.get_output_activation() == ActivationFunction::Softmax);
+}
+
+bool Loss::evaluate_gradient(const Batch& batch, ForwardPropagation& forward, BackPropagation& backward,
+                             EvaluationResult& result, float* error_sum, float* accuracy_sum, double* token_sums) const
 {
     check_network();
+    backward.link_parameter_gradients();
+    if (!evaluate(batch, forward, result, &backward, error_sum, accuracy_sum, token_sums)) return false;
 
-    const vector<unique_ptr<Layer>>& layers = network->get_layers();
-    const size_t layers_number = network->get_layers_number();
+    const auto& layers = network->get_layers();
+    const auto [first, last] = network->get_trainable_range();
+    const bool logits = last >= 0 && writes_logit_deltas(error, *layers[size_t(last)], forward);
 
-    if (layers_number == 0) return;
-
-    const Index first_trainable_layer_index = network->get_first_trainable_layer_index();
-    const Index last_trainable_layer_index = network->get_last_trainable_layer_index();
-
-    for (Index i = last_trainable_layer_index; i >= first_trainable_layer_index; i--)
+    for (Index i = last; i >= 0 && i >= first; --i)
     {
-        if (i != last_trainable_layer_index)
+        const size_t index = size_t(i);
+        if (i != last)
         {
             PROFILE_SCOPE("bwd:accumulate_output_deltas");
-            back_propagation.accumulate_output_deltas(static_cast<size_t>(i));
+            backward.accumulate_output_deltas(index);
         }
-        forward_propagation.recompute_for_backward(i);
-        PROFILE_SCOPE("bwd:" + layers[i]->get_name());
-        if (error == Error::CrossEntropy && i == forward_propagation.binary_logits_layer)
-        {
-            // As with softmax cross-entropy, the output delta already includes
-            // the activation derivative. All other head operators run normally.
-            for (Operator* op : views::reverse(layers[i]->get_operators()))
-            {
-                const auto* activation = dynamic_cast<const ActivationOperator*>(op);
-                if (activation && activation->activation_function == ActivationFunction::Sigmoid) continue;
-                op->back_propagate(forward_propagation, back_propagation, i);
-            }
-        }
-        else layers[i]->back_propagate(forward_propagation, back_propagation, i);
+        const auto& layer = layers[index];
+        PROFILE_SCOPE("bwd:" + layer->get_name());
+        // YOLO writes a delta for each detection head. Other losses write just the last one.
+        backward.logit_output_delta = logits && (error == Error::Yolo
+            ? dynamic_cast<const DetectionHeadEndpoint*>(layer.get()) != nullptr : i == last);
+        layer->back_propagate(forward, backward, index);
     }
+
+    backward.logit_output_delta = false;
+    backward.clear_inactive_gradients();
+    add_regularization_gradient(backward);
+    return true;
+}
+
+// The common case uses the whole buffer without allocating a list of ranges.
+static void for_each_trainable_range(const Network* network, const TensorView& values,
+                                     string_view caller, const auto& apply)
+{
+    if (!network || ranges::none_of(network->get_layers(), [](const auto& layer)
+        { return !layer->get_is_trainable() && layer->get_parameters_number() > 0; }))
+        return apply(values, Index(0));
+
+    throw_if(values.size() != network->get_parameters_buffer_size(),
+             "{}: a network with frozen layers needs the whole {}-element parameter buffer, got {}.",
+             caller, network->get_parameters_buffer_size(), values.size());
+
+    const auto trainable = network->get_parameter_ranges([&](Index layer)
+        { return network->get_layers()[size_t(layer)]->get_is_trainable(); });
+    for (const auto& range : trainable)
+        apply(TensorView(values.as<float>() + range.offset, {range.size}, Type::FP32, values.get_device()),
+              range.offset);
+}
+
+float Loss::regularized_loss(float batch_error) const
+{
+    if (!has_regularization()) return batch_error;
+    check_network();
+    const TensorView parameters(network->get_parameters_data(), {network->get_parameters_buffer_size()},
+                                Type::FP32, network->get_device());
+    return batch_error + calculate_regularization(parameters);
 }
 
 float Loss::calculate_regularization(const VectorR& parameters_vec) const
@@ -1594,25 +865,17 @@ float Loss::calculate_regularization(const TensorView& parameters) const
     if (!has_regularization()) return 0.0f;
 
     float penalty = 0.0f;
-
-    if (regularization_method == Regularization::L1)
-        l1_regularization(parameters, regularization_weight, penalty);
-    else if (regularization_method == Regularization::L2)
-        l2_regularization(parameters, regularization_weight, penalty);
-
+    for_each_trainable_range(network, parameters, "Loss::calculate_regularization",
+        [&](const TensorView& values, Index)
+        {
+            float term = 0.0f;
+            if (regularization_method == Regularization::L1)
+                l1_regularization(values, regularization_weight, term);
+            else
+                l2_regularization(values, regularization_weight, term);
+            penalty += term;
+        });
     return penalty;
-}
-
-void Loss::calculate_layers_error_gradient(const Batch& batch,
-                                           ForwardPropagation& forward_propagation,
-                                           BackPropagation& back_propagation) const
-{
-    {
-        PROFILE_SCOPE("loss:calculate_output_deltas");
-        calculate_output_deltas(batch, forward_propagation, back_propagation);
-    }
-
-    back_propagate_layers(forward_propagation, back_propagation);
 }
 
 static const EnumMap<Loss::Error> error_map{
@@ -1630,6 +893,7 @@ static const EnumMap<Loss::Error> error_map{
 
 void Loss::set_error(const Error& new_error)
 {
+    if (error != new_error) weighted_samples_number = 0;
     error = new_error;
     name = error_map.to_string(new_error);
 }
@@ -1641,16 +905,25 @@ void Loss::set_error(const string& new_name)
 
 void Loss::add_regularization_gradient(const TensorView& gradient) const
 {
-    add_regularization_gradient(gradient, 0);
-}
-
-void Loss::add_regularization_gradient(const TensorView& gradient,
-                                       const Index parameter_offset) const
-{
     if (!has_regularization()) return;
 
     check_network();
 
+    for_each_trainable_range(network, gradient, "Loss::add_regularization_gradient",
+        [&](const TensorView& values, Index offset) { add_regularization_gradient(values, offset); });
+}
+
+void Loss::add_regularization_gradient(BackPropagation& back_propagation) const
+{
+    if (!has_regularization()) return;
+    check_network();
+
+    for (const auto& slice : back_propagation.get_gradient_slices())
+        add_regularization_gradient(slice.values, slice.parameter_offset);
+}
+
+void Loss::add_regularization_gradient(const TensorView& gradient, Index parameter_offset) const
+{
     const Device gradient_device = gradient.get_device();
 
     if (gradient_device == Device::CUDA && network->get_parameters_device() != Device::CUDA)
@@ -1658,38 +931,17 @@ void Loss::add_regularization_gradient(const TensorView& gradient,
     else if (gradient_device == Device::CPU && network->get_parameters_device() == Device::CUDA)
         network->copy_parameters_host();
 
-    throw_if(parameter_offset < 0
-             || parameter_offset + gradient.size()
-                    > network->get_parameters_buffer_size(),
-             "Loss::add_regularization_gradient: parameter range [{}, {}) "
-             "exceeds the {}-element parameter buffer.",
-             parameter_offset, parameter_offset + gradient.size(),
-             network->get_parameters_buffer_size());
+    const Index capacity = network->get_parameters_buffer_size();
+    throw_if(parameter_offset < 0 || parameter_offset > capacity - gradient.size(),
+             "Loss::add_regularization_gradient: parameter range [{}, {}) exceeds the {}-element parameter buffer.",
+             parameter_offset, parameter_offset + gradient.size(), capacity);
 
-    const TensorView parameters(network->get_parameters_data()
-                                    + parameter_offset,
-                                { gradient.size() },
-                                Type::FP32,
-                                gradient_device);
-
+    const TensorView parameters(network->get_parameters_data() + parameter_offset,
+                                {gradient.size()}, Type::FP32, gradient_device);
     if (regularization_method == Regularization::L1)
         l1_regularization_gradient(parameters, regularization_weight, gradient);
-    else if (regularization_method == Regularization::L2)
+    else
         l2_regularization_gradient(parameters, regularization_weight, gradient);
-}
-
-void Loss::add_regularization_gradient(BackPropagation& back_propagation) const
-{
-    if (!has_regularization()) return;
-
-    check_network();
-
-    for(const BackPropagation::GradientSlice& slice :
-        back_propagation.get_gradient_slices())
-    {
-        add_regularization_gradient(slice.values,
-                                    slice.parameter_offset);
-    }
 }
 
 void Loss::regularization_from_JSON(const Json& document)

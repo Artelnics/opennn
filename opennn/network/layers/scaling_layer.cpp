@@ -4,10 +4,12 @@
 #include "opennn/network/layers/scaling_layer.h"
 
 #include "opennn/core/device_backend.h"
+#include "opennn/core/image_transform.h"
 #include "opennn/core/scaling.h"
 #include "opennn/core/tensor_operations.h"
 #include "opennn/network/back_propagation.h"
 #include "opennn/network/forward_propagation.h"
+#include "opennn/network/model_expression.h"
 #include "opennn/network/network.h"
 #include "opennn/network/layers/layer_registry.h"
 #ifdef OPENNN_HAS_CUDA
@@ -17,7 +19,7 @@
 namespace opennn
 {
 
-const FeatureScalingEndpoint* find_scaling_endpoint(const Network& network, VariableRole role, optional<Index> input_source)
+const Scaling* find_scaling_endpoint(const Network& network, VariableRole role, optional<Index> input_source)
 {
     span<const unique_ptr<Layer>> layers = network.get_layers();
     if (role == VariableRole::Input)
@@ -34,127 +36,50 @@ const FeatureScalingEndpoint* find_scaling_endpoint(const Network& network, Vari
         return nullptr;
 
     for (const auto& layer : layers)
-        if (auto* endpoint = dynamic_cast<const FeatureScalingEndpoint*>(layer.get());
+        if (auto* endpoint = dynamic_cast<const Scaling*>(layer.get());
             endpoint && endpoint->get_scaling_role() == role)
             return endpoint;
     return nullptr;
 }
 
-FeatureScalingEndpoint* find_scaling_endpoint(Network& network, VariableRole role, optional<Index> input_source)
+Scaling* find_scaling_endpoint(Network& network, VariableRole role, optional<Index> input_source)
 {
-    return const_cast<FeatureScalingEndpoint*>(find_scaling_endpoint(as_const(network), role, input_source));
+    return const_cast<Scaling*>(find_scaling_endpoint(as_const(network), role, input_source));
 }
 
 #ifdef OPENNN_HAS_CUDA
 
-static void scale_gpu(const TensorView& input,
-               const TensorView& minimums, const TensorView& maximums,
-               const TensorView& means, const TensorView& standard_deviations,
-               const TensorView& scalers,
-               float min_range, float max_range,
-               TensorView& output, bool inverse)
+// The kernels' view of the columns refresh_features lays out.
+static FeatureScalers device_scalers(const Buffer& storage, const FeatureScaling& config, bool inverse)
 {
-    const Index features = scalers.size();
-    const FeatureScalers feature_scalers{minimums.as<float>(), maximums.as<float>(), means.as<float>(),
-                                         standard_deviations.as<float>(), scalers.as<float>(),
-                                         min_range, max_range, inverse};
-
-    visit_type_pair<Type::FP32, Type::BF16>(input.get_type(), output.get_type(), [&]<typename TIn, typename TOut>() {
-        scale_cuda<TIn, TOut>(output.size(), to_int(features), input.as<TIn>(), feature_scalers, output.as<TOut>());
-    });
+    const float* const base = storage.as<float>();
+    const Index features = config.size();
+    return {base, base + features, base + 2 * features, base + 3 * features, base + 4 * features,
+            config.min_range, config.max_range, inverse};
 }
-
-#else
-
-OPENNN_CUDA_TEMPLATE_STUB(scale_gpu)
 
 #endif
 
-static void scale_cpu(const TensorView& input,
-               const TensorView& minimums, const TensorView& maximums,
-               const TensorView& means, const TensorView& standard_deviations,
-               const TensorView& scalers,
-               float min_range, float max_range,
-               TensorView& output, bool inverse)
+// Descriptives a scaler can use: finite, with the minimum at most the maximum. A minimum of
+// +inf with a maximum of -inf, what running extremes hold before any value, describes a
+// column without values and reads as the zeros OpenNN describes such a column with.
+static void check_descriptives(vector<Descriptives>& descriptives, const string& layer)
 {
-    const Index features = scalers.size();
-    if (features == 0) { output.as_matrix().noalias() = input.as_matrix(); return; }
-
-    const MatrixMap input_matrix = input.as_flat_matrix();
-    const VectorMap minimums_vector = minimums.as_vector();
-    const VectorMap maximums_vector = maximums.as_vector();
-    const VectorMap means_vector  = means.as_vector();
-    const VectorMap standard_deviations_vector  = standard_deviations.as_vector();
-    const VectorMap scalers_vector   = scalers.as_vector();
-
-    MatrixMap output_matrix = output.as_flat_matrix();
-
-    output_matrix.noalias() = input_matrix;
-
-    const Index cols = output_matrix.cols();
-    for (Index col = 0; col < cols; ++col)
+    for (Descriptives& d : descriptives)
     {
-        const Index feature_index = col % features;
-        const auto method = static_cast<ScalerMethod>(static_cast<int>(scalers_vector(feature_index)));
-        auto column = output_matrix.col(col).array();
+        if (d.minimum == POS_INFINITY && d.maximum == NEG_INFINITY)
+            d = Descriptives(0.0f, 0.0f, 0.0f, 0.0f);
 
-        const Descriptives descriptives(minimums_vector(feature_index),
-                                        maximums_vector(feature_index),
-                                        means_vector(feature_index),
-                                        standard_deviations_vector(feature_index));
-
-        transform_scaling_column(column, method, descriptives, min_range, max_range, inverse);
+        throw_if(!isfinite(d.minimum) || !isfinite(d.maximum) || !isfinite(d.mean)
+                 || !isfinite(d.standard_deviation) || d.minimum > d.maximum,
+                 "{}: descriptives must be finite with minimum <= maximum (got {} {} {} {}).",
+                 layer, d.minimum, d.maximum, d.mean, d.standard_deviation);
     }
 }
 
-static void apply_scaling(const TensorView& input,
-                          const TensorView& minimums, const TensorView& maximums,
-                          const TensorView& means, const TensorView& standard_deviations,
-                          const TensorView& scalers,
-                          float min_range, float max_range,
-                          TensorView& output, bool inverse)
+bool Scaling::is_inverse() const noexcept
 {
-    validate_scaling_range(min_range, max_range);
-    if (input.is_cuda())
-        return scale_gpu(input, minimums, maximums, means, standard_deviations, scalers,
-                         min_range, max_range, output, inverse);
-
-    scale_cpu(input, minimums, maximums, means, standard_deviations, scalers,
-              min_range, max_range, output, inverse);
-}
-
-void scale(const TensorView& input,
-           const TensorView& minimums, const TensorView& maximums,
-           const TensorView& means, const TensorView& standard_deviations,
-           const TensorView& scalers,
-           float min_range, float max_range,
-           TensorView& output)
-{
-    apply_scaling(input, minimums, maximums, means, standard_deviations, scalers,
-                  min_range, max_range, output, false);
-}
-
-void unscale(const TensorView& input,
-             const TensorView& minimums, const TensorView& maximums,
-             const TensorView& means, const TensorView& standard_deviations,
-             const TensorView& scalers,
-             float min_range, float max_range,
-             TensorView& output)
-{
-    apply_scaling(input, minimums, maximums, means, standard_deviations, scalers,
-                  min_range, max_range, output, true);
-}
-
-void ScaleOperator::forward_propagate(ForwardPropagation& forward_propagation, size_t layer, ForwardPropagationMode)
-{
-    const TensorView& input = get_input(forward_propagation, layer);
-    TensorView& output      = get_output(forward_propagation, layer);
-
-    if (!minimums.get_data())
-        return copy(input, output);
-
-    apply_scaling(input, minimums, maximums, means, standard_deviations, scalers,
-                  min_range, max_range, output, invert);
+    return get_type() == LayerType::Unscaling;
 }
 
 Scaling::Scaling(const Shape& new_input_shape)
@@ -169,49 +94,34 @@ Scaling::Scaling(const Shape& new_input_shape, const ScalerMethod method)
 }
 
 Scaling::Scaling(Direction direction, const Shape& shape, const string& label)
-    : Layer(direction == Direction::Inverse ? LayerType::Unscaling : LayerType::Scaling, Trainability::Frozen)
+    : Layer(direction == Direction::Inverse ? LayerType::Unscaling : LayerType::Scaling, Trainability::Untrainable)
 {
-    scale_op.invert = direction == Direction::Inverse;
-    operators = {&scale_op};
-    set(shape);
-    if (!label.empty()) set_label(label);
+    set_input_shape(shape);
+    set_label(!label.empty() ? label : is_inverse() ? "unscaling_layer" : "scaling_layer");
 }
 
-VectorR Scaling::get_standard_deviations() const { return descriptives_field(config.descriptives, &Descriptives::standard_deviation); }
-
-void Scaling::set(const Shape& new_input_shape)
+void Scaling::apply_input_shape(const Shape& shape)
 {
-    configure_shape(new_input_shape, true);
-    set_label(is_inverse() ? "unscaling_layer" : "scaling_layer");
-}
-
-void Scaling::apply_input_shape(const Shape& new_input_shape)
-{
-    configure_shape(new_input_shape, false);
-}
-
-void Scaling::configure_shape(const Shape& shape, bool reset_scaling)
-{
-    check_rank(shape, {1, 2, 3}, is_inverse() ? "Unscaling" : "Scaling", "input");
     const Index features = shape.empty() ? 0 : shape.back();
-    if (reset_scaling || features != config.size())
+    if (features != config.size())
     {
         const auto method = is_inverse() ? ScalerMethod::MinimumMaximum : ScalerMethod::MeanStandardDeviation;
         config = {vector<Descriptives>(size_t(features), Descriptives(-1.0f, 1.0f, 0.0f, 1.0f)),
                   vector<ScalerMethod>(size_t(features), method)};
-        op_storage_dirty = true;
+        feature_storage_dirty = true;
+        refresh_features(feature_storage.get_device());
     }
-    input_shape = is_inverse() ? Shape{features} : shape;
+    input_shape = shape;
 }
 
 void Scaling::set_descriptives(const vector<Descriptives>& new_descriptives)
 {
-    throw_if(ssize(new_descriptives) != ssize(config.descriptives),
+    throw_if(ssize(new_descriptives) != config.size(),
              "{}::set_descriptives: size mismatch (expected {}, got {}).",
-                    get_name(), config.descriptives.size(), new_descriptives.size());
-    config.descriptives = new_descriptives;
-    op_storage_dirty = true;
-    refresh_op_storage(op_storage.get_device());
+                    get_name(), config.size(), new_descriptives.size());
+    FeatureScaling next = config;
+    next.descriptives = new_descriptives;
+    set_feature_scaling(std::move(next));
 }
 
 void Scaling::set_scalers(const vector<string>& scalers_str)
@@ -219,16 +129,16 @@ void Scaling::set_scalers(const vector<string>& scalers_str)
     throw_if(ssize(scalers_str) != ssize(config.scalers),
              "{}::set_scalers: size mismatch (expected {}, got {}).",
                     get_name(), config.scalers.size(), scalers_str.size());
-    ranges::transform(scalers_str, config.scalers.begin(), string_to_scaler_method);
-    op_storage_dirty = true;
-    refresh_op_storage(op_storage.get_device());
+    FeatureScaling next = config;
+    ranges::transform(scalers_str, next.scalers.begin(), string_to_scaler_method);
+    set_feature_scaling(std::move(next));
 }
 
 void Scaling::set_scalers(const ScalerMethod method)
 {
-    ranges::fill(config.scalers, method);
-    op_storage_dirty = true;
-    refresh_op_storage(op_storage.get_device());
+    FeatureScaling next = config;
+    ranges::fill(next.scalers, method);
+    set_feature_scaling(std::move(next));
 }
 
 void Scaling::set_scalers(const string& scaler)
@@ -236,12 +146,8 @@ void Scaling::set_scalers(const string& scaler)
     set_scalers(string_to_scaler_method(scaler));
 }
 
-void Scaling::set_feature_scaling(const FeatureScaling& scaling)
-{
-    apply_feature_scaling(scaling);
-}
-
-void Scaling::apply_feature_scaling(FeatureScaling scaling)
+// Every configuration change ends here: validated whole before any of it applies.
+void Scaling::set_feature_scaling(FeatureScaling scaling)
 {
     throw_if(scaling.descriptives.size() != config.descriptives.size()
              || scaling.scalers.size() != config.scalers.size(),
@@ -249,11 +155,16 @@ void Scaling::apply_feature_scaling(FeatureScaling scaling)
              get_name(), config.descriptives.size(), scaling.descriptives.size(),
              scaling.scalers.size());
     validate_scaling_range(scaling.min_range, scaling.max_range);
+    check_descriptives(scaling.descriptives, get_name());
+    // Checked here so that no scaler can throw later, where scale_to_bf16 runs it in parallel.
+    throw_if(ranges::any_of(scaling.scalers, [](ScalerMethod method)
+                            { return method < ScalerMethod::None || method > ScalerMethod::ImageMinMax; }),
+             "{}::set_feature_scaling: invalid scaler method.", get_name());
 
     scaling.keep_descriptives = false;
     config = std::move(scaling);
-    op_storage_dirty = true;
-    refresh_op_storage(op_storage.get_device());
+    feature_storage_dirty = true;
+    refresh_features(feature_storage.get_device());
 }
 
 bool Scaling::is_passthrough() const
@@ -261,50 +172,82 @@ bool Scaling::is_passthrough() const
     return ranges::all_of(config.scalers, [](ScalerMethod m) { return m == ScalerMethod::None; });
 }
 
+// The inverse writes the physical outputs, in FP32 whatever the compute dtype:
+// BF16 keeps 8 significant bits, so a value between 1024 and 2048 would land on a multiple of 8.
 vector<TensorSpec> Scaling::get_forward_specs(Index batch_size) const
 {
     if (is_passthrough())
         return {};
-    return Layer::get_forward_specs(batch_size);
+    return {{Shape{batch_size}.append(get_output_shape()), is_inverse() ? Type::FP32 : compute_dtype}};
 }
 
-void Scaling::forward_propagate(ForwardPropagation& forward_propagation, size_t layer, ForwardPropagationMode pass)
+static ColumnScaler column_scaler(const FeatureScaling& config, bool inverse, Index feature)
 {
-    if (is_passthrough())
+    const size_t f = size_t(feature);
+    return ColumnScaler(inverse, config.scalers[f], config.descriptives[f], config.min_range, config.max_range);
+}
+
+void Scaling::apply(const TensorView& input, TensorView& output) const
+{
+    const Index features = config.size();
+
+    if (features > 0 && input.is_cuda())
+    {
+#ifdef OPENNN_HAS_CUDA
+        throw_if(feature_storage.get_device() != Device::CUDA,
+                 "{}::apply: the layer is not linked to the CUDA device.", get_name());
+        const FeatureScalers scalers = device_scalers(feature_storage, config, is_inverse());
+        visit_type_pair<Type::FP32, Type::BF16>(input.get_type(), output.get_type(), [&]<typename TIn, typename TOut>() {
+            scale_cuda<TIn, TOut>(output.size(), to_int(features), input.as<TIn>(), scalers, output.as<TOut>());
+        });
         return;
-    Layer::forward_propagate(forward_propagation, layer, pass);
+#else
+        throw_cuda_required("Scaling::apply");
+#endif
+    }
+
+    if (input.get_data() != output.get_data()) copy(input.reshape(output.get_shape()), output);
+    if (features == 0) return;
+
+    const bool inverse = is_inverse();
+    scale_rows(output.as<float>(), output.size() / features, features, inverse,
+               [&](Index feature) { return column_scaler(config, inverse, feature); });
+}
+
+void Scaling::forward_propagate(ForwardPropagation& fp, size_t layer, ForwardPropagationMode)
+{
+    // Planned without an output slot, the consumers read the producer directly.
+    if (fp.slots[layer].size() > Output)
+        apply(fp.inputs[layer][Input], fp.slots[layer][Output]);
 }
 
 bool Scaling::scale_widened(ForwardPropagation& forward_propagation, size_t layer, TensorView& widened,
                             const SpaceToDepth* space_to_depth) const
 {
 #ifdef OPENNN_HAS_CUDA
-    const TensorView& input = scale_op.get_input(forward_propagation, layer);
-    const Index channels = ssize(config.descriptives);
-    const Shape& input_shape = input.get_shape();
+    const TensorView& input = forward_propagation.inputs[layer][Input];
+    const Index channels = config.size();
+    const Shape& shape = input.get_shape();
     const Shape& widened_shape = widened.get_shape();
 
-    if (is_passthrough() || !scale_op.minimums.get_data() || !input.is_cuda() || !widened.is_cuda()
+    if (is_passthrough() || feature_storage.get_device() != Device::CUDA || !input.is_cuda() || !widened.is_cuda()
         || !(input.is_fp32() || input.is_bf16()) || !(widened.is_fp32() || widened.is_bf16())
-        || channels == 0 || input_shape.back() != channels
+        || channels == 0 || shape.back() != channels
         || widened_shape.back() <= channels)
         return false;
 
     if (space_to_depth
-            ? input_shape.get_rank() != 4 || widened_shape.get_rank() != 4 || widened_shape[0] != input_shape[0]
+            ? shape.get_rank() != 4 || widened_shape.get_rank() != 4 || widened_shape[0] != shape[0]
               || widened_shape.back() % 4 != 0 || widened_shape.back() < 4 * channels
             : input.size() / channels != widened.size() / widened_shape.back())
         return false;
 
-    const FeatureScalers scalers{scale_op.minimums.as<float>(), scale_op.maximums.as<float>(),
-                                 scale_op.means.as<float>(), scale_op.standard_deviations.as<float>(),
-                                 scale_op.scalers.as<float>(), scale_op.min_range, scale_op.max_range,
-                                 scale_op.invert};
+    const FeatureScalers scalers = device_scalers(feature_storage, config, is_inverse());
 
     visit_type_pair<Type::FP32, Type::BF16>(input.get_type(), widened.get_type(),
         [&]<typename TIn, typename TOut>() {
             if (space_to_depth)
-                scale_space_to_depth_cuda<TIn, TOut>(input_shape[0], input_shape[1], input_shape[2], to_int(channels),
+                scale_space_to_depth_cuda<TIn, TOut>(shape[0], shape[1], shape[2], to_int(channels),
                                                      space_to_depth->pad_top, space_to_depth->pad_left,
                                                      widened_shape[1], widened_shape[2], to_int(widened_shape[3]),
                                                      input.as<TIn>(), scalers, widened.as<TOut>());
@@ -319,67 +262,78 @@ bool Scaling::scale_widened(ForwardPropagation& forward_propagation, size_t laye
 #endif
 }
 
+// Tiles of at most 64 features, the chunk scale_rows works in, and 4096 values keep the FP32
+// results on the stack.
+void Scaling::scale_to_bf16(const float* input, Index count, uint16_t* output) const
+{
+    const Index features = config.size();
+    throw_if(features == 0 || count % features != 0,
+             "{}::scale_to_bf16: {} values are not rows of {} features.", get_name(), count, features);
+
+    constexpr Index tile_size = 4096;
+    constexpr Index tile_width = 64;
+    const bool inverse = is_inverse();
+    const Index rows = count / features;
+    const Index tile_rows = tile_size / min(features, tile_width);
+    const Index column_tiles = ceil_div(features, tile_width);
+    const Index tiles = ceil_div(rows, tile_rows) * column_tiles;
+
+#pragma omp parallel for if(count > tile_size)
+    for (Index tile = 0; tile < tiles; ++tile)
+    {
+        const Index first_row = tile / column_tiles * tile_rows;
+        const Index first_feature = tile % column_tiles * tile_width;
+        const Index height = min(tile_rows, rows - first_row);
+        const Index width = min(tile_width, features - first_feature);
+
+        array<float, tile_size> values;
+        for (Index i = 0; i < height; ++i)
+            copy_n(input + (first_row + i) * features + first_feature, width, values.data() + i * width);
+
+        scale_rows(values.data(), height, width, inverse,
+                   [&](Index j) { return column_scaler(config, inverse, first_feature + j); });
+
+        for (Index i = 0; i < height; ++i)
+            for (Index j = 0; j < width; ++j)
+                output[(first_row + i) * features + first_feature + j] =
+                    float_to_bfloat16_host(values[size_t(i * width + j)]);
+    }
+}
+
 float* Scaling::link_states(float* pointer, Device device)
 {
-    refresh_op_storage(device);
+    refresh_features(device);
     return pointer;
 }
 
-void Scaling::refresh_op_storage(Device device)
+void Scaling::refresh_features(Device device)
 {
-    const Index features = ssize(config.descriptives);
+    const Index features = config.size();
 
-    if (!refresh_feature_storage(op_storage, op_storage_dirty, device, features, 5,
-            [&](float* staging)
+    refresh_feature_storage(feature_storage, feature_storage_dirty, device, features, 5,
+        [&](float* staging)
+        {
+            for (Index i = 0; i < features; ++i)
             {
-                for (Index i = 0; i < features; ++i)
-                {
-                    staging[size_t(0 * features + i)] = config.descriptives[size_t(i)].minimum;
-                    staging[size_t(1 * features + i)] = config.descriptives[size_t(i)].maximum;
-                    staging[size_t(2 * features + i)] = config.descriptives[size_t(i)].mean;
-                    staging[size_t(3 * features + i)] = config.descriptives[size_t(i)].standard_deviation;
-                    staging[size_t(4 * features + i)] = float(int(config.scalers[size_t(i)]));
-                }
-            }))
-        return;
-
-    scale_op.min_range = config.min_range;
-    scale_op.max_range = config.max_range;
-
-    if (features == 0)
-    {
-        scale_op.minimums = scale_op.maximums = scale_op.means =
-            scale_op.standard_deviations = scale_op.scalers = TensorView();
-        return;
-    }
-
-    float* const base = op_storage.as<float>();
-    const Shape shape{features};
-    scale_op.minimums            = TensorView(base, shape, Type::FP32, device);
-    scale_op.maximums            = TensorView(base + 1 * features, shape, Type::FP32, device);
-    scale_op.means               = TensorView(base + 2 * features, shape, Type::FP32, device);
-    scale_op.standard_deviations = TensorView(base + 3 * features, shape, Type::FP32, device);
-    scale_op.scalers             = TensorView(base + 4 * features, shape, Type::FP32, device);
+                const Descriptives& d = config.descriptives[size_t(i)];
+                staging[i]                = d.minimum;
+                staging[features + i]     = d.maximum;
+                staging[2 * features + i] = d.mean;
+                staging[3 * features + i] = d.standard_deviation;
+                staging[4 * features + i] = float(int(config.scalers[size_t(i)]));
+            }
+        });
 }
 
-namespace
+// A float of the C exports without its suffix, for expressions in every language.
+static string expression_literal(float value)
 {
-
-string expression_literal(float value)
-{
-    ostringstream stream;
-    stream.precision(10);
-    stream << value;
-
-    string text = stream.str();
-
-    if (text.find_first_of(".eE") == string::npos)
-        text += ".0";
-
+    string text = ModelExpression::c_float_literal(value);
+    text.pop_back();
     return text;
 }
 
-string affine_expression(const string& input, const scaling_detail::Factors& f)
+static string affine_expression(const string& input, const scaling_detail::Factors& f)
 {
     if (f.multiplier == 0.0f) return expression_literal(f.offset);
 
@@ -393,8 +347,6 @@ string affine_expression(const string& input, const scaling_detail::Factors& f)
     return expression;
 }
 
-}
-
 string Scaling::write_expression(const vector<string>& input_names,
                                  const vector<string>& output_names) const
 {
@@ -402,11 +354,11 @@ string Scaling::write_expression(const vector<string>& input_names,
     const Index outputs_number = get_outputs_number();
     throw_if(outputs_number == 0 || ssize(config.scalers) == 0
              || outputs_number % ssize(config.scalers) != 0,
-             "{}::write_expression: layer not configured.", inverse ? "Unscaling" : "Scaling");
+             "{}::write_expression: layer not configured.", get_name());
 
     throw_if(ssize(input_names) != outputs_number
              || (ssize(output_names) != outputs_number && (inverse || !output_names.empty())),
-             "{}::write_expression: names must match the layer width.", inverse ? "Unscaling" : "Scaling");
+             "{}::write_expression: names must match the layer width.", get_name());
 
     ostringstream buffer;
 

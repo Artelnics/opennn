@@ -4,9 +4,6 @@
 #include "opennn/network/layers/upsampling_layer.h"
 #include "opennn/network/layers/layer_registry.h"
 #include "opennn/core/json.h"
-#include "opennn/core/tensor_operations.h"
-#include "opennn/network/forward_propagation.h"
-#include "opennn/network/back_propagation.h"
 #ifdef OPENNN_HAS_CUDA
 #include "opennn/network/layers/kernel_upsampling.cuh"
 #endif
@@ -14,69 +11,60 @@
 namespace opennn
 {
 
-void UpsamplingOperator::set(Index in_h, Index in_w, Index ch, Index scale)
+void Upsampling::forward_propagate(ForwardPropagation& fp, size_t layer, ForwardPropagationMode)
 {
-    throw_if(scale < 1,
-             "Upsampling: scale_factor must be >= 1.");
-    input_height = in_h;
-    input_width = in_w;
-    channels = ch;
-    scale_factor = scale;
+    upsample(fp.inputs[layer][Input], fp.slots[layer][Output].as<float>(), input_shape[2]);
 }
 
-void UpsamplingOperator::forward_propagate(ForwardPropagation& forward_propagation, size_t layer, ForwardPropagationMode)
+void Upsampling::upsample(const TensorView& input, float* output, Index output_channels) const
 {
-    const TensorView& input = get_input(forward_propagation, layer);
-    TensorView& output      = get_output(forward_propagation, layer);
+    const Index batch_size = input.get_shape()[0];
+    const Index input_height = input_shape[0];
+    const Index input_width = input_shape[1];
+    const Index channels = input_shape[2];
 
 #ifdef OPENNN_HAS_CUDA
     if (input.is_cuda())
-        return upsampling_forward_cuda(to_int(input.get_shape()[0]), to_int(input_height), to_int(input_width),
+        return upsampling_forward_cuda(to_int(batch_size), to_int(input_height), to_int(input_width),
                                        to_int(channels), to_int(scale_factor),
-                                       input.as<float>(), output.as<float>());
+                                       input.as<float>(), output, to_int(output_channels));
 #endif
 
-    const Index batch_size = input.get_shape()[0];
-    const Index out_h = input_height * scale_factor;
     const Index out_w = input_width * scale_factor;
     const float* src = input.as<float>();
-    float* dst = output.as<float>();
 
     const size_t ch_bytes = size_t(channels) * sizeof(float);
 
-    const Index rows_count = batch_size * out_h;
+    const Index rows_count = batch_size * input_height * scale_factor;
 
     #pragma omp parallel for
     for (Index row = 0; row < rows_count; ++row)
     {
-        const Index b = row / out_h;
-        const Index oh = row % out_h;
-        const Index ih = oh / scale_factor;
+        const float* in_row = src + (row / scale_factor) * input_width * channels;
+        float* out_row = output + row * out_w * output_channels;
         for (Index ow = 0; ow < out_w; ++ow)
-        {
-            const Index iw = ow / scale_factor;
-            memcpy(dst + (b * out_h + oh) * out_w * channels + ow * channels,
-                   src + (b * input_height + ih) * input_width * channels + iw * channels,
-                   ch_bytes);
-        }
+            memcpy(out_row + ow * output_channels, in_row + (ow / scale_factor) * channels, ch_bytes);
     }
 }
 
-void UpsamplingOperator::back_propagate(ForwardPropagation&, BackPropagation& back_propagation, size_t layer) const
+void Upsampling::back_propagate(ForwardPropagation&, BackPropagation& bp, size_t layer) const
 {
-    const TensorView& output_delta = get_output_delta(back_propagation, layer);
-    TensorView& input_delta = get_input_delta(back_propagation, layer);
+    const TensorView& output_delta = bp.output_deltas[layer];
+    TensorView& input_delta = bp.slots[layer][InputDelta];
     if (input_delta.empty()) return;
+
+    const Index batch_size = input_delta.get_shape()[0];
+    const Index input_height = input_shape[0];
+    const Index input_width = input_shape[1];
+    const Index channels = input_shape[2];
 
 #ifdef OPENNN_HAS_CUDA
     if (output_delta.is_cuda())
-        return upsampling_backward_cuda(to_int(input_delta.get_shape()[0]), to_int(input_height), to_int(input_width),
+        return upsampling_backward_cuda(to_int(batch_size), to_int(input_height), to_int(input_width),
                                         to_int(channels), to_int(scale_factor),
                                         output_delta.as<float>(), input_delta.as<float>());
 #endif
 
-    const Index batch_size = input_delta.get_shape()[0];
-    const Index out_h = input_height * scale_factor;
     const Index out_w = input_width * scale_factor;
     const float* delta = output_delta.as<float>();
     float* in_delta = input_delta.as<float>();
@@ -86,18 +74,16 @@ void UpsamplingOperator::back_propagate(ForwardPropagation&, BackPropagation& ba
     #pragma omp parallel for
     for (Index row = 0; row < rows_count; ++row)
     {
-        const Index b = row / input_height;
-        const Index ih = row % input_height;
         for (Index iw = 0; iw < input_width; ++iw)
         {
-            float* in_ptr = in_delta + ((b * input_height + ih) * input_width + iw) * channels;
+            float* in_ptr = in_delta + (row * input_width + iw) * channels;
             fill_n(in_ptr, channels, 0.0f);
 
             for (Index dh = 0; dh < scale_factor; ++dh)
                 for (Index dw = 0; dw < scale_factor; ++dw)
                 {
                     const float* out_ptr =
-                        delta + ((b * out_h + ih * scale_factor + dh) * out_w + iw * scale_factor + dw) * channels;
+                        delta + ((row * scale_factor + dh) * out_w + iw * scale_factor + dw) * channels;
                     for (Index c = 0; c < channels; ++c)
                         in_ptr[c] += out_ptr[c];
                 }
@@ -108,16 +94,13 @@ void UpsamplingOperator::back_propagate(ForwardPropagation&, BackPropagation& ba
 Upsampling::Upsampling(const Shape& new_input_shape, Index new_scale_factor, const string& new_label)
     : Layer(LayerType::Upsampling)
 {
-    operators = {&upsampling};
     set(new_input_shape, new_scale_factor, new_label);
 }
 
 Shape Upsampling::get_output_shape() const
 {
     if (input_shape.empty()) return {};
-    return { input_shape[0] * upsampling.scale_factor,
-             input_shape[1] * upsampling.scale_factor,
-             input_shape[2] };
+    return { input_shape[0] * scale_factor, input_shape[1] * scale_factor, input_shape[2] };
 }
 
 void Upsampling::set(const Shape& new_input_shape,
@@ -127,21 +110,14 @@ void Upsampling::set(const Shape& new_input_shape,
     check_input_rank(new_input_shape);
 
     input_shape = new_input_shape;
-    upsampling.scale_factor = new_scale_factor;
+    set_scale_factor(new_scale_factor);
     set_label(new_label);
-    configure_operator();
 }
 
 void Upsampling::set_scale_factor(Index new_scale_factor)
 {
-    upsampling.scale_factor = new_scale_factor;
-    configure_operator();
-}
-
-void Upsampling::configure_operator()
-{
-    if (input_shape.empty()) return;
-    upsampling.set(input_shape[0], input_shape[1], input_shape[2], upsampling.scale_factor);
+    throw_if(new_scale_factor < 1, "Upsampling: scale_factor must be >= 1.");
+    scale_factor = new_scale_factor;
 }
 
 void Upsampling::read_JSON_body(const Json* root)
@@ -151,7 +127,7 @@ void Upsampling::read_JSON_body(const Json* root)
 
 void Upsampling::write_JSON_body(Json& json) const
 {
-    json.set("ScaleFactor", upsampling.scale_factor);
+    json.set("ScaleFactor", scale_factor);
 }
 
 }

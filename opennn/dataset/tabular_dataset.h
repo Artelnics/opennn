@@ -205,8 +205,7 @@ protected:
     void refresh_forecasting_roles();
     pair<vector<Index>, Index> correlation_lags(Index) const;
     void fill_window_features(const vector<Index>&, const vector<Index>&, float*,
-                              Index row_offset, Index steps, bool feature_major,
-                              FillMode, ColumnContiguity) const;
+                              DeviceGather::Window, FillMode, ColumnContiguity) const;
 
     string missing_values_label = "NA";
     NumberFormat number_format;
@@ -277,28 +276,21 @@ protected:
         float min_range = -1.0f;
         float max_range = 1.0f;
         bool configured = false;
-
-        float apply(float value) const
-        {
-            return configured
-                ? scale_value(scaler, descriptives, value, min_range, max_range)
-                : value;
-        }
-
-        // Factors of an affine scaling; constant and logarithmic columns have none.
-        optional<scaling_detail::Factors> affine_factors() const
-        {
-            if (!configured || scaler == ScalerMethod::None || scaler == ScalerMethod::Logarithm) return nullopt;
-            const scaling_detail::Factors factors = scaling_factors(false, scaler, descriptives, min_range, max_range);
-            if (factors.multiplier == 0.0f) return nullopt;
-            return factors;
-        }
     };
 
     vector<TrainingTransform> training_transforms;
     bool defer_input_scaling = false;
 
     void infer_column_types(const vector<string_view>&, char, bool has_quotes = false);
+
+private:
+    MatrixR get_all_rows(const vector<Index>& features) const;
+    DeviceGather::Window input_window() const { return {0, past_time_steps, false}; }
+    DeviceGather::Window target_window() const
+    {
+        const Index steps = multi_target ? future_time_steps : 1;
+        return {past_time_steps + future_time_steps - steps, steps, multi_target};
+    }
 };
 
 }

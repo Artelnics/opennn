@@ -182,32 +182,30 @@ void expect_model_dropout_policy(Model& network, initializer_list<string_view> s
         for (const auto& layer : network.get_layers())
         {
             SCOPED_TRACE(layer->get_label());
-            const auto specs = layer->get_forward_specs(2);
-            for (const Operator* op : layer->get_operators())
+            const auto check_dropout = [](const auto& current, float expected_rate)
             {
-                if (const auto* attention = dynamic_cast<const AttentionOperator*>(op))
-                {
-                    ++attention_count;
-                    EXPECT_FLOAT_EQ(attention->dropout.rate, rate);
-                    ASSERT_GT(attention->dropout_mask_slot, 0);
-                    const size_t mask_index = attention->dropout_mask_slot - 1;
-                    ASSERT_LT(mask_index, specs.size());
-                    EXPECT_EQ(specs[mask_index].shape.empty(), rate == 0.0f);
-                }
-                if (dynamic_cast<const opennn::Dense*>(layer.get()))
-                    if (const auto* dropout = dynamic_cast<const DropoutOperator*>(op))
-                    {
-                        const bool selected = ranges::find(selected_dense_labels, layer->get_label())
-                            != selected_dense_labels.end();
-                        selected_dense_count += selected;
-                        EXPECT_FLOAT_EQ(dropout->rate, selected ? rate : 0.0f);
-                        ASSERT_TRUE(dropout->mask_slot.has_value());
-                        ASSERT_GT(*dropout->mask_slot, 0);
-                        const size_t mask_index = *dropout->mask_slot - 1;
-                        ASSERT_LT(mask_index, specs.size());
-                        EXPECT_EQ(specs[mask_index].shape.empty(), !selected || rate == 0.0f);
-                    }
+                EXPECT_FLOAT_EQ(current.get_dropout_rate(), expected_rate);
+                EXPECT_EQ(current.has_active_dropout(), expected_rate > 0.0f);
+                const auto specs = current.get_forward_specs(2);
+                ASSERT_GT(current.dropout_mask_slot, 0u);
+                const size_t mask_index = current.dropout_mask_slot - 1;
+                ASSERT_LT(mask_index, specs.size());
+                EXPECT_EQ(specs[mask_index].shape.empty(), expected_rate == 0.0f);
+            };
+            if (const auto* attention = dynamic_cast<const MultiHeadAttention*>(layer.get()))
+            {
+                ++attention_count;
+                check_dropout(*attention, rate);
             }
+            else if (const auto* dense = dynamic_cast<const opennn::Dense*>(layer.get()))
+            {
+                const bool selected = ranges::find(selected_dense_labels, dense->get_label())
+                    != selected_dense_labels.end();
+                selected_dense_count += selected;
+                check_dropout(*dense, selected ? rate : 0.0f);
+            }
+            else if (const auto* embedding = dynamic_cast<const Embedding*>(layer.get()))
+                check_dropout(*embedding, 0.0f);
         }
         EXPECT_EQ(selected_dense_count, selected_dense_labels.size());
         EXPECT_GT(attention_count, 0);
@@ -399,6 +397,28 @@ TEST(NetworkTest, LoadedTransformerExposesNamedTokenizersAndAttentionSettings)
             EXPECT_EQ(settings.at("SdpaMinSequenceLength").as_long(), 1);
         }
     EXPECT_EQ(attention_count, 3);
+}
+
+// A tokenizer whose ids run past the table of the embedding it feeds is
+// refused, through either setter, and the tokenizer keeps what it had.
+TEST(NetworkTest, TokenizerVocabularyMustFitItsEmbedding)
+{
+    Configuration::instance().set(Device::CPU, Type::FP32);
+    Transformer transformer(3, 2, 6, 4, 4, 2, 8, 1);
+    Network& base = transformer;
+
+    const vector<string> fitting = {"[PAD]", "[UNK]", "[START]", "[END]", "alpha", "beta"};
+    base.set_vocabulary(fitting, "encoder_tokenizer");
+
+    vector<string> too_large = fitting;
+    too_large.push_back("gamma");
+    EXPECT_THROW(base.set_vocabulary(too_large, "encoder_tokenizer"), runtime_error);
+    EXPECT_EQ(base.get_vocabulary("encoder_tokenizer"), fitting);
+
+    auto word_level = make_unique<WordLevelTokenizer>(vector<string>{"[PAD]", "[UNK]"});
+    word_level->set_vocabulary(too_large);
+    EXPECT_THROW(base.set_tokenizer(std::move(word_level), "encoder_tokenizer"), runtime_error);
+    EXPECT_EQ(base.get_vocabulary("encoder_tokenizer"), fitting);
 }
 
 // Caches derived from the weights -- cuDNN's packed RNN weight space, folded
@@ -646,6 +666,231 @@ TEST(NetworkTest, PreScaledInputIsOutputWhenEveryLayerIsSkipped)
     EXPECT_EQ(outputs.get_shape(), (Shape{2, 1}));
 }
 
+#ifdef OPENNN_HAS_CUDA
+// The host scales only the input that training scales on the host. The others go up rounded and
+// the device reads them: an input another layer reads too, a second input with its own Scaling, a
+// pass of pre-scaled inputs and a Scaling planned without slots. The inputs and every value after
+// them are exact in BF16, so the CUDA BF16 outputs are those of the network in CPU FP32.
+TEST(NetworkTest, Bf16InferenceRoundsTheInputsTheHostDoesNotScale)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+    if (device::cuda_compute_capability() < 80) GTEST_SKIP() << "bf16 needs compute capability 8.0.";
+
+    const ScopeExit restore_configuration([]
+    {
+        Configuration::instance().set(Device::CPU, Type::FP32);
+    });
+
+    constexpr Index rows = 4;
+    constexpr Index features = 4;
+
+    // Over [0, 8] the integers below scale to multiples of 1/4.
+    const auto add_scaling = [](Network& network, ScalerMethod method, Index source)
+    {
+        auto scaling = make_unique<Scaling>(Shape{features}, method);
+        scaling->set_descriptives(vector<Descriptives>(size_t(features), Descriptives(0.0f, 8.0f, 4.0f, 2.0f)));
+        network.add_layer(std::move(scaling), {source});
+    };
+    const auto add_identity = [](Network& network)
+    {
+        auto dense = make_unique<opennn::Dense>(Shape{features}, Shape{features}, "Identity");
+        dense->set_use_bias(false);
+        network.add_layer(std::move(dense));
+    };
+
+    struct Case
+    {
+        string name;
+        function<void(Network&)> build;
+        size_t inputs = 1;
+        bool pre_scaled = false;
+    };
+
+    const vector<Case> cases = {
+        {"another reader", [&](Network& network)
+         {
+             add_scaling(network, ScalerMethod::MinimumMaximum, -1);
+             network.add_layer(make_unique<Addition>(Shape{features}), {0, -1});
+         }},
+        {"second input", [&](Network& network)
+         {
+             add_scaling(network, ScalerMethod::MinimumMaximum, -1);
+             add_scaling(network, ScalerMethod::MinimumMaximum, -2);
+             network.add_layer(make_unique<Addition>(Shape{features}), {0, 1});
+         }, 2},
+        {"pre-scaled", [&](Network& network)
+         {
+             add_scaling(network, ScalerMethod::MinimumMaximum, -1);
+             add_identity(network);
+         }, 1, true},
+        {"no scaling", [&](Network& network)
+         {
+             add_scaling(network, ScalerMethod::None, -1);
+             add_identity(network);
+         }}};
+
+    vector<MatrixR> inputs(2, MatrixR(rows, features));
+    for (size_t k = 0; k < inputs.size(); ++k)
+        for (Index i = 0; i < rows; ++i)
+            for (Index j = 0; j < features; ++j)
+                inputs[k](i, j) = float((i * features + j + 3 * Index(k)) % 9);
+
+    for (const Case& c : cases)
+    {
+        SCOPED_TRACE(c.name);
+        vector<TensorView> views;
+        for (size_t k = 0; k < c.inputs; ++k)
+            views.emplace_back(inputs[k].data(), Shape{rows, features});
+
+        const auto outputs_on = [&](Device device, Type type)
+        {
+            Configuration::instance().set(device, type);
+            Network network;
+            c.build(network);
+            network.compile();
+
+            // Identity weights pass their BF16 input through exactly.
+            if (const Index size = network.get_parameters_buffer_size(); size > 0)
+            {
+                VectorR parameters = VectorR::Zero(size);
+                for (Index j = 0; j < features; ++j)
+                    parameters(j * features + j) = 1.0f;
+                network.set_parameters(parameters);
+            }
+
+            ForwardPropagation forward(rows, &network, ForwardPropagationMode::Inference, {}, c.pre_scaled);
+            MatrixR outputs;
+            network.calculate_outputs(views, forward, outputs);
+            return outputs;
+        };
+
+        const MatrixR expected = outputs_on(Device::CPU, Type::FP32);
+        const MatrixR inferred = outputs_on(Device::CUDA, Type::BF16);
+        ASSERT_EQ(inferred.rows(), expected.rows());
+        ASSERT_EQ(inferred.cols(), expected.cols());
+        EXPECT_EQ(inferred, expected);
+    }
+}
+#endif
+
+// Changing a layer's parameter shapes or removing its bias requires recompilation.
+TEST(NetworkTest, ForwardRejectsParameterChangesSinceCompile)
+{
+    Network network;
+    network.add_layer(make_unique<opennn::Dense>(Shape{2}, Shape{3}, "Identity"));
+    network.compile(Device::CPU);
+    MatrixR inputs = MatrixR::Ones(1, 2), outputs;
+    const vector<TensorView> views{TensorView(inputs.data(), {1, 2})};
+    ForwardPropagation forward(1, &network, ForwardPropagationMode::Inference);
+    network.calculate_outputs(views, forward, outputs);
+
+    auto& dense = static_cast<opennn::Dense&>(*network.get_layer(0));
+    // Both output widths fit the same aligned allocation.
+    dense.set_output_shape({4});
+    ASSERT_EQ(network.get_parameters_buffer_size(), get_aligned_size(network.get_parameter_specs()));
+    EXPECT_THROW(network.calculate_outputs(views, forward, outputs), runtime_error);
+
+    network.compile(Device::CPU);
+    forward.set(1, &network, nullptr, ForwardPropagationMode::Inference);
+    network.set_parameters(VectorR::Ones(network.get_parameters_buffer_size()));
+    network.calculate_outputs(views, forward, outputs);
+    EXPECT_EQ(outputs, MatrixR::Constant(1, 4, 3.0f));
+
+    dense.set_use_bias(false);
+    EXPECT_THROW(network.calculate_outputs(views, forward, outputs), runtime_error);
+
+    try
+    {
+        network.calculate_outputs(inputs);
+        FAIL() << "A pass ran on the parameters laid out before the change.";
+    }
+    catch (const runtime_error& error)
+    {
+        EXPECT_NE(string(error.what()).find("call compile() again"), string::npos) << error.what();
+    }
+}
+
+TEST(NetworkTest, CandidateForwardRestoresParametersWhenAnInputIsMissing)
+{
+    Network network;
+    network.add_layer(make_unique<opennn::Dense>(Shape{2}, Shape{3}, "Identity"));
+    network.add_layer(make_unique<Addition>(Shape{3}), {0, -2});
+    network.compile(Device::CPU);
+    const VectorR original = VectorR::LinSpaced(network.get_parameters_buffer_size(), -1.0f, 1.0f);
+    network.set_parameters(original);
+
+    ForwardPropagation forward(1, &network, ForwardPropagationMode::Training);
+    MatrixR inputs = MatrixR::Ones(1, 2);
+    const vector<TensorView> views{TensorView(inputs.data(), {1, 2})};
+    const VectorR candidate = VectorR::Zero(original.size());
+    EXPECT_THROW(network.forward_propagate(views, candidate, forward), runtime_error);
+    EXPECT_EQ(network.get_parameters_map(), original);
+}
+
+#ifdef OPENNN_HAS_CUDA
+// Training scales its inputs in FP32 and rounds them to BF16 afterwards; BF16 inference of raw
+// inputs matches it. Rounding first would read 2017 as 2016, a multiple of 8.
+TEST(NetworkTest, Bf16InferenceScalesRawInputsBeforeRounding)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+    if (device::cuda_compute_capability() < 80) GTEST_SKIP() << "bf16 needs compute capability 8.0.";
+
+    Configuration::instance().set(Device::CUDA, Type::BF16);
+    const ScopeExit restore_configuration([]
+    {
+        Configuration::instance().set(Device::CPU, Type::FP32);
+    });
+
+    constexpr Index rows = 8;
+    constexpr Index features = 8;
+
+    Network network;
+    auto scaling = make_unique<Scaling>(Shape{features}, ScalerMethod::MinimumMaximum);
+    scaling->set_descriptives(vector<Descriptives>(size_t(features), Descriptives(2000.0f, 2030.0f, 2015.0f, 10.0f)));
+    network.add_layer(std::move(scaling));
+    auto dense = make_unique<opennn::Dense>(Shape{features}, Shape{features}, "Identity");
+    dense->set_use_bias(false);
+    network.add_layer(std::move(dense));
+    network.compile();
+
+    // Identity weights pass the BF16 input through exactly.
+    VectorR parameters = VectorR::Zero(network.get_parameters_buffer_size());
+    for (Index j = 0; j < features; ++j)
+        parameters(j * features + j) = 1.0f;
+    network.set_parameters(parameters);
+
+    const std::array<float, 8> years = {2015.0f, 2016.5f, 2017.0f, 2019.0f, 2021.0f, 2023.0f, 2027.25f, 2029.5f};
+    MatrixR raw(rows, features);
+    for (Index i = 0; i < rows; ++i)
+        for (Index j = 0; j < features; ++j)
+            raw(i, j) = years[size_t((i + j) % 8)];
+
+    MatrixR scaled(rows, features);
+    TensorView scaled_view(scaled.data(), {rows, features});
+    static_cast<const Scaling*>(network.get_layer(0).get())->apply(TensorView(raw.data(), {rows, features}),
+                                                                   scaled_view);
+
+    const MatrixR inferred = network.calculate_outputs(raw);
+
+    ForwardPropagation training(rows, &network, ForwardPropagationMode::Training, {}, true);
+    network.forward_propagate({TensorView(scaled.data(), {rows, features})}, training,
+                              ForwardPropagationMode::Training);
+    const TensorView trained_view = training.get_outputs();
+    MatrixR trained(rows, features);
+    copy_device_to_host_float(trained_view.get_data(), trained_view.get_type(), trained_view.size(),
+                              trained.data(), device::get_compute_stream());
+
+    ASSERT_EQ(inferred.rows(), rows);
+    ASSERT_EQ(inferred.cols(), features);
+    for (Index i = 0; i < rows; ++i)
+        for (Index j = 0; j < features; ++j)
+        {
+            EXPECT_NEAR(inferred(i, j), scaled(i, j), abs(scaled(i, j)) / 256.0f + 1.0e-6f) << raw(i, j);
+            EXPECT_EQ(inferred(i, j), trained(i, j)) << raw(i, j);
+        }
+}
+#endif
+
 TEST(NetworkTest, SerializesNetworkTask)
 {
     Network network;
@@ -657,8 +902,11 @@ TEST(NetworkTest, SerializesNetworkTask)
     EXPECT_FALSE(document.has("NeuralNetwork"));
 
     Network loaded;
+    loaded.add_layer(make_unique<opennn::Dense>(Shape{3}, Shape{2}, "Identity"));
+    ASSERT_EQ(loaded.get_last_trainable_layer_index(), 0);
     loaded.from_JSON(document);
 
+    EXPECT_EQ(loaded.get_last_trainable_layer_index(), -1);
     EXPECT_EQ(loaded.get_task(), NetworkTask::TextClassification);
 
     // The former root is intentionally unsupported; migrate earlier 9.0 JSON.
@@ -744,7 +992,7 @@ TEST(NetworkTest, SavedCustomTokenizerPreservesTiedLanguageModelPredictions)
 
     const auto encode_prompts = [=](const Network& network)
     {
-        const TokenizerOperator* tokenizer = network.get_tokenizer();
+        const TextTokenizer* tokenizer = network.get_tokenizer();
         throw_if(!tokenizer, "The restored network lost its tokenizer.");
         MatrixR inputs = MatrixR::Zero(2, sequence_length);
         const vector<string> prompts = {"alpha beta", "unknown gamma"};
@@ -1545,24 +1793,19 @@ TEST(NetworkTest, CalculateOutputsEmpty)
     EXPECT_EQ(outputs.size(), 0);
 }
 
-// Network caches the first and last trainable layer indices and
-// invalidates them only on structural change: add_layer, clear, steal_from and
-// from_JSON. Layer::set_is_trainable is a public mutator that changes what
-// those caches hold and invalidates neither, so freezing or unfreezing after
-// any query leaves the stale range in place. BackPropagation plans the backward
-// arena and decides which layers get gradients from exactly that range, and a
-// fine-tune freezes, trains, unfreezes and trains again.
+// Fine-tuning can freeze and unfreeze layers after the range was queried.
 TEST(NetworkTest, TrainableRangeFollowsFreezingAfterItHasBeenQueried)
 {
     Network network;
     network.add_layer(make_unique<opennn::Dense>(Shape{4}, Shape{8}, "ReLU"));
     network.add_layer(make_unique<opennn::Dense>(Shape{8}, Shape{8}, "ReLU"));
     network.add_layer(make_unique<opennn::Dense>(Shape{8}, Shape{2}, "ReLU"));
+    // Before binding the first parameters only the last layer is needed.
+    ASSERT_EQ(network.get_first_trainable_layer_index(), 2);
     network.compile();
 
     ASSERT_EQ(network.get_layers_number(), 3);
 
-    // Warm the caches, exactly as constructing a BackPropagation does.
     ASSERT_EQ(network.get_first_trainable_layer_index(), 0);
     ASSERT_EQ(network.get_last_trainable_layer_index(), 2);
 
@@ -1577,6 +1820,12 @@ TEST(NetworkTest, TrainableRangeFollowsFreezingAfterItHasBeenQueried)
     network.get_layer(Index(0))->set_is_trainable(true);
     EXPECT_EQ(network.get_first_trainable_layer_index(), 0)
         << "unfreezing the first layer left the trainable range where it was";
+
+    network.get_layer(0)->set_is_trainable(false);
+    network.get_layer(1)->set_is_trainable(false);
+    EXPECT_EQ(network.get_trainable_range(), (pair<Index, Index>{-1, -1}));
+    network.get_layer(1)->set_is_trainable(true);
+    EXPECT_EQ(network.get_trainable_range(), (pair<Index, Index>{1, 1}));
 }
 
 // A small model whose outputs depend on its parameters and its batch-norm states.
@@ -1620,7 +1869,10 @@ static void expect_steal_from_takes_the_compiled_model(Device device)
     target.compile();
     ASSERT_LT(target.get_parameters_buffer_size(), parameters_size);
     const uint64_t version = target.get_parameters_version();
+    Layer& head = *source.get_layer(1);
 
+    ASSERT_EQ(target.get_last_trainable_layer_index(), 0);
+    ASSERT_EQ(source.get_last_trainable_layer_index(), 1);
     target.steal_from(source);
 
     EXPECT_EQ(target.get_parameters_buffer_size(), parameters_size);
@@ -1645,6 +1897,17 @@ static void expect_steal_from_takes_the_compiled_model(Device device)
     error_code error;
     filesystem::remove(path, error);
     filesystem::remove(binary_path, error);
+
+    // A reference obtained before the transfer must invalidate the new owner.
+    ASSERT_EQ(target.get_last_trainable_layer_index(), 1);
+    head.set_is_trainable(false);
+    EXPECT_EQ(target.get_last_trainable_layer_index(), 0);
+    EXPECT_EQ(source.get_last_trainable_layer_index(), -1);
+    head.set_is_trainable(true);
+    EXPECT_EQ(target.get_last_trainable_layer_index(), 1);
+    ASSERT_TRUE(target.calculate_outputs(inputs).isApprox(expected, 1.0e-5f));
+    head.set_output_shape({3});
+    EXPECT_THROW(target.calculate_outputs(inputs), runtime_error);
 }
 
 TEST(NetworkTest, StealFromTakesTheCompiledParametersAndStates)
@@ -1701,6 +1964,9 @@ TEST(NetworkTest, SetParametersChecksTheSizeBeforeCompile)
 {
     Network network;
     network.add_layer(make_unique<opennn::Dense>(Shape{4}, Shape{2}, "Identity"));
+    ASSERT_EQ(network.get_last_trainable_layer_index(), 0);
+    network.add_layer(make_unique<opennn::Dense>(Shape{2}, Shape{1}, "Identity"));
+    ASSERT_EQ(network.get_first_trainable_layer_index(), 1);
     const Index required = get_aligned_size(network.get_parameter_specs());
 
     EXPECT_THROW(network.set_parameters(VectorR::Ones(3)), runtime_error);
@@ -1708,6 +1974,7 @@ TEST(NetworkTest, SetParametersChecksTheSizeBeforeCompile)
 
     network.set_parameters(VectorR::Ones(required));
     EXPECT_EQ(network.get_parameters_buffer_size(), required);
+    EXPECT_EQ(network.get_first_trainable_layer_index(), 0);
 }
 
 TEST(NetworkTest, CalculateOutputsIntoStorageReusesIt)
@@ -1768,31 +2035,67 @@ TEST(NetworkTest, CalculateOutputsOnAKeptForwardPropagationMatchesOnCuda)
 }
 #endif
 
+TEST(NetworkTest, TwoTensorInputsReuseStorageAndRequireRankThreeOutputs)
+{
+    Tensor3 first(2, 2, 3), second(2, 2, 3);
+    first.setConstant(1.0f);
+    for (Device backend : {Device::CPU, Device::CUDA})
+    {
+        if (backend == Device::CUDA && !device::has_cuda_device()) continue;
+        SCOPED_TRACE(backend == Device::CPU ? "CPU" : "CUDA");
+        Network network;
+        network.add_layer(make_unique<Addition>(Shape{2, 3}), {-1, -2});
+        network.compile(backend);
+        second.setConstant(2.0f);
+        Tensor3 outputs = network.calculate_outputs(first, second);
+        for (Index axis = 0; axis < 3; ++axis)
+            ASSERT_EQ(outputs.dimension(axis), first.dimension(axis));
+        const float* storage = outputs.data();
+        second.setConstant(3.0f);
+        network.calculate_outputs(first, second, outputs);
+        EXPECT_EQ(outputs.data(), storage);
+        for (Index i = 0; i < outputs.size(); ++i)
+            EXPECT_FLOAT_EQ(outputs.data()[i], 4.0f);
+
+        network.add_layer(make_unique<Flatten>(Shape{2, 3}));
+        network.compile(backend);
+        EXPECT_THROW(network.calculate_outputs(first, second, outputs), runtime_error);
+
+        // A singleton channel changes the rank while keeping the same storage size.
+        network.add_layer(make_unique<Scaling>(Shape{2, 3, 1}, ScalerMethod::None));
+        network.compile(backend);
+        EXPECT_THROW(network.calculate_outputs(first, second, outputs), runtime_error);
+    }
+}
+
 TEST(NetworkTest, TiledHostInferenceMatchesOnePass)
 {
     Configuration::instance().set(Device::CPU, Type::FP32);
 
     Network network;
     network.add_layer(make_unique<opennn::Dense>(Shape{4}, Shape{3}, "Tanh"));
+    network.add_layer(make_unique<Addition>(Shape{3}), {0, -2});
     network.compile();
     network.set_parameters(VectorR::LinSpaced(network.get_parameters_buffer_size(), -0.5f, 0.5f));
 
-    // More rows than the largest host tile (65536), so the batch runs in two tiles.
-    const Index rows = 70000;
-    MatrixR inputs(rows, 4);
+    // Two full host tiles and a single remaining row, with different input strides.
+    constexpr Index rows = 2 * 65536 + 1;
+    MatrixR inputs(rows, 4), residual(rows, 3);
     for (Index i = 0; i < inputs.size(); ++i)
         inputs.data()[i] = float(i % 97) / 97.0f - 0.5f;
+    for (Index i = 0; i < residual.size(); ++i)
+        residual.data()[i] = float(i % 101) / 101.0f;
+    const vector<TensorView> views{TensorView(inputs.data(), {rows, 4}), TensorView(residual.data(), {rows, 3})};
 
     MatrixR tiled;
-    network.calculate_outputs(inputs, tiled);
+    network.calculate_outputs(views, tiled);
     const float* storage = tiled.data();
-    network.calculate_outputs(inputs, tiled);
+    network.calculate_outputs(views, tiled);
     EXPECT_EQ(tiled.data(), storage);
 
     ForwardPropagation one_pass(rows, &network, ForwardPropagationMode::Inference);
     MatrixR expected;
-    network.calculate_outputs(vector<TensorView>{TensorView(inputs.data(), {rows, 4}, Type::FP32)},
-                              one_pass, expected);
+    network.calculate_outputs(views, one_pass, expected);
 
     ASSERT_EQ(tiled.rows(), rows);
     ASSERT_EQ(tiled.cols(), 3);

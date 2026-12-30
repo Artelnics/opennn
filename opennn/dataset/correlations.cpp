@@ -169,13 +169,7 @@ static Correlation log_linear_correlation(const VectorR& x, const VectorR& y, Co
 
 VectorR autocorrelations(const VectorR& x, Index past_time_steps)
 {
-    VectorR autocorrelation(past_time_steps);
-    const Index this_size = x.size();
-
-    for (Index i = 0; i < past_time_steps; ++i)
-        autocorrelation(i) = linear_correlation(x.head(this_size - i), x.tail(this_size - i)).coefficient;
-
-    return autocorrelation;
+    return cross_correlations(x, x, past_time_steps);
 }
 
 Correlation correlation(const MatrixR& x, const MatrixR& y)

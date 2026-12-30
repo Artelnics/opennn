@@ -8,11 +8,13 @@
 #include "opennn/core/thread_safe_queue.h"
 #include "opennn/core/image_transform.h"
 
-#include <atomic>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <utility>
 
@@ -113,6 +115,11 @@ struct Batch
             prefetch_only ? BatchStorage::HostOnly : BatchStorage::HostAndDevice);
     }
 
+    // The type set() stores the inputs in: BF16 for a CUDA configuration with
+    // BF16 activations and a dataset that supports BF16 inputs, else FP32. A
+    // network that reads its inputs exactly passes Network::get_batch_config.
+    static Type get_input_type(const Dataset&, const EffectiveConfig&);
+
     void fill(const vector<Index>& sample_indices,
               const FeatureSelection&,
               FillMode mode = FillMode::Training);
@@ -181,15 +188,11 @@ struct Batch
     Buffer gather_indices_device{Device::CUDA};
 };
 
+// Host batches and device transfer slots for one batch size.
 struct BatchPools
 {
-    ThreadSafeQueue<Batch*> training_empty_queue;
-    ThreadSafeQueue<Batch*> validation_empty_queue;
-
-    vector<unique_ptr<Batch>> training_pool;
-    vector<unique_ptr<Batch>> validation_pool;
-
-    ThreadSafeQueue<Batch*>& validation_queue();
+    vector<unique_ptr<Batch>> host;
+    vector<unique_ptr<Batch>> transfers;
 };
 
 class BatchPrefetchSession
@@ -198,44 +201,22 @@ public:
     using TimingCallback = std::function<void(std::chrono::steady_clock::duration queue_wait,
                                               std::chrono::steady_clock::duration fill)>;
 
-    BatchPrefetchSession(ThreadSafeQueue<Batch*>&, Index batches_number);
-    // The queue, sample indices and feature selection must outlive the workers.
-    BatchPrefetchSession(ThreadSafeQueue<Batch*>&, const vector<vector<Index>>& batches,
-                         const FeatureSelection&, FillMode, int workers_number, TimingCallback = {});
+    // Storage, indices and feature selection must outlive the session.
+    BatchPrefetchSession(const BatchPools&, span<const vector<Index>>, const FeatureSelection&,
+                         FillMode, int workers, TimingCallback = {});
     ~BatchPrefetchSession();
 
-    BatchPrefetchSession(const BatchPrefetchSession&) = delete;
-    BatchPrefetchSession& operator=(const BatchPrefetchSession&) = delete;
-
     Batch* wait(Index iteration);
-
-    bool publish(Index iteration, Batch* batch);
-
-    bool acquire(Batch*& batch) { return empty_queue.wait_pop(batch); }
-    void release(Batch* batch) { empty_queue.push(batch); }
-    Index claim_iteration() { return next_iteration.fetch_add(1); }
-
-    template <typename Worker>
-    void add_worker(Worker&& worker)
-    {
-        threads.emplace_back(std::forward<Worker>(worker));
-    }
-
-    void capture_current_exception();
-
-    void rethrow_if_error();
+    void release(Batch* batch) { if (available) available->push(batch); }
 
 private:
-
-    enum class SlotState : uint8_t { Pending, Ready, Aborted };
-
-    ThreadSafeQueue<Batch*>& empty_queue;
-    vector<Batch*> ready_batches;
-    vector<atomic<SlotState>> slot_states;
+    Batch* direct = nullptr;
+    optional<ThreadSafeQueue<Batch*>> available;
+    vector<Batch*> ready;
+    mutex ready_mutex;
+    condition_variable published;
+    exception_ptr failure;
     atomic<Index> next_iteration{0};
-    mutex error_mutex;
-    exception_ptr worker_error;
-    atomic<bool> error_pending{false};
     vector<jthread> threads;
 };
 

@@ -22,10 +22,10 @@ QuasiNewton::QuasiNewton(Loss* new_loss)
     maximum_time = 3600.0f;
 }
 
-void QuasiNewton::update_full_batch_parameters(const Batch& batch,
-                                                     ForwardPropagation& forward_propagation,
-                                                     BackPropagation& back_propagation,
-                                                     OptimizerData& optimization_data)
+void QuasiNewton::update_full_batch_parameters(Index epoch, const Batch& batch,
+                                                ForwardPropagation& forward_propagation,
+                                                BackPropagation& back_propagation,
+                                                OptimizerData& optimization_data, EpochReport& report)
 {
     Network* network = loss->get_network();
 
@@ -42,20 +42,25 @@ void QuasiNewton::update_full_batch_parameters(const Batch& batch,
     VectorR& training_direction = line_search.direction;
     MatrixMap inverse_hessian = optimization_data.views[InverseHessian].as_matrix();
 
-    parameter_differences = parameters - old_parameters;
-    gradient_difference = gradient - old_gradient;
+    if (epoch > 0)
+    {
+        parameter_differences = parameters - old_parameters;
+        gradient_difference = gradient - old_gradient;
+    }
 
-    old_parameters = parameters;
-
-    if (parameter_differences.isZero() || gradient_difference.isZero())
+    // With an identity inverse Hessian the direction is simply -gradient.
+    if (epoch == 0 || parameter_differences.isZero() || gradient_difference.isZero())
+    {
         inverse_hessian.setIdentity();
+        training_direction = -gradient;
+    }
     else
-        detail::bfgs_inverse_update(inverse_hessian,
-                                    parameter_differences,
-                                    gradient_difference,
+    {
+        detail::bfgs_inverse_update(inverse_hessian, parameter_differences, gradient_difference,
                                     optimization_data.views[BfgsWork].as_vector());
-
-    training_direction.noalias() = -(inverse_hessian.selfadjointView<Lower>() * gradient);
+        training_direction.noalias() = -(inverse_hessian.selfadjointView<Lower>() * gradient);
+    }
+    old_parameters = parameters;
 
     line_search.slope = gradient.dot(training_direction);
 
@@ -72,11 +77,7 @@ void QuasiNewton::update_full_batch_parameters(const Batch& batch,
         else
             line_search.initial = 1.0f;
 
-        tie(line_search.learning_rate, back_propagation.metrics.loss_value) = backtrack_along_direction(
-            batch,
-            forward_propagation,
-            back_propagation,
-            back_propagation.metrics.loss_value);
+        line_search.learning_rate = backtrack_along_direction(batch, forward_propagation, report);
     };
     search_direction(is_gradient_direction);
 
@@ -114,66 +115,35 @@ TrainingResult QuasiNewton::train()
     FullBatchContext context;
     prepare_full_batch_training(context, "Starting quasi-Newton (BFGS) training");
 
-    BackPropagation training_back_propagation(context.training_samples_number, *loss);
+    BackPropagation backward(context.forward.batch_size, *loss);
+    const Index n = network->get_parameters_buffer_size();
+    OptimizerData data;
+    EpochReport report;
+    report.minimum_loss_decrease = minimum_loss_decrease;
+    report.progress_label = "Learning rate: ";
 
-    const Index parameters_number = network->get_parameters_buffer_size();
+    vector<Shape> slots(InverseHessian + 1, Shape{n});
+    slots[InverseHessian] = Shape{n, n};
+    data.set(slots);
+    line_search.reset(n);
 
-    OptimizerData optimization_data;
-
-    FullBatchHooks hooks;
-    hooks.minimum_loss_decrease = minimum_loss_decrease;
-
-    hooks.setup_state = [&]
+    const auto train = [&](Index index, EpochReport& epoch)
     {
-        vector<Shape> slot_shapes(InverseHessian + 1, Shape{parameters_number});
-        slot_shapes[InverseHessian] = Shape{parameters_number, parameters_number};
-        optimization_data.set(slot_shapes);
-
-        line_search.reset(parameters_number);
-
-        optimization_data.views[OldParameters].as_vector() = network->get_parameters_map();
-
-        optimization_data.views[InverseHessian].as_matrix().setIdentity();
+        const Batch& batch = *context.training_batch;
+        network->forward_propagate(batch.get_inputs(), context.forward, ForwardPropagationMode::Training);
+        epoch.training = loss->back_propagate(batch, context.forward, backward);
+        const float initial_error = epoch.training.error;
+        epoch.loss = loss->regularized_loss(initial_error);
+        update_full_batch_parameters(index, batch, context.forward, backward, data, epoch);
+        epoch.progress_value = line_search.learning_rate;
+        return initial_error;
+    };
+    const auto validation_error = [&](const Batch& batch, const ForwardPropagation& forward)
+    {
+        return loss->evaluate(batch, forward).error;
     };
 
-    hooks.train_step = [&]() -> FullBatchStep
-    {
-        loss->back_propagate(*context.training_batch,
-                             *context.training_forward_propagation,
-                             training_back_propagation);
-
-        Network* const network = loss->get_network();
-
-        const TensorView parameters(network->get_parameters_data(),
-                                    {network->get_parameters_buffer_size()},
-                                    Type::FP32,
-                                    network->get_device());
-
-        training_back_propagation.metrics.regularization =
-            loss->calculate_regularization(parameters);
-
-        training_back_propagation.metrics.loss_value +=
-            training_back_propagation.metrics.regularization;
-
-        const float training_error = training_back_propagation.metrics.error;
-
-        update_full_batch_parameters(*context.training_batch,
-                                     *context.training_forward_propagation,
-                                     training_back_propagation,
-                                     optimization_data);
-
-        return {training_error, training_back_propagation.metrics.error, training_back_propagation.metrics.loss_value};
-    };
-
-    hooks.validation_error = [&]
-    {
-        return loss->calculate_error(*context.validation_batch,
-                                     *context.validation_forward_propagation).error;
-    };
-
-    hooks.display_extra = [&]{ logging::info() << "Learning rate: " << line_search.learning_rate << "\n"; };
-
-    return train_full_batch(context, hooks);
+    return train_full_batch(context, report, train, validation_error);
 }
 
 void QuasiNewton::to_JSON(Json& json) const
@@ -192,11 +162,8 @@ void QuasiNewton::from_JSON(const Json& document)
     read_common_json(root_element);
 }
 
-pair<float, float> QuasiNewton::backtrack_along_direction(
-    const Batch& batch,
-    ForwardPropagation& forward_propagation,
-    BackPropagation& back_propagation,
-    float current_loss)
+float QuasiNewton::backtrack_along_direction(const Batch& batch, ForwardPropagation& forward_propagation,
+                                             EpochReport& report)
 {
     Network* network = loss->get_network();
 
@@ -205,8 +172,6 @@ pair<float, float> QuasiNewton::backtrack_along_direction(
         : 1.0f;
     const float rho = 0.5f;
     const float armijo_constant = 1e-4f;
-    const float previous_error = back_propagation.metrics.error;
-    const float previous_regularization = back_propagation.metrics.regularization;
 
     const VectorMap parameters = network->get_parameters_map();
     const VectorR& training_direction = line_search.direction;
@@ -217,8 +182,6 @@ pair<float, float> QuasiNewton::backtrack_along_direction(
 
     constexpr Index maximum_trials = 20;
 
-    potential_parameters.resize(parameters.size());
-
     const vector<TensorView>& inputs = batch.get_inputs();
     const float slope = line_search.slope;
 
@@ -228,25 +191,17 @@ pair<float, float> QuasiNewton::backtrack_along_direction(
 
         network->forward_propagate(inputs, potential_parameters, forward_propagation);
 
-        const float potential_error = loss->calculate_error(batch, forward_propagation).error;
-        const float potential_regularization = loss->calculate_regularization(potential_parameters);
-        const float potential_loss = potential_error + potential_regularization;
-
-        const float sufficient_decrease_bound = current_loss + (armijo_constant * alpha) * slope;
-
-        if (potential_loss <= sufficient_decrease_bound)
+        const auto candidate = loss->evaluate(batch, forward_propagation);
+        const float objective = candidate.error + loss->calculate_regularization(potential_parameters);
+        if (objective <= report.loss + (armijo_constant * alpha) * slope)
         {
-            back_propagation.metrics.error = potential_error;
-            back_propagation.metrics.regularization = potential_regularization;
-
-            return {alpha, potential_loss};
+            report.training = candidate;
+            report.loss = objective;
+            return alpha;
         }
     }
 
-    back_propagation.metrics.error = previous_error;
-    back_propagation.metrics.regularization = previous_regularization;
-
-    return {0.0f, current_loss};
+    return 0.0f;
 }
 
 }

@@ -15,8 +15,54 @@
 #include <omp.h>
 #endif
 
+#include <mutex>
+
 namespace opennn
 {
+
+// Runs Eigen's matrix products on the calling thread while alive: a recurrence
+// makes one small product per step, and a team per product costs more than it
+// gives. Eigen keeps one process-wide product thread count, with no per-thread
+// or per-call one, so scopes alive on several threads at once share it: the
+// first in saves it and sets one thread, the last out restores it. Products
+// anywhere in the process run on one thread while any scope is alive.
+class EigenSingleThreadScope
+{
+public:
+    EigenSingleThreadScope()
+    {
+        const lock_guard lock(shared().access);
+        if (shared().depth++ == 0)
+        {
+            shared().saved_threads = Eigen::nbThreads();
+            Eigen::setNbThreads(1);
+        }
+    }
+
+    ~EigenSingleThreadScope()
+    {
+        const lock_guard lock(shared().access);
+        if (--shared().depth == 0)
+            Eigen::setNbThreads(shared().saved_threads);
+    }
+
+    EigenSingleThreadScope(const EigenSingleThreadScope&) = delete;
+    EigenSingleThreadScope& operator=(const EigenSingleThreadScope&) = delete;
+
+private:
+    struct Shared
+    {
+        mutex access;
+        int depth = 0;
+        int saved_threads = 1;
+    };
+
+    static Shared& shared()
+    {
+        static Shared instance;
+        return instance;
+    }
+};
 
 inline constexpr ptrdiff_t parallel_algorithm_min_size = 65536;
 

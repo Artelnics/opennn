@@ -13,15 +13,6 @@ class Network;
 
 struct Descriptives;
 struct Histogram;
-struct Correlation;
-
-enum class ConfusionCell
-{
-    TruePositive,
-    FalsePositive,
-    FalseNegative,
-    TrueNegative
-};
 
 class Evaluation
 {
@@ -35,20 +26,33 @@ public:
         VectorR targets;
         VectorR outputs;
 
-        void set(const VectorR&, const VectorR&, float);
         void save(const filesystem::path&) const;
         void print() const;
     };
 
-    struct RocAnalysis
+    // Stable positions in the binary metrics vector.
+    enum BinaryMetric : Index
     {
-        MatrixR roc_curve;
+        Accuracy, ErrorRate, Sensitivity, Specificity, Precision,
+        PositiveLikelihoodRatio, NegativeLikelihoodRatio, F1Score,
+        FalsePositiveRate, FalseDiscoveryRate, FalseNegativeRate, NegativePredictiveValue,
+        MatthewsCorrelation, Informedness, Markedness, BinaryMetricCount
+    };
+
+    struct BinaryClassificationAnalysis
+    {
+        MatrixI confusion;
+        VectorR metrics;
+        MatrixR roc_curve, cumulative_gain, lift_chart;
         float area_under_curve = 0;
         float confidence_limit = 0;
         float optimal_threshold = 0;
 
         void print() const;
     };
+
+    // Neural Designer reads the ROC members of the binary analysis through this name.
+    using RocAnalysis = BinaryClassificationAnalysis;
 
     struct BinaryClassificationRates
     {
@@ -72,7 +76,7 @@ public:
     void set_dataset(Dataset* new_dataset) { dataset = new_dataset; }
     void set_batch_size(Index new_batch_size) { batch_size = new_batch_size; }
     void check() const;
-    pair<MatrixR, MatrixR> get_targets_and_outputs(const string& sample_role) const;
+    pair<MatrixR, MatrixR> get_targets_and_outputs(const string& sample_role = "Testing") const;
 
     // Regression errors and fit.
     Tensor3 calculate_error_data() const;
@@ -93,52 +97,48 @@ public:
     VectorI calculate_anomaly_predictions(const VectorR&, float) const;
 
     // Classification metrics, confusion counts and original sample IDs.
+    VectorR calculate_classification_errors(const string& sample_role) const;
+    // Neural Designer calls these names. The output width selects the binary or multiple-class errors.
     VectorR calculate_binary_classification_errors(const string& sample_role) const
-    { return calculate_classification_errors(sample_role, true); }
+    { return calculate_classification_errors(sample_role); }
     VectorR calculate_multiple_classification_errors(const string& sample_role) const
-    { return calculate_classification_errors(sample_role, false); }
-    VectorR calculate_binary_classification_tests(const float = 0.50) const;
-    VectorR calculate_binary_classification_tests(const MatrixR&, const MatrixR&, float = 0.50) const;
+    { return calculate_classification_errors(sample_role); }
+    // The full analysis requires finite scores and both classes. Only the decision
+    // metrics use the custom threshold. ROC and gain use 0.5 for the target labels.
+    BinaryClassificationAnalysis perform_binary_classification_analysis(float threshold = 0.5f) const;
+    BinaryClassificationAnalysis perform_binary_classification_analysis(
+        const MatrixR& targets, const MatrixR& outputs, float threshold = 0.5f) const;
+    // Neural Designer calls this name for the analysis of the testing samples.
+    RocAnalysis perform_roc_analysis() const { return perform_binary_classification_analysis(); }
+    VectorR calculate_binary_classification_tests(float threshold = 0.5f) const;
+    VectorR calculate_binary_classification_tests(const MatrixR&, const MatrixR&, float threshold = 0.5f) const;
+    // Rows are actual classes, columns are predictions. Positive comes first, totals are optional.
+    VectorR calculate_binary_classification_tests(const MatrixI& confusion) const;
     void print_binary_classification_tests() const;
     void print_multiple_classification_tests() const;
     MatrixI calculate_confusion(const MatrixR&, const MatrixR&, float = 0.50) const;
     MatrixI calculate_confusion(const float = 0.50) const;
-    VectorI calculate_positives_negatives_rate(const MatrixR&, const MatrixR&) const;
-    BinaryClassificationRates calculate_binary_classification_rates(const float = 0.50) const;
-
-    vector<Index> calculate_true_positive_samples(const MatrixR& targets, const MatrixR& outputs,
-        const vector<Index>& indices, float threshold) const
-    { return filter_classification_samples(targets, outputs, indices, threshold, ConfusionCell::TruePositive); }
-    vector<Index> calculate_false_positive_samples(const MatrixR& targets, const MatrixR& outputs,
-        const vector<Index>& indices, float threshold) const
-    { return filter_classification_samples(targets, outputs, indices, threshold, ConfusionCell::FalsePositive); }
-    vector<Index> calculate_false_negative_samples(const MatrixR& targets, const MatrixR& outputs,
-        const vector<Index>& indices, float threshold) const
-    { return filter_classification_samples(targets, outputs, indices, threshold, ConfusionCell::FalseNegative); }
-    vector<Index> calculate_true_negative_samples(const MatrixR& targets, const MatrixR& outputs,
-        const vector<Index>& indices, float threshold) const
-    { return filter_classification_samples(targets, outputs, indices, threshold, ConfusionCell::TrueNegative); }
-
+    BinaryClassificationRates calculate_binary_classification_rates(float threshold = 0.5f) const;
+    BinaryClassificationRates calculate_binary_classification_rates(
+        const MatrixR&, const MatrixR&, const vector<Index>& indices, float threshold = 0.5f) const;
     Tensor<VectorI, 2> calculate_multiple_classification_rates() const;
     Tensor<VectorI, 2> calculate_multiple_classification_rates(const MatrixR&, const MatrixR&, const vector<Index>&) const;
 
     // Ranking curves.
-    RocAnalysis perform_roc_analysis() const;
     MatrixR calculate_roc_curve(const MatrixR&, const MatrixR&) const;
     float calculate_area_under_curve(const MatrixR&) const;
     float calculate_area_under_curve_confidence_limit(const MatrixR&, const MatrixR&) const;
     float calculate_area_under_curve_confidence_limit(float, Index, Index) const;
     float calculate_optimal_threshold(const MatrixR&) const;
-    MatrixR perform_lift_chart_analysis() const;
     MatrixR calculate_cumulative_gain(const MatrixR&, const MatrixR&) const;
     MatrixR calculate_lift_chart(const MatrixR&) const;
+    // Lift chart of the testing samples, which Neural Designer calls. It requires positive
+    // samples but, unlike the full analysis, neither negative samples nor finite scores.
+    MatrixR perform_lift_chart_analysis() const;
 
 private:
 
-    vector<Index> filter_classification_samples(const MatrixR&, const MatrixR&, const vector<Index>&, float,
-                                                ConfusionCell) const;
-
-    VectorR calculate_classification_errors(const string&, bool binary) const;
+    pair<MatrixR, MatrixR> infer(const vector<Index>& samples) const;
 
     Network* network = nullptr;
     Dataset* dataset = nullptr;

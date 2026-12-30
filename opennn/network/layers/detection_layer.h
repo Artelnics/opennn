@@ -5,51 +5,26 @@
 
 #include "opennn/network/detection_head.h"
 #include "opennn/network/layers/layer.h"
-#include "opennn/network/operators/operator.h"
 
 namespace opennn
 {
-
-class DetectionOperator : public Operator
-{
-public:
-    using ClassActivation = DetectionClassActivation;
-
-    Index grid_size = 0;
-    Index grid_width = 0;
-    Index boxes_per_cell = 0;
-    Index classes_number = 0;
-    ClassActivation class_activation = ClassActivation::Softmax;
-
-    vector<array<float, 2>> anchors;
-    Buffer device_anchors{Device::CUDA};
-
-    void set(const Shape&, const vector<array<float, 2>>&);
-
-    void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
-    void back_propagate(ForwardPropagation&, BackPropagation&, size_t) const override;
-};
 
 class Detection final : public Layer, public DetectionHeadEndpoint
 {
 public:
 
-    using ClassActivation = DetectionOperator::ClassActivation;
+    using ClassActivation = DetectionClassActivation;
 
     Detection(const Shape& = {},
               const vector<array<float, 2>>& = {},
               const string& = "detection_layer");
 
     Shape get_output_shape() const override { return input_shape; }
-    const vector<array<float, 2>>& get_anchors() const { return detection.anchors; }
-    ClassActivation get_class_activation() const { return detection.class_activation; }
+    const vector<array<float, 2>>& get_anchors() const { return anchors; }
+    ClassActivation get_class_activation() const { return class_activation; }
     DetectionHeadMetadata get_detection_head_metadata() const noexcept override
     {
-        return {DetectionHeadKind::AnchorBased,
-                detection.boxes_per_cell,
-                detection.classes_number,
-                1,
-                detection.class_activation};
+        return {DetectionHeadKind::AnchorBased, boxes_per_cell, classes_number, 1, class_activation};
     }
 
     void set(const Shape&, const vector<array<float, 2>>&, const string&);
@@ -57,17 +32,23 @@ public:
 
     void on_compute_dtype_changed() override { require_fp32_compute(); }
 
-    void apply_input_shape(const Shape& new_input_shape) override { set(new_input_shape, detection.anchors, label); }
-    void set_class_activation(ClassActivation new_class_activation) { detection.class_activation = new_class_activation; }
+    void apply_input_shape(const Shape& new_input_shape) override { set(new_input_shape, anchors, label); }
+    void set_class_activation(ClassActivation new_class_activation) { class_activation = new_class_activation; }
+
+    bool backward_uses_input(size_t) const noexcept override { return false; }
+
+    void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
+    void back_propagate(ForwardPropagation&, BackPropagation&, size_t) const override;
 
     void read_JSON_body(const Json*) override;
     void write_JSON_body(Json&) const override;
 
 private:
 
-    DetectionOperator detection;
-
-    void configure_operator();
+    Index boxes_per_cell = 0;
+    Index classes_number = 0;
+    ClassActivation class_activation = ClassActivation::Softmax;
+    vector<array<float, 2>> anchors;
 };
 
 }

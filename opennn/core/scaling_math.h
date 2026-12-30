@@ -5,12 +5,9 @@
 
 #include <cfloat>
 #include <cmath>
+#include <type_traits>
 
-#ifdef __CUDACC__
-#define OPENNN_SCALING_INLINE __host__ __device__ __forceinline__
-#else
-#define OPENNN_SCALING_INLINE inline
-#endif
+#include "opennn/core/activation_math.h"
 
 namespace opennn
 {
@@ -37,30 +34,46 @@ struct Factors
     float offset = 0.0f;
 
     template<bool Inverse>
-    static OPENNN_SCALING_INLINE Factors minmax(float minimum, float span, float low, float high)
+    static OPENNN_HOST_DEVICE Factors minmax(float minimum, float span, float low, float high)
     {
         if constexpr (Inverse) return {low, high - low, span, minimum};
         return {minimum, span, high - low, low};
     }
 
     template<bool Inverse>
-    static OPENNN_SCALING_INLINE Factors standardize(float mean, float deviation)
+    static OPENNN_HOST_DEVICE Factors standardize(float mean, float deviation)
     {
         if constexpr (Inverse) return {0, 1, deviation, mean};
         return {mean, deviation, 1, 0};
     }
 
     template<typename X>
-    OPENNN_SCALING_INLINE auto apply(const X& x) const
+    OPENNN_HOST_DEVICE auto apply(const X& x) const
     {
+#ifdef __CUDA_ARCH__
+        // The FP32 product is rounded before the offset is added, as a host build without
+        // FMA contraction (MSVC, PORTABLE on x86-64) computes it. GCC and Clang fuse the
+        // multiply-add where the host target has FMA (-march=native), so the last bit can
+        // differ there.
+        if constexpr (std::is_same_v<X, float>)
+            return __fmul_rn((x - center) / divisor, multiplier) + offset;
+#endif
         return (x - center) / divisor * multiplier + offset;
     }
 };
 
+// A spread within float rounding of the feature's magnitude, FLT_EPSILON times it and at
+// least FLT_MIN so that an exact constant at zero counts, describes a constant feature.
+// A NaN spread counts as well.
+OPENNN_HOST_DEVICE bool is_constant_spread(float spread, float magnitude)
+{
+    return !(spread > ::fmaxf(FLT_EPSILON * magnitude, FLT_MIN));
+}
+
 // Apply the operation in its switch arm so kernels can fold neutral coefficients.
 template<bool Inverse, typename Apply>
-OPENNN_SCALING_INLINE auto with_factors(ScalerMethod method, const float& minimum, const float& maximum,
-                                      const float& mean, const float& deviation, float low, float high, Apply apply)
+OPENNN_HOST_DEVICE auto with_factors(ScalerMethod method, const float& minimum, const float& maximum,
+                                     const float& mean, const float& deviation, float low, float high, Apply apply)
 {
     using enum ScalerMethod;
     switch (method)
@@ -68,12 +81,13 @@ OPENNN_SCALING_INLINE auto with_factors(ScalerMethod method, const float& minimu
     case MinimumMaximum:
     {
         const float span = maximum - minimum;
-        if (span < FLT_EPSILON) return apply(Factors{0, 1, 0, Inverse ? minimum : 0.0f});
+        if (is_constant_spread(span, ::fmaxf(::fabsf(minimum), ::fabsf(maximum))))
+            return apply(Factors{0, 1, 0, Inverse ? minimum : 0.0f});
         return apply(Factors::minmax<Inverse>(minimum, span, low, high));
     }
     case MeanStandardDeviation:
     case StandardDeviation:
-        if (!(deviation > FLT_EPSILON)) return apply(Factors{0, 1, 0, Inverse ? mean : 0.0f});
+        if (is_constant_spread(deviation, ::fabsf(mean))) return apply(Factors{0, 1, 0, Inverse ? mean : 0.0f});
         return apply(Factors::standardize<Inverse>(method == MeanStandardDeviation ? mean : 0.0f, deviation));
     case ImageMinMax:
         if constexpr (Inverse) return apply(Factors{0, 1, 255, 0});
@@ -85,14 +99,14 @@ OPENNN_SCALING_INLINE auto with_factors(ScalerMethod method, const float& minimu
     return apply(Factors{});
 }
 
-OPENNN_SCALING_INLINE float scale_logarithm(float x)
+OPENNN_HOST_DEVICE float scale_logarithm(float x)
 {
     return ::logf(x < FLT_EPSILON ? FLT_EPSILON : x);
 }
 
 template<bool Inverse>
-OPENNN_SCALING_INLINE float transform(float x, ScalerMethod method, const float& minimum, const float& maximum,
-                                      const float& mean, const float& deviation, float low, float high)
+OPENNN_HOST_DEVICE float transform(float x, ScalerMethod method, const float& minimum, const float& maximum,
+                                   const float& mean, const float& deviation, float low, float high)
 {
     if (method == ScalerMethod::None) return x;
     if (method == ScalerMethod::Logarithm)
@@ -106,5 +120,3 @@ OPENNN_SCALING_INLINE float transform(float x, ScalerMethod method, const float&
 
 }
 }
-
-#undef OPENNN_SCALING_INLINE

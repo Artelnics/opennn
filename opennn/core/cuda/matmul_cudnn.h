@@ -62,9 +62,6 @@ bool run(Plan*, int candidate,
          const void* a, const void* b, const void* bias, void* d,
          void* workspace) noexcept;
 
-// OPENNN_CUDNN_MATMUL_VERBOSE: report what was offered and what was chosen.
-bool verbose() noexcept;
-
 }
 
 #endif

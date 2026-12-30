@@ -4,15 +4,16 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <functional>
 #include "opennn/dataset/batch.h"
 #include "opennn/core/device_backend.h"
 #include "opennn/network/forward_propagation.h"
 #include "opennn/core/json.h"
+#include "opennn/core/log.h"
 #include "opennn/training/loss.h"
 #include "opennn/training/training_context.h"
 #include "opennn/core/tensor_types.h"
-#include "opennn/core/thread_safe_queue.h"
 #include "opennn/training/training_result.h"
 
 namespace opennn
@@ -29,13 +30,20 @@ struct OptimizerData
     void set(const vector<Shape>&, Device device = Device::CPU);
     void set(const vector<Shape>&, const vector<Type>& slot_types, Device device = Device::CPU);
 
+    // Graph state belongs to this training run, including steps outside replay.
+    float* device_scalars(size_t slot, Index count) const
+    {
+        if (slot >= views.size()) return nullptr;
+        const auto& view = views[slot];
+        return view.is_cuda() && view.size() >= count ? view.as<float>() : nullptr;
+    }
+
     Buffer data;
     vector<TensorView> views;
 };
 
 class Optimizer
 {
-
 public:
 
     explicit Optimizer(Loss* = nullptr);
@@ -109,6 +117,14 @@ public:
     void save(const filesystem::path&) const;
     void load(const filesystem::path&);
 
+    // A callback's set_parameters() or set_states() reaches the next step, also
+    // in CUDA-graph training. A write through the network's handles alone, or
+    // through a layer's own views followed by the network's
+    // mark_parameters_changed() or mark_states_changed(), reaches the
+    // convolutions frozen ahead of the first trainable layer only at the next
+    // pass of a propagation no TrainingContext set, such as the next
+    // validation, or at the next run, such as the next train()
+    // (ForwardPropagation::cache_holds).
     function<void(Index, float, float, Network*)> post_epoch_callback;
     function<void(Network*)> post_batch_callback;
     function<void(Index, float)> post_best_callback;
@@ -117,203 +133,141 @@ protected:
 
     enum class UpdateMode { Standard, Capturable };
 
-    struct TrainingSession
-    {
-        static constexpr int group_size = 8;
-        static constexpr int slots_count = 2 * group_size;
-        static constexpr int pipelines_count = 2;
-        static constexpr int prefetch_slots_count = 3;
-
-        struct GraphPipeline
-        {
-            array<unique_ptr<Batch>, group_size> slots;
-            device::GraphExecHandle exec;
-            device::CudaEvent fork_event;
-            array<device::CudaEvent, group_size> copy_done_events;
-        };
-
-        Batch* fixed_batch() const { return pipelines[0].slots[0].get(); }
-
-        Batch* eager_batch(Index iteration) const
-        {
-            const size_t slot = size_t(iteration) % (transfer_batches.size() + 1);
-            return slot == 0 ? fixed_batch() : transfer_batches[slot - 1].get();
-        }
-
-        void prepare_eager_batches(Index, Dataset&, const EffectiveConfig&, int);
-
-        bool has_graph_batches() const
-        {
-            return pipelines[0].slots[1] || pipelines[1].slots[0];
-        }
-
-        void disable_cuda_graph_capture()
-        {
-            for (GraphPipeline& pipeline : pipelines)
-                pipeline.exec.reset();
-            cuda_graph_capture_allowed = false;
-        }
-
-        struct TailContext
-        {
-            unique_ptr<Batch> batch;
-            unique_ptr<TrainingContext> context;
-            device::GraphExecHandle exec;
-            Index size = 0;
-            bool capture_failed = false;
-        };
-
-        // The validation tail keeps its batch and an inference propagation that
-        // aliases the validation arena, so later epochs allocate nothing.
-        struct ValidationTail
-        {
-            unique_ptr<Batch> batch;
-            unique_ptr<ForwardPropagation> forward;
-            const ForwardPropagation* validation_forward = nullptr;
-            Index size = 0;
-        };
-
-        array<GraphPipeline, pipelines_count> pipelines;
-        vector<unique_ptr<Batch>> transfer_batches;
-        TailContext tail;
-        ValidationTail validation_tail;
-        Buffer device_metrics{Device::CUDA};
-        array<device::CudaEvent, 4> throttle_events;
-        size_t throttle_cursor = 0;
-        bool cuda_graph_capture_allowed = false;
-        // How graph slots get their data, decided once when they are allocated:
-        // gathered on the device from a resident dataset, or staged from host.
-        bool resident_gather = false;
-        bool staged_h2d = false;
-    };
-
     void set_names();
     void prepare_training_artifacts();
+    static InferenceShapePolicy loss_inference_policy(const Loss&);
 
     // Training always runs at least one epoch, even when the limit is zero.
     Index get_epoch_budget() const noexcept { return max<Index>(maximum_epochs, 1); }
-
-    struct EpochReport
-    {
-        Index completed_epochs = 0;
-        float seconds = 0.0f;
-        float training_error = 0.0f;
-        float loss = 0.0f;
-        optional<float> loss_decrease;
-        Index validation_failures = 0;
-    };
-
-    optional<StoppingCondition> find_stopping_condition(const EpochReport&,
-                                                        float minimum_loss_decrease = -MAX) const;
-
-    void close_training_result(TrainingResult&, const EpochReport&, bool has_validation) const;
 
     struct BestModelSnapshot
     {
         float validation_error = MAX;
         Index epoch = -1;
-        vector<float> parameters;
-        vector<float> states;
+        Index failures = 0;
+        VectorR parameters, states;
     };
 
-    void update_best_parameters(Network*,
-                                float,
-                                Index,
-                                Index&,
-                                BestModelSnapshot&);
+    struct EpochReport
+    {
+        chrono::steady_clock::time_point start = chrono::steady_clock::now();
+        float seconds = 0.0f;
+        Loss::EvaluationResult training, validation;
+        float loss = 0.0f;
+        BestModelSnapshot best;
+        double validation_seconds = 0.0;
+        bool full_batch = false;
+        float minimum_loss_decrease = -MAX;
+        string_view progress_label;
+        float progress_value = 0.0f;
+    };
 
-    void restore_best_parameters(Network*,
-                                 TrainingResult&,
-                                 const BestModelSnapshot&);
+    void record_validation(TrainingResult&, Index, EpochReport&);
+    void finish_training(TrainingResult&, const BestModelSnapshot&) const;
 
     void write_common_json(Json&) const;
     void read_common_json(const Json*);
 
+    static void copy_model_to_host_async(const Network&, float* parameters, float* states, DeviceStream);
     void setup_device_training();
     void teardown_device_training();
 
-    void warmup_device_training(TrainingContext&,
-                                ThreadSafeQueue<Batch*>&,
-                                const vector<vector<Index>>&,
-                                const FeatureSelection&,
-                                TrainingSession&,
-                                OptimizerData&,
-                                ForwardPropagation* validation_forward_propagation = nullptr,
-                                ThreadSafeQueue<Batch*>* validation_empty_queue = nullptr,
-                                const vector<vector<Index>>* validation_batches = nullptr);
-
-    void prefetch_batch(Batch&);
-
-    void sync_device(bool on_gpu, bool has_recurrent_layers, TrainingSession&);
-
     static void clip_gradient_norm(BackPropagation&, float);
+
+    float* prepare_update(BackPropagation&, const OptimizerData&, UpdateMode, size_t slot, Index count) const;
+
+    // Gradients may live in a joint arena. Only parameters and optimizer state
+    // use parameter_offset. Each kernel receives an already offset parameter span.
+    template<Device device>
+    void update_slices(BackPropagation& backward, const auto& update) const
+    {
+        Network* network = loss->get_network();
+        float* parameters = network->get_parameters_data();
+        const auto& slices = backward.get_gradient_slices();
+        bfloat16* mirror = device == Device::CUDA ? network->get_parameters_bf16_mirror_data() : nullptr;
+
+        for (size_t i = 0; i < slices.size(); ++i)
+        {
+            const auto& [values, offset] = slices[i];
+            if constexpr (device == Device::CUDA)
+                update(values.size(), offset, parameters + offset, values.as<float>(),
+                       mirror ? mirror + offset : nullptr, backward.get_update_padding(i));
+            else
+                update(values.size(), offset, parameters + offset, values.as<float>());
+        }
+    }
 
     bool should_display(Index epoch) const noexcept { return display && epoch % display_period == 0; }
 
-    void display_epoch_results(Index epoch, float training_error, float training_accuracy,
-                               float validation_error, float validation_accuracy,
-                               bool has_validation, bool validation_fresh, bool is_token_cross_entropy,
-                               float elapsed_time) const;
-
-    void setup_batch_pools(BatchPools& pools,
-                           Dataset& dataset,
-                           Network& network,
-                           const FeatureSelection& features,
-                           Index training_batch_size,
-                           Index validation_batch_size,
-                           bool has_validation,
-                           TrainingSession& training_session);
+    void display_epoch_results(Index, const EpochReport&, bool has_validation, bool fresh) const;
 
     // The largest batch whose training memory fits in available_bytes, as
     // get_maximum_batch_size counts it. Needs the loss, dataset and network.
     Index fit_batch_size(Index available_bytes) const;
 
-    struct WorkerProfileCounters;
-    struct GraphEpochContext;
-    struct TrainingEpochContext;
-
-    unique_ptr<BatchPrefetchSession> start_batch_prefetch(
-        ThreadSafeQueue<Batch*>&,
-        const vector<vector<Index>>&,
-        const FeatureSelection&,
-        FillMode,
-        WorkerProfileCounters* profile_counters = nullptr);
+    static constexpr int graph_pipelines = 2;
+    static constexpr Index graph_group_size(Index batch) { return batch <= 64 ? 1 : 2; }
 
     int get_batch_pool_size(const Network&) const;
 
-    struct EpochLoopContext;
-    Loss::EvaluationResult run_epoch_loop(EpochLoopContext&);
-
     struct FullBatchContext
     {
-        Network* network = nullptr;
-        Index training_samples_number = 0;
-        Index validation_samples_number = 0;
         unique_ptr<Batch> training_batch;
         unique_ptr<Batch> validation_batch;
-        unique_ptr<ForwardPropagation> training_forward_propagation;
-        unique_ptr<ForwardPropagation> validation_forward_propagation;
-    };
-
-    struct FullBatchStep
-    {
-        float training_error = 0.0f;
-        float displayed_error = 0.0f;
-        float loss = 0.0f;
-    };
-
-    struct FullBatchHooks
-    {
-        function<void()> setup_state;
-        function<FullBatchStep()> train_step;
-        function<float()> validation_error;
-        function<void()> display_extra;
-        function<void()> post_step;
-        float minimum_loss_decrease = -MAX;
+        ForwardPropagation forward;
+        optional<ForwardPropagation> validation;
     };
 
     void prepare_full_batch_training(FullBatchContext&, const char* banner);
-    TrainingResult train_full_batch(FullBatchContext&, const FullBatchHooks&);
+
+    TrainingResult train_full_batch(FullBatchContext& context, EpochReport& report,
+                                    const auto& train, const auto& validation_error)
+    {
+        TrainingResult results(get_epoch_budget());
+        Network* network = loss->get_network();
+        const auto validate = [&]
+        {
+            network->forward_propagate(context.validation_batch->get_inputs(), *context.validation,
+                                       ForwardPropagationMode::Inference);
+            return Loss::EvaluationResult{validation_error(*context.validation_batch, *context.validation)};
+        };
+        report.full_batch = true;
+        run_epochs(results, report, context.validation.has_value(), train, validate);
+        finish_training(results, report.best);
+        return results;
+    }
+
+    // train returns the error for the history and stopping criteria. QuasiNewton
+    // records the pre-step error and reports the point accepted by its line search.
+    void run_epochs(TrainingResult& results, EpochReport& report,
+                    bool has_validation, const auto& train, const auto& validate)
+    {
+        Network* network = loss->get_network();
+        // Downloading epoch metrics already waits for the last update. Host metrics may precede it.
+        const bool wait_for_updates = network->is_gpu() && !loss->supports_device_epoch_metrics();
+        const Index epochs = results.get_epochs_number();
+        for (Index epoch = 0; epoch < epochs; ++epoch)
+        {
+            if (should_display(epoch)) logging::info() << "Epoch: " << epoch << "\n";
+
+            results.training_error_history(epoch) = train(epoch, report);
+            // Graph replay writes weights and statistics without running host code.
+            network->mark_parameters_changed();
+            network->mark_states_changed();
+
+            const bool fresh = has_validation && (report.full_batch || epoch % validation_period == 0);
+            if (fresh)
+            {
+                if (wait_for_updates) device::synchronize(device::get_compute_stream());
+                const auto before = chrono::steady_clock::now();
+                report.validation = validate();
+                record_validation(results, epoch, report);
+                report.validation_seconds += chrono::duration<double>(chrono::steady_clock::now() - before).count();
+            }
+
+            if (finish_epoch(results, epoch, report, has_validation, fresh)) break;
+        }
+    }
 
     virtual string get_display_name() const { return name; }
     virtual void setup_optimizer_data(OptimizerData&, Index, Device) {}
@@ -340,27 +294,6 @@ protected:
 
     bool uses_joint_gradient_arena() const noexcept;
 
-    Loss::EvaluationResult run_graph_epoch(TrainingSession&,
-                                           OptimizerData&,
-                                           ForwardPropagation&,
-                                           BackPropagation&,
-                                           ThreadSafeQueue<Batch*>&,
-                                           const vector<vector<Index>>&,
-                                           const FeatureSelection&);
-
-    Loss::EvaluationResult train_epoch(TrainingContext&,
-                                       ThreadSafeQueue<Batch*>&,
-                                       const vector<vector<Index>>&,
-                                       const FeatureSelection&,
-                                       TrainingSession&,
-                                       OptimizerData&);
-
-    Loss::EvaluationResult evaluate_epoch(ForwardPropagation&,
-                                          ThreadSafeQueue<Batch*>&,
-                                          const vector<vector<Index>>&,
-                                          const FeatureSelection&,
-                                          TrainingSession&);
-
     Loss* loss = nullptr;
 
     float training_loss_goal = 0.0f;
@@ -371,6 +304,9 @@ protected:
     float gradient_clip_norm = 0.0f;
 
     bool joint_gradient_arena = false;
+
+    // Opt in only if the CUDA update masks the gaps in each gradient slice.
+    bool supports_gradient_padding = false;
 
     bool restore_best = true;
 
@@ -388,7 +324,7 @@ protected:
 
     bool shuffle_samples = true;
 
-    int device_batch_pool_size = TrainingSession::prefetch_slots_count;
+    int device_batch_pool_size = 3;
 
     // Workers prepare batches concurrently: two, unless OPENNN_BATCH_WORKERS
     // says otherwise. The automatic host pool leaves room for transfer as well
@@ -399,6 +335,13 @@ protected:
     bool cuda_graph_capture_failed = false;
 
     string name;
+
+private:
+
+    struct BatchGraph;
+    struct TrainingEpochContext;
+
+    bool finish_epoch(TrainingResult&, Index, EpochReport&, bool has_validation, bool fresh);
 };
 
 unique_ptr<Optimizer> create_optimizer(const string& name);

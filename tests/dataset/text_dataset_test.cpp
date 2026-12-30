@@ -115,7 +115,7 @@ TEST(TextDatasetClassification, TokenizerFramingTokenIds)
     const string path = temp_language_file("opennn_text_framing.txt", sentiment_content);
     TextDataset dataset;
     dataset.read_txt(path);
-    const TokenizerOperator* tokenizer = dataset.get_tokenizer();
+    const TextTokenizer* tokenizer = dataset.get_tokenizer();
     ASSERT_NE(tokenizer, nullptr);
     EXPECT_EQ(tokenizer->token_to_id("[PAD]"), 0);
     EXPECT_EQ(tokenizer->token_to_id("[UNK]"), 1);
@@ -207,7 +207,7 @@ TEST(TextDatasetClassification, ReadTxtMatrixShapesAndStartToken)
     ASSERT_EQ(data.cols(), input_sequence_length + target_sequence_length);
 
     for (Index i = 0; i < data.rows(); ++i)
-        EXPECT_FLOAT_EQ(data(i, 0), TokenizerOperator::START_INDEX);
+        EXPECT_FLOAT_EQ(data(i, 0), TextTokenizer::START_INDEX);
 
     remove_language_file(file_path);
 }
@@ -640,6 +640,30 @@ TEST(TextDatasetMasked, TokenizesAndWiresRoles)
     clean_up(vocab_path, text_path, seq);
 }
 
+TEST(TextDatasetMasked, RecordsFollowTheLoadedRowsAndPreserveEmbeddedTabs)
+{
+    const string vocab = write_lines("opennn_bert_records_vocab.txt", bert_vocabulary);
+    const string text = write_lines("opennn_bert_records_text.txt",
+        {"text\tlabel", "malformed", "good\tmovie\tpositive", " \tbad", "film\t ", "bad film\tnegative"});
+    const ScopeExit cleanup([&] { clean_up(vocab, text, 8); });
+    TextDataset dataset({.input_layout = TextDataset::InputLayout::TokensAndMask, .sequence_length = 8});
+    dataset.set_has_header(true);
+    load_wordpiece_corpus(dataset, text, vocab);
+    ASSERT_EQ(dataset.get_samples_number(), 2);
+
+    vector<Index> indices;
+    vector<string> texts, labels;
+    dataset.for_each_record([&](Index index, const TextDataset::Record& record) {
+        indices.push_back(index);
+        texts.push_back(record.texts.at(0));
+        labels.push_back(record.target);
+        return true;
+    });
+    EXPECT_EQ(indices, (vector<Index>{0, 1}));
+    EXPECT_EQ(texts, (vector<string>{"good\tmovie", "bad film"}));
+    EXPECT_EQ(labels, (vector<string>{"positive", "negative"}));
+}
+
 TEST(TextDatasetMasked, FeedsBertClassifierForward)
 {
     const string vocab_path = write_lines("opennn_bertds_vocab2.txt", bert_vocabulary);
@@ -753,10 +777,10 @@ TEST(TextDatasetSequenceToSequence, ShiftedDecoderAndFeatureSelectionsMatchMatri
     EXPECT_EQ(matrix.get_tokenizer(VariableRole::Decoder), matrix.get_tokenizer(VariableRole::Target));
     EXPECT_NE(matrix.get_tokenizer(), matrix.get_tokenizer(VariableRole::Target));
     const MatrixR& data = matrix.get_data();
-    EXPECT_FLOAT_EQ(data(0, 4), TokenizerOperator::START_INDEX);
+    EXPECT_FLOAT_EQ(data(0, 4), TextTokenizer::START_INDEX);
     EXPECT_FLOAT_EQ(data(0, 5), data(0, 7));
     EXPECT_FLOAT_EQ(data(0, 6), data(0, 8));
-    EXPECT_FLOAT_EQ(data(0, 8), TokenizerOperator::END_INDEX);
+    EXPECT_FLOAT_EQ(data(0, 8), TextTokenizer::END_INDEX);
     EXPECT_FLOAT_EQ(data(0, 9), 0.0f);
 
     const vector<Index> samples{1, 0};
@@ -956,7 +980,7 @@ TEST(TextDatasetClassification, SeveralTextColumnsAreFramedWithColumnMarkers)
     EXPECT_EQ(dataset.get_text_columns(), (vector<string>{"title", "body"}));
     EXPECT_EQ(dataset.get_text_column_markers(), (vector<string>{"[title]", "[body]"}));
     EXPECT_EQ(dataset.get_vocabulary(VariableRole::Target), (vector<string>{"bad", "good"}));
-    const TokenizerOperator* tokenizer = dataset.get_tokenizer();
+    const TextTokenizer* tokenizer = dataset.get_tokenizer();
     EXPECT_EQ(tokenizer->token_to_id("[START]"), 2);
     EXPECT_EQ(tokenizer->token_to_id("[END]"), 3);
     EXPECT_EQ(tokenizer->token_to_id("[title]"), 4);
@@ -982,7 +1006,7 @@ TEST(TextDatasetClassification, ColumnsWithoutHeaderAreNamedAndTruncatedFairly)
     dataset.read_txt(path);
     EXPECT_EQ(dataset.get_text_columns(), (vector<string>{"variable_1", "variable_2"}));
     EXPECT_EQ(dataset.get_sequence_length(), 8);
-    const TokenizerOperator* tokenizer = dataset.get_tokenizer();
+    const TextTokenizer* tokenizer = dataset.get_tokenizer();
     const auto id = [&](const char* token) { return float(tokenizer->token_to_id(token)); };
     EXPECT_EQ(data_row(dataset, 0), (vector<float>{2, id("[variable_1]"), id("one"), id("two"), id("three"),
                                                     id("[variable_2]"), id("seven"), 3}));
@@ -1140,7 +1164,7 @@ TEST(TextDatasetClassification, DeclaredRolesChooseTheTargetColumn)
     EXPECT_EQ(column_summary(dataset),
               (vector<string>{"label:Target", "title:Input", "body:Input"}));
 
-    const TokenizerOperator* tokenizer = dataset.get_tokenizer();
+    const TextTokenizer* tokenizer = dataset.get_tokenizer();
     EXPECT_EQ(tokenizer->token_to_id("good"), tokenizer->get_unk_id());
     const vector<float> expected{2, float(tokenizer->token_to_id("[title]")),
                                  float(tokenizer->token_to_id("great")), float(tokenizer->token_to_id("phone")),
@@ -1170,7 +1194,7 @@ TEST(TextDatasetClassification, ColumnsWithRoleNoneAreIgnored)
     EXPECT_TRUE(dataset.get_text_column_markers().empty());
     EXPECT_EQ(dataset.get_sample_ids(), (vector<string>{"r1", "r2", "r3", "r4"}));
 
-    const TokenizerOperator* tokenizer = dataset.get_tokenizer();
+    const TextTokenizer* tokenizer = dataset.get_tokenizer();
     EXPECT_EQ(tokenizer->token_to_id("5"), tokenizer->get_unk_id());
     EXPECT_EQ(tokenizer->token_to_id("r1"), tokenizer->get_unk_id());
 
@@ -1222,6 +1246,32 @@ TEST(TextDatasetClassification, ColumnRolesKeyTheCacheAndTravelInJson)
     deployment.from_JSON(document);
     EXPECT_EQ(deployment.get_text_columns(), (vector<string>{"review"}));
     remove_language_file(path);
+}
+
+TEST(TextDatasetClassification, RenamedColumnsRebuildTheCachedMarkers)
+{
+    for (const bool has_header : {false, true})
+    {
+        const string header = has_header ? "\t\" body \"\tlabel\n" : "";
+        const string path = temp_language_file("opennn_text_renamed_columns.txt",
+            header + "first\tgood movie\tpositive\nsecond\tbad film\tnegative\n");
+        const ScopeExit cleanup([&] { remove_language_file(path); });
+        for (const string name : {"title", "", "", "headline", "title"})
+        {
+            TextDataset dataset;
+            dataset.set_has_header(has_header);
+            dataset.set_columns({{name, VariableRole::Input}, {"review", VariableRole::Input},
+                                 {"label", VariableRole::Target}});
+            dataset.read_txt(path);
+            const string first = name.empty() ? "variable_1" : name;
+            const string second = has_header ? "body" : "review";
+            EXPECT_EQ(dataset.get_text_columns(), (vector<string>{first, second}));
+            const auto* tokenizer = dataset.get_tokenizer();
+            ASSERT_NE(tokenizer, nullptr);
+            EXPECT_EQ(tokenizer->token_to_id("[" + first + "]"), 4);
+            EXPECT_EQ(tokenizer->token_to_id("[" + second + "]"), 5);
+        }
+    }
 }
 
 TEST(TextDatasetClassification, LegacyColumnNamesFallBackToThePositionalLayout)
@@ -1338,7 +1388,7 @@ TEST(TextDatasetClassification, WordsOutsideTrainingAreReadAsUnknown)
         dataset.set_sample_roles("Training");
         dataset.set_sample_role(4, SampleRole::Testing);
 
-        const TokenizerOperator* tokenizer = dataset.get_tokenizer();
+        const TextTokenizer* tokenizer = dataset.get_tokenizer();
         const Index unknown = tokenizer->get_unk_id();
         const Index zebra = tokenizer->token_to_id("zebra");
         const Index phone = tokenizer->token_to_id("phone");
@@ -1353,7 +1403,7 @@ TEST(TextDatasetClassification, WordsOutsideTrainingAreReadAsUnknown)
         if (storage == Dataset::StorageMode::Matrix)
             EXPECT_EQ(dataset.get_data()(4, 1), float(zebra));
 
-        const TokenizerOperator* training_tokenizer = dataset.get_training_tokenizer();
+        const TextTokenizer* training_tokenizer = dataset.get_training_tokenizer();
         EXPECT_EQ(training_tokenizer->get_vocabulary_size(), tokenizer->get_vocabulary_size());
         EXPECT_EQ(training_tokenizer->token_to_id("zebra"), unknown);
         EXPECT_EQ(training_tokenizer->token_to_id("phone"), phone);
@@ -1387,7 +1437,7 @@ TEST(TextDatasetClassification, MinimumFrequencyCountsTrainingSamplesOnly)
     dataset.set_sample_roles("Training");
     dataset.set_sample_role(3, SampleRole::Testing);
 
-    const TokenizerOperator* tokenizer = dataset.get_tokenizer();
+    const TextTokenizer* tokenizer = dataset.get_tokenizer();
     const Index rare = tokenizer->token_to_id("rare");
     ASSERT_NE(rare, tokenizer->get_unk_id());
 
@@ -1413,7 +1463,7 @@ TEST(TextDatasetNextToken, WordsOutsideTrainingAreReadAsUnknown)
     dataset.set_sample_role(2, SampleRole::Testing);
 
     // "delta" only ever appears as the last target token of a Training sample.
-    const TokenizerOperator* tokenizer = dataset.get_tokenizer();
+    const TextTokenizer* tokenizer = dataset.get_tokenizer();
     const vector<Index> features = dataset.get_feature_indices(VariableRole::Target);
     vector<float> targets(features.size());
     dataset.fill_targets({0}, features, targets.data(), FillMode::Inference);
@@ -1445,8 +1495,8 @@ TEST(TextDatasetSequenceToSequence, WordsOutsideTrainingAreReadAsUnknown)
         else dataset.fill_targets({3}, features, tokens.data(), FillMode::Inference);
         return tokens;
     };
-    const TokenizerOperator* input_tokenizer = dataset.get_tokenizer();
-    const TokenizerOperator* target_tokenizer = dataset.get_tokenizer(VariableRole::Target);
+    const TextTokenizer* input_tokenizer = dataset.get_tokenizer();
+    const TextTokenizer* target_tokenizer = dataset.get_tokenizer(VariableRole::Target);
     EXPECT_EQ(fill(VariableRole::Input)[2], float(input_tokenizer->get_unk_id()));
     EXPECT_EQ(fill(VariableRole::Decoder)[2], float(target_tokenizer->get_unk_id()));
     EXPECT_EQ(fill(VariableRole::Target)[0], float(target_tokenizer->token_to_id("bonjour")));
@@ -1595,6 +1645,6 @@ TEST(TextDataset, TruncatedInputsKeepTheirEndToken)
     TextDataset tokens(TextDataset::Options{.sequence_length = 3});
     tokens.set_storage_mode(Dataset::StorageMode::Matrix);
     tokens.read_txt(path);
-    const TokenizerOperator* tokenizer = tokens.get_tokenizer();
+    const TextTokenizer* tokenizer = tokens.get_tokenizer();
     EXPECT_EQ(data_row(tokens, 0), (vector<float>{2.0f, float(tokenizer->token_to_id("alpha")), 3.0f}));
 }

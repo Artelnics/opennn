@@ -4,7 +4,6 @@
 #include "opennn/training/training_context.h"
 #include "opennn/training/loss.h"
 #include "opennn/network/network.h"
-#include "opennn/network/training_arena_plan.h"
 
 namespace opennn
 {
@@ -25,12 +24,17 @@ TrainingContext::TrainingContext(const Index batch_size, Loss& loss,
         || (share_memory_with
             && share_memory_with->backward.has_joint_gradient_arena());
 
-    TrainingArenaPlan arena_plan(batch_size, loss, use_joint_gradient_arena);
+    auto layout = backward.prepare(batch_size, loss, true);
+    if (use_joint_gradient_arena)
+        backward.append_gradient_lifetimes(layout.lifetimes);
 
-    forward.set(batch_size, network,
-                share_memory_with ? &share_memory_with->forward.arena : nullptr,
-                ForwardPropagationMode::Training, {}, inputs_pre_scaled, &arena_plan);
-    if (loss.get_error() == Loss::Error::CrossEntropy)
+    const size_t deltas = layout.entries.size();
+    const auto offsets = forward.set(
+        batch_size, network, share_memory_with ? &share_memory_with->forward.arena : nullptr,
+        ForwardPropagationMode::Training, {}, inputs_pre_scaled, loss.get_last_read_layer_index(),
+        layout.lifetimes, layout.lifetimes.size() > deltas);
+    forward.start_training_run();
+    if (loss.wants_binary_logits())
         forward.enable_binary_logits(share_memory_with
             ? &share_memory_with->forward.binary_logits_storage : nullptr);
 
@@ -40,11 +44,14 @@ TrainingContext::TrainingContext(const Index batch_size, Loss& loss,
              "allocation guard forbids.",
              batch_size, share_memory_with->forward.batch_size);
 
-    backward.set(batch_size, loss, &forward.arena,
-        share_memory_with && !use_joint_gradient_arena
-            ? &share_memory_with->backward.gradient
-            : nullptr,
-        arena_plan);
+    // The shared plan places forward slots first, then deltas and optional gradients.
+    throw_if(offsets.size() < layout.lifetimes.size(), "TrainingContext: missing backward offsets.");
+    const auto positions = span<const Index>(offsets).last(layout.lifetimes.size());
+    Buffer* const gradient = share_memory_with && !use_joint_gradient_arena
+        ? &share_memory_with->backward.gradient : nullptr;
+    backward.arena.resize_bytes(0, network->get_device());
+    backward.setup_gradient(gradient, &forward.arena, positions.subspan(deltas));
+    backward.bind_deltas(layout, positions.first(deltas), forward.arena);
 }
 
 }

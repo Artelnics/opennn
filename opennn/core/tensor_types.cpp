@@ -122,26 +122,32 @@ void fill_tensor_data(const MatrixR& matrix,
 
     const Index matrix_cols_number = matrix.cols();
 
-    const bool contiguous = resolve_column_contiguity(column_contiguity, column_indices);
-
     const bool parallel_fill = rows_number * columns_number >= 65536;
-
-    if (contiguous)
+    if (columns_number == 1 && !parallel_fill)
     {
-        #pragma omp parallel for schedule(static) if(parallel_fill)
+        const Index column = column_indices.front();
         for (Index i = 0; i < rows_number; ++i)
-            memcpy(tensor_data + i * columns_number, &matrix(row_indices[i], column_indices[0]), static_cast<size_t>(columns_number) * sizeof(float));
+            tensor_data[i] = matrix(row_indices[i], column);
+        return;
     }
-    else
+
+    if (resolve_column_contiguity(column_contiguity, column_indices))
     {
+        const Index first = column_indices.front();
+        const size_t bytes = size_t(columns_number) * sizeof(float);
         #pragma omp parallel for schedule(static) if(parallel_fill)
         for (Index i = 0; i < rows_number; ++i)
-        {
-            const float* src_row_ptr  = matrix_data + row_indices[i] * matrix_cols_number;
-            float*       dest_row_ptr = tensor_data + i * columns_number;
-            for (Index j = 0; j < columns_number; ++j)
-                dest_row_ptr[j] = src_row_ptr[column_indices[j]];
-        }
+            memcpy(tensor_data + i * columns_number, &matrix(row_indices[i], first), bytes);
+        return;
+    }
+
+    #pragma omp parallel for schedule(static) if(parallel_fill)
+    for (Index i = 0; i < rows_number; ++i)
+    {
+        const float* source = matrix_data + row_indices[i] * matrix_cols_number;
+        float* destination = tensor_data + i * columns_number;
+        for (Index j = 0; j < columns_number; ++j)
+            destination[j] = source[column_indices[j]];
     }
 }
 
@@ -152,26 +158,21 @@ void copy_device_to_host_float(const void* device_src, Type src_dtype,
 {
     if (element_count == 0) return;
 
-    if (src_dtype == Type::FP32)
+    throw_if(src_dtype != Type::FP32 && src_dtype != Type::BF16,
+             "copy_device_to_host_float: unsupported dtype.");
+    const Index bytes = detail::checked_index_multiply(element_count, type_bytes(src_dtype),
+                                                       "copy_device_to_host_float");
+    void* destination = host_dst;
+    if (src_dtype == Type::BF16)
     {
-        device::copy_async(host_dst, device_src,
-                           element_count * Index(sizeof(float)),
-                           device::CopyKind::DeviceToHost,
-                           stream);
-        device::synchronize(stream);
+        bf16_staging.resize(size_t(element_count));
+        destination = bf16_staging.data();
     }
-    else if (src_dtype == Type::BF16)
-    {
-        bf16_staging.resize(static_cast<size_t>(element_count));
-        device::copy_async(bf16_staging.data(), device_src,
-                           element_count * Index(sizeof(uint16_t)),
-                           device::CopyKind::DeviceToHost,
-                           stream);
-        device::synchronize(stream);
+
+    device::copy_async(destination, device_src, bytes, device::CopyKind::DeviceToHost, stream);
+    device::synchronize(stream);
+    if (src_dtype == Type::BF16)
         ranges::transform(bf16_staging, host_dst, bfloat16_to_float_host);
-    }
-    else
-        throw runtime_error("copy_device_to_host_float: unsupported dtype.");
 }
 
 void copy_device_to_host_float(const void* device_src, Type src_dtype,

@@ -4,72 +4,10 @@
 #pragma once
 
 #include "opennn/network/layers/layer.h"
-#include "opennn/network/operators/operator.h"
-#include "opennn/network/operators/pooling_method.h"
-
-#ifdef OPENNN_HAS_CUDA
-struct MaxPoolGeometry;
-#endif
+#include "opennn/network/layers/pooling_method.h"
 
 namespace opennn
 {
-
-void pooling_2d_forward(const TensorView&, TensorView&, TensorView&,
-                        Index, Index, Index,
-                        Index, Index,
-                        Index, Index,
-                        Index, Index,
-                        bool max_pooling);
-void pooling_2d_backward(const TensorView&, const TensorView&,
-                         TensorView&,
-                         Index, Index, Index,
-                         Index, Index,
-                         Index, Index,
-                         Index, Index,
-                         bool max_pooling);
-
-class PoolOperator : public Operator
-{
-public:
-    using Method = PoolingMethod;
-    static constexpr Method Max = Method::MaxPooling, Average = Method::AveragePooling;
-
-    Index input_height = 0;
-    Index input_width = 0;
-    Index input_channels = 0;
-
-    Index pool_height = 1;
-    Index pool_width = 1;
-    Index row_stride = 1;
-    Index column_stride = 1;
-    Index padding_height = 0;
-    Index padding_width = 0;
-
-    Method method = Max;
-
-    Index get_output_height() const noexcept;
-    Index get_output_width() const noexcept;
-
-    void refresh_descriptor();
-
-    PoolOperator() = default;
-    PoolOperator(const PoolOperator&) = delete;
-    PoolOperator& operator=(const PoolOperator&) = delete;
-
-    void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
-    void back_propagate(ForwardPropagation&, BackPropagation&, size_t) const override;
-
-#ifdef OPENNN_HAS_CUDA
-    DnnPoolingDescriptor get_pooling_descriptor() const;
-
-    bool own_max_pooling(const TensorView& input, const TensorView& mask) const noexcept;
-    ::MaxPoolGeometry max_pool_geometry(const TensorView& input) const noexcept;
-
-private:
-
-    CudnnDescriptor<DnnPoolingDescriptor> pooling_descriptor;
-#endif
-};
 
 class Pooling final : public Layer
 {
@@ -82,24 +20,21 @@ public:
             PoolingMethod = PoolingMethod::MaxPooling,
             const string& = "pooling_layer");
 
-    Shape get_input_shape() const noexcept override
-    { return {pool.input_height, pool.input_width, pool.input_channels}; }
     Shape get_output_shape() const override;
 
-    Index get_output_height() const;
-    Index get_output_width() const;
+    Index get_output_height() const noexcept;
+    Index get_output_width() const noexcept;
 
-    Index get_pool_height() const noexcept { return pool.pool_height; }
-    Index get_pool_width() const noexcept { return pool.pool_width; }
+    Index get_pool_height() const noexcept { return pool_height; }
+    Index get_pool_width() const noexcept { return pool_width; }
 
-    Index get_row_stride() const noexcept { return pool.row_stride; }
-    Index get_column_stride() const noexcept { return pool.column_stride; }
+    Index get_row_stride() const noexcept { return row_stride; }
+    Index get_column_stride() const noexcept { return column_stride; }
 
-    Index get_padding_height() const noexcept { return pool.padding_height; }
-    Index get_padding_width() const noexcept { return pool.padding_width; }
+    Index get_padding_height() const noexcept { return padding_height; }
+    Index get_padding_width() const noexcept { return padding_width; }
 
-    PoolingMethod get_pooling_method() const noexcept
-    { return pool.method; }
+    PoolingMethod get_pooling_method() const noexcept { return method; }
 
     bool is_passthrough() const noexcept;
 
@@ -109,12 +44,7 @@ public:
     void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
     void back_propagate(ForwardPropagation&, BackPropagation&, size_t) const override;
 
-    void set(const Shape& = { 0, 0, 0 },
-             const Shape& = { 1, 1 },
-             const Shape& = { 1, 1 },
-             const Shape& = { 0, 0 },
-             PoolingMethod = PoolingMethod::MaxPooling,
-             const string& = "pooling_layer");
+    void set(const Shape&, const Shape&, const Shape&, const Shape&, PoolingMethod, const string&);
 
     bool accepts_input_rank(Index rank) const override { return is_one_of(rank, 3); }
 
@@ -128,16 +58,21 @@ public:
 
 private:
 
-    PoolOperator pool;
+    Index pool_height = 1;
+    Index pool_width = 1;
+    Index row_stride = 1;
+    Index column_stride = 1;
+    Index padding_height = 0;
+    Index padding_width = 0;
+    PoolingMethod method = PoolingMethod::MaxPooling;
 
     enum Forward {Input, MaximalIndices, Output};
 
-    ForwardSlotKind get_forward_slot_kind(size_t slot) const override
-    {
-        return slot == MaximalIndices ? ForwardSlotKind::TrainingOnly : ForwardSlotKind::Pooled;
-    }
+    void refresh_descriptor();
 
-    void update_pool_operator();
+#ifdef OPENNN_HAS_CUDA
+    CudnnDescriptor<DnnPoolingDescriptor> pooling_descriptor;
+#endif
 };
 
 }

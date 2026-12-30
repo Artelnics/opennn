@@ -4,8 +4,8 @@
 #include "opennn/model_selection/growing_inputs.h"
 
 #include <map>
-#include <utility>
 
+#include "opennn/core/string_utilities.h"
 #include "opennn/dataset/dataset.h"
 #include "opennn/model_selection/selection_utilities.h"
 #include "opennn/training/optimizer.h"
@@ -63,12 +63,52 @@ void GrowingInputs::set_default()
         : 50;
 }
 
+CandidateEvaluation GrowingInputs::evaluate_inputs(const vector<vector<Index>>& folds,
+                                                   InputSelectionResult& results,
+                                                   ParameterSnapshot& warm_snapshot,
+                                                   const vector<Index>& warm_row_map) const
+{
+    Network* network = training->get_network();
+    const auto candidate = evaluate_candidate(training, folds, trials_number,
+        [&](Index trial, float training_error, float validation_error, bool improved)
+        {
+            if (display)
+                logging::info() << "   Trial " << trial + 1 << " of " << trials_number
+                                << ", validation error " << validation_error
+                                << ", training error " << training_error << "\n";
+
+            // Tied inputs stay in the search but do not replace the winning model.
+            if (!improved || validation_error > results.optimum_validation_error) return;
+            if (warm_start) warm_snapshot = capture_parameter_snapshot(network);
+            if (validation_error < results.optimum_validation_error)
+                capture_selected_model(*network, results.optimal_parameters, results.optimal_states);
+        },
+        [&](Index trial)
+        {
+            network->set_parameters_random();
+            if (trial == 0 && !warm_row_map.empty())
+                seed_parameters_from_snapshot(network, warm_snapshot, warm_row_map);
+        });
+
+    if (display && !folds.empty())
+        logging::info() << "   " << folds.size() << "-fold CV validation error " << candidate.validation_error << "\n";
+
+    if (candidate.validation_error < results.optimum_validation_error)
+    {
+        const Dataset* dataset = training->get_dataset();
+        results.optimal_input_variables_indices = dataset->get_variable_indices(VariableRole::Input);
+        results.optimal_input_variable_names = dataset->get_variable_names(VariableRole::Input);
+        results.refit_epochs = candidate.epochs;
+        results.optimum_training_error = candidate.training_error;
+        results.optimum_validation_error = candidate.validation_error;
+    }
+    return candidate;
+}
+
 InputSelectionResult GrowingInputs::perform_input_selection()
 {
-
     validate_selection_training(training, folds_number, "GrowingInputs");
     Dataset* dataset = training->get_dataset();
-    const Index original_input_variables_number = dataset->get_variables_number(VariableRole::Input);
 
     if (dataset->has_nan())
         dataset->scrub_missing_values();
@@ -77,15 +117,15 @@ InputSelectionResult GrowingInputs::perform_input_selection()
 
     if (display) logging::info() << "Performing growing input selection...\n";
 
-    InputSelectionResult input_selection_results(original_input_variables_number);
+    const auto input_variable_indices = dataset->get_variable_indices(VariableRole::Input);
+    const Index inputs = ssize(input_variable_indices);
+    InputSelectionResult results(inputs);
 
     Optimizer* optimizer = training->get_optimization_algorithm();
     const bool optimizer_display = optimizer->get_display();
     optimizer->set_display(false);
     const ScopeExit restore_optimizer_display([optimizer, optimizer_display]
                                               { optimizer->set_display(optimizer_display); });
-
-    float previous_validation_error = MAX;
 
     const vector<Index> target_variable_indices = dataset->get_variable_indices(VariableRole::Target);
     const vector<Index> time_variable_indices = dataset->get_variable_indices(VariableRole::Time);
@@ -96,26 +136,15 @@ InputSelectionResult GrowingInputs::perform_input_selection()
     const VectorR total_correlations =
         dataset->calculate_input_target_correlation_values().array().abs().rowwise().mean();
 
-    vector<Index> correlation_indices(original_input_variables_number);
+    vector<Index> correlation_indices(inputs);
     iota(correlation_indices.begin(), correlation_indices.end(), 0);
 
     ranges::sort(correlation_indices, greater<>{},
                  [&total_correlations](Index index) { return total_correlations[index]; });
 
-    const vector<Index> input_variable_indices = dataset->get_variable_indices(VariableRole::Input);
-
-    VectorI correlations_rank_descending(input_variable_indices.size());
-
-    ranges::transform(correlation_indices,
-                      correlations_rank_descending.data(),
-                      [&input_variable_indices](Index correlation_index) { return input_variable_indices[correlation_index]; });
-
     dataset->set_input_variables_unused();
 
-    Index variable_index = 0;
-
     Network* network = training->get_network();
-
     Index validation_failures = 0;
 
     float elapsed_time = 0.0f;
@@ -124,178 +153,93 @@ InputSelectionResult GrowingInputs::perform_input_selection()
     Index epoch = 0;
 
     ParameterSnapshot warm_snapshot;
-    ParameterSnapshot candidate_snapshot;
     vector<pair<Index, Index>> warm_feature_ids;
 
-    while (!input_selection_results.stopping_condition)
+    for (Index variable_index = 0; variable_index < inputs; ++variable_index)
     {
-        if (variable_index >= correlations_rank_descending.size())
-        {
-            if (display) logging::info() << "\nAll the variables has been used.\n";
-            input_selection_results.stopping_condition = InputSelection::StoppingCondition::MaximumInputs;
-            continue;
-        }
-
-        const Index current_variable_index = correlations_rank_descending[variable_index];
+        const Index current_variable_index = input_variable_indices[correlation_indices[variable_index]];
         const VariableRole current_use = dataset->get_variables()[current_variable_index].role;
 
         dataset->set_variable_role(current_variable_index,
             current_use == VariableRole::InputTarget ? "InputTarget" : "Input");
 
         const Index input_variables_number = dataset->get_variables_number(VariableRole::Input);
-        const Index input_features_number = dataset->get_features_number(VariableRole::Input);
+        if (input_variables_number < minimum_inputs_number) continue;
 
-        if (input_variables_number < minimum_inputs_number)
-        {
-            ++variable_index;
-            continue;
-        }
-
-        configure_network_inputs(network, dataset, input_features_number);
+        configure_network_inputs(network, dataset, dataset->get_features_number(VariableRole::Input));
 
         const string& candidate_name = variable_names[current_variable_index];
 
         if (display)
             logging::info() << format("\nCandidate '{}' ({} of {} by correlation), {} input variables\n",
-                                      candidate_name,
-                                      variable_index + 1,
-                                      Index(correlations_rank_descending.size()),
-                                      input_variables_number);
+                                      candidate_name, variable_index + 1, inputs, input_variables_number);
 
-        const vector<Index> warm_row_map = warm_start && !warm_snapshot.empty() && folds_number == 1
+        const vector<Index> warm_row_map = !warm_snapshot.empty()
             ? map_feature_rows(warm_feature_ids, input_feature_ids(dataset))
             : vector<Index>{};
 
-        const auto [minimum_training_error, minimum_validation_error] = evaluate_candidate(
-            training, network, folds_number, fold_partition, trials_number, false,
-            [&](Index trial, float training_error, float validation_error, bool improved)
-            {
-                if (improved && warm_start)
-                    candidate_snapshot = capture_parameter_snapshot(network);
+        const auto candidate = evaluate_inputs(fold_partition, results, warm_snapshot, warm_row_map);
 
-                if (improved && validation_error < input_selection_results.optimum_validation_error)
-                {
-                    network->copy_parameters_host();
-                    input_selection_results.optimal_parameters = network->get_parameters_map();
-                }
-
-                if (display)
-                {
-                    string report_prefix = "   ";
-
-                    if (trials_number > 1)
-                        report_prefix += format("run {} of {}: ", trial + 1, trials_number);
-
-                    logging::info() << report_prefix << "error on validation samples " << validation_error
-                                    << ", on training samples " << training_error << "\n";
-                }
-            },
-            [&](Index trial)
-            {
-                network->set_parameters_random();
-
-                if (trial == 0 && !warm_row_map.empty())
-                    seed_parameters_from_snapshot(network, warm_snapshot, warm_row_map);
-            });
-
-        if (minimum_validation_error < input_selection_results.optimum_validation_error)
-        {
-            input_selection_results.optimal_input_variables_indices = dataset->get_variable_indices(VariableRole::Input);
-            input_selection_results.optimal_input_variable_names = dataset->get_variable_names(VariableRole::Input);
-            if (folds_number > 1) input_selection_results.optimal_parameters.resize(0);
-            input_selection_results.optimum_training_error = minimum_training_error;
-            input_selection_results.optimum_validation_error = minimum_validation_error;
-        }
-
-        if (display && folds_number > 1)
-            logging::info() << "   " << folds_number << "-fold CV validation error " << minimum_validation_error << "\n";
-
-        if (previous_validation_error < minimum_validation_error)
+        if (results.optimum_validation_error < candidate.validation_error)
         {
             ++validation_failures;
 
             if (display)
                 logging::info() << "   Discarded '" << candidate_name
-                                << "': validation error " << minimum_validation_error
-                                << " does not improve " << previous_validation_error
+                                << "': validation error " << candidate.validation_error
+                                << " does not improve " << results.optimum_validation_error
                                 << " (failures " << validation_failures
                                 << " of " << maximum_validation_failures << ")\n";
 
             dataset->set_variable_role(current_variable_index,
                 dataset->get_variables()[current_variable_index].role == VariableRole::InputTarget ? "Target" : "None");
-
-            candidate_snapshot = {};
         }
         else
         {
             validation_failures = 0;
-            previous_validation_error = minimum_validation_error;
+            if (!warm_snapshot.empty()) warm_feature_ids = input_feature_ids(dataset);
 
-            if (warm_start && !candidate_snapshot.empty())
-            {
-                warm_snapshot = std::move(candidate_snapshot);
-                candidate_snapshot = {};
-                warm_feature_ids = input_feature_ids(dataset);
-            }
-
-            input_selection_results.training_error_history(epoch) = minimum_training_error;
-            input_selection_results.validation_error_history(epoch) = minimum_validation_error;
+            results.training_error_history(epoch) = candidate.training_error;
+            results.validation_error_history(epoch) = candidate.validation_error;
 
             ++epoch;
 
             if (display)
-            {
-                string selected_names;
-
-                for (const string& input_name : dataset->get_variable_names(VariableRole::Input))
-                {
-                    if (!selected_names.empty()) selected_names += ", ";
-                    selected_names += input_name;
-                }
-
                 logging::info() << "   Kept '" << candidate_name << "' at step " << epoch
-                                << ": " << input_variables_number << " input variables, validation error "
-                                << minimum_validation_error << "\n"
-                                << "   Inputs: " << selected_names << "\n";
-            }
+                                << ", validation error " << candidate.validation_error << "\n   Inputs: "
+                                << join_strings(dataset->get_variable_names(VariableRole::Input), ", ") << "\n";
         }
 
-        ++variable_index;
         elapsed_time = get_elapsed_time(start);
 
         const Index current_inputs = dataset->get_variables_number(VariableRole::Input);
 
-        input_selection_results.stopping_condition = first_stopping_condition<StoppingCondition>(display,
+        results.stopping_condition = first_stopping_condition<StoppingCondition>(display,
         {
-            {elapsed_time >= maximum_time, StoppingCondition::MaximumTime,
-             format("Epoch {}\nMaximum time reached: {}\n", epoch, get_time(elapsed_time))},
-            {input_selection_results.optimum_validation_error <= validation_error_goal, StoppingCondition::ValidationErrorGoal,
-             format("\nValidation error goal reached: {:g}\n", input_selection_results.optimum_validation_error)},
-            {epoch >= maximum_epochs, StoppingCondition::MaximumEpochs,
-             "\nEpoch limit reached.\n"},
-            {validation_failures >= maximum_validation_failures, StoppingCondition::MaximumValidationFailures,
-             format("\nMaximum validation failures ({}) reached.\n", validation_failures)},
-            {current_inputs >= maximum_inputs_number, StoppingCondition::MaximumInputs,
-             format("\nMaximum inputs ({}) reached.\n", current_inputs)}
+            {elapsed_time >= maximum_time, StoppingCondition::MaximumTime, "Maximum time reached.\n"},
+            {results.optimum_validation_error <= validation_error_goal, StoppingCondition::ValidationErrorGoal, "Validation error goal reached.\n"},
+            {epoch >= maximum_epochs, StoppingCondition::MaximumEpochs, "Epoch limit reached.\n"},
+            {validation_failures >= maximum_validation_failures, StoppingCondition::MaximumValidationFailures, "Maximum validation failures reached.\n"},
+            {current_inputs >= maximum_inputs_number, StoppingCondition::MaximumInputs, "Maximum number of inputs reached.\n"}
         });
+        if (results.stopping_condition) break;
     }
 
-    input_selection_results.elapsed_time = get_time(elapsed_time);
-    input_selection_results.resize_history(epoch);
+    if (!results.stopping_condition) results.stopping_condition = StoppingCondition::MaximumInputs;
+    results.elapsed_time = get_time(elapsed_time);
+    results.resize_history(epoch);
 
-    throw_if(input_selection_results.optimum_validation_error == MAX,
+    throw_if(results.optimum_validation_error == MAX,
              "GrowingInputs found no candidate with a finite validation error.");
 
-    install_optimal_inputs(network, dataset,
-                           input_selection_results.optimal_input_variables_indices,
+    install_optimal_inputs(network, dataset, results.optimal_input_variables_indices,
                            target_variable_indices, time_variable_indices);
 
-    finalize_selected_model(training, network,
-                            input_selection_results.optimal_parameters, folds_number, display, "inputs");
+    finalize_selected_model(training, results.optimal_parameters, results.optimal_states, results.refit_epochs, display);
 
-    if (display) input_selection_results.print();
+    if (display) results.print();
 
-    return input_selection_results;
+    return results;
 }
 
 void GrowingInputs::to_JSON(Json& json) const

@@ -5,6 +5,7 @@
 
 #include "opennn/core/tensor_types.h"
 #include "opennn/core/memory_pool.h"
+#include "opennn/network/gradient_padding.h"
 
 #include <utility>
 
@@ -13,7 +14,6 @@ namespace opennn
 
 class Loss;
 class Network;
-class TrainingArenaPlan;
 
 struct BackPropagation
 {
@@ -38,7 +38,7 @@ struct BackPropagation
 
     bool has_joint_gradient_arena() const noexcept
     {
-        return joint_gradient_arena;
+        return !layer_gradient_views.empty();
     }
 
     Index gradient_logical_bytes() const noexcept
@@ -51,7 +51,24 @@ struct BackPropagation
         return gradient_slices;
     }
 
+    const Network& check_trainability();
     void link_parameter_gradients();
+
+    // Zeroes what the optimizer reads and no backward writes: the alignment
+    // gaps of the joint arena, where the arena's other buffers live outside the
+    // gradient's lifetime. A frozen layer's backward leaves its range zero.
+    void clear_inactive_gradients();
+
+    // Defer clearing only when the update is the first reader of the gradient.
+    void set_fuse_gradient_padding(bool enabled) noexcept
+    {
+        fuse_gradient_padding = enabled && !gradient_padding.empty();
+    }
+
+    GradientPadding get_update_padding(size_t slice) const noexcept
+    {
+        return fuse_gradient_padding ? gradient_padding[slice] : GradientPadding{};
+    }
 
     void accumulate_output_deltas(size_t);
 
@@ -70,18 +87,12 @@ struct BackPropagation
 
     Index batch_size = 0;
 
-    struct Metrics
-    {
-        float error = 0.0f;
-        float accuracy = 0.0f;
-        float regularization = 0.0f;
-        float loss_value = 0.0f;
-        Index active_tokens_count = 0;
-
-        void reset() { *this = Metrics{}; }
-    };
-
-    Metrics metrics;
+    // Set by the loss for each layer it back-propagates: true when it wrote that
+    // layer's output delta with respect to the layer's logits, the derivative of
+    // its output activation included, so the layer passes the delta back without
+    // that derivative. Through a saturated sigmoid such a delta keeps p - y, which
+    // the gradient with respect to the probability times p(1 - p) would lose.
+    bool logit_output_delta = false;
 
 private:
 
@@ -90,41 +101,29 @@ private:
         Index layer;
         size_t slot;
         TensorSpec spec;
-        Index first_step;
-        Index last_step;
+        bool shared_inputs;
     };
 
     struct DeltaLayout
     {
         vector<DeltaEntry> entries;
-        vector<bool> passthrough_layers;
-        vector<bool> aliases_residual_delta;
-        Index aliased_residual_delta_bytes = 0;
+        vector<MemoryPoolEntry> lifetimes;
+        vector<size_t> slot_counts;
+        // A passthrough layer points to its resolved source. Other layers use -1.
+        vector<Index> passthrough_sources;
         vector<pair<size_t, size_t>> reusable_consumer_deltas;
-    };
 
-    struct DeltaPlan
-    {
-        vector<vector<TensorSpec>> backward_specs;
-        DeltaLayout layout;
+        Index resolve(Index layer) const;
+        Index shared_input_source(const Network&, size_t layer, const vector<TensorSpec>&, Index first) const;
     };
 
     BackPropagation() = default;
 
     friend struct TrainingContext;
-    friend class TrainingArenaPlan;
 
-    void set(Index, Loss&, Buffer* external_arena,
-             Buffer* external_gradient, const TrainingArenaPlan&);
-
-    void bind_loss(Index, Loss&);
-
-    DeltaLayout build_delta_layout(const vector<vector<TensorSpec>>&) const;
-    DeltaPlan build_delta_plan();
-    static pair<DeltaPlan, vector<MemoryPoolEntry>> plan_deltas(Loss&, Index batch_size);
-    static vector<MemoryPoolEntry> make_gradient_co_planned_lifetimes(Loss&);
-    static vector<MemoryPoolEntry> to_pool_entries(const vector<DeltaEntry>&,
-                                                   Index step_offset = 0);
+    DeltaLayout prepare(Index, Loss&, bool joint);
+    static DeltaLayout build_delta_layout(const Loss&, Index batch_size, bool joint);
+    void append_gradient_lifetimes(vector<MemoryPoolEntry>&) const;
 
     const Network& require_network() const;
 
@@ -132,24 +131,27 @@ private:
                         Buffer* external_arena,
                         span<const Index> gradient_arena_offsets);
 
-    void setup_arena(const vector<vector<TensorSpec>>&,
-                     const DeltaLayout&);
+    void bind_joint_gradient(const Buffer&, span<const Index> offsets);
 
-    void bind_deltas(const DeltaLayout&, span<const Index> byte_offsets,
-                     uint8_t* base, Device device,
-                     const vector<vector<TensorSpec>>&);
+    void bind_deltas(const DeltaLayout&, span<const Index> byte_offsets, Buffer& storage);
 
-    vector<vector<pair<size_t, size_t>>> consumer_edges;
+    // For a layer with several consumers, the delta each passes back, shaped as its own.
+    vector<vector<TensorView>> consumer_deltas;
 
     vector<vector<TensorView>> input_delta_addends;
-    vector<pair<size_t, size_t>> folded_consumer_edge;
 
     vector<GradientSlice> gradient_slices;
     vector<TensorView> layer_gradient_views;
+    vector<TensorView> inactive_gradient_segments;
+    vector<GradientPadding> gradient_padding;
+    bool fuse_gradient_padding = false;
+    // Each layer's get_is_trainable() when this BackPropagation was set.
+    const Network* validated_network = nullptr;
+    uint64_t validated_trainability_version = 0;
+    vector<uint8_t> planned_trainability;
     Index gradient_bytes = 0;
-    bool joint_gradient_arena = false;
 
-    void plan_delta_addends();
+    void bind_consumer_deltas(const Network&, const DeltaLayout&, size_t layer);
 
     Index output_delta_layer_index = 0;
 

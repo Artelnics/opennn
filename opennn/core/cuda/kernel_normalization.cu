@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
 #include <algorithm>
+#include <utility>
 
 #include "opennn/core/cuda/kernel_common.cuh"
 #include "opennn/core/device_backend.h"
@@ -21,6 +22,21 @@ __global__ void norm_forward_kernel(const int N, const int D, const T* __restric
     T* s_row = (FuseResidual && sum) ? sum + row_base : nullptr;
     const T* r_row = FuseResidual ? R + row_base : nullptr;
 
+    // LayerNorm accumulates each value less the row's first, because
+    // E[x^2] - mean^2 in float cancels on rows far from zero. The variance's
+    // relative error is then the float rounding times
+    // 1 + (x[0] - mean)^2 / variance: about twice the rounding where the first
+    // value is typical of its row, and at most D times it where that value is
+    // the row's one outlier. The shift costs a thread one load; centring on
+    // the mean, as the CPU and the warp kernel do, would cost a second pass
+    // over the row.
+    float shift = 0.0f;
+    if constexpr (HasMean)
+    {
+        shift = static_cast<float>(x_row[0]);
+        if constexpr (FuseResidual) shift += static_cast<float>(r_row[0]);
+    }
+
     float local_sum = 0.0f;
     float local_sum_sq = 0.0f;
     for (int i = threadIdx.x; i < D; i += blockDim.x)
@@ -34,7 +50,11 @@ __global__ void norm_forward_kernel(const int N, const int D, const T* __restric
         else
             x = static_cast<float>(x_row[i]);
 
-        if constexpr (HasMean) local_sum += x;
+        if constexpr (HasMean)
+        {
+            x -= shift;
+            local_sum += x;
+        }
         local_sum_sq += x * x;
     }
 
@@ -46,9 +66,10 @@ __global__ void norm_forward_kernel(const int N, const int D, const T* __restric
         const float inv_D = 1.0f / static_cast<float>(D);
         if constexpr (HasMean)
         {
-            const float mean = local_sum * inv_D;
+            const float shifted_mean = local_sum * inv_D;
+            const float mean = shift + shifted_mean;
 
-            const float variance = fmaxf(local_sum_sq * inv_D - mean * mean, 0.0f);
+            const float variance = fmaxf(local_sum_sq * inv_D - shifted_mean * shifted_mean, 0.0f);
             const float inv_var = rsqrtf(variance + eps);
             s_mean    = mean;
             s_inv_var = inv_var;
@@ -103,8 +124,9 @@ __global__ void norm_forward_kernel(const int N, const int D, const T* __restric
 constexpr int BN_MAX_SHARED_CHANNELS = 4096;
 
 template<typename T>
+// Dense inference normalizes the projection in place. Each thread owns its element.
 __global__ void batchnorm_inference_kernel(const Index total, const int channels,
-                                           const T* __restrict__ x,
+                                           const T* x,
                                            const T* __restrict__ residual,
                                            const float* __restrict__ gamma,
                                            const float* __restrict__ beta,
@@ -112,7 +134,7 @@ __global__ void batchnorm_inference_kernel(const Index total, const int channels
                                            const float* __restrict__ variance,
                                            const float epsilon,
                                            const int apply_relu,
-                                           T* __restrict__ y)
+                                           T* y)
 {
     extern __shared__ float bn_cache[];
     const bool cached = channels <= BN_MAX_SHARED_CHANNELS;
@@ -132,8 +154,7 @@ __global__ void batchnorm_inference_kernel(const Index total, const int channels
 
     const unsigned int channel_count = static_cast<unsigned int>(channels);
 
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
-         i += Index(blockDim.x) * gridDim.x)
+    for (const Index i : grid_stride(total))
     {
         const int c = int(static_cast<unsigned int>(i) % channel_count);
 
@@ -189,13 +210,9 @@ constexpr Index BN_MAX_ROW_BLOCKS = 128;
 // run VEC 2 or 1 and read less than that per row whatever the split.
 constexpr Index BN_MIN_REDUCE_LANES = 8;
 
-// Blocks the reduce wants per multiprocessor. The CNN's 256-channel layers used
-// to launch 128 of them -- 1.8 per SM on a 70 SM card, against the six that
-// batchnorm_store_partials' 16 KB of shared memory leaves room for on a 100 KB
-// SM -- because the channel axis fit in a single block and the row axis stopped
-// at BN_MAX_ROW_BLOCKS. Four per SM covers that limit with a wave of slack; the
-// register ceiling is not measured, and the backward reduce holds s1/s2/m/iv
-// live across its row loop, so it may well sit below six.
+// Blocks the reduce wants per multiprocessor: batchnorm_store_partials' 16 KB of
+// shared memory at VEC = 8 leaves room for six on a 100 KB SM, and four leave a
+// wave of slack.
 constexpr Index BN_REDUCE_BLOCKS_PER_SM = 4;
 
 // Queried once: the count is a property of the card, so the geometry below --
@@ -207,33 +224,11 @@ static Index batchnorm_target_blocks()
                                       : BN_MAX_ROW_BLOCKS;
 }
 
-// Blocks the backward reduce is compiled to fit per multiprocessor. This is a
-// register cap, not a grid heuristic, so it is deliberately a literal rather
-// than a second use of BN_REDUCE_BLOCKS_PER_SM: retuning the grid must not
-// silently retune ptxas. At BN_THREADS = 256 it caps the kernel at
-// 65536 / (256 * 4) = 64 registers per thread. Shared memory is not the binding
-// term -- batchnorm_store_partials takes 16 KB per block at VEC = 8 and the card
-// reports 100 KB per SM, so four blocks fit with room to spare.
-//
-// Measured from cnn-train-opennn.sqlite (registersPerThread, so no build needed):
-// the backward reduce compiles to 77 registers today, which rounds to 80 and
-// yields floor(65536 / (256 * 80)) = 3 resident blocks. Dropping the y vector
-// below returns 8 of those, landing near 69 -- still above 64, so this pragma is
-// asking ptxas for roughly five more registers than the source change frees. It
-// is a bet, and it is numerically free either way (a spill stores exact bits),
-// but it must be checked rather than assumed.
-//
-// Two caveats the grid imposes, both measured over the same capture:
-//   - Only 65.3% of this kernel's time runs on grids that offer four or more
-//     blocks per SM. The other 34.7% is the narrow-channel layers, where lanes
-//     bottom out at BN_MIN_REDUCE_LANES and row_blocks tops out at
-//     BN_MAX_ROW_BLOCKS, giving 128 blocks on a 70 SM card -- 1.83 per SM. No
-//     register cap can help those; they are short of blocks, not of occupancy.
-//   - So the upside here is bounded by that 65.3%, not by the whole kernel.
-//
-// Check `nvcc -Xptxas -v` after building: if the backward reduce reports any
-// spill stores, set this to 3 -- a spill in that row loop costs more than the
-// wave, and 3 is what the kernel already achieves, so 3 makes this a no-op.
+// Blocks the backward reduce is compiled to fit per multiprocessor: a register
+// cap, 65536 / (BN_THREADS * 4) = 64 a thread, and so a literal that retuning
+// the grid leaves alone. Shared memory does not bind: four blocks' 16 KB fit a
+// 100 KB SM. A spill in the reduce's row loop would cost more than the wave the
+// cap buys, the bits exact either way; `nvcc -Xptxas -v` shows whether it spills.
 constexpr int BN_REDUCE_MIN_BLOCKS = 4;
 static_assert(BN_REDUCE_MIN_BLOCKS <= int(BN_REDUCE_BLOCKS_PER_SM),
               "The register cap must not ask for more resident blocks than the grid is sized to supply.");
@@ -254,14 +249,12 @@ __device__ static inline unsigned batchnorm_mask_bits(const uint8_t* mask, const
     return mask ? unsigned(mask[i / 8]) >> (c0 & 4) : 0xFFu;
 }
 
-// A narrow-channel layer fits its channels in one column of blocks, which leaves
-// the rows as the only axis to fill the card with. BN_MAX_ROW_BLOCKS was that
-// axis' whole budget, under one block per SM on a 132-SM H100, so the cap grows
-// to the blocks the card wants; a card that wants fewer keeps the old one.
+// The rows, capped at the blocks the card wants or BN_MAX_ROW_BLOCKS, whichever
+// is more: a narrow-channel layer fits its channels in one column of blocks, so
+// the rows are the only axis that fills the card.
 Index batchnorm_partial_rows(const Index rows)
 {
-    const Index cap = std::max(BN_MAX_ROW_BLOCKS, batchnorm_target_blocks());
-    return rows < cap ? (rows <= 0 ? 1 : rows) : cap;
+    return std::clamp(rows, Index(1), std::max(BN_MAX_ROW_BLOCKS, batchnorm_target_blocks()));
 }
 
 static Index batchnorm_block_rows(const Index lanes)
@@ -271,9 +264,7 @@ static Index batchnorm_block_rows(const Index lanes)
 
 static Index batchnorm_row_blocks(const Index rows, const Index block_rows)
 {
-    const Index wanted = rows / (block_rows * 4);
-    const Index cap = batchnorm_partial_rows(rows);
-    return wanted < 1 ? 1 : (wanted > cap ? cap : wanted);
+    return std::clamp(rows / (block_rows * 4), Index(1), batchnorm_partial_rows(rows));
 }
 
 constexpr int BN_FINALIZE_LANES = 8;
@@ -539,68 +530,51 @@ void batchnorm_forward_fused_cuda(const Index rows, const Index channels,
     else                   launch_elementwise_strided(groups, batchnorm_forward_apply_kernel<T, VEC, false, false>, checked_int(channels), x, residual, scale_shift, y, mask);
 }
 
-template<typename T, int VEC, bool XHAT_FROM_Y, int RELU_SRC>
+template<typename T, int VEC, int RELU_SRC>
 __global__ void __launch_bounds__(BN_THREADS, BN_REDUCE_MIN_BLOCKS)
-batchnorm_backward_reduce_kernel(const Index rows, const int channels,
-                                                 const Index rows_per_block,
-                                                 const T* __restrict__ x,
-                                                 const T* __restrict__ dy,
-                                                 const T* __restrict__ y,
-                                                 const uint8_t* __restrict__ mask,
-                                                 const float* __restrict__ gamma,
-                                                 const float* __restrict__ beta,
-                                                 const float* __restrict__ mean,
-                                                 const float* __restrict__ inv_var,
-                                                 float* __restrict__ partials)
+batchnorm_backward_reduce_kernel(const Index rows, const int channels, const Index rows_per_block,
+                                 const T* __restrict__ x, const T* __restrict__ dy,
+                                 const T* __restrict__ y, const uint8_t* __restrict__ mask,
+                                 const float* __restrict__ gamma, const float* __restrict__ beta,
+                                 const float* __restrict__ mean, const float* __restrict__ inv_var,
+                                 float* __restrict__ partials)
 {
     const int c0 = (blockIdx.x * blockDim.x + threadIdx.x) * VEC;
     const Index row_begin = Index(blockIdx.y) * rows_per_block;
     const Index row_end = min(rows, row_begin + rows_per_block);
 
-    // These are the only per-channel values the row loop needs, and the thread's
-    // channel is fixed for the whole kernel, so they are loaded once here rather
-    // than once per row. b and ig exist only on the reconstruct-from-y path; the
-    // guard below keeps them out of the register file on the path this network
-    // actually takes, where they held a constant 0 and 1.
-    float s1[VEC], s2[VEC], m[VEC], iv[VEC], b[VEC], ig[VEC];
+    // With no residual, an active fp32 ReLU already gives us gamma * x_hat + beta.
+    // Reuse that load unless undoing the shift could lose half the mantissa
+    // for a unit x_hat, or gamma is too small to invert. Decide once per vector.
+    bool from_y = RELU_SRC == BN_RELU_Y && std::is_same_v<T, float> && beta && c0 < channels;
+    if (from_y)
+    {
+        #pragma unroll
+        for (int k = 0; k < VEC; ++k)
+            from_y &= fabsf(gamma[c0 + k]) > fmaxf(1e-30f, 0x1p-12f * fabsf(beta[c0 + k]));
+    }
+
+    float s1[VEC], s2[VEC], m[VEC], iv[VEC];
     #pragma unroll
     for (int k = 0; k < VEC; ++k)
     {
         s1[k] = s2[k] = 0.0f;
         const int c = c0 + k;
         const bool ok = c < channels;
-        m[k]  = ok ? mean[c] : 0.0f;
-        iv[k] = ok ? inv_var[c] : 0.0f;
-        if constexpr (XHAT_FROM_Y)
-        {
-            b[k] = ok ? beta[c] : 0.0f;
-            const float g = ok ? gamma[c] : 1.0f;
-            ig[k] = fabsf(g) > 1e-30f ? 1.0f / g : 0.0f;
-        }
-        else
-        {
-            b[k] = 0.0f;
-            ig[k] = 1.0f;
-        }
+        m[k]  = from_y ? beta[c] : (ok ? mean[c] : 0.0f);
+        iv[k] = from_y ? 1.0f / gamma[c] : (ok ? inv_var[c] : 0.0f);
     }
 
     if (c0 < channels)
     {
-        // y is read only to rebuild x_hat from it, or to recover the ReLU sign
-        // when no mask was stored. Both are compile-time facts now, so on the
-        // mask path the load, the branch and the vector all vanish and the loop
-        // body is two 16 B loads, one byte load and VEC fused multiply-adds --
-        // which is what lets the compiler software-pipeline it.
-        constexpr bool NEEDS_Y = (RELU_SRC == BN_RELU_Y) || XHAT_FROM_Y;
-        float vdy[VEC];
+        float vdy[VEC], vx[VEC];
         [[maybe_unused]] float vy[VEC];
-        [[maybe_unused]] float vx[VEC];
         for (Index r = row_begin + threadIdx.y; r < row_end; r += blockDim.y)
         {
             const Index i = r * channels + c0;
             VecIO<T, VEC>::load_float(dy + i, vdy);
-            if constexpr (NEEDS_Y) VecIO<T, VEC>::load_float(y + i, vy);
-            if constexpr (!XHAT_FROM_Y) VecIO<T, VEC>::load_float(x + i, vx);
+            if constexpr (RELU_SRC == BN_RELU_Y) VecIO<T, VEC>::load_float(y + i, vy);
+            if (!from_y) VecIO<T, VEC>::load_float(x + i, vx);
             unsigned bits = 0xFFu;
             if constexpr (RELU_SRC == BN_RELU_MASK) bits = batchnorm_mask_bits(mask, i, c0);
             #pragma unroll
@@ -609,9 +583,7 @@ batchnorm_backward_reduce_kernel(const Index rows, const int channels,
                 float g = vdy[k];
                 if constexpr (RELU_SRC == BN_RELU_MASK) { if (!((bits >> k) & 1u)) g = 0.0f; }
                 else if constexpr (RELU_SRC == BN_RELU_Y) { if (vy[k] <= 0.0f) g = 0.0f; }
-                float x_hat;
-                if constexpr (XHAT_FROM_Y) x_hat = (vy[k] - b[k]) * ig[k];
-                else                       x_hat = (vx[k] - m[k]) * iv[k];
+                const float x_hat = ((from_y ? vy[k] : vx[k]) - m[k]) * iv[k];
                 s1[k] += g;
                 s2[k] += g * x_hat;
             }
@@ -648,8 +620,7 @@ __global__ void batchnorm_backward_apply_kernel(const Index groups, const int ch
                                                 T* __restrict__ dpre)
 {
     const int channel_groups = channels / VEC;
-    for (Index gi = Index(blockIdx.x) * blockDim.x + threadIdx.x; gi < groups;
-         gi += Index(gridDim.x) * blockDim.x)
+    for (const Index gi : grid_stride(groups))
     {
         const int c0 = int(gi % channel_groups) * VEC;
         const Index i = (gi / channel_groups) * channels + c0;
@@ -683,16 +654,15 @@ __global__ void batchnorm_backward_apply_kernel(const Index groups, const int ch
     }
 }
 
-template<typename T, int VEC, bool XHAT_FROM_Y, int RELU_SRC>
+template<typename T, int VEC, int RELU_SRC>
 static void batchnorm_backward_launch(const Index rows, const Index channels,
                                       const T* x, T* dy_dx, const T* y, const uint8_t* mask,
-                                      const float* gamma, const float* beta,
-                                      const float* mean, const float* inv_var,
+                                      const float* gamma, const float* beta, const float* mean, const float* inv_var,
                                       T* dpre, float* dgamma, float* dbeta,
                                       float* partials, cudaStream_t stream)
 {
     const BnReduceLaunch g = batchnorm_reduce_launch(rows, channels, VEC);
-    OPENNN_CUDA_LAUNCH((batchnorm_backward_reduce_kernel<T, VEC, XHAT_FROM_Y, RELU_SRC><<<g.reduce_grid, g.reduce_block, 0, stream>>>(
+    OPENNN_CUDA_LAUNCH((batchnorm_backward_reduce_kernel<T, VEC, RELU_SRC><<<g.reduce_grid, g.reduce_block, 0, stream>>>(
         rows, checked_int(channels), g.rows_per_block, x, dy_dx, y, mask, gamma, beta, mean, inv_var, partials)));
 
     OPENNN_CUDA_LAUNCH((batchnorm_backward_finalize_kernel<<<g.finalize_grid, g.finalize_block, 0, stream>>>(
@@ -716,9 +686,8 @@ static void batchnorm_backward_launch(const Index rows, const Index channels,
 template<typename T>
 void batchnorm_backward_fused_cuda(const Index rows, const Index channels,
                                    const T* x, T* dy_dx, const T* y, const uint8_t* mask,
-                                   const float* gamma, const float* beta,
+                                   const float* gamma, const float* beta_without_residual,
                                    const float* mean, const float* inv_var,
-                                   const bool xhat_from_y,
                                    T* dpre, float* dgamma, float* dbeta,
                                    float* partials)
 {
@@ -728,26 +697,18 @@ void batchnorm_backward_fused_cuda(const Index rows, const Index channels,
     const bool wide = channels % 8 == 0;
     const bool vec2 = channels % 2 == 0;
     if (!wide) mask = nullptr;
-    if (mask) y = nullptr;
-
-    const bool from_y = xhat_from_y && y != nullptr && beta != nullptr;
-
-    // Exactly the runtime ternary the two kernels used to evaluate per element,
-    // hoisted to the launch. mask and y are mutually exclusive by the line
-    // above, so from_y (which needs y) can only occur on the BN_RELU_Y arm and
-    // the other three combinations are never instantiated.
-    const int relu_src = mask ? BN_RELU_MASK : (y ? BN_RELU_Y : BN_RELU_NONE);
 
     const auto launch = [&]<int VEC>()
     {
-        if (from_y)
-            batchnorm_backward_launch<T, VEC, true, BN_RELU_Y>(rows, channels, x, dy_dx, y, mask, gamma, beta, mean, inv_var, dpre, dgamma, dbeta, partials, stream);
-        else if (relu_src == BN_RELU_MASK)
-            batchnorm_backward_launch<T, VEC, false, BN_RELU_MASK>(rows, channels, x, dy_dx, y, mask, gamma, beta, mean, inv_var, dpre, dgamma, dbeta, partials, stream);
-        else if (relu_src == BN_RELU_Y)
-            batchnorm_backward_launch<T, VEC, false, BN_RELU_Y>(rows, channels, x, dy_dx, y, mask, gamma, beta, mean, inv_var, dpre, dgamma, dbeta, partials, stream);
-        else
-            batchnorm_backward_launch<T, VEC, false, BN_RELU_NONE>(rows, channels, x, dy_dx, y, mask, gamma, beta, mean, inv_var, dpre, dgamma, dbeta, partials, stream);
+        const auto run = [&]<int RELU_SRC>()
+        {
+            batchnorm_backward_launch<T, VEC, RELU_SRC>(rows, channels, x, dy_dx, y, mask, gamma,
+                                                         beta_without_residual, mean, inv_var,
+                                                         dpre, dgamma, dbeta, partials, stream);
+        };
+        if (mask)   run.template operator()<BN_RELU_MASK>();
+        else if (y) run.template operator()<BN_RELU_Y>();
+        else        run.template operator()<BN_RELU_NONE>();
     };
     if (wide)      launch.template operator()<vec16<T>>();
     else if (vec2) launch.template operator()<2>();
@@ -798,8 +759,7 @@ __global__ void batchnorm_scale_weights_kernel(const Index total, const int kern
                                                const float* __restrict__ scale,
                                                __nv_bfloat16* __restrict__ weights)
 {
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
-         i += Index(blockDim.x) * gridDim.x)
+    for (const Index i : grid_stride(total))
         weights[i] = static_cast<__nv_bfloat16>(static_cast<float>(weights[i]) * scale[i / kernel_size]);
 }
 
@@ -811,45 +771,42 @@ void batchnorm_scale_weights_cuda(const Index kernels, const Index kernel_size,
 }
 
 template<typename T>
-__global__ void add_relu_kernel(const Index total,
-                                const T* __restrict__ a,
-                                const T* __restrict__ b,
-                                const int apply_relu,
-                                T* __restrict__ y)
+static __global__ void add_kernel(const Index total,
+                                  const T* __restrict__ a,
+                                  const T* __restrict__ b,
+                                  T* __restrict__ y)
 {
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
-         i += Index(blockDim.x) * gridDim.x)
-    {
-        const float value = static_cast<float>(a[i]) + static_cast<float>(b[i]);
-        y[i] = static_cast<T>(apply_relu ? fmaxf(value, 0.0f) : value);
-    }
+    for (const Index i : grid_stride(total))
+        y[i] = static_cast<T>(static_cast<float>(a[i]) + static_cast<float>(b[i]));
 }
 
 template<typename T>
-void add_relu_cuda(const Index total, const T* a, const T* b,
-                   const bool apply_relu, T* y)
+void add_cuda(const Index total, const T* a, const T* b, T* y)
 {
-    launch_elementwise_strided(total, add_relu_kernel<T>, a, b, apply_relu ? 1 : 0, y);
+    launch_elementwise_strided(total, add_kernel<T>, a, b, y);
 }
 
-template void add_relu_cuda<float>(const Index, const float*, const float*, const bool, float*);
-template void add_relu_cuda<__nv_bfloat16>(const Index, const __nv_bfloat16*,
-                                           const __nv_bfloat16*, const bool, __nv_bfloat16*);
+template void add_cuda<float>(const Index, const float*, const float*, float*);
+template void add_cuda<__nv_bfloat16>(const Index, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*);
 
 static constexpr int norm_warp_rows_per_block = 8;
 
+// A lane keeps ITER vectors of its row in registers. BF16 reaches 32 values a
+// lane at ITER 4 and FP32, with half the values per vector, at ITER 8: the
+// same register budget, and the 1024 columns the backward's shared
+// accumulators hold.
 template<typename T, typename Launch>
 static bool try_norm_warp_shape(const int D, Launch launch)
 {
     constexpr int width = 32 * vec16<T>;
-    switch (D)
+    constexpr int max_iter = 32 / vec16<T>;
+    const int iter = D / width;
+    if (D % width != 0 || iter < 1 || iter > max_iter) return false;
+
+    [&]<int... I>(std::integer_sequence<int, I...>)
     {
-    case width:     launch.template operator()<1>(); break;
-    case width * 2: launch.template operator()<2>(); break;
-    case width * 3: launch.template operator()<3>(); break;
-    case width * 4: launch.template operator()<4>(); break;
-    default: return false;
-    }
+        ((iter == I + 1 ? launch.template operator()<I + 1>() : void()), ...);
+    }(std::make_integer_sequence<int, max_iter>{});
     return true;
 }
 
@@ -892,32 +849,34 @@ norm_forward_warp_kernel(const int N, const int D, const T* __restrict__ X, cons
             for (int k = 0; k < VEC; ++k)
             {
                 if constexpr (HasMean) local_sum += x[it][k];
-                local_sum_sq += x[it][k] * x[it][k];
+                else                   local_sum_sq += x[it][k] * x[it][k];
             }
         }
 
+        // The variance takes a second pass over the registers, around the
+        // mean, as on the CPU: E[x^2] - mean^2 cancels on rows far from zero.
+        // The butterfly reductions leave each sum in every lane, and every
+        // lane normalizes its own vectors.
+        float mean = 0.0f;
         if constexpr (HasMean)
         {
-            // warp_reduce_sum2 leaves the complete sums in lane 0 only.
-            // Every lane normalizes its own vector below, so share those sums.
-            warp_reduce_sum2(local_sum, local_sum_sq);
-            local_sum = __shfl_sync(0xffffffff, local_sum, 0);
-            local_sum_sq = __shfl_sync(0xffffffff, local_sum_sq, 0);
+            mean = warp_reduce_sum(local_sum) * inv_D;
+            #pragma unroll
+            for (int it = 0; it < ITER; ++it)
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k)
+                {
+                    const float centered = x[it][k] - mean;
+                    local_sum_sq += centered * centered;
+                }
         }
-        else local_sum_sq = warp_reduce_sum(local_sum_sq);
+        const float inv_var = rsqrtf(warp_reduce_sum(local_sum_sq) * inv_D + eps);
 
-        float mean = 0.0f, inv_var;
         if constexpr (HasMean)
         {
-            mean = local_sum * inv_D;
-            inv_var = rsqrtf(fmaxf(local_sum_sq * inv_D - mean * mean, 0.0f) + eps);
             if (lane == 0) { means[row] = mean; inv_vars[row] = inv_var; }
         }
-        else
-        {
-            inv_var = rsqrtf(local_sum_sq * inv_D + eps);
-            if (lane == 0 && inv_vars) inv_vars[row] = inv_var;
-        }
+        else if (lane == 0 && inv_vars) inv_vars[row] = inv_var;
 
         #pragma unroll
         for (int it = 0; it < ITER; ++it)
@@ -1066,10 +1025,10 @@ __global__ void norm_weight_gradient_finalize_kernel(const int blocks, const int
     if constexpr (HasMean) dBeta[d] = b;
 }
 
+// The finalize kernel reads every block's partial row serially, so the grid stops at 240 blocks.
 static inline int norm_warp_blocks(const int N)
 {
-    const int needed = ceil_div(N, norm_warp_rows_per_block);
-    return needed < 240 ? needed : 240;
+    return std::min(ceil_div(N, norm_warp_rows_per_block), 240);
 }
 
 template<typename T, bool FuseResidual, bool HasMean>
@@ -1091,15 +1050,14 @@ static void norm_forward_launch(const int N, const int D, const T* X, const T* R
 }
 
 template<typename T>
-void layernorm_forward_cuda(const int N, const int D, const T* X, T* Y, float* means, float* inv_vars, const float* gamma, const float* beta, const float eps)
+void norm_forward_cuda(const int N, const int D, const T* X, const T* R, T* sum, T* Y,
+                       float* means, float* inv_vars, const float* gamma, const float* beta, const float eps)
 {
-    norm_forward_launch<T, false, true>(N, D, X, nullptr, nullptr, Y, means, inv_vars, gamma, beta, eps);
-}
+    checked_host_condition(R && !means, "norm_forward_cuda: a residual is supported with LayerNorm only.");
 
-template<typename T>
-void layernorm_add_forward_cuda(const int N, const int D, const T* X, const T* R, T* sum, T* Y, float* means, float* inv_vars, const float* gamma, const float* beta, const float eps)
-{
-    norm_forward_launch<T, true, true>(N, D, X, R, sum, Y, means, inv_vars, gamma, beta, eps);
+    if (R)          norm_forward_launch<T, true, true>(N, D, X, R, sum, Y, means, inv_vars, gamma, beta, eps);
+    else if (means) norm_forward_launch<T, false, true>(N, D, X, nullptr, nullptr, Y, means, inv_vars, gamma, beta, eps);
+    else            norm_forward_launch<T, false, false>(N, D, X, nullptr, nullptr, Y, nullptr, inv_vars, gamma, nullptr, eps);
 }
 
 template<typename T, bool HasMean>
@@ -1256,44 +1214,31 @@ static void norm_backward_launch(const int N, const int D, const T* dY, const T*
     if (grid_y > 1)
     {
         const cudaStream_t stream = opennn::device::get_compute_stream();
-        cudaMemsetAsync(dGamma, 0, size_t(D) * sizeof(float), stream);
-        if constexpr (HasMean) cudaMemsetAsync(dBeta, 0, size_t(D) * sizeof(float), stream);
+        const Index bytes = Index(D) * Index(sizeof(float));
+        opennn::device::set_zero_async(dGamma, bytes, stream);
+        if constexpr (HasMean) opennn::device::set_zero_async(dBeta, bytes, stream);
     }
     OPENNN_CUDA_LAUNCH((norm_weight_gradient_coalesced_kernel<T, NUM_WARPS, HasMean><<<dim3(grid_x, grid_y), block, 0,
         opennn::device::get_compute_stream()>>>(N, D, chunk, dY, X, means, inv_vars, dGamma, dBeta)));
 }
 
 template<typename T>
-void layernorm_backward_cuda(const int N, const int D, const T* dY, const T* X, const float* means, const float* inv_vars, const float* gamma, T* dX, T* dX2, float* dGamma, float* dBeta)
+void norm_backward_cuda(const int N, const int D, const T* dY, const T* X,
+                        const float* means, const float* inv_vars, const float* gamma,
+                        T* dX, T* dX2, float* dGamma, float* dBeta)
 {
     if (N == 0 || D == 0) return;
 
-    norm_backward_launch<T, true>(N, D, dY, X, means, inv_vars, gamma, dX, dX2, dGamma, dBeta);
-}
-
-template<typename T>
-void rmsnorm_forward_cuda(const int N, const int D, const T* X, T* Y, float* inv_rms, const float* weight, const float eps)
-{
-    norm_forward_launch<T, false, false>(N, D, X, nullptr, nullptr, Y, nullptr, inv_rms, weight, nullptr, eps);
-}
-
-template<typename T>
-void rmsnorm_backward_cuda(const int N, const int D, const T* dY, const T* X, const float* inv_rms, const float* weight, T* dX, float* dWeight)
-{
-    if (N == 0 || D == 0) return;
-
-    norm_backward_launch<T, false>(N, D, dY, X, nullptr, inv_rms, weight, dX, nullptr, dWeight, nullptr);
+    if (means) norm_backward_launch<T, true>(N, D, dY, X, means, inv_vars, gamma, dX, dX2, dGamma, dBeta);
+    else       norm_backward_launch<T, false>(N, D, dY, X, nullptr, inv_vars, gamma, dX, dX2, dGamma, nullptr);
 }
 
 #define INSTANTIATE(T) \
     template void batchnorm_inference_cuda<T>(const Index, const Index, const T*, const T*, const float*, const float*, const float*, const float*, const float, const bool, T*); \
     template void batchnorm_forward_fused_cuda<T>(const Index, const Index, const T*, const T*, const float*, const float*, const float, const float, T*, float*, float*, float*, float*, const bool, uint8_t*, float*); \
-    template void batchnorm_backward_fused_cuda<T>(const Index, const Index, const T*, T*, const T*, const uint8_t*, const float*, const float*, const float*, const float*, const bool, T*, float*, float*, float*); \
-    template void layernorm_forward_cuda<T>(const int, const int, const T*, T*, float*, float*, const float*, const float*, const float); \
-    template void layernorm_add_forward_cuda<T>(const int, const int, const T*, const T*, T*, T*, float*, float*, const float*, const float*, const float); \
-    template void layernorm_backward_cuda<T>(const int, const int, const T*, const T*, const float*, const float*, const float*, T*, T*, float*, float*); \
-    template void rmsnorm_forward_cuda<T>(const int, const int, const T*, T*, float*, const float*, const float); \
-    template void rmsnorm_backward_cuda<T>(const int, const int, const T*, const T*, const float*, const float*, T*, float*);
+    template void batchnorm_backward_fused_cuda<T>(const Index, const Index, const T*, T*, const T*, const uint8_t*, const float*, const float*, const float*, const float*, T*, float*, float*, float*); \
+    template void norm_forward_cuda<T>(const int, const int, const T*, const T*, T*, T*, float*, float*, const float*, const float*, const float); \
+    template void norm_backward_cuda<T>(const int, const int, const T*, const T*, const float*, const float*, const float*, T*, T*, float*, float*);
 
 OPENNN_INSTANTIATE_FLOAT_BF16(INSTANTIATE)
 #undef INSTANTIATE

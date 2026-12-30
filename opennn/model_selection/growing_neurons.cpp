@@ -3,8 +3,6 @@
 
 #include "opennn/model_selection/growing_neurons.h"
 
-#include <utility>
-
 #include "opennn/core/string_utilities.h"
 #include "opennn/model_selection/selection_utilities.h"
 #include "opennn/network/network.h"
@@ -13,14 +11,6 @@
 
 namespace opennn
 {
-
-static void require_grows_by_neurons(const Layer& layer)
-{
-    throw_if(!layer.accepts_input_rank(1),
-             "GrowingNeurons: the last trainable layer is {}, which does not accept a "
-             "rank-1 input shape. Neuron selection needs a Dense-like layer there.",
-             layer.get_name());
-}
 
 GrowingNeurons::GrowingNeurons(Training* new_training)
 {
@@ -70,7 +60,7 @@ NeuronsSelectionResult GrowingNeurons::perform_neurons_selection()
 {
     validate_selection_training(training, folds_number, "GrowingNeurons");
 
-    NeuronsSelectionResult neuron_selection_results(maximum_epochs);
+    NeuronsSelectionResult results(maximum_epochs);
 
     if (display) logging::info() << "Performing growing neuron selection...\n";
 
@@ -81,39 +71,37 @@ NeuronsSelectionResult GrowingNeurons::perform_neurons_selection()
     throw_if(last_trainable_layer_index < 1,
              "GrowingNeurons requires a layer before the last trainable layer to resize.");
 
-    Index neurons_number = 0;
+    Layer& output = *network->get_layer(last_trainable_layer_index);
+    throw_if(!output.accepts_input_rank(1),
+             "GrowingNeurons: the last trainable layer is {}, which does not accept a "
+             "rank-1 input shape. Neuron selection needs a Dense-like layer there.",
+             output.get_name());
 
-    float previous_validation_error = MAX;
+    const auto set_neurons = [&](Index count)
+    {
+        network->get_layer(last_trainable_layer_index - 1)->set_output_shape({count});
+        output.set_input_shape({count});
+        network->compile();
+    };
 
     Index validation_failures = 0;
-
-    float elapsed_time = 0.0f;
 
     const auto start = chrono::steady_clock::now();
 
     const auto fold_partition = selection_folds(training, folds_number);
 
     ParameterSnapshot warm_snapshot;
-    ParameterSnapshot candidate_snapshot;
 
     for (Index epoch = 0; epoch < maximum_epochs; ++epoch)
     {
         if (display) logging::info() << "\nGrowing neurons epoch: " << epoch << "\n";
 
-        neurons_number = minimum_neurons + epoch*neurons_increment;
+        const Index neurons_number = minimum_neurons + epoch * neurons_increment;
+        set_neurons(neurons_number);
+        results.neurons_number_history(epoch) = neurons_number;
 
-        const Shape neurons_shape = { neurons_number };
-        require_grows_by_neurons(*network->get_layer(last_trainable_layer_index));
-
-        network->get_layer(last_trainable_layer_index - 1)->set_output_shape(neurons_shape);
-        network->get_layer(last_trainable_layer_index)->set_input_shape(neurons_shape);
-
-        network->compile();
-
-        neuron_selection_results.neurons_number_history(epoch) = neurons_number;
-
-        const auto [minimum_training_error, minimum_validation_error] = evaluate_candidate(
-            training, network, folds_number, fold_partition, trials_number, true,
+        const CandidateEvaluation candidate = evaluate_candidate(
+            training, fold_partition, trials_number,
             [&](Index trial, float training_error, float validation_error, bool improved)
             {
                 if (display)
@@ -121,110 +109,75 @@ NeuronsSelectionResult GrowingNeurons::perform_neurons_selection()
                          << "Training error: " << training_error << "\n"
                          << "Validation error: " << validation_error << "\n";
 
-                if (improved)
-                {
-                    if (warm_start)
-                        candidate_snapshot = capture_parameter_snapshot(network);
-
-                    if (validation_error < neuron_selection_results.optimum_validation_error)
-                    {
-                        network->copy_parameters_host();
-                        neuron_selection_results.optimal_parameters = network->get_parameters_map();
-                    }
-                }
+                if (!improved) return;
+                if (warm_start) warm_snapshot = capture_parameter_snapshot(network);
+                if (validation_error < results.optimum_validation_error)
+                    capture_selected_model(*network, results.optimal_parameters, results.optimal_states);
             },
             [&](Index trial)
             {
                 network->set_parameters_random();
-
-                if (trial == 0 && warm_start && !warm_snapshot.empty())
+                if (trial == 0 && !warm_snapshot.empty())
                     seed_parameters_from_snapshot(network, warm_snapshot);
             });
 
-        if (warm_start && !candidate_snapshot.empty())
+        if (folds_number > 1 || candidate.validation_error < MAX)
         {
-            warm_snapshot = std::move(candidate_snapshot);
-            candidate_snapshot = {};
+            results.training_error_history(epoch) = candidate.training_error;
+            results.validation_error_history(epoch) = candidate.validation_error;
         }
 
-        if (folds_number > 1 || minimum_validation_error < MAX)
+        if (candidate.validation_error < results.optimum_validation_error)
         {
-            neuron_selection_results.training_error_history(epoch) = minimum_training_error;
-            neuron_selection_results.validation_error_history(epoch) = minimum_validation_error;
-        }
-
-        if (minimum_validation_error < neuron_selection_results.optimum_validation_error)
-        {
-            neuron_selection_results.optimal_neurons_number = neurons_number;
-            if (folds_number > 1) neuron_selection_results.optimal_parameters.resize(0);
-            neuron_selection_results.optimum_training_error = minimum_training_error;
-            neuron_selection_results.optimum_validation_error = minimum_validation_error;
+            results.optimal_neurons_number = neurons_number;
+            results.refit_epochs = candidate.epochs;
+            results.optimum_training_error = candidate.training_error;
+            results.optimum_validation_error = candidate.validation_error;
         }
 
         if (display && folds_number > 1)
             logging::info() << "Neurons: " << neurons_number << ", " << folds_number
-                 << "-fold CV validation error " << minimum_validation_error << "\n";
+                 << "-fold CV validation error " << candidate.validation_error << "\n";
 
-        elapsed_time = get_elapsed_time(start);
+        const float elapsed_time = get_elapsed_time(start);
 
         if (display)
             logging::info() << "Neurons number: " << neurons_number << "\n"
-                 << "Training error: " << minimum_training_error << "\n"
-                 << "Validation error: " << minimum_validation_error << "\n"
+                 << "Training error: " << candidate.training_error << "\n"
+                 << "Validation error: " << candidate.validation_error << "\n"
                  << "Selection time: " << get_time(elapsed_time) << "\n";
 
-        if (previous_validation_error < minimum_validation_error)
-            ++validation_failures;
-        else
-        {
-            validation_failures = 0;
-            previous_validation_error = minimum_validation_error;
-        }
+        validation_failures = candidate.validation_error > results.optimum_validation_error
+            ? validation_failures + 1 : 0;
 
-        neuron_selection_results.stopping_condition = first_stopping_condition<StoppingCondition>(display,
+        results.stopping_condition = first_stopping_condition<StoppingCondition>(display,
         {
-            {elapsed_time >= maximum_time, StoppingCondition::MaximumTime,
-             format("Epoch {}\nMaximum time reached: {}\n", epoch, get_time(elapsed_time))},
-            {minimum_validation_error <= validation_error_goal, StoppingCondition::ValidationErrorGoal,
-             format("Epoch {}\nValidation error goal reached: {:g}\n", epoch, minimum_validation_error)},
-            {validation_failures >= maximum_validation_failures, StoppingCondition::MaximumValidationFailures,
-             format("Epoch {}\nMaximum validation failures reached: {}\n", epoch, validation_failures)},
-            {neurons_number >= maximum_neurons, StoppingCondition::MaximumNeurons,
-             format("Epoch {}\nMaximum number of neurons reached: {}\n", epoch, neurons_number)},
-            {epoch + 1 >= maximum_epochs, StoppingCondition::MaximumEpochs,
-             format("Epoch {}\nEpoch limit reached.\n", epoch)}
+            {elapsed_time >= maximum_time, StoppingCondition::MaximumTime, "Maximum time reached.\n"},
+            {candidate.validation_error <= validation_error_goal, StoppingCondition::ValidationErrorGoal, "Validation error goal reached.\n"},
+            {validation_failures >= maximum_validation_failures, StoppingCondition::MaximumValidationFailures, "Maximum validation failures reached.\n"},
+            {neurons_number >= maximum_neurons, StoppingCondition::MaximumNeurons, "Maximum number of neurons reached.\n"},
+            {epoch + 1 >= maximum_epochs, StoppingCondition::MaximumEpochs, "Epoch limit reached.\n"}
         });
 
-        if (neuron_selection_results.stopping_condition)
+        if (results.stopping_condition)
         {
-            neuron_selection_results.elapsed_time = get_time(elapsed_time);
+            results.elapsed_time = get_time(elapsed_time);
 
-            neuron_selection_results.resize_history(epoch+1);
+            results.resize_history(epoch+1);
 
             break;
         }
     }
 
-    throw_if(neuron_selection_results.optimum_validation_error == MAX,
+    throw_if(results.optimum_validation_error == MAX,
              "GrowingNeurons found no candidate with a finite validation error.");
 
-    if (display)
-        logging::info() << "Parameters number: " << neuron_selection_results.optimal_parameters.size() << "\n";
+    set_neurons(results.optimal_neurons_number);
+    finalize_selected_model(training, results.optimal_parameters, results.optimal_states, results.refit_epochs, display);
 
-    require_grows_by_neurons(*network->get_layer(last_trainable_layer_index));
+    if (display) results.print();
 
-    const Shape optimal_shape = { neuron_selection_results.optimal_neurons_number };
-    network->get_layer(last_trainable_layer_index - 1)->set_output_shape(optimal_shape);
-    network->get_layer(last_trainable_layer_index)->set_input_shape(optimal_shape);
-
-    network->compile();
-
-    finalize_selected_model(training, network,
-                            neuron_selection_results.optimal_parameters, folds_number, display, "neurons");
-
-    if (display) neuron_selection_results.print();
-
-    return neuron_selection_results;
+    return results;
 }
 
 void GrowingNeurons::to_JSON(Json& json) const
@@ -270,9 +223,6 @@ NeuronsSelectionResult::NeuronsSelectionResult(const Index maximum_epochs)
 
     training_error_history = VectorR::Constant(maximum_epochs, QUIET_NAN);
     validation_error_history = VectorR::Constant(maximum_epochs, QUIET_NAN);
-
-    optimum_training_error = MAX;
-    optimum_validation_error = MAX;
 }
 
 void NeuronsSelectionResult::resize_history(const Index new_size)

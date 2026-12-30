@@ -21,6 +21,7 @@
 // the bf16 tiles read them as the library stores them, [inputs, outputs].
 
 #include "opennn/core/cuda/cutlass_relu_head_sm90.cuh"
+#include "opennn/core/cuda/cutlass_launch.cuh"
 
 #include <iterator>
 #include <type_traits>
@@ -46,8 +47,6 @@ using cute::Stride;
 using cute::_0;
 using cute::_1;
 using cute::_2;
-using cute::_32;
-using cute::_64;
 using cute::_128;
 using cute::_256;
 using Bf16 = cutlass::bfloat16_t;
@@ -116,9 +115,8 @@ struct HopperReluHead
     static constexpr int tile_rows = int(cute::size<0>(TileShape{}));
     static constexpr int tile_columns = int(cute::size<1>(TileShape{}));
 
-    static int run(int rows, int inputs, int outputs, const void* input, const void* weights,
-                   const void* bias, const void* head, float* partials, int* tile_stride,
-                   cudaStream_t stream)
+    static ReluHeadPartials run(int rows, int inputs, int outputs, const void* input, const void* weights,
+                                const void* bias, const void* head, float* partials, cudaStream_t stream)
     {
         // The clusters that fit at once are queried once, not on every call.
         static const cutlass::KernelHardwareInfo hardware = []
@@ -151,15 +149,9 @@ struct HopperReluHead
             {{{{}, per_unit(bias), {}}, {}}, per_unit(head), {}},
             {partials, 0.0f, {}}};
 
-        Gemm gemm;
-        const bool launched = gemm.can_implement(arguments) == cutlass::Status::kSuccess
-            && Gemm::get_workspace_size(arguments) == 0
-            && gemm.initialize(arguments, nullptr, stream) == cutlass::Status::kSuccess
-            && gemm.run(stream) == cutlass::Status::kSuccess;
-        if (!launched) return 0;
+        if (!launch_cutlass<Gemm>(arguments, stream)) return {};
 
-        *tile_stride = (rows + tile_rows - 1) / tile_rows * tile_rows;
-        return (outputs + tile_columns - 1) / tile_columns;
+        return {(outputs + tile_columns - 1) / tile_columns, 1, (rows + tile_rows - 1) / tile_rows * tile_rows};
     }
 };
 
@@ -168,14 +160,14 @@ using CooperativeEpilogue = cutlass::epilogue::TmaWarpSpecializedCooperative;
 using Pingpong = cutlass::gemm::KernelTmaWarpSpecializedPingpong;
 using PingpongEpilogue = cutlass::epilogue::TmaWarpSpecialized;
 
-using HeadRunner = int (*)(int, int, int, const void*, const void*, const void*, const void*, float*, int*,
-                           cudaStream_t);
+using HeadRunner = ReluHeadPartials (*)(int, int, int, const void*, const void*, const void*, const void*, float*,
+                                        cudaStream_t);
 
 // The first is the shape cuBLASLt picks for the HIGGS network's 1,024 x 1,024
 // layer on an H100; the caller times them all against the unfused pair. The
-// TF32 tiles are as wide, on half the depth: 32 four-byte values make the 128
-// bytes a bf16 tile reads in 64.
-template<class Element, class Depth>
+// TF32 tiles are as wide, on half the depth: every tile reads 128 bytes of the
+// contraction, 64 bf16 or 32 four-byte values.
+template<class Element, class Depth = cute::Int<128 / int(sizeof(Element))>>
 constexpr HeadRunner heads[] = {
     &HopperReluHead<Element, Shape<_256, _128, Depth>, Shape<_1, _2, _1>, Cooperative, CooperativeEpilogue>::run,
     &HopperReluHead<Element, Shape<_128, _256, Depth>, Shape<_2, _1, _1>, Cooperative, CooperativeEpilogue>::run,
@@ -183,23 +175,16 @@ constexpr HeadRunner heads[] = {
     &HopperReluHead<Element, Shape<_128, _128, Depth>, Shape<_1, _1, _1>, Pingpong, PingpongEpilogue>::run,
 };
 
-constexpr const HeadRunner* bf16_heads = heads<Bf16, _64>;
-constexpr const HeadRunner* tf32_heads = heads<float, _32>;
-constexpr int head_count = int(std::size(heads<Bf16, _64>));
+static_assert(std::size(heads<Bf16>) == cutlass_relu_head_sm90_variants
+              && std::size(heads<float>) == cutlass_relu_head_sm90_variants);
 
 }
 
-int cutlass_relu_head_sm90_variant_count(bool)
+ReluHeadPartials cutlass_relu_head_sm90_forward(int variant, bool bf16, int rows, int inputs, int outputs,
+                                                const void* input, const void* weights, const void* bias,
+                                                const void* head, float* partials, cudaStream_t stream)
 {
-    return head_count;
-}
-
-int cutlass_relu_head_sm90_forward(int variant, bool bf16, int rows, int inputs, int outputs,
-                                   const void* input, const void* weights, const void* bias,
-                                   const void* head, float* partials, int* tile_stride,
-                                   cudaStream_t stream)
-{
-    if (variant < 0 || variant >= head_count || !tile_stride) return 0;
-    return (bf16 ? bf16_heads : tf32_heads)[variant](rows, inputs, outputs, input, weights, bias, head, partials,
-                                                     tile_stride, stream);
+    if (variant < 0 || variant >= cutlass_relu_head_sm90_variants) return {};
+    return (bf16 ? heads<Bf16> : heads<float>)[variant](rows, inputs, outputs, input, weights, bias, head, partials,
+                                                        stream);
 }

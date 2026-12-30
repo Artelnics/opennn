@@ -33,15 +33,14 @@ MatrixR scale_like_training(TabularDataset& dataset, const string& scaler, Featu
     return batch;
 }
 
-// Undoes a scaling with the inverse that Unscaling layers use.
+// Undoes a scaling with an Unscaling layer.
 MatrixR unscale(MatrixR batch, const FeatureScaling& scaling)
 {
-    for (Index j = 0; j < batch.cols(); ++j)
-    {
-        auto column = batch.col(j).array();
-        transform_scaling_column(column, scaling.scalers[size_t(j)], scaling.descriptives[size_t(j)],
-                                 scaling.min_range, scaling.max_range, true);
-    }
+    Scaling layer(Scaling::Direction::Inverse, Shape{batch.cols()});
+    layer.set_feature_scaling(scaling);
+    layer.link_states(nullptr, Device::CPU);
+    TensorView view(batch.data(), {batch.rows(), batch.cols()});
+    layer.apply(view, view);
     return batch;
 }
 
@@ -239,11 +238,13 @@ TEST(ScalingTest, ConstantStandardDeviationColumnScalesToZeroAndUnscalesToItsMea
     EXPECT_TRUE(unscaled.array().isFinite().all());
 }
 
-TEST(ScalingTest, StandardDeviationInverseMatchesTheExportedCoefficientsAroundEpsilon)
+TEST(ScalingTest, StandardDeviationInverseMatchesTheAffineFormAroundTheThreshold)
 {
     const MatrixR values = MatrixR::Constant(1, 3, 8388608.0f);
-    const float above = nextafter(EPSILON, 1.0f);
-    const vector<Descriptives> stats = {{0, 0, 7, nextafter(EPSILON, 0.0f)}, {0, 0, 7, EPSILON}, {0, 0, 7, above}};
+    // With a mean of 7, deviations up to 7 * EPSILON describe a constant feature.
+    const float threshold = 7 * EPSILON;
+    const float above = nextafter(threshold, 1.0f);
+    const vector<Descriptives> stats = {{0, 0, 7, nextafter(threshold, 0.0f)}, {0, 0, 7, threshold}, {0, 0, 7, above}};
     const FeatureScaling config{stats, vector<ScalerMethod>(3, ScalerMethod::StandardDeviation)};
 
     const MatrixR unscaled = unscale(values, config);
@@ -251,10 +252,40 @@ TEST(ScalingTest, StandardDeviationInverseMatchesTheExportedCoefficientsAroundEp
     EXPECT_FLOAT_EQ(unscaled(0, 1), 7.0f);
     EXPECT_FLOAT_EQ(unscaled(0, 2), values(0, 2) * above);
 
-    const auto [slopes, offsets, mask] = config.export_coefficients(true);
+    vector<float> slopes, offsets;
+    for (const Descriptives& descriptives : stats)
+    {
+        const AffineMap affine = scaling_affine(true, ScalerMethod::StandardDeviation, descriptives,
+                                                config.min_range, config.max_range);
+        slopes.push_back(affine.slope);
+        offsets.push_back(affine.offset);
+    }
     EXPECT_EQ(slopes, (vector<float>{0, 0, above}));
     EXPECT_EQ(offsets, (vector<float>{7, 7, 0}));
-    EXPECT_EQ(mask, vector<unsigned char>(3, 0));
+}
+
+// The constant threshold follows the feature's magnitude: values around 1e-8 still vary.
+TEST(ScalingTest, FeatureOfMagnitudeOneHundredMillionthIsNotConstant)
+{
+    MatrixR matrix(3, 1);
+    matrix << type(1e-8), type(2e-8), type(3e-8);
+
+    for (const string scaler : {"MinimumMaximum", "MeanStandardDeviation"})
+    {
+        SCOPED_TRACE(scaler);
+        TabularDataset dataset(3, { 1 }, { 0 });
+        dataset.set_data(matrix);
+
+        FeatureScaling fitted;
+        const MatrixR scaled = scale_like_training(dataset, scaler, &fitted);
+        EXPECT_NEAR(scaled(0, 0), type(-1), 1e-5);
+        EXPECT_NEAR(scaled(1, 0), type(0), 1e-5);
+        EXPECT_NEAR(scaled(2, 0), type(1), 1e-5);
+
+        const auto [centers, divisors, multipliers, offsets, logarithmic] = fitted.export_factors(false);
+        EXPECT_NE(multipliers[0], 0.0f);
+        EXPECT_TRUE(unscale(scaled, fitted).isApprox(matrix, 1e-4f));
+    }
 }
 
 TEST(ScalingTest, ScaleValueMinimumMaximumUsesMinusOneOneRange)
@@ -299,17 +330,17 @@ TEST(ScalingTest, ScalingAffineMatchesScaleValue)
     descriptives.standard_deviation = type(50);
 
     const auto [minmax_scale, minmax_offset] =
-        scaling_affine(ScalerMethod::MinimumMaximum, descriptives, type(0), type(1));
+        scaling_affine(false, ScalerMethod::MinimumMaximum, descriptives, type(0), type(1));
     EXPECT_NEAR(minmax_scale, type(1) / type(255), 1e-9);
     EXPECT_NEAR(minmax_offset, type(0), 1e-9);
 
     const auto [meanstd_scale, meanstd_offset] =
-        scaling_affine(ScalerMethod::MeanStandardDeviation, descriptives, type(0), type(1));
+        scaling_affine(false, ScalerMethod::MeanStandardDeviation, descriptives, type(0), type(1));
     EXPECT_NEAR(meanstd_scale, type(1) / type(50), 1e-9);
     EXPECT_NEAR(meanstd_offset, type(-100) / type(50), 1e-6);
 
     const auto [image_scale, image_offset] =
-        scaling_affine(ScalerMethod::ImageMinMax, descriptives, type(0), type(1));
+        scaling_affine(false, ScalerMethod::ImageMinMax, descriptives, type(0), type(1));
     EXPECT_NEAR(image_scale, type(1) / type(255), 1e-9);
     EXPECT_NEAR(image_offset, type(0), 1e-9);
 
@@ -320,12 +351,12 @@ TEST(ScalingTest, ScalingAffineMatchesScaleValue)
 
     // A feature with no spread collapses to zero, exactly as scale_value does.
     const auto [flat_scale, flat_offset] =
-        scaling_affine(ScalerMethod::MinimumMaximum, constant, type(-1), type(1));
+        scaling_affine(false, ScalerMethod::MinimumMaximum, constant, type(-1), type(1));
     EXPECT_NEAR(flat_scale, type(0), 1e-9);
     EXPECT_NEAR(flat_offset, type(0), 1e-9);
 
     const auto [zero_deviation_scale, zero_deviation_offset] =
-        scaling_affine(ScalerMethod::StandardDeviation, constant, type(0), type(1));
+        scaling_affine(false, ScalerMethod::StandardDeviation, constant, type(0), type(1));
     EXPECT_NEAR(zero_deviation_scale, type(0), 1e-9);
     EXPECT_NEAR(zero_deviation_offset, type(0), 1e-9);
 }
@@ -363,25 +394,13 @@ TEST(ScalerDegenerateAgreement, ScalarAndTensorPathsBothCollapseToZero)
     EXPECT_NEAR(scale_value(ScalerMethod::MeanStandardDeviation, descriptives, type(3)), type(0), 1e-6);
 
     MatrixR values = MatrixR::Constant(2, 1, type(3));
-
-    VectorR minimums   = VectorR::Constant(1, descriptives.minimum);
-    VectorR maximums   = VectorR::Constant(1, descriptives.maximum);
-    VectorR means      = VectorR::Constant(1, descriptives.mean);
-    VectorR deviations = VectorR::Constant(1, descriptives.standard_deviation);
-    VectorR scalers    = VectorR::Constant(1, float(int(ScalerMethod::MinimumMaximum)));
-
     MatrixR scaled = values;
 
-    TensorView input(values.data(), Shape{2, 1});
+    Scaling layer(Shape{1});
+    layer.set_feature_scaling({{descriptives}, {ScalerMethod::MinimumMaximum}});
+    layer.link_states(nullptr, Device::CPU);
     TensorView output(scaled.data(), Shape{2, 1});
-    TensorView minimums_view(minimums.data(), Shape{1});
-    TensorView maximums_view(maximums.data(), Shape{1});
-    TensorView means_view(means.data(), Shape{1});
-    TensorView deviations_view(deviations.data(), Shape{1});
-    TensorView scalers_view(scalers.data(), Shape{1});
-
-    scale(input, minimums_view, maximums_view, means_view, deviations_view,
-          scalers_view, type(-1), type(1), output);
+    layer.apply(TensorView(values.data(), Shape{2, 1}), output);
 
     EXPECT_NEAR(scaled(0, 0), type(0), 1e-6);
     EXPECT_NEAR(scaled(1, 0), type(0), 1e-6);
@@ -395,7 +414,7 @@ TEST(ScalerDegenerateAgreement, AffinePathAgreesWithScaleValue)
     const Descriptives descriptives = constant_feature();
 
     const auto [affine_scale, affine_offset] =
-        scaling_affine(ScalerMethod::MinimumMaximum, descriptives, type(-1), type(1));
+        scaling_affine(false, ScalerMethod::MinimumMaximum, descriptives, type(-1), type(1));
 
     EXPECT_NEAR(affine_scale, type(0), 1e-9);
     EXPECT_NEAR(affine_offset, type(0), 1e-9);

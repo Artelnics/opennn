@@ -44,7 +44,7 @@ struct TrainingSetup
         : network(checked_network(loss, caller)),
           dataset(checked_dataset(loss, caller)),
           samples_number(dataset->get_samples_number("Training")),
-          batch(samples_number, dataset, network->get_config()),
+          batch(samples_number, dataset, network->get_batch_config(dataset->get_input_source_index())),
           forward_propagation(samples_number, network),
           back_propagation(samples_number, loss)
     {
@@ -87,7 +87,7 @@ float calculate_numerical_error(Loss& loss)
 
     setup.network->forward_propagate(setup.batch.get_inputs(), setup.forward_propagation);
 
-    return loss.calculate_error(setup.batch, setup.forward_propagation).error;
+    return loss.evaluate(setup.batch, setup.forward_propagation).error;
 }
 
 
@@ -148,7 +148,7 @@ VectorR calculate_numerical_gradient(Loss& loss, const float step_scale)
         shifted(parameter) = parameters(parameter) + offset;
         setup.network->forward_propagate(setup.batch.get_inputs(), shifted, setup.forward_propagation);
         shifted(parameter) = parameters(parameter);
-        return loss.calculate_error(setup.batch, setup.forward_propagation).error;
+        return loss.evaluate(setup.batch, setup.forward_propagation).error;
     };
 
     for (Index parameter = 0; parameter < parameters_number; ++parameter)

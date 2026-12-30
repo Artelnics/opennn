@@ -20,221 +20,101 @@ Batch::Batch(const Index new_batch_size,
     set(new_batch_size, new_dataset, new_config, storage);
 }
 
-void Batch::set(const Index new_batch_size,
-                const Dataset* new_dataset,
-                const EffectiveConfig& new_config,
-                const BatchStorage storage)
+static void prepare_slot(BatchSlot& slot, VariableRole role, Type type,
+                         Index samples, const Dataset& dataset, Device device, BatchStorage storage)
+{
+    const Shape shape = dataset.get_shape(role);
+    slot.shape = shape.empty() ? Shape{} : Shape{samples}.append(shape);
+    slot.column_contiguity = ColumnContiguity::Unknown;
+    slot.type = type;
+
+    const Index count = slot.shape.size();
+    const bool cuda = device == Device::CUDA;
+    const Index bytes = cuda && storage == BatchStorage::HostOnly ? 0 : count * type_bytes(type);
+    slot.buffer.resize_bytes(bytes, device);
+
+    if (count && memory_debug::enabled())
+        memory_debug::record("batch.device", format("Batch::{}.buffer", variable_role_to_string(role)),
+                             bytes, format("samples={}", samples));
+
+    // CPU writes into the slot itself. Only a CUDA upload needs a pinned FP32 source.
+    if (!cuda || storage == BatchStorage::DeviceOnly || count == 0)
+        return slot.host.resize_bytes(0);
+
+    const Index host_bytes = count * Index(sizeof(float));
+    if (host_bytes <= slot.host.byte_size()) return;
+    slot.host.grow_to(host_bytes);
+    if (memory_debug::enabled())
+        memory_debug::record("batch.pinned_host", format("Batch::{}.host", variable_role_to_string(role)),
+                             host_bytes, format("samples={}", samples));
+}
+
+Type Batch::get_input_type(const Dataset& dataset, const EffectiveConfig& config)
+{
+    const bool cuda = config.device == Device::CUDA && device::is_cuda_build();
+    return cuda && make_precision_plan(config.training_type).activations == Type::BF16
+               && dataset.supports_bf16_inputs()
+        ? Type::BF16 : Type::FP32;
+}
+
+void Batch::set(Index new_batch_size, const Dataset* new_dataset,
+                const EffectiveConfig& config, BatchStorage storage)
 {
     throw_if(!new_dataset, "dataset is not set.");
-
     wait_h2d_complete();
-
     batch_size = new_batch_size;
     dataset = new_dataset;
-
-    input.shape.clear();
-    decoder.shape.clear();
-    target.shape.clear();
-
-    input.column_contiguity = ColumnContiguity::Unknown;
-    decoder.column_contiguity = ColumnContiguity::Unknown;
-    target.column_contiguity = ColumnContiguity::Unknown;
-
     device_gather.reset();
     packed_image_input.reset();
     image_transform.reset();
-    image_parameters_device.resize_bytes(0, Device::CUDA);
-    image_scratch.resize_bytes(0, Device::CUDA);
     pack_image_input = false;
-    packed_input_staging.resize_bytes(0, Device::CUDA);
-
     input_views_host_cache.clear();
-    target_view_host_cache = {};
-
     input_views_cache.clear();
+    target_view_host_cache = {};
     target_view_cache = {};
 
-    const bool on_gpu = new_config.device == Device::CUDA
-                     && device::is_cuda_build();
+    const bool cuda = config.device == Device::CUDA && device::is_cuda_build();
+    const Device device = cuda ? Device::CUDA : Device::CPU;
+    const bool upload = cuda && storage != BatchStorage::DeviceOnly;
+    const bool receive = cuda && storage != BatchStorage::HostOnly;
+    const bool bf16 = get_input_type(*dataset, config) == Type::BF16;
 
-    const Device batch_device = on_gpu ? Device::CUDA : Device::CPU;
+    prepare_slot(input, VariableRole::Input, bf16 ? Type::BF16 : Type::FP32, batch_size, *dataset, device, storage);
+    prepare_slot(decoder, VariableRole::Decoder, Type::FP32, batch_size, *dataset, device, storage);
+    prepare_slot(target, VariableRole::Target, Type::FP32, batch_size, *dataset, device, storage);
 
-    const Type input_type =
-        on_gpu
-        && make_precision_plan(new_config.training_type).activations == Type::BF16
-        && dataset->supports_bf16_inputs()
-            ? Type::BF16
-            : Type::FP32;
-
-    const auto setup_buffer = [&](const string& role, BatchSlot& slot, Type type)
-    {
-        slot.type = type;
-
-        const Shape& dataset_shape = dataset->get_shape(role);
-
-        if (dataset_shape.empty())
-        {
-            slot.buffer.resize_bytes(0, batch_device);
-            return;
-        }
-
-        slot.shape = Shape({batch_size}).append(dataset_shape);
-
-        const Index element_bytes = on_gpu
-            ? type_bytes(type)
-            : Index(sizeof(float));
-
-        const Index device_bytes = slot.shape.size() * element_bytes;
-
-        const Index allocated_device_bytes =
-            on_gpu && storage == BatchStorage::HostOnly ? Index(0) : device_bytes;
-
-        slot.buffer.resize_bytes(allocated_device_bytes, batch_device);
-
-        memory_debug::record(
-            "batch.device",
-            format("Batch::{}.buffer", role),
-            allocated_device_bytes,
-            format("samples={}", batch_size));
-
-        if (!on_gpu) return;
-
-        if (storage == BatchStorage::DeviceOnly)
-        {
-            slot.host.resize_bytes(0);
-            return;
-        }
-
-        const Index host_bytes = slot.shape.size() * Index(sizeof(float));
-
-        if (host_bytes > slot.host.byte_size())
-        {
-            slot.host.grow_to(host_bytes);
-
-            memory_debug::record(
-                "batch.pinned_host",
-                format("Batch::{}.host", role),
-                host_bytes,
-                format("samples={}", batch_size));
-        }
-    };
-
-    setup_buffer("Input",   input,   input_type);
-    setup_buffer("Target",  target,  Type::FP32);
-    setup_buffer("Decoder", decoder, Type::FP32);
-
-    if (decoder.has_data())
-        input_views_host_cache.emplace_back(
-            decoder.buffer.as<float>(),
-            decoder.shape,
-            Type::FP32,
-            Device::CPU);
-
-    if (input.has_data())
-        input_views_host_cache.emplace_back(
-            input.buffer.as<float>(),
-            input.shape,
-            Type::FP32,
-            Device::CPU);
-
+    auto& inputs = cuda ? input_views_cache : input_views_host_cache;
+    auto& targets = cuda ? target_view_cache : target_view_host_cache;
+    for (BatchSlot* slot : {&decoder, &input})
+        if (slot->has_data())
+            inputs.emplace_back(slot->buffer.data(), slot->shape, slot->type, device);
     if (target.has_data())
-        target_view_host_cache = TensorView(
-            target.buffer.as<float>(),
-            target.shape,
-            Type::FP32,
-            Device::CPU);
+        targets = TensorView(target.buffer.data(), target.shape, target.type, device);
 
-    if (!on_gpu)
+    const auto transform = receive ? dataset->get_gpu_image_transform(batch_size) : nullopt;
+    packed_input_staging.resize_bytes(transform ? transform->source_bytes() : 0, Device::CUDA);
+    image_parameters_device.resize_bytes(transform ? transform->parameters_bytes() : 0, Device::CUDA);
+    image_scratch.resize_bytes(transform ? transform->scratch_bytes() : 0, Device::CUDA);
+    if (!upload) image_parameters_host.resize_bytes(0);
+
+    const Index bf16_bytes = upload && bf16 ? input.shape.size() * Index(sizeof(uint16_t)) : 0;
+    if (!bf16_bytes) input_host_bf16.resize_bytes(0);
+    else if (bf16_bytes > input_host_bf16.byte_size())
     {
-        input_host_bf16.resize_bytes(0);
-
-        gather_indices_device.resize_bytes(0, Device::CUDA);
-
-        return;
+        input_host_bf16.grow_to(bf16_bytes);
+        memory_debug::record("batch.pinned_host", "Batch::input_host_bf16", bf16_bytes,
+                             format("samples={}", batch_size));
     }
 
-    if (storage != BatchStorage::HostOnly)
-        if (const auto transform = dataset->get_gpu_image_transform(batch_size))
-        {
-            packed_input_staging.resize_bytes(transform->source_bytes(), Device::CUDA);
-            image_parameters_device.resize_bytes(transform->parameters_bytes(), Device::CUDA);
-            image_scratch.resize_bytes(transform->scratch_bytes(), Device::CUDA);
-        }
+    const Index index_bytes = upload && dataset->is_device_resident() ? batch_size * Index(sizeof(int)) : 0;
+    if (index_bytes) gather_indices_host.grow_to(index_bytes);
+    else gather_indices_host.resize_bytes(0);
+    gather_indices_device.resize_bytes(index_bytes, Device::CUDA);
+    if (index_bytes)
+        memory_debug::record("batch.device", "Batch::gather_indices_device", index_bytes,
+                             format("samples={}", batch_size));
 
-    // The uploading batch converts on the host, never its device destination.
-    const bool host_bf16_staging =
-        input.type == Type::BF16
-        && storage != BatchStorage::DeviceOnly;
-
-    const Index input_host_values = input.shape.size();
-    const Index input_host_bf16_bytes =
-        input_host_values * Index(sizeof(uint16_t));
-
-    if (host_bf16_staging
-        && input_host_bf16_bytes > input_host_bf16.byte_size())
-    {
-        input_host_bf16.grow_to(input_host_bf16_bytes);
-
-        memory_debug::record(
-            "batch.pinned_host",
-            "Batch::input_host_bf16",
-            input_host_bf16_bytes,
-            format("samples={}", batch_size));
-    }
-    else if (!host_bf16_staging && input_host_bf16)
-        input_host_bf16.resize_bytes(0);
-
-    const bool may_use_device_gather =
-        dataset->is_device_resident();
-
-    const Index gather_indices_bytes = may_use_device_gather
-        ? batch_size * Index(sizeof(int))
-        : Index(0);
-
-    gather_indices_host.grow_to(gather_indices_bytes);
-
-    gather_indices_device.resize_bytes(
-        gather_indices_bytes,
-        Device::CUDA);
-
-    if (may_use_device_gather)
-    {
-        memory_debug::record(
-            "batch.device",
-            "Batch::gather_indices_device",
-            gather_indices_bytes,
-            format("samples={}", batch_size));
-    }
-
-    if (input.has_data())
-    {
-        if (decoder.has_data())
-        {
-            input_views_cache.emplace_back(
-                decoder.buffer.data(),
-                decoder.shape,
-                decoder.type,
-                Device::CUDA);
-        }
-
-        input_views_cache.emplace_back(
-            input.buffer.data(),
-            input.shape,
-            input.type,
-            Device::CUDA);
-    }
-
-    if (target.has_data())
-    {
-        target_view_cache = TensorView(
-            target.buffer.data(),
-            target.shape,
-            target.type,
-            Device::CUDA);
-    }
-
-    if (!h2d_done_event)
-        h2d_done_event.create_blocking();
+    if (cuda && !h2d_done_event) h2d_done_event.create_blocking();
 }
 
 void Batch::fill(const vector<Index>& sample_indices,
@@ -302,14 +182,13 @@ void Batch::upload_image_transform(Batch& destination, DeviceStream stream)
     const auto& transform = *image_transform;
     const auto upload = [&](Buffer& buffer, const void* source, Index bytes)
     {
-        if (buffer.byte_size() < bytes) buffer.resize_bytes(bytes, Device::CUDA);
+        buffer.grow_to(bytes);
         device::copy_async(buffer.data(), source, bytes, device::CopyKind::HostToDevice, stream);
     };
     upload(destination.packed_input_staging, input.host.data(), transform.source_bytes());
     upload(destination.image_parameters_device, image_parameters_host.data(), transform.parameters_bytes());
     upload(destination.target.buffer, target.host.data(), target.shape.size() * sizeof(float));
-    if (destination.image_scratch.byte_size() < transform.scratch_bytes())
-        destination.image_scratch.resize_bytes(transform.scratch_bytes(), Device::CUDA);
+    destination.image_scratch.grow_to(transform.scratch_bytes());
     record_h2d_done(stream);
     wait_h2d_on_compute_stream();
     transform_images_cuda(destination.packed_input_staging.data(), destination.input.buffer.data(),
@@ -319,31 +198,21 @@ void Batch::upload_image_transform(Batch& destination, DeviceStream stream)
 
 void Batch::upload_to_device_batch_async(Batch& destination, DeviceStream stream)
 {
-    const Index current_batch_size = batch_size;
-
     throw_if(!uses_cuda() || !destination.uses_cuda(),
              "Batch::upload_to_device_batch_async requires CUDA batches.");
-    throw_if(current_batch_size > destination.batch_size,
+    throw_if(batch_size > destination.batch_size,
              "Batch::upload_to_device_batch_async destination batch is too small.");
 
     if (image_transform) return upload_image_transform(destination, stream);
 
     const Index input_values_count = input.shape.size();
-    const Index target_values_count = target.shape.size();
-    const Index input_values_per_sample = current_batch_size > 0
-        ? input_values_count / current_batch_size
-        : 0;
-    const Index target_values_per_sample = current_batch_size > 0
-        ? target_values_count / current_batch_size
-        : 0;
-
     if (device_gather && dataset && dataset->is_device_resident())
     {
         const DeviceGather& gather = *device_gather;
         const float* matrix = dataset->get_device_data();
         const Index matrix_cols = dataset->get_device_data_columns();
 
-        const Index index_bytes = current_batch_size * Index(sizeof(int));
+        const Index index_bytes = batch_size * Index(sizeof(int));
         memcpy(gather_indices_host.data(),
                gather.row_indices.data(),
                size_t(index_bytes));
@@ -355,25 +224,31 @@ void Batch::upload_to_device_batch_async(Batch& destination, DeviceStream stream
         const int* idx = gather_indices_device.as<int>();
         const Index matrix_rows = dataset->get_samples_number();
 
-        const auto gather_section = [&](const DeviceGather::Window& window, Index values_per_sample,
-                                        Index col_offset, BatchSlot& section)
+        const auto gather_section = [&](const DeviceGather::Window& window, Index col_offset,
+                                        const BatchSlot& source, BatchSlot& section)
         {
-            gather_window_cuda(matrix, matrix_rows, matrix_cols, idx, current_batch_size,
-                               values_per_sample / window.steps, col_offset, window.row_offset,
+            const Index values = batch_size > 0 ? source.shape.size() / batch_size : 0;
+            gather_window_cuda(matrix, matrix_rows, matrix_cols, idx, batch_size,
+                               values / window.steps, col_offset, window.row_offset,
                                window.steps, window.feature_major, section.buffer.data(),
                                section.type == Type::BF16, stream);
         };
 
-        gather_section(gather.input_window, input_values_per_sample, gather.input_col_offset, destination.input);
-        gather_section(gather.target_window, target_values_per_sample, gather.target_col_offset, destination.target);
+        gather_section(gather.input_window, gather.input_col_offset, input, destination.input);
+        gather_section(gather.target_window, gather.target_col_offset, target, destination.target);
 
         return record_h2d_done(stream);
     }
 
+    const auto upload_fp32 = [stream](const BatchSlot& source, BatchSlot& dest)
+    {
+        device::copy_async(dest.buffer.data(), source.host.data(), source.shape.size() * Index(sizeof(float)),
+                           device::CopyKind::HostToDevice, stream);
+    };
+
     if (packed_image_input)
     {
-        if (destination.packed_input_staging.byte_size() < input_values_count)
-            destination.packed_input_staging.resize_bytes(input_values_count, Device::CUDA);
+        destination.packed_input_staging.grow_to(input_values_count);
         device::copy_async(destination.packed_input_staging.data(), input.host.data(),
                            input_values_count, device::CopyKind::HostToDevice, stream);
     }
@@ -391,27 +266,10 @@ void Batch::upload_to_device_batch_async(Batch& destination, DeviceStream stream
                            input_values_count * Index(sizeof(uint16_t)),
                            device::CopyKind::HostToDevice, stream);
     }
-    else
-    {
-        device::copy_async(destination.input.buffer.as<float>(),
-                           input.host.data(),
-                           input_values_count * Index(sizeof(float)),
-                           device::CopyKind::HostToDevice, stream);
-    }
+    else upload_fp32(input, destination.input);
 
-    if (!decoder.shape.empty())
-    {
-        const Index decoder_values_count = decoder.shape.size();
-        device::copy_async(destination.decoder.buffer.as<float>(),
-                           decoder.host.data(),
-                           decoder_values_count * Index(sizeof(float)),
-                           device::CopyKind::HostToDevice, stream);
-    }
-
-    device::copy_async(destination.target.buffer.as<float>(),
-                       target.host.data(),
-                       target_values_count * Index(sizeof(float)),
-                       device::CopyKind::HostToDevice, stream);
+    if (!decoder.shape.empty()) upload_fp32(decoder, destination.decoder);
+    upload_fp32(target, destination.target);
 
     record_h2d_done(stream);
 
@@ -463,139 +321,96 @@ void Batch::wait_h2d_on_compute_stream()
         device::stream_wait_event(device::get_compute_stream(), h2d_done_event.get());
 }
 
-ThreadSafeQueue<Batch*>& BatchPools::validation_queue()
-{
-
-    return validation_pool.empty() ? training_empty_queue : validation_empty_queue;
-}
-
-BatchPrefetchSession::BatchPrefetchSession(ThreadSafeQueue<Batch*>& queue, const Index batches_number)
-    : empty_queue(queue),
-      ready_batches(size_t(batches_number), nullptr),
-      slot_states(size_t(batches_number))
-{
-    for (atomic<SlotState>& state : slot_states)
-        state.store(SlotState::Pending, memory_order_relaxed);
-}
-
-BatchPrefetchSession::BatchPrefetchSession(ThreadSafeQueue<Batch*>& queue,
-                                           const vector<vector<Index>>& batches,
+BatchPrefetchSession::BatchPrefetchSession(const BatchPools& pools, span<const vector<Index>> batches,
                                            const FeatureSelection& features, FillMode mode,
-                                           int workers_number, TimingCallback record)
-    : BatchPrefetchSession(queue, Index(batches.size()))
+                                           int workers, TimingCallback record)
 {
-    throw_if(workers_number <= 0, "BatchPrefetchSession requires at least one worker.");
-
-    const auto worker = [this, &batches, &features, mode, record = std::move(record)](stop_token stop)
+    throw_if(batches.empty() || pools.host.empty(), "Batch prefetch requires batches and host storage.");
+    if (batches.size() == 1)
     {
-        Batch* batch = nullptr;
-        ScopeExit recycle([&] { if (batch) release(batch); });
+        // There is no next fill to overlap. The previous upload may still own the pinned memory.
+        direct = pools.host.front().get();
+        direct->wait_h2d_complete();
+        direct->fill(batches.front(), features, mode);
+        return;
+    }
 
+    throw_if(workers <= 0, "Batch prefetch requires at least one worker.");
+    available.emplace();
+    for (const auto& batch : pools.host) available->push(batch.get());
+    ready.resize(batches.size());
+
+    // The selection is constant while workers share it, but a batch outlives the session.
+    const auto fill = [&features, mode,
+                       inputs = classify_column_contiguity(features.inputs),
+                       decoder = classify_column_contiguity(features.decoder),
+                       targets = classify_column_contiguity(features.targets)](Batch& batch, const vector<Index>& rows)
+    {
+        batch.input.column_contiguity = inputs;
+        batch.decoder.column_contiguity = decoder;
+        batch.target.column_contiguity = targets;
+        ScopeExit reset([&] {
+            batch.input.column_contiguity = batch.decoder.column_contiguity =
+                batch.target.column_contiguity = ColumnContiguity::Unknown;
+        });
+        batch.fill(rows, features, mode);
+    };
+
+    const auto worker = [this, batches, fill, record = std::move(record)](stop_token stop)
+    {
         try
         {
-            for (;;)
+            using Clock = chrono::steady_clock;
+            Batch* batch;
+            while (!stop.stop_requested())
             {
-                const auto pop_begin = chrono::steady_clock::now();
-                if (!acquire(batch) || !batch || stop.stop_requested()) return;
+                const auto begin = record ? Clock::now() : Clock::time_point{};
+                if (!available->wait_pop(batch) || stop.stop_requested()) return;
+                const Index iteration = next_iteration.fetch_add(1);
+                if (iteration >= ssize(batches)) return;
 
-                const auto fill_begin = chrono::steady_clock::now();
-                const Index iteration = claim_iteration();
-                if (iteration >= Index(batches.size())) return;
-
+                const auto acquired = record ? Clock::now() : Clock::time_point{};
                 batch->wait_h2d_complete();
-                batch->fill(batches[size_t(iteration)], features, mode);
-                const auto fill_end = chrono::steady_clock::now();
+                fill(*batch, batches[size_t(iteration)]);
+                if (record) record(acquired - begin, Clock::now() - acquired);
 
-                if (!publish(iteration, batch)) return;
-                batch = nullptr; // The consumer returns the published batch to the queue.
-                if (record) record(fill_begin - pop_begin, fill_end - fill_begin);
+                {
+                    lock_guard lock(ready_mutex);
+                    ready[size_t(iteration)] = batch;
+                }
+                published.notify_one();
             }
         }
         catch (...)
         {
-            capture_current_exception();
+            {
+                lock_guard lock(ready_mutex);
+                if (!failure) failure = current_exception();
+            }
+            published.notify_all();
         }
     };
 
-    for (int i = 0; i < workers_number; ++i)
-        add_worker(worker);
+    // If thread creation fails, wake any workers waiting for storage before joining.
+    ScopeExit cancel([&] { available->close(); });
+    for (int i = 0; i < workers; ++i) threads.emplace_back(worker);
+    cancel.release();
 }
 
 BatchPrefetchSession::~BatchPrefetchSession()
 {
-    for (jthread& thread : threads)
-        thread.request_stop();
-
-    empty_queue.close();
-
+    for (jthread& thread : threads) thread.request_stop();
+    if (available) available->close();
     threads.clear();
-
-    empty_queue.reopen();
 }
 
-Batch* BatchPrefetchSession::wait(const Index iteration)
+Batch* BatchPrefetchSession::wait(Index iteration)
 {
-    atomic<SlotState>& state = slot_states[size_t(iteration)];
-
-    while (true)
-    {
-        const SlotState value = state.load(memory_order_acquire);
-        rethrow_if_error();
-
-        if (value == SlotState::Ready)
-            return ready_batches[size_t(iteration)];
-        if (value == SlotState::Aborted)
-            throw runtime_error("BatchPrefetchSession: prefetch worker aborted without an exception.");
-
-        state.wait(SlotState::Pending, memory_order_acquire);
-    }
-}
-
-bool BatchPrefetchSession::publish(const Index iteration, Batch* batch)
-{
-    ready_batches[size_t(iteration)] = batch;
-    atomic<SlotState>& state = slot_states[size_t(iteration)];
-    SlotState pending = SlotState::Pending;
-    if (!state.compare_exchange_strong(pending, SlotState::Ready,
-                                       memory_order_release, memory_order_relaxed))
-    {
-        ready_batches[size_t(iteration)] = nullptr;
-        return false;
-    }
-
-    state.notify_one();
-    return true;
-}
-
-void BatchPrefetchSession::capture_current_exception()
-{
-    {
-        lock_guard<mutex> elock(error_mutex);
-        if (!worker_error)
-            worker_error = current_exception();
-        error_pending.store(true, memory_order_release);
-    }
-
-    for (atomic<SlotState>& state : slot_states)
-    {
-        SlotState pending = SlotState::Pending;
-        state.compare_exchange_strong(pending, SlotState::Aborted,
-                                      memory_order_release, memory_order_relaxed);
-        state.notify_all();
-    }
-}
-
-void BatchPrefetchSession::rethrow_if_error()
-{
-    if (!error_pending.load(memory_order_acquire)) return;
-
-    exception_ptr e;
-    {
-        lock_guard<mutex> elock(error_mutex);
-        swap(e, worker_error);
-        error_pending.store(false, memory_order_release);
-    }
-    if (e) rethrow_exception(e);
+    if (direct) return direct;
+    unique_lock lock(ready_mutex);
+    published.wait(lock, [&] { return failure || ready[size_t(iteration)]; });
+    if (failure) rethrow_exception(failure);
+    return ready[size_t(iteration)];
 }
 
 }

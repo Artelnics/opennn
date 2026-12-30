@@ -279,6 +279,25 @@ TEST(StatisticsTest, Variance)
     EXPECT_NEAR(abs(variance(vector)), type(0.5), EPSILON);
 }
 
+TEST(StatisticsTest, BoxPlotUsesFiniteValuesWithoutChangingInput)
+{
+    VectorR data(9);
+    data << 5, QUIET_NAN, 1, POS_INFINITY, 3, 5, -POS_INFINITY, 9, 2;
+    const BoxPlot plot = box_plot(data);
+    EXPECT_EQ(plot.minimum, 1);
+    EXPECT_EQ(plot.first_quartile, 2);
+    EXPECT_EQ(plot.median, 4);
+    EXPECT_EQ(plot.third_quartile, 5);
+    EXPECT_EQ(plot.maximum, 9);
+    EXPECT_EQ(median(data), plot.median);
+    EXPECT_EQ(data(0), 5);
+    EXPECT_TRUE(isnan(data(1)));
+
+    data.setConstant(QUIET_NAN);
+    EXPECT_TRUE(quartiles(data).array().isNaN().all());
+    EXPECT_TRUE(isnan(box_plot(data).median));
+}
+
 TEST(StatisticsTest, Quartiles)
 {
     VectorR vector;

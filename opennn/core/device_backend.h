@@ -125,8 +125,26 @@ size_t available_memory();
 string gpu_info_string() noexcept;
 
 // Where tuned cuBLASLt plans persist for this card and library, or empty when
-// the cache is disabled, there is no CUDA device, or the build has no CUDA.
+// the cache has nowhere to go, there is no CUDA device, or the build has no CUDA.
 string lt_plan_cache_directory() noexcept;
+
+// The directory a tuning cache lives under: the value of the environment
+// variable when it is set, `leaf` below the temporary directory otherwise, and
+// empty when there is no temporary directory.
+filesystem::path tuning_cache_root(const char* variable, const char* leaf);
+
+#ifdef OPENNN_HAS_CUDA
+// The directory one tuning cache keeps its files in, below its root: named for
+// the card, its architecture and `libraries`, the versions of the loaded
+// libraries its choices depend on, since a cached choice is only promised to
+// mean the same thing to the library that made it, on the card that timed it.
+// Empty when the root is or the card cannot be queried.
+filesystem::path tuning_cache_directory(const char* variable, const char* leaf, string_view libraries);
+#endif
+
+// Writes a tuning cache file aside and renames it, so that a reader never sees
+// half a file; any failure leaves the file as it was.
+void write_tuning_cache_file(const filesystem::path& file, string_view bytes);
 bool cuda_allocation_growth_forbidden() noexcept;
 void set_cuda_allocation_growth_forbidden(bool forbidden) noexcept;
 void begin_cuda_shutdown() noexcept;
@@ -163,46 +181,6 @@ using GraphWorkspaceViews = std::array<GraphWorkspaceView, static_cast<size_t>(G
 #ifdef OPENNN_HAS_CUDA
 bool cuda_matmul_plan_creation_forbidden() noexcept;
 optional<void*> graph_workspace_override(GraphWorkspaceKind, Index minimum_bytes);
-
-// Whether a kernel choice may be timed now: not under stream capture, which
-// cannot take the event synchronize, nor while plan creation is frozen.
-bool variant_timing_allowed();
-
-// Times `variants` alternative kernels for one call against the library's own
-// path for it, every run writing the same output, and returns the index of the
-// fastest, or -1 when none serves or none beats the baseline. Each one's first
-// run is the warm-up, and the baseline's may tune its plan. The readings within
-// reach of the best are taken again in the reverse order and keep the better
-// one, so a clock drifting under the power limit cannot decide between them.
-// A variant must take at most `margin` of the baseline's time to be chosen.
-int fastest_variant(const function<void()>& run_baseline,
-                    const function<bool(int)>& run_variant, int variants,
-                    float margin = 1.0f);
-
-// A timed choice that outlives the process, stored by name beside the cuBLASLt
-// plans, whose directory names the card and the library versions. Empty when
-// that cache is off or the name was never stored.
-optional<int> remembered_choice(const string& name);
-void remember_choice(const string& name, int choice);
-
-// A choice timed once per key and kept. `untimed` serves until the key can be
-// timed and once `choices` holds 64 keys, so that a stream of odd batch sizes
-// cannot grow it. The lists are thread-local like the cuBLASLt plans: there is
-// one GPU thread.
-template<typename Key>
-int kept_choice(vector<pair<Key, int>>& choices, const Key& key, int untimed,
-                const function<int()>& time)
-{
-    for (const auto& [known, choice] : choices)
-        if (known == key) return choice;
-
-    constexpr size_t most_choices = 64;
-    if (choices.size() >= most_choices || !variant_timing_allowed()) return untimed;
-
-    const int choice = time();
-    choices.emplace_back(key, choice);
-    return choice;
-}
 #endif
 
 class CudaGraphWorkspaceScope
@@ -222,9 +200,19 @@ private:
     GraphWorkspaceViews owned_views;
 };
 
-int64_t conv_workspace_limit_bytes() noexcept;
+// The workspace a cuDNN convolution or batch-normalization plan may ask for,
+// read when the plan is first built. set_conv_workspace_cap() sets it for
+// every plan, 0 for no cap. While its mode is negative, the default, a plan
+// takes `automatic`, the cap of the propagation that runs its layer
+// (ForwardPropagation::get_conv_workspace_cap), and 256 MiB for a call
+// outside one, which passes 0.
+int64_t conv_workspace_limit_bytes(int64_t automatic = 0) noexcept;
 void    set_conv_workspace_cap(int64_t mode) noexcept;
-void    set_conv_workspace_auto_limit_bytes(int64_t) noexcept;
+
+// The cap of a propagation whose largest layer takes `largest_layer_bytes`:
+// those bytes, at most 256 MiB, which bounds a plan's scratch by the tensors
+// the pass already holds.
+int64_t conv_workspace_auto_limit_bytes(int64_t largest_layer_bytes) noexcept;
 
 bool conv_autotune_enabled() noexcept;
 void set_conv_autotune(bool enabled) noexcept;
@@ -240,6 +228,23 @@ void set_conv_autotune(bool enabled) noexcept;
 bool allow_tf32() noexcept;
 void set_allow_tf32(bool enabled) noexcept;
 void refresh_blas_math_mode();
+
+// Whether every kernel choice must be repeatable (OPENNN_DETERMINISTIC=1, off
+// by default). Nothing is timed: a cuDNN graph takes its heuristic's first plan
+// among the engines whose reductions cannot change between identical launches,
+// cuBLASLt its heuristic's first candidate, every other timed choice its
+// untimed default, and no verdict a tuner stored on disk is read. Timed
+// candidates overlap in time and round bf16 differently -- on Qwen3-4B's gate
+// projection at decode three bit patterns came out of one set of operands, and
+// 30% of processes under GPU contention picked another kernel -- so a greedy
+// decode could disagree with itself across runs. It costs 26% on that GEMM
+// (0.109 ms against 0.086), so it is for tests and CI gates, not for the
+// published numbers. The attention backward graph asks cuDNN for its
+// deterministic algorithm, whose workspace keeps the attention-score
+// gradients: about batch x heads x query x source x 2 bytes, with no cap. The
+// FlashAttention-2 backward that training takes where it applies adds its
+// query gradients atomically, so those can still differ between runs.
+bool deterministic_algorithms() noexcept;
 
 enum class BatchNormBackwardRung { Auto, StagedFp32, PlainNative, OwnKernel };
 enum class BatchNormForwardRung { Auto, CudnnGraph, OwnKernel };
@@ -407,6 +412,68 @@ void hold_stream(DeviceStream, unsigned long long nanoseconds);
 // lengthened until the start event is still pending once they are.
 optional<float> time_on_device(DeviceStream stream, const function<bool()>& launch, int runs,
                                const CudaEvent& start, const CudaEvent& stop);
+
+// Whether `stream` is being captured into a CUDA graph. A failed query counts
+// as capturing, with its error cleared: the legacy stream answers with an
+// error rather than a status while a capture is live in the same thread.
+bool stream_capturing(DeviceStream stream);
+
+// Whether a kernel choice may be timed now: not in deterministic mode, not
+// under a capture of the compute stream, which cannot take the event
+// synchronize, and not while plan creation is frozen.
+bool variant_timing_allowed();
+
+// Times `variants` alternative kernels for one call against the library's own
+// path for it, every run writing the same output, and returns the index of the
+// fastest, or -1 when none serves or none beats the baseline. Each one's first
+// run is the warm-up, and the baseline's may tune its plan. The readings within
+// reach of the best are taken again in the reverse order and keep the better
+// one, so a clock drifting under the power limit cannot decide between them.
+// A variant must take at most `margin` of the baseline's time to be chosen.
+// `milliseconds`, when given, receives the time of one call of each variant
+// and then of the baseline, infinite for one that did not run.
+int fastest_variant(const function<void()>& run_baseline,
+                    const function<bool(int)>& run_variant, int variants,
+                    float margin = 1.0f, vector<float>* milliseconds = nullptr);
+
+// One debug line for a kernel choice, written once when a selector makes it:
+//   kernel choice: <site> | <problem> | <winner>
+//   kernel choice: <site> | <problem> | <winner> | <ms0> <ms1> ... <msN> ms
+// The site names the selector, the problem its shape, types and flags, and
+// the winner the kernel that runs. Each time is the time of one call with
+// four significant digits, "inf" for a candidate that did not run; the call
+// site says in what order they come. A '|' inside a field becomes '/', so
+// the fields split on it. Nothing below the debug level.
+void log_kernel_choice(string_view site, string_view problem, string_view winner,
+                       span<const float> milliseconds = {});
+
+// A timed choice that outlives the process, stored by name beside the cuBLASLt
+// plans, whose directory names the card and the library versions. Empty when
+// that cache has nowhere to go or the name was never stored; in deterministic
+// mode nothing is read or stored, since a stored verdict was timed.
+optional<int> remembered_choice(const string& name);
+void remember_choice(const string& name, int choice);
+
+// A choice timed once per key and kept. `untimed` serves while the key cannot
+// be timed (variant_timing_allowed()), which in deterministic mode is always,
+// and once `choices` holds 64 keys, so that a stream of odd batch sizes cannot
+// grow it. The caller keeps the list, thread-local or in the object it serves,
+// unguarded: there is one GPU thread. `time` is a callable returning the
+// choice, taken by type so that the calls that find their key construct no
+// std::function, which may allocate for a lambda with many captures.
+template<typename Key, typename Time>
+int kept_choice(vector<pair<Key, int>>& choices, const Key& key, int untimed, Time&& time)
+{
+    for (const auto& [known, choice] : choices)
+        if (known == key) return choice;
+
+    constexpr size_t most_choices = 64;
+    if (choices.size() >= most_choices || !variant_timing_allowed()) return untimed;
+
+    const int choice = time();
+    choices.emplace_back(key, choice);
+    return choice;
+}
 #endif
 
 struct GraphExecDeleter { void operator()(DeviceGraphExec) const noexcept; };
@@ -432,6 +499,14 @@ private:
 #endif
 };
 
+// Recording does not execute the graph. The caller decides when to launch it.
+void capture_graph(GraphExecHandle& exec, DeviceStream stream, const auto& operation)
+{
+    StreamCapture capture(stream);
+    operation();
+    capture.end(exec);
+}
+
 void launch_graph(const GraphExecHandle&, DeviceStream);
 
 constexpr int MAX_LANES = 4;
@@ -446,7 +521,6 @@ DeviceStream get_transfer_stream();
 BlasHandle get_cublas_handle();
 BlasLtHandle get_cublas_lt_handle();
 DnnHandle get_cudnn_handle();
-DnnOpTensorDescriptor get_op_tensor_add_descriptor();
 
 }
 
@@ -504,7 +578,6 @@ void gemm_strided_batched_cuda(BlasOperation transa, BlasOperation transb,
                                void*, DeviceDataType Ctype, int, long long stride_c,
                                int,
                                float alpha = 1.0f, float beta = 0.0f);
-#endif
 
 // D_i = A_i * B + bias_i for i < batch_count, column-major without transposes:
 // products that read the same B, launched once. Strides count elements, and A,
@@ -517,5 +590,6 @@ bool gemm_strided_batched_bias_cuda(int m, int n, int k,
                                     void* D, long long stride_d,
                                     const void* bias, long long stride_bias,
                                     DeviceDataType type, int batch_count);
+#endif
 
 }

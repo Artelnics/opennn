@@ -81,6 +81,11 @@ TEST(NormalizedSquaredErrorTest, SetNormalizationCoefficientFromTrainingTargets)
     loss.set_normalization_coefficient();
 
     EXPECT_NEAR(calculate_numerical_error(loss), 1.2f, 1.0e-6f);
+
+    // Reusing the loss for a new split refreshes both the variance and sample count.
+    dataset.set_sample_role(3, SampleRole::Validation);
+    loss.set_normalization_coefficient();
+    EXPECT_NEAR(calculate_numerical_error(loss), 1.0f, 1.0e-6f);
 }
 
 TEST(NormalizedSquaredErrorTest, NormalizationUsesTheSameScaledTargetsAsTheLoss)
@@ -141,7 +146,7 @@ TEST(NormalizedSquaredErrorTest, MiniBatchErrorMeanMatchesFullBatch)
         ForwardPropagation forward_propagation(count, &network);
         network.forward_propagate(batch.get_inputs(), forward_propagation);
 
-        return loss.calculate_error(batch, forward_propagation).error;
+        return loss.evaluate(batch, forward_propagation).error;
     };
 
     const float full_batch_error = error_over(training_indices);

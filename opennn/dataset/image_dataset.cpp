@@ -384,9 +384,8 @@ void ImageDataset::from_JSON(const Json& data_set_document)
     parsed_policy.vertical_translation_minimum = read_json_float(data_source_element, "RandomVerticalTranslationMinimum");
     parsed_policy.vertical_translation_maximum = read_json_float(data_source_element, "RandomVerticalTranslationMaximum");
     parsed_policy.factor = read_json_index(data_source_element, "AugmentationFactor", 1);
-    parsed_policy.enabled = data_source_element->has("RandomAugmentation")
-                          ? read_json_bool(data_source_element, "RandomAugmentation")
-                          : has_configured_augmentation(parsed_policy);
+    parsed_policy.enabled = read_json_bool(data_source_element, "RandomAugmentation",
+                                           has_configured_augmentation(parsed_policy));
     set_augmentation_policy(parsed_policy);
 
     set_data_path(read_json_string(data_source_element, "Path"));
@@ -406,9 +405,7 @@ void ImageDataset::from_JSON(const Json& data_set_document)
         set_shape(VariableRole::Input, requested_input_shape);
 
     set_codification(read_json_string(data_source_element, "Codification"));
-    set_storage_mode(data_source_element->has("StorageMode")
-                   ? read_json_string(data_source_element, "StorageMode")
-                   : "BinaryFile");
+    set_storage_mode(read_json_string(data_source_element, "StorageMode", "BinaryFile"));
 
     const auto restore_without_samples = [this, image_dataset_element]()
     {
@@ -424,9 +421,7 @@ void ImageDataset::from_JSON(const Json& data_set_document)
         if (const vector<Variable> targets = get_variables(VariableRole::Target); !targets.empty())
             classes_number = uint32_t(targets.front().get_categories_number());
 
-        pixel_number = 1;
-        for (size_t axis = 0; axis < 3; ++axis)
-            pixel_number *= uint64_t(input_shape[axis]);
+        pixel_number = uint64_t(input_shape.size());
     };
 
     const bool images_missing = requested_input_shape.get_rank() == 3
@@ -521,8 +516,6 @@ void ImageDataset::read_images()
 
     const Index samples_number = paths.size();
 
-    throw_if(samples_number == 0, "No images in folder.");
-
     const Tensor3 first_image = load_image(paths[0]);
 
     Index height = first_image.dimension(0);
@@ -554,26 +547,17 @@ void ImageDataset::read_images()
     pixel_number = uint64_t(pixels_number);
     classes_number = uint32_t(folders_number);
 
-    variables.assign(2, Variable());
-
-    Variable& image_variable = variables[0];
-    image_variable.name = "image";
-    image_variable.type = VariableType::Numeric;
-    image_variable.role = VariableRole::Input;
-    image_variable.features = pixels_number;
-
     vector<string> categories(folders_number);
     ranges::transform(directory_path, categories.begin(),
                       [](const filesystem::path& p) { return p.filename().string(); });
 
     const bool binary_target = (targets_number == 1);
 
-    Variable& target_variable = variables[1];
-    target_variable.name = binary_target ? categories[0] + "_" + categories[1] : "Class";
-    target_variable.role = VariableRole::Target;
-    target_variable.type = binary_target ? VariableType::Binary : VariableType::Categorical;
-    target_variable.set_categories(categories);
-    target_variable.scaler = ScalerMethod::None;
+    variables = {{"image", "Input"},
+                 {binary_target ? categories[0] + "_" + categories[1] : "Class", "Target",
+                  binary_target ? VariableType::Binary : VariableType::Categorical, "None"}};
+    variables[0].features = pixels_number;
+    variables[1].categories = std::move(categories);
 
     sample_labels = std::move(labels);
 
@@ -686,13 +670,20 @@ optional<ImageTransformBatch> ImageDataset::get_gpu_image_transform(Index sample
     return transform;
 }
 
+void ImageDataset::read_image_record(Index sample, uint8_t* destination) const
+{
+    throw_if(sample < 0 || sample >= ssize(sample_labels),
+             "ImageDataset input sample index is out of range.");
+    cache_reader.read_at(span(destination, size_t(pixel_number)), uint64_t(sample) * pixel_number);
+}
+
 void ImageDataset::fill_augmented_batch(Batch& batch, const vector<Index>& sample_indices,
                                         const FeatureSelection& features) const
 {
     throw_if(ssize(sample_indices) != batch.batch_size,
              "fill_batch sample count does not match the batch size.");
     const AugmentedSamples samples = resolve_augmented_samples(sample_indices);
-    const vector<ImageAffineTransform> transforms = sample_augmentation_transforms(samples);
+    const uint64_t seed = get_augmentation_seed();
     const auto transform = *get_gpu_image_transform(batch.batch_size);
     const auto parameters = batch.prepare_image_transform(transform);
     if (!input_channels.empty())
@@ -700,18 +691,18 @@ void ImageDataset::fill_augmented_batch(Batch& batch, const vector<Index>& sampl
     for (Index i = 0; i < batch.batch_size; ++i)
     {
         auto& affine = parameters[size_t(i)].affine;
-        affine = transforms[size_t(i)];
+        const Index source = samples.sources[size_t(i)];
+        affine = sample_image_transform(seed, source, samples.copies[size_t(i)], augmentation_policy);
         affine.shift_x = clamp(affine.shift_x, -transform.width, transform.width);
         affine.shift_y = clamp(affine.shift_y, -transform.height, transform.height);
         if (!transform.float_input)
-            cache_reader.read_at(span(batch.input.host.as<uint8_t>() + size_t(i) * pixel_number,
-                                      size_t(pixel_number)), uint64_t(samples.sources[size_t(i)]) * pixel_number);
+            read_image_record(source, batch.input.host.as<uint8_t>() + size_t(i) * pixel_number);
     }
     if (transform.float_input)
         fill_tensor_data(data, samples.sources, features.inputs,
                           span(batch.input.host.as<float>(), size_t(batch.batch_size * input_shape.size())),
-                          classify_column_contiguity(features.inputs));
-    fill_targets(sample_indices, features.targets, batch.target.host.as<float>(), FillMode::Training);
+                          batch.input.column_contiguity);
+    encode_targets(samples.sources, ssize(features.targets), batch.target.host.as<float>());
 }
 
 void ImageDataset::fill_batch(Batch& batch,
@@ -743,14 +734,8 @@ void ImageDataset::fill_batch(Batch& batch,
         packed.scale[c] = channel.scale;
         packed.offset[c] = channel.offset;
     }
-    for (Index i = 0; i < batch.batch_size; ++i)
-    {
-        const Index index = sample_indices[size_t(i)];
-        throw_if(index < 0 || index >= ssize(sample_labels),
-                 "ImageDataset input sample index is out of range.");
-        cache_reader.read_at(span(batch.input.host.as<uint8_t>() + size_t(i) * pixel_number,
-                                  size_t(pixel_number)), uint64_t(index) * pixel_number);
-    }
+    for (size_t i = 0; i < sample_indices.size(); ++i)
+        read_image_record(sample_indices[i], batch.input.host.as<uint8_t>() + i * pixel_number);
     fill_targets(sample_indices, features.targets, batch.target.host.as<float>(), mode);
 }
 
@@ -771,12 +756,11 @@ void ImageDataset::fill_inputs(const vector<Index>& sample_indices,
     const bool apply_augmentation = mode == FillMode::Training && augmentation_policy.enabled;
     const AugmentedSamples samples = apply_augmentation
         ? resolve_augmented_samples(sample_indices)
-        : AugmentedSamples{sample_indices, {}};
+        : AugmentedSamples{};
+    const auto& sources = apply_augmentation ? samples.sources : sample_indices;
 
     const auto scale_sample = [&](float* sample)
     {
-        if (!apply_scaling) return;
-
         if (input_channels.empty())
         {
             Map<Array<float, Dynamic, 1>>(sample, pixels_per_image) *= 1.0f / 255.0f;
@@ -795,7 +779,17 @@ void ImageDataset::fill_inputs(const vector<Index>& sample_indices,
         }
     };
 
-    const bool scale_in_fill = !apply_augmentation && storage_mode != StorageMode::Matrix;
+    if (storage_mode == StorageMode::Matrix && !apply_augmentation)
+    {
+        fill_tensor_data(data, sources, input_indices, input_span, column_contiguity);
+        if (!apply_scaling) return;
+
+        #pragma omp parallel for schedule(static)
+        for (Index i = 0; i < batch_size; ++i)
+            scale_sample(input_data + i * pixels_per_image);
+        return;
+    }
+
     const vector<ImageAffineTransform> transforms = apply_augmentation
         ? sample_augmentation_transforms(samples)
         : vector<ImageAffineTransform>();
@@ -809,15 +803,14 @@ void ImageDataset::fill_inputs(const vector<Index>& sample_indices,
             transform_image(source, destination, input_shape[0], input_shape[1], channels, transforms[size_t(i)]);
         else
             copy_n(source, pixels_per_image, destination);
+        if (apply_scaling) scale_sample(destination);
     };
 
-    if (storage_mode == StorageMode::Matrix && !apply_augmentation)
-        fill_tensor_data(data, samples.sources, input_indices, input_span, column_contiguity);
-    else if (storage_mode == StorageMode::Matrix)
+    if (storage_mode == StorageMode::Matrix)
     {
         #pragma omp parallel for schedule(static)
         for (Index i = 0; i < batch_size; ++i)
-            place_sample(&data(samples.sources[size_t(i)], 0), i);
+            place_sample(&data(sources[size_t(i)], 0), i);
     }
     else
     {
@@ -834,17 +827,8 @@ void ImageDataset::fill_inputs(const vector<Index>& sample_indices,
             {
                 try
                 {
-                    const Index sample_index = samples.sources[size_t(i)];
-                    throw_if(sample_index < 0 || sample_index >= ssize(sample_labels),
-                             "ImageDataset input sample index is out of range.");
-
-                    const uint64_t off = uint64_t(sample_index) * pixel_number;
-                    cache_reader.read_at(span(buffer), off);
-
+                    read_image_record(sources[size_t(i)], buffer.data());
                     place_sample(buffer.data(), i);
-
-                    if (scale_in_fill)
-                        scale_sample(input_data + i * pixels_per_image);
                 }
                 catch (const exception& e)
                 {
@@ -854,15 +838,7 @@ void ImageDataset::fill_inputs(const vector<Index>& sample_indices,
             }
         }
 
-        throw_if(!omp_error.empty(),
-                 omp_error);
-    }
-
-    if (!scale_in_fill)
-    {
-        #pragma omp parallel for schedule(static)
-        for (Index i = 0; i < batch_size; ++i)
-            scale_sample(input_data + i * pixels_per_image);
+        throw_if(!omp_error.empty(), omp_error);
     }
 }
 
@@ -872,16 +848,17 @@ void ImageDataset::fill_targets(const vector<Index>& sample_indices,
                                 FillMode mode,
                                 ColumnContiguity) const
 {
-    const Index batch_size = ssize(sample_indices);
-    const Index targets_number = ssize(target_indices);
-
-    if (targets_number == 0) return;
-
     // Augmented copies share the label of their source image.
-    const vector<Index> sources = mode == FillMode::Training && augmentation_policy.enabled
-        ? resolve_augmented_samples(sample_indices).sources
-        : sample_indices;
+    if (target_indices.empty()) return;
+    if (mode == FillMode::Training && augmentation_policy.enabled)
+        return encode_targets(resolve_augmented_samples(sample_indices).sources, ssize(target_indices), target_data);
+    encode_targets(sample_indices, ssize(target_indices), target_data);
+}
 
+void ImageDataset::encode_targets(span<const Index> sources, Index targets_number, float* target_data) const
+{
+    if (targets_number == 0) return;
+    const Index batch_size = ssize(sources);
     for (const Index sample_index : sources)
         throw_if(sample_index < 0 || sample_index >= ssize(sample_labels),
                  "ImageDataset target sample index is out of range.");

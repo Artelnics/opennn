@@ -2,10 +2,12 @@
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
 #include "tests/common/pch.h"
+#include "tests/common/device_test_helpers.h"
 #include "tests/common/numerical_derivatives.h"
 
 #include <cmath>
 
+#include "opennn/core/json.h"
 #include "opennn/core/tensor_types.h"
 #include "opennn/core/tensor_operations.h"
 #include "opennn/core/configuration.h"
@@ -15,7 +17,6 @@
 #include "opennn/network/layers/flatten_layer.h"
 #include "opennn/network/layers/activation_layer.h"
 #include "opennn/network/layers/convolutional_layer.h"
-#include "opennn/network/operators/activation_operator.h"
 #include "opennn/network/network.h"
 #include "opennn/training/loss.h"
 
@@ -58,6 +59,21 @@ TEST(ActivationsTest, GeneralConstructor)
     EXPECT_EQ(activation_layer.get_output_shape(), input_shape);
     EXPECT_EQ(activation_layer.get_label(), "act");
     EXPECT_EQ(activation_layer.get_output_activation(), ActivationFunction::Tanh);
+}
+
+TEST(ActivationsTest, RestoresLegacyActivationAndWritesCanonicalName)
+{
+    Json document = Json::make_object();
+    Activation(Shape{3}, "ReLU", "act").to_JSON(document);
+    document["Activation"].set("Activation", "HyperbolicTangent");
+
+    Activation layer;
+    layer.from_JSON(document);
+    EXPECT_EQ(layer.get_output_activation(), ActivationFunction::Tanh);
+
+    Json saved = Json::make_object();
+    layer.to_JSON(saved);
+    EXPECT_EQ(saved.at("Activation").at("Activation").as_string(), "Tanh");
 }
 
 TEST(ActivationsTest, ForwardPropagateReLU)
@@ -395,7 +411,7 @@ TEST(ActivationsTest, GeluTanhBackwardMatchesFiniteDifference)
 
 TEST(ActivationsTest, GeluTanhFromString)
 {
-    EXPECT_EQ(ActivationFunction::GELUTanh, ActivationOperator::from_string("GELUTanh"));
+    EXPECT_EQ(ActivationFunction::GELUTanh, activation_function_from_string("GELUTanh"));
 }
 
 TEST(ActivationsTest, GeluActivationLayerForward)
@@ -549,18 +565,18 @@ TEST(ActivationsTest, SiluBackwardMatchesFiniteDifference)
 
 TEST(ActivationsTest, SiluFromString)
 {
-    EXPECT_EQ(ActivationFunction::SiLU, ActivationOperator::from_string("SiLU"));
+    EXPECT_EQ(ActivationFunction::SiLU, activation_function_from_string("SiLU"));
 }
 
 // SELU is not implemented: a file that names it must fail to load instead of
 // silently running ReLU, which the old alias did. The exact legacy aliases stay.
 TEST(ActivationsTest, LegacyNamesLoadOnlyWhenTheyAreExactAliases)
 {
-    EXPECT_EQ(ActivationFunction::Identity, ActivationOperator::from_string("Linear"));
-    EXPECT_EQ(ActivationFunction::Sigmoid, ActivationOperator::from_string("Logistic"));
-    EXPECT_EQ(ActivationFunction::Tanh, ActivationOperator::from_string("HyperbolicTangent"));
-    EXPECT_EQ(ActivationFunction::ReLU, ActivationOperator::from_string("RectifiedLinear"));
-    EXPECT_ANY_THROW(ActivationOperator::from_string("ScaledExponentialLinear"));
+    EXPECT_EQ(ActivationFunction::Identity, activation_function_from_string("Linear"));
+    EXPECT_EQ(ActivationFunction::Sigmoid, activation_function_from_string("Logistic"));
+    EXPECT_EQ(ActivationFunction::Tanh, activation_function_from_string("HyperbolicTangent"));
+    EXPECT_EQ(ActivationFunction::ReLU, activation_function_from_string("RectifiedLinear"));
+    EXPECT_ANY_THROW(activation_function_from_string("ScaledExponentialLinear"));
 }
 
 TEST(ActivationsTest, SiluActivationLayerForward)
@@ -639,7 +655,137 @@ TEST(ActivationsTest, SiluDenseFusedGradientCheck)
     EXPECT_LT((gradient - numerical_gradient).array().abs().maxCoeff(), type(5.0e-3));
 }
 
+TEST(ActivationsTest, OutOfPlaceBackwardMatchesInPlaceAndKeepsOutputDelta)
+{
+    const VectorR outputs = (VectorR(6) << -1.5f, -0.25f, 0.0f, 0.3f, 0.75f, 2.0f).finished();
+    const VectorR output_delta = (VectorR(6) << 0.5f, -1.0f, 2.0f, 0.25f, -0.75f, 1.5f).finished();
+
+    for (ActivationFunction function : {
+             ActivationFunction::Identity, ActivationFunction::Sigmoid, ActivationFunction::Tanh,
+             ActivationFunction::ReLU, ActivationFunction::LeakyReLU, ActivationFunction::GELU,
+             ActivationFunction::SiLU})
+    {
+        SCOPED_TRACE(int(function));
+
+        VectorR in_place = output_delta;
+        TensorView in_place_view(in_place.data(), {6});
+        activation_backward(TensorView(const_cast<float*>(outputs.data()), {6}), in_place_view, function);
+
+        VectorR kept = output_delta;
+        VectorR input_delta = VectorR::Constant(6, 37.0f);
+        TensorView input_delta_view(input_delta.data(), {6});
+        activation_backward(TensorView(const_cast<float*>(outputs.data()), {6}),
+                            TensorView(kept.data(), {6}), input_delta_view, function);
+
+        EXPECT_EQ(kept, output_delta);
+        for (Index i = 0; i < 6; ++i)
+            EXPECT_FLOAT_EQ(input_delta(i), in_place(i));
+    }
+}
+
+// Only an output Softmax receives its delta with respect to the logits from
+// the loss; a hidden one must apply its Jacobian, as an Activation layer or
+// fused into a Dense.
+static void expect_hidden_softmax_gradient(bool fused_into_dense)
+{
+    Configuration::instance().set(Device::CPU, Type::FP32);
+
+    const Index samples_number = 6;
+    const Index inputs_number = 4;
+    const Index hidden_number = 5;
+    const Index targets_number = 3;
+
+    TabularDataset dataset(samples_number, {inputs_number}, {targets_number});
+    dataset.set_data_random();
+    dataset.set_sample_roles("Training");
+
+    Network network;
+    network.add_layer(make_unique<opennn::Dense>(Shape{inputs_number}, Shape{hidden_number},
+                                                 fused_into_dense ? "Softmax" : "Identity"));
+    if (!fused_into_dense)
+        network.add_layer(make_unique<Activation>(Shape{hidden_number}, "Softmax"));
+    network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{targets_number}, "Identity"));
+    network.compile();
+    network.set_parameters_random();
+
+    Loss loss(&network, &dataset);
+    loss.set_error(Loss::Error::MeanSquaredError);
+
+    const VectorR gradient = calculate_gradient(loss);
+    const VectorR numerical_gradient = calculate_numerical_gradient(loss);
+
+    EXPECT_LT((gradient - numerical_gradient).array().abs().maxCoeff(), type(1.0e-3));
+}
+
+TEST(ActivationsTest, HiddenSoftmaxLayerGradientMatchesNumerical)
+{
+    expect_hidden_softmax_gradient(false);
+}
+
+TEST(ActivationsTest, HiddenSoftmaxDenseGradientMatchesNumerical)
+{
+    expect_hidden_softmax_gradient(true);
+}
+
+TEST(ActivationsTest, SoftmaxBackwardUsesLastAxisAndPreservesSource)
+{
+    vector<float> probabilities{0.25f, 0.75f, 0.5f, 0.5f}, incoming{2, -2, 1, 3}, target(5, 37);
+    TensorView y(probabilities.data(), {1, 2, 2}), dy(incoming.data(), {1, 2, 2});
+    TensorView dx(target.data() + 1, {1, 2, 2});
+
+    EXPECT_THROW(activation_backward({}, dy, dx, ActivationFunction::Softmax), runtime_error);
+    activation_backward(y, dy, dx, ActivationFunction::Softmax);
+    EXPECT_EQ(incoming, (vector<float>{2, -2, 1, 3}));
+    EXPECT_EQ(target, (vector<float>{37, 0.75f, -0.75f, -0.5f, 0.5f}));
+
+    activation_backward(y, dy, ActivationFunction::Softmax);
+    EXPECT_EQ(incoming, (vector<float>{0.75f, -0.75f, -0.5f, 0.5f}));
+}
+
+TEST(ActivationsTest, ScaledSoftmaxBackwardAcceptsFlattenedRows)
+{
+    vector<float> probabilities{0.25f, 0.75f, 0.5f, 0.5f}, incoming{2, -2, 1, 3};
+    TensorView y(probabilities.data(), {1, 2, 2}), delta(incoming.data(), {2, 2});
+    softmax_backward(y, delta, 0.5f);
+    EXPECT_EQ(incoming, (vector<float>{0.375f, -0.375f, -0.25f, 0.25f}));
+}
+
 #ifdef OPENNN_HAS_CUDA
+TEST(ActivationsTest, CudaSoftmaxBackwardUsesLastAxisAndPreservesSource)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+
+    const vector<float> incoming{2, -2, 1, 3}, expected{0.75f, -0.75f, -0.5f, 0.5f};
+    for (Type precision : {Type::FP32, Type::BF16})
+    {
+        if (precision == Type::BF16 && device::cuda_compute_capability() < 80) continue;
+
+        opennn_test::DeviceBlock probabilities(vector<float>{0.25f, 0.75f, 0.5f, 0.5f}, precision);
+        opennn_test::DeviceBlock source(incoming, precision), target(4, precision, 37);
+        auto y = probabilities.view({1, 2, 2}), dy = source.view({1, 2, 2}), dx = target.view({1, 2, 2});
+        activation_backward(y, dy, dx, ActivationFunction::Softmax);
+        EXPECT_EQ(source.download(), incoming);
+        EXPECT_EQ(target.download(), expected);
+
+        activation_backward(y, dy, ActivationFunction::Softmax);
+        EXPECT_EQ(source.download(), expected);
+    }
+}
+
+TEST(ActivationsTest, CudaOutOfPlaceRequiresMatchingShapesAndStorage)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+
+    Buffer storage(Device::CUDA);
+    storage.ensure<float>(8);
+    TensorView input(storage.as<float>(), {2, 2}, Type::FP32, Device::CUDA);
+    TensorView output(storage.as<float>() + 4, {1, 4}, Type::FP32, Device::CUDA);
+    EXPECT_THROW(activation_forward(input, output, ActivationFunction::Tanh), runtime_error);
+
+    TensorView missing(nullptr, {1, 4}, Type::FP32, Device::CUDA);
+    EXPECT_THROW(activation_forward(missing, output, ActivationFunction::Tanh), runtime_error);
+}
+
 TEST(ActivationsTest, CudaVectorAndScalarPathsMatchCpuAcrossPrecisions)
 {
     if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
@@ -708,11 +854,19 @@ TEST(ActivationsTest, CudaVectorAndScalarPathsMatchCpuAcrossPrecisions)
             TensorView cpu_delta_view(cpu_delta.data() + offset, {count});
             TensorView gpu_saved((needs_input ? saved : values).as<T>() + offset,
                                  {count}, precision, Device::CUDA);
+            Buffer separate = upload(vector<T>(size_t(total), T(37.0f)));
+            TensorView gpu_separate(separate.as<T>() + offset, {count}, precision, Device::CUDA);
+            activation_backward(gpu_saved, gpu_gradients, gpu_separate, function);
+
             activation_backward(cpu_saved_view, cpu_delta_view, function);
             activation_backward(gpu_saved, gpu_gradients, function);
             const vector<T> actual_delta = download(gradients);
+            const vector<T> separate_delta = download(separate);
             for (Index i = 0; i < total; ++i)
+            {
                 EXPECT_NEAR(float(actual_delta[size_t(i)]), cpu_delta(i), tolerance);
+                EXPECT_NEAR(float(separate_delta[size_t(i)]), float(actual_delta[size_t(i)]), tolerance);
+            }
         }
     });
 }

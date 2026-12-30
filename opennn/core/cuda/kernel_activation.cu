@@ -5,133 +5,145 @@
 #include "opennn/core/cuda/kernel_activation.cuh"
 #include <curand_kernel.h>
 
-__device__ __forceinline__ float opennn_activation_grad(float y, float d, int function)
+// The kernels below visit n_vec vectors of VEC elements, then the n - n_vec * VEC
+// left over one at a time: `at<VEC>` and `at<1>` of the same body.
+template<typename T, int VEC>
+__device__ static __forceinline__ void swiglu_forward_at(const Index i, const T* __restrict__ gate,
+                                                         const T* __restrict__ up, T* __restrict__ out)
 {
-    if (function == activation_sigmoid)    return d * y * (1.0f - y);
-    if (function == activation_tanh)       return d * (1.0f - y * y);
-    if (function == activation_relu)       return y > 0.0f ? d : 0.0f;
-    if (function == activation_leaky_relu) return y >= 0.0f ? d : leaky_relu_slope * d;
-    if (function == activation_gelu)
-    {
-        const float cdf = 0.5f * (1.0f + erff(y * 0.70710678118654752440f));
-        const float pdf = 0.39894228040143267794f * expf(-0.5f * y * y);
-        return d * (cdf + y * pdf);
-    }
-    if (function == activation_gelu_tanh)
-    {
-        constexpr float sqrt_2_over_pi = 0.7978845608028654f;
-        const float y2 = y * y;
-        const float u = sqrt_2_over_pi * (y + 0.044715f * y * y2);
-        const float t = tanhf(u);
-        const float du = sqrt_2_over_pi * (1.0f + 3.0f * 0.044715f * y2);
-        return d * (0.5f * (1.0f + t) + 0.5f * y * (1.0f - t * t) * du);
-    }
-    if (function == activation_silu)
-    {
-        const float s = sigmoid_f(y);
-        return d * s * (1.0f + y * (1.0f - s));
-    }
-    return d;
+    float g[VEC], u[VEC];
+    VecIO<T, VEC>::load_float(gate + i, g);
+    VecIO<T, VEC>::load_float(up + i, u);
+
+    #pragma unroll
+    for (int k = 0; k < VEC; ++k) g[k] = opennn::silu_value(g[k]) * u[k];
+
+    VecIO<T, VEC>::store_float(out + i, g);
 }
 
-template<typename T>
-__global__ void swiglu_forward_kernel(const int n, const T* __restrict__ gate, const T* __restrict__ up, T* __restrict__ out)
-{
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-
-    const float g = static_cast<float>(gate[i]);
-    out[i] = static_cast<T>(opennn_activation_value(g, activation_silu) * static_cast<float>(up[i]));
-}
-
-template<typename T>
-__global__ void swiglu_backward_kernel(const int n, const T* __restrict__ dout, const T* __restrict__ gate, const T* __restrict__ up, T* __restrict__ dgate, T* __restrict__ dup)
-{
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-
-    const float d = static_cast<float>(dout[i]);
-    const float g = static_cast<float>(gate[i]);
-
-    if (dup)   dup[i]   = static_cast<T>(d * opennn_activation_value(g, activation_silu));
-    if (dgate) dgate[i] = static_cast<T>(opennn_activation_grad(g, d * static_cast<float>(up[i]), activation_silu));
-}
-
-template<typename T>
-void swiglu_forward_cuda(const int n, const T* gate, const T* up, T* out)
-{
-    launch_elementwise(n, swiglu_forward_kernel<T>, gate, up, out);
-}
-
-template<typename T>
-void swiglu_backward_cuda(const int n, const T* dout, const T* gate, const T* up, T* dgate, T* dup)
-{
-    launch_elementwise(n, swiglu_backward_kernel<T>, dout, gate, up, dgate, dup);
-}
-
-template<typename T, int VEC, bool Backward>
-__global__ void activation_kernel(const int n_vec, const int n,
-                                  const T* __restrict__ outputs,
-                                  T* __restrict__ data, const int function)
+template<typename T, int VEC>
+__global__ void swiglu_forward_kernel(const int n_vec, const int n, const T* __restrict__ gate,
+                                      const T* __restrict__ up, T* __restrict__ out)
 {
     const Index tid = Index(blockIdx.x) * blockDim.x + threadIdx.x;
     const Index stride = Index(blockDim.x) * gridDim.x;
 
-    for (Index i = tid; i < n_vec; i += stride)
+    for (Index i = tid; i < n_vec; i += stride) swiglu_forward_at<T, VEC>(i * VEC, gate, up, out);
+    for (Index i = Index(n_vec) * VEC + tid; i < n; i += stride) swiglu_forward_at<T, 1>(i, gate, up, out);
+}
+
+template<typename T, int VEC>
+__device__ static __forceinline__ void swiglu_backward_at(const Index i, const T* __restrict__ dout,
+                                                          const T* __restrict__ gate, const T* __restrict__ up,
+                                                          T* __restrict__ dgate, T* __restrict__ dup)
+{
+    float d[VEC], g[VEC], u[VEC];
+    VecIO<T, VEC>::load_float(dout + i, d);
+    VecIO<T, VEC>::load_float(gate + i, g);
+    VecIO<T, VEC>::load_float(up + i, u);
+
+    #pragma unroll
+    for (int k = 0; k < VEC; ++k)
     {
-        float y[VEC], v[VEC];
-        if constexpr (Backward) VecIO<T, VEC>::load_float(outputs + i * VEC, y);
-        VecIO<T, VEC>::load_float((Backward || !outputs ? data : outputs) + i * VEC, v);
-
-        #pragma unroll
-        for (int k = 0; k < VEC; ++k)
-        {
-            if constexpr (Backward) v[k] = opennn_activation_grad(y[k], v[k], function);
-            else                    v[k] = opennn_activation_value(v[k], function);
-        }
-
-        VecIO<T, VEC>::store_float(data + i * VEC, v);
+        const float d_up = d[k] * u[k];
+        u[k] = d[k] * opennn::silu_value(g[k]);
+        g[k] = opennn::silu_gradient(g[k], d_up);
     }
 
-    for (Index i = Index(n_vec) * VEC + tid; i < n; i += stride)
-    {
-        if constexpr (Backward)
-            data[i] = static_cast<T>(opennn_activation_grad(static_cast<float>(outputs[i]),
-                                                           static_cast<float>(data[i]), function));
-        else
-            data[i] = static_cast<T>(opennn_activation_value(static_cast<float>(outputs ? outputs[i] : data[i]), function));
-    }
+    VecIO<T, VEC>::store_float(dup + i, u);
+    VecIO<T, VEC>::store_float(dgate + i, g);
+}
+
+template<typename T, int VEC>
+__global__ void swiglu_backward_kernel(const int n_vec, const int n, const T* __restrict__ dout,
+                                       const T* __restrict__ gate, const T* __restrict__ up,
+                                       T* __restrict__ dgate, T* __restrict__ dup)
+{
+    const Index tid = Index(blockIdx.x) * blockDim.x + threadIdx.x;
+    const Index stride = Index(blockDim.x) * gridDim.x;
+
+    for (Index i = tid; i < n_vec; i += stride) swiglu_backward_at<T, VEC>(i * VEC, dout, gate, up, dgate, dup);
+    for (Index i = Index(n_vec) * VEC + tid; i < n; i += stride) swiglu_backward_at<T, 1>(i, dout, gate, up, dgate, dup);
 }
 
 template<typename T>
-void activation_forward_cuda(const Index n, T* data, const int function)
+void swiglu_forward_cuda(const Index n, const T* gate, const T* up, T* out)
 {
-    launch_vec_on<vec16<T>>(opennn::device::get_compute_stream(), n,
-                            are_aligned<16>(data),
-                            activation_kernel<T, vec16<T>, false>, nullptr, data, function);
+    launch_vec_on<vec16<T>>(opennn::device::get_compute_stream(), n, are_aligned<16>(gate, up, out),
+                            swiglu_forward_kernel<T, vec16<T>>, gate, up, out);
 }
 
-// In forward, a non-null `outputs` is the source and `data` the destination.
+template<typename T>
+void swiglu_backward_cuda(const Index n, const T* dout, const T* gate, const T* up, T* dgate, T* dup)
+{
+    launch_vec_on<vec16<T>>(opennn::device::get_compute_stream(), n, are_aligned<16>(dout, gate, up, dgate, dup),
+                            swiglu_backward_kernel<T, vec16<T>>, dout, gate, up, dgate, dup);
+}
+
+// Forward: destination = activation(source). Backward: destination = source
+// times the derivative at values. A null source is the destination itself.
+template<typename T, int VEC, bool Backward>
+__device__ static __forceinline__ void activation_at(const Index i, const T* __restrict__ values,
+                                                     const T* source, T* destination, const int function)
+{
+    float y[VEC], v[VEC];
+    if constexpr (Backward) VecIO<T, VEC>::load_float(values + i, y);
+    VecIO<T, VEC>::load_float(source + i, v);
+
+    const auto activation = opennn::ActivationFunction(function);
+    #pragma unroll
+    for (int k = 0; k < VEC; ++k)
+    {
+        if constexpr (Backward) v[k] = opennn::activation_gradient(activation, y[k], v[k]);
+        else                    v[k] = opennn::activation_value(activation, v[k]);
+    }
+
+    VecIO<T, VEC>::store_float(destination + i, v);
+}
+
+template<typename T, int VEC, bool Backward>
+__global__ void activation_kernel(const int n_vec, const int n,
+                                  const T* __restrict__ values,
+                                  const T* __restrict__ source,
+                                  T* __restrict__ destination, const int function)
+{
+    const Index tid = Index(blockIdx.x) * blockDim.x + threadIdx.x;
+    const Index stride = Index(blockDim.x) * gridDim.x;
+    const T* const read = source ? source : destination;
+
+    for (Index i = tid; i < n_vec; i += stride)
+        activation_at<T, VEC, Backward>(i * VEC, values, read, destination, function);
+
+    for (Index i = Index(n_vec) * VEC + tid; i < n; i += stride)
+        activation_at<T, 1, Backward>(i, values, read, destination, function);
+}
+
+template<bool Backward, typename T>
+static void launch_activation(const Index n, const T* values, const T* source, T* destination,
+                              const int function)
+{
+    launch_vec_on<vec16<T>>(opennn::device::get_compute_stream(), n, are_aligned<16>(values, source, destination),
+                            activation_kernel<T, vec16<T>, Backward>, values, source, destination, function);
+}
+
 template<typename T>
 void activation_forward_cuda(const Index n, const T* source, T* destination, const int function)
 {
-    launch_vec_on<vec16<T>>(opennn::device::get_compute_stream(), n,
-                            are_aligned<16>(source, destination),
-                            activation_kernel<T, vec16<T>, false>, source, destination, function);
+    launch_activation<false, T>(n, nullptr, source, destination, function);
 }
 
 template<typename T>
-void activation_backward_cuda(const Index n, const T* outputs, T* delta, const int function)
+void activation_backward_cuda(const Index n, const T* outputs, const T* output_delta, T* input_delta,
+                              const int function)
 {
-    launch_vec_on<vec16<T>>(opennn::device::get_compute_stream(), n,
-                            are_aligned<16>(outputs, delta),
-                            activation_kernel<T, vec16<T>, true>,
-                            outputs, delta, function);
+    launch_activation<true>(n, outputs, output_delta, input_delta, function);
 }
 
+// `input` may be `output`, so neither is __restrict__: each thread reads its
+// element before it writes it.
 template<typename T>
 __global__ void dropout_forward_kernel(
-    int n, T* __restrict__ output, uint8_t* __restrict__ mask,
+    int n, const T* input, T* output, uint8_t* __restrict__ mask,
     float scale, float rate, const unsigned long long* __restrict__ seed_state)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -144,7 +156,7 @@ __global__ void dropout_forward_kernel(
     const uint8_t keep = static_cast<uint8_t>(curand_uniform(&state) >= rate);
 
     mask[idx] = keep;
-    output[idx] = static_cast<T>(static_cast<float>(output[idx]) * keep * scale);
+    output[idx] = static_cast<T>(static_cast<float>(input[idx]) * keep * scale);
 }
 
 __global__ void advance_dropout_seed_kernel(unsigned long long* seed_state)
@@ -158,9 +170,10 @@ void advance_dropout_seed_cuda(unsigned long long* seed_state)
 }
 
 template<typename T>
-void dropout_forward_cuda(const Index n, T* output, uint8_t* mask, const float rate, const unsigned long long* seed_state)
+void dropout_forward_cuda(const Index n, const T* input, T* output, uint8_t* mask, const float rate,
+                          const unsigned long long* seed_state)
 {
-    launch_elementwise(n, dropout_forward_kernel<T>, output, mask, 1.0f / (1.0f - rate), rate, seed_state);
+    launch_elementwise(n, dropout_forward_kernel<T>, input, output, mask, 1.0f / (1.0f - rate), rate, seed_state);
 }
 
 template<typename T>
@@ -181,12 +194,11 @@ void dropout_backward_cuda(const Index n, const T* output_delta, T* input_delta,
 }
 
 #define INSTANTIATE(T) \
-    template void swiglu_forward_cuda<T>(const int, const T*, const T*, T*); \
-    template void swiglu_backward_cuda<T>(const int, const T*, const T*, const T*, T*, T*); \
-    template void activation_forward_cuda<T>(const Index, T*, const int); \
+    template void swiglu_forward_cuda<T>(const Index, const T*, const T*, T*); \
+    template void swiglu_backward_cuda<T>(const Index, const T*, const T*, const T*, T*, T*); \
     template void activation_forward_cuda<T>(const Index, const T*, T*, const int); \
-    template void activation_backward_cuda<T>(const Index, const T*, T*, const int); \
-    template void dropout_forward_cuda<T>(const Index, T*, uint8_t*, const float, const unsigned long long*); \
+    template void activation_backward_cuda<T>(const Index, const T*, const T*, T*, const int); \
+    template void dropout_forward_cuda<T>(const Index, const T*, T*, uint8_t*, const float, const unsigned long long*); \
     template void dropout_backward_cuda<T>(const Index, const T*, T*, const uint8_t*, const float);
 
 OPENNN_INSTANTIATE_FLOAT_BF16(INSTANTIATE)

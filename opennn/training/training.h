@@ -9,6 +9,10 @@
 namespace opennn
 {
 
+// Fit model inputs and targets on the training rows. The caller clears the
+// dataset's temporary scaling when it finishes filling batches.
+bool prepare_training_data(Network&, Dataset&, bool refit_scaling);
+
 class Training
 {
 

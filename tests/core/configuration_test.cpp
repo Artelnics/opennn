@@ -28,6 +28,21 @@ TEST(ConfigurationTest, ResolveForCpuReturnsIndependentValue)
     EXPECT_EQ(config.generation, configuration.get_generation());
 }
 
+TEST(ConfigurationTest, ExplicitMixedPrecisionRequiresCudaButCpuOverrideUsesFp32)
+{
+    Configuration& configuration = Configuration::instance();
+    for (const Type precision : {Type::BF16, Type::INT8})
+    {
+        configuration.set(Device::CPU, precision);
+        EXPECT_THROW((void)configuration.resolve(), std::runtime_error);
+        const EffectiveConfig config = configuration.resolve_for(Device::CPU);
+        EXPECT_EQ(config.device, Device::CPU);
+        EXPECT_EQ(config.training_type, Type::FP32);
+        EXPECT_EQ(config.generation, configuration.get_generation());
+    }
+    configuration.set(Device::CPU, Type::FP32);
+}
+
 TEST(ConfigurationTest, PrecisionPlanSeparatesStorageAndComputeTypes)
 {
     const PrecisionPlan bf16 = make_precision_plan(Type::BF16);

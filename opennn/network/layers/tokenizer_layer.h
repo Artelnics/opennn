@@ -5,7 +5,7 @@
 
 #include "opennn/core/variable.h"
 #include "opennn/network/layers/layer.h"
-#include "opennn/network/operators/tokenizer_operator.h"
+#include "opennn/core/text_tokenizer.h"
 
 namespace opennn
 {
@@ -25,13 +25,13 @@ public:
 
     vector<TensorSpec> get_forward_specs(Index) const override { return {}; }
 
-    void set_tokenizer(unique_ptr<TokenizerOperator>);
-    const TokenizerOperator* get_tokenizer() const noexcept { return tokenizer.get(); }
+    void set_tokenizer(unique_ptr<TextTokenizer>);
+    const TextTokenizer* get_tokenizer() const noexcept { return tokenizer.get(); }
     VariableRole get_variable_role() const noexcept { return variable_role; }
 
     void set_vocabulary(const vector<string>&);
     const vector<string>& get_vocabulary() const;
-    const TokenizerOperator::VocabularyMap& get_vocabulary_map() const;
+    const TextTokenizer::VocabularyMap& get_vocabulary_map() const;
     Index get_vocabulary_size() const { return tokenizer ? tokenizer->get_vocabulary_size() : 0; }
 
     void read_JSON_body(const Json*) override;
@@ -39,7 +39,7 @@ public:
 
 private:
 
-    unique_ptr<TokenizerOperator> tokenizer;
+    unique_ptr<TextTokenizer> tokenizer;
     VariableRole variable_role = VariableRole::Input;
 };
 

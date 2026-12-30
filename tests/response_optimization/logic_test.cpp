@@ -5,6 +5,7 @@
 
 #include <random>
 
+#include "tests/common/test_helpers.h"
 #include "tests/response_optimization/synthetic_fixture.h"
 
 #include "opennn/core/profiler.h"
@@ -646,8 +647,7 @@ TEST(LogicRepair, ComparesSolversFromIdenticalStarts)
              : solver == Repair::Solver::Broyden ? "Broyden" : "Levenberg-Marquardt";
     };
 
-    const bool profiling_enabled = profiler::is_enabled();
-    profiler::set_enabled(true);
+    const opennn_test::ScopedProfiler profiling;
 
     ostringstream table;
     table << fixed << setprecision(2)
@@ -714,8 +714,6 @@ TEST(LogicRepair, ComparesSolversFromIdenticalStarts)
             EXPECT_GT(solved, 0);
         }
     }
-
-    profiler::set_enabled(profiling_enabled);
 
     cout << table.str() << flush;
 }

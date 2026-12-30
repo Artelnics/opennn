@@ -201,6 +201,7 @@ int main(int argc, char* argv[])
             Evaluation analysis(network.get(), &test_dataset);
 
             analysis.set_batch_size(batch);
+            const auto report = analysis.perform_binary_classification_analysis();
 
             cout << "batch_" << batch << "_samples_per_sec="
                  << long(double(samples_per_epoch) / median_epoch_s)
@@ -213,8 +214,8 @@ int main(int argc, char* argv[])
                  << (!graph ? "off"
                      : adam->get_cuda_graph_capture_failed() ? "failed" : "captured") << "\n"
                  << "batch_" << batch
-                 << "_test_accuracy=" << analysis.calculate_binary_classification_tests()[0]
-                 << " test_roc_auc=" << analysis.perform_roc_analysis().area_under_curve
+                 << "_test_accuracy=" << report.metrics(Evaluation::Accuracy)
+                 << " test_roc_auc=" << report.area_under_curve
                  << "\n" << flush;
         }
     }
@@ -308,7 +309,7 @@ int main(int argc, char* argv[])
                 // released rather than kept resident beside it -- the
                 // footprint the PyTorch driver reaches with
                 // model.to(torch.bfloat16).
-                network->upload_parameters_bf16_inference();
+                network->upload_parameters_for_inference();
                 network->calculate_outputs_resident(device_batch.get_inputs(),
                                                     forward_propagation, true);
             }
@@ -424,9 +425,7 @@ int main(int argc, char* argv[])
             cout << "batch_" << batch << "_samples_per_sec=" << long(double(processed) / median_pass_s)
                  << " median_pass_s=" << median_pass_s << "\n"
                  << "batch_" << batch << "_cuda_graph="
-                 << (!graph ? "off"
-                     : forward_propagation.cuda_graph_failed ? "failed"
-                     : forward_propagation.inference_graph_exec ? "captured" : "warming")
+                 << forward_propagation.get_cuda_graph_status()
                  << "\n" << flush;
         }
     }

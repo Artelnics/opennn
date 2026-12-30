@@ -268,6 +268,117 @@ TEST_F(SGDTest, TrainApproximationGPU)
     EXPECT_LT(error_long, error_short);
 }
 
+TEST_F(SGDTest, CudaWarmupLeavesExactlyOneUpdatePerBatch)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+
+    constexpr Index batch = 128;
+    constexpr Index samples = 2 * batch + 1;
+    MatrixR data = MatrixR::Zero(samples, 2);
+    data.col(1).setOnes();
+
+    for (Type dtype : {Type::FP32, Type::BF16})
+    {
+        if (dtype == Type::BF16 && device::cuda_compute_capability() < 80) continue;
+        Configuration::instance().set(Device::CUDA, dtype);
+        for (bool graph : {false, true})
+        {
+            SCOPED_TRACE(testing::Message() << "dtype=" << int(dtype) << " graph=" << graph);
+            TabularDataset dataset(samples, {1}, {1});
+            dataset.set_data(data);
+            dataset.set_variable_scalers("None");
+            dataset.set_sample_roles(SampleRole::Training);
+            if (graph) dataset.set_storage_mode(Dataset::StorageMode::GPUPersistantData);
+
+            Network network;
+            auto dense = make_unique<opennn::Dense>(Shape{1}, Shape{1}, "Identity");
+            const auto& projection = dense->get_projection();
+            network.add_layer(std::move(dense));
+            network.compile();
+            network.set_parameters(VectorR::Zero(network.get_parameters_buffer_size()));
+
+            Loss loss(&network, &dataset);
+            loss.set_error(Loss::Error::MeanSquaredError);
+            SGD optimizer(&loss);
+            optimizer.set_batch_size(batch);
+            optimizer.set_maximum_epochs(1);
+            optimizer.set_shuffle(false);
+            optimizer.set_display(false);
+            optimizer.set_cuda_graph(graph);
+            optimizer.set_initial_learning_rate(0.5f);
+            optimizer.set_initial_decay(0.0f);
+            optimizer.set_momentum(0.25f);
+            optimizer.set_nesterov(false);
+            EXPECT_EQ(optimizer.train().get_epochs_number(), 1);
+            EXPECT_FALSE(optimizer.get_cuda_graph_capture_failed());
+
+            // MSE gives db = bias - 1. The two full batches and one tail
+            // add 0.5, 0.375 and 0.15625 to the bias, all exact in BF16.
+            const Network::HostParametersGuard guard(network);
+            EXPECT_EQ(projection.bias.as_vector()(0), 1.03125f);
+            EXPECT_EQ(projection.weights.as_vector()(0), 0.0f);
+        }
+    }
+}
+
+TEST_F(SGDTest, CudaGraphTracksBatchCallbackChangesBetweenEpochs)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+    Configuration::instance().set(Device::CUDA, Type::FP32);
+    constexpr Index batch = 128;
+    constexpr Index samples = 4 * batch;
+    TabularDataset dataset(samples, {1}, {1});
+    dataset.set_data_constant(1.0f);
+    dataset.set_variable_scalers("None");
+    dataset.set_sample_roles(SampleRole::Training);
+
+    const auto run = [&](bool graph, bool initially_enabled)
+    {
+        ApproximationNetwork network({1}, {}, {1});
+        network.set_parameters(VectorR::Zero(network.get_parameters_buffer_size()));
+        Loss loss(&network, &dataset);
+        loss.set_error(Loss::Error::MeanSquaredError);
+        SGD optimizer(&loss);
+        optimizer.set_batch_size(batch);
+        optimizer.set_maximum_epochs(3);
+        optimizer.set_initial_learning_rate(0.05f);
+        optimizer.set_initial_decay(0.0f);
+        optimizer.set_shuffle(false);
+        optimizer.set_display(false);
+        optimizer.set_cuda_graph(graph);
+
+        vector<VectorR> trajectory;
+        const auto record = [&](const Network* current)
+        {
+            auto& weights = trajectory.emplace_back(current->get_parameters_buffer_size());
+            device::copy_async(weights.data(), current->get_parameters_data(), weights.size() * sizeof(float),
+                               device::copy_kind(current->get_parameters_device(), Device::CPU), device::get_compute_stream());
+            device::synchronize(device::get_compute_stream());
+        };
+        if (initially_enabled) optimizer.post_batch_callback = record;
+        optimizer.post_epoch_callback = [&](Index, float, float, Network*)
+        {
+            if (optimizer.post_batch_callback) optimizer.post_batch_callback = {};
+            else optimizer.post_batch_callback = record;
+        };
+        EXPECT_EQ(optimizer.train().get_epochs_number(), 3);
+        EXPECT_FALSE(optimizer.get_cuda_graph_capture_failed());
+        EXPECT_EQ(trajectory.size(), initially_enabled ? 8u : 4u);
+        record(&network);
+        return trajectory;
+    };
+
+    for (bool initially_enabled : {false, true})
+    {
+        SCOPED_TRACE(initially_enabled);
+        const auto eager = run(false, initially_enabled);
+        const auto captured = run(true, initially_enabled);
+        ASSERT_EQ(captured.size(), eager.size());
+        for (size_t i = 0; i < eager.size(); ++i)
+            EXPECT_TRUE(captured[i].isApprox(eager[i], 1.0e-6f)) << "snapshot " << i;
+    }
+}
+
 TEST_F(SGDTest, JointGradientArenaMatchesContiguousSgdGPU)
 {
     Configuration::instance().set(Device::CUDA, Type::BF16);
@@ -997,6 +1108,22 @@ void expect_sample_weighted_epoch_metrics(Device device, Type dtype,
     EXPECT_FALSE(optimizer.get_cuda_graph_capture_failed());
     EXPECT_TRUE(dataset.get_data().isApprox(data, 0.0f));
     EXPECT_FALSE(dataset.is_device_resident());
+
+    if (callbacks) return;
+
+    // Reuse the optimizer with all 392 rows in training. The new run has
+    // three complete batches and a tail of eight, and no validation pass.
+    dataset.set_sample_roles(SampleRole::Training);
+    optimizer.set_cuda_graph(false);
+    optimizer.set_batch_size(128);
+    optimizer.set_maximum_epochs(1);
+    optimizer.post_batch_callback = [&](Network*) { ++batch_callbacks; };
+    const TrainingResult restarted = optimizer.train();
+    ASSERT_EQ(restarted.get_epochs_number(), 1);
+    EXPECT_EQ(batch_callbacks, 4);
+    EXPECT_EQ(restarted.validation_error_history.size(), 0);
+    EXPECT_NEAR(restarted.get_training_error(), 0.5f * data.col(1).squaredNorm() / float(samples), 2.0e-3f);
+    EXPECT_FALSE(dataset.is_device_resident());
 }
 }
 
@@ -1004,6 +1131,51 @@ TEST_F(SGDTest, RemainderMetricsAndCallbacksMatchAllSamplesCPU)
 {
     for (bool callbacks : {false, true})
         expect_sample_weighted_epoch_metrics(Device::CPU, Type::FP32, false, false, callbacks);
+}
+
+TEST_F(SGDTest, NaNTailNotifiesWithoutUpdatingParametersOrMetricsCPU)
+{
+    TabularDataset dataset(5, {1}, {1});
+    MatrixR data(5, 2);
+    data << 0, 1, 0, 1, 0, 1, 0, 1, 0, QUIET_NAN;
+    dataset.set_data(data);
+    dataset.set_sample_roles(SampleRole::Training);
+
+    Network network;
+    auto dense = make_unique<opennn::Dense>(Shape{1}, Shape{1}, "Identity");
+    const auto& projection = dense->get_projection();
+    network.add_layer(std::move(dense));
+    network.compile(Device::CPU);
+    network.get_parameters_map().setZero();
+
+    Loss loss(&network, &dataset);
+    loss.set_error(Loss::Error::MeanSquaredError);
+    SGD optimizer(&loss);
+    optimizer.set_initial_learning_rate(0.5f);
+    optimizer.set_batch_size(2);
+    optimizer.set_maximum_epochs(1);
+    optimizer.set_shuffle(false);
+    optimizer.set_display(false);
+    vector<float> biases;
+    optimizer.post_batch_callback = [&](Network*) { biases.push_back(projection.bias.as_vector()(0)); };
+
+    const TrainingResult result = optimizer.train();
+    EXPECT_EQ(biases, (vector<float>{0.5f, 0.75f, 0.75f}));
+    EXPECT_FLOAT_EQ(projection.weights.as_vector()(0), 0.0f);
+    // The two complete batches have errors 0.5 and 0.125.
+    EXPECT_FLOAT_EQ(result.get_training_error(), 0.3125f);
+    EXPECT_FLOAT_EQ(result.loss, 0.3125f);
+
+    // Skip the first full batch. The remaining two rows and the tail have errors 0.5 and 1.125.
+    data.col(1) << QUIET_NAN, 1, 1, 1, 2;
+    dataset.set_data(data);
+    network.get_parameters_map().setZero();
+    biases.clear();
+    const TrainingResult skipped = optimizer.train();
+    EXPECT_EQ(biases, (vector<float>{0.0f, 0.5f, 1.25f}));
+    EXPECT_FLOAT_EQ(projection.weights.as_vector()(0), 0.0f);
+    EXPECT_FLOAT_EQ(skipped.get_training_error(), 17.0f / 24.0f);
+    EXPECT_FLOAT_EQ(skipped.loss, 17.0f / 24.0f);
 }
 
 // The host path skips a batch whose error is NaN. An epoch where every batch,
@@ -1048,5 +1220,58 @@ TEST_F(SGDTest, RemainderMetricsAndCallbacksMatchAllSamplesCUDA)
             expect_sample_weighted_epoch_metrics(Device::CUDA, dtype, true, resident, false);
             expect_sample_weighted_epoch_metrics(Device::CUDA, dtype, true, resident, true);
         }
+    }
+}
+
+TEST_F(SGDTest, CudaGraphReplayKeepsTrainingAndValidationTailsSeparate)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+    Configuration::instance().set(Device::CUDA, Type::FP32);
+
+    // Two full training batches and two more samples. Validation has four
+    // targets of one and a final batch of three targets of zero.
+    TabularDataset dataset(17, {1}, {1});
+    MatrixR data = MatrixR::Zero(17, 2);
+    data.col(1).head(14).setOnes();
+    dataset.set_data(data);
+    dataset.set_variable_scalers("None");
+    dataset.set_sample_roles(SampleRole::Training);
+    for (Index i = 10; i < 17; ++i) dataset.set_sample_role(i, SampleRole::Validation);
+    dataset.set_storage_mode(Dataset::StorageMode::GPUPersistantData);
+
+    Network network;
+    network.add_layer(make_unique<opennn::Dense>(Shape{1}, Shape{1}, "Identity"));
+    network.compile();
+    network.set_parameters(VectorR::Zero(network.get_parameters_buffer_size()));
+    Loss loss(&network, &dataset);
+    loss.set_error(Loss::Error::MeanSquaredError);
+    SGD optimizer(&loss);
+    optimizer.set_initial_learning_rate(0.5f);
+    optimizer.set_initial_decay(0.0f);
+    optimizer.set_batch_size(4);
+    optimizer.set_maximum_epochs(2);
+    optimizer.set_shuffle(false);
+    optimizer.set_display(false);
+    optimizer.set_cuda_graph(true);
+
+    const TrainingResult result = optimizer.train();
+    ASSERT_EQ(result.get_epochs_number(), 2);
+    ASSERT_EQ(result.validation_error_history.size(), 2);
+    EXPECT_FALSE(optimizer.get_cuda_graph_capture_failed());
+
+    // Only the bias changes. Each SGD update halves the residual to one.
+    float residual = 1.0f;
+    for (Index epoch = 0; epoch < 2; ++epoch)
+    {
+        float squared_error = 0.0f;
+        for (int rows : {4, 4, 2})
+        {
+            squared_error += float(rows) * residual * residual;
+            residual *= 0.5f;
+        }
+        const float bias = 1.0f - residual;
+        const float validation_error = 0.5f * (4 * residual * residual + 3 * bias * bias) / 7;
+        EXPECT_NEAR(result.training_error_history(epoch), 0.5f * squared_error / 10, 1.0e-6f);
+        EXPECT_NEAR(result.validation_error_history(epoch), validation_error, 1.0e-6f);
     }
 }

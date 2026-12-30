@@ -325,20 +325,10 @@ int main(int argc, char* argv[])
 
             const vector<TensorView>& inputs = data.get_inputs();
 
-            const auto run_once = [&](bool upload_parameters)
-            {
-                if (options.device == Device::CUDA)
-                    network->calculate_outputs_resident(inputs, forward_propagation,
-                                                        upload_parameters);
-                else
-                    network->forward_propagate(inputs, forward_propagation,
-                                               ForwardPropagationMode::Inference);
-            };
-
             const auto run_pass = [&]
             {
                 for (Index i = 0; i + batch <= samples; i += batch)
-                    run_once(false);
+                    network->calculate_outputs_resident(inputs, forward_propagation, false);
 
                 // CUDA calls are asynchronous. End the pass at completion so
                 // this measures kernel execution, as the PyTorch benchmark's
@@ -347,18 +337,10 @@ int main(int argc, char* argv[])
                     device::synchronize(device::get_compute_stream());
             };
 
-            // Uploading parameters is a device operation -- a CPU-compiled
-            // network has no device copy and `copy_parameters_device` throws,
-            // which aborted every CPU inference cell in this family. The
-            // warm-up pass still has to happen, so it is the upload that is
-            // conditional, not the pass.
-            // Deploy the parameters for inference before the warm-up: the
-            // forward pass reads the bf16 mirror, so the fp32 master is
-            // released rather than kept resident beside it -- the footprint
-            // the PyTorch driver reaches with model.to(torch.bfloat16).
+            // Deploy compact inference weights once before warming up the graph.
             if (options.device == Device::CUDA)
-                network->upload_parameters_bf16_inference();
-            run_once(options.device == Device::CUDA);
+                network->upload_parameters_for_inference();
+            network->calculate_outputs_resident(inputs, forward_propagation);
             run_pass();
 
             const auto unix_now = []
@@ -388,9 +370,7 @@ int main(int argc, char* argv[])
                  << long(double(processed) / median_pass_s)
                  << " median_pass_s=" << median_pass_s << "\n"
                  << "batch_" << batch << "_cuda_graph="
-                 << (!graph ? "off"
-                     : forward_propagation.cuda_graph_failed ? "failed"
-                     : forward_propagation.inference_graph_exec ? "captured" : "warming")
+                 << forward_propagation.get_cuda_graph_status()
                  << "\n" << flush;
         }
     }

@@ -7,6 +7,9 @@
 #include <cmath>
 #include <utility>
 
+#include "opennn/core/configuration.h"
+#include "opennn/core/device_backend.h"
+#include "opennn/core/profiler.h"
 #include "opennn/core/random_utilities.h"
 #include "opennn/core/tensor_types.h"
 #include "opennn/network/layers/multihead_attention_layer.h"
@@ -79,7 +82,116 @@ TEST(MultiHeadAttentionTest, GeneralConstructorOutputAndInputShape)
     EXPECT_EQ(mha_cross.get_source_sequence_length(), 8);
 }
 
+// Self-attention reads its one input as query and source, so a new input
+// length is the length of both: the key and value slots are planned for the
+// length the projections write.
+TEST(MultiHeadAttentionTest, SelfAttentionTakesANewInputLengthForQueryAndSource)
+{
+    constexpr Index batch_size = 2, short_length = 3, long_length = 7, width = 8, heads = 2;
+
+    Network network;
+    network.add_layer(make_unique<MultiHeadAttention>(Shape{short_length, width}, heads));
+    network.compile();
+    set_seed(3);
+    network.set_parameters_random();
+
+    network.set_input_shape({long_length, width});
+
+    const auto* attention = static_cast<const MultiHeadAttention*>(network.get_layer(0).get());
+    ASSERT_EQ(attention->get_query_sequence_length(), long_length);
+    ASSERT_EQ(attention->get_source_sequence_length(), long_length);
+
+    Network reference;
+    reference.add_layer(make_unique<MultiHeadAttention>(Shape{long_length, width}, heads));
+    reference.compile();
+    const VectorR parameters = network.get_parameters_map();
+    reference.set_parameters(parameters);
+
+    const Layer& planned = *reference.get_layer(0);
+    ASSERT_EQ(attention->get_forward_specs(batch_size), planned.get_forward_specs(batch_size));
+    ASSERT_EQ(attention->get_backward_specs(batch_size), planned.get_backward_specs(batch_size));
+
+    Tensor3 input(batch_size, long_length, width);
+    for (Index i = 0; i < input.size(); ++i)
+        input.data()[i] = float(i % 11) / 11.0f - 0.5f;
+    const vector<TensorView> inputs{TensorView(input.data(), {batch_size, long_length, width})};
+
+    ForwardPropagation forward_propagation(batch_size, &network);
+    network.forward_propagate(inputs, forward_propagation, ForwardPropagationMode::Inference);
+    ForwardPropagation reference_propagation(batch_size, &reference);
+    reference.forward_propagate(inputs, reference_propagation, ForwardPropagationMode::Inference);
+
+    const TensorView output = forward_propagation.get_outputs();
+    const TensorView expected = reference_propagation.get_outputs();
+    ASSERT_EQ(output.get_shape(), (Shape{batch_size, long_length, width}));
+    ASSERT_EQ(expected.size(), output.size());
+    for (Index i = 0; i < output.size(); ++i)
+        EXPECT_NEAR(output.as<float>()[i], expected.as<float>()[i], 1.0e-6f);
+}
+
+// The input deltas are the backward slots after the output delta, one per
+// input: self-attention has one input, so it plans no source delta.
+TEST(MultiHeadAttentionTest, OnlyCrossAttentionPlansASourceDelta)
+{
+    constexpr Index batch_size = 2;
+
+    const auto self_specs = MultiHeadAttention(Shape{4, 8}, 2).get_backward_specs(batch_size);
+    const auto cross_specs = MultiHeadAttention(Shape{4, 8}, Shape{6, 8}, 2).get_backward_specs(batch_size);
+
+    EXPECT_EQ(self_specs[0].shape, (Shape{batch_size, 4, 8}));
+    EXPECT_TRUE(self_specs[1].shape.empty());
+    EXPECT_EQ(cross_specs[0].shape, (Shape{batch_size, 4, 8}));
+    EXPECT_EQ(cross_specs[1].shape, (Shape{batch_size, 6, 8}));
+}
+
 #ifdef OPENNN_HAS_CUDA
+TEST(MultiHeadAttentionTest, EqualLengthCrossAttentionOnGpuMatchesCpu)
+{
+    if (!device::has_cuda_device() || device::cuda_compute_capability() < 80)
+        GTEST_SKIP() << "BF16 CUDA device unavailable.";
+    const ScopeExit restore_configuration([] { Configuration::instance().set(Device::CPU, Type::FP32); });
+
+    // Each head queries a different source position, even though the shapes match.
+    constexpr Index length = 3, width = 64, heads = 2;
+    Tensor3 query(1, length, width), source(1, length, width);
+    query.setZero();
+    source.setZero();
+    for (Index h = 0; h < heads; ++h)
+        for (Index t = 0; t < length; ++t)
+        {
+            const Index offset = h * (width / heads);
+            source(0, t, offset + t) = 1.0f;
+            query(0, t, offset + (t + h + 1) % length) = 8.0f;
+        }
+
+    const auto run = [&](Device target, Type precision)
+    {
+        Configuration::instance().set(target, precision);
+        Network network;
+        const Shape shape{length, width};
+        network.add_layer(make_unique<MultiHeadAttention>(shape, shape, heads), {-1, -2});
+        network.compile();
+        Layer* layer = network.get_layer(0).get();
+        set_identity_projections(layer, width);
+        const auto projections = layer->get_projections();
+        projections[0]->weights.as_matrix() *= 2.0f; // V
+        projections[1]->weights.as_matrix() *= 0.5f; // K
+        if (target == Device::CUDA) network.upload_parameters_for_inference();
+        return network.calculate_outputs(query, source);
+    };
+
+    const Tensor3 expected = run(Device::CPU, Type::FP32);
+    ASSERT_GT(expected(0, 0, 1), expected(0, 0, 0));
+    for (const Type precision : {Type::BF16, Type::INT8})
+    {
+        SCOPED_TRACE(precision == Type::BF16 ? "BF16" : "INT8");
+        const Tensor3 output = run(Device::CUDA, precision);
+        ASSERT_EQ(output.size(), expected.size());
+        for (Index i = 0; i < expected.size(); ++i)
+            EXPECT_NEAR(output.data()[i], expected.data()[i], 1.0e-2f) << "at " << i;
+    }
+}
+
 TEST(MultiHeadAttentionTest, SdpaMinimumSequenceLengthIsInclusive)
 {
     MultiHeadAttention attention({128, 64}, 8);
@@ -90,6 +202,63 @@ TEST(MultiHeadAttentionTest, SdpaMinimumSequenceLengthIsInclusive)
 
     attention.set_sdpa_min_sequence_length(129);
     EXPECT_FALSE(attention.should_use_sdpa());
+}
+
+TEST(MultiHeadAttentionTest, ReusedPropagationKeepsItsAttentionBuffers)
+{
+    if (!device::has_cuda_device() || !MultiHeadAttention::sdpa_supported(Type::FP32, Device::CUDA))
+        GTEST_SKIP() << "SDPA is not available.";
+    const ScopeExit restore([] { Configuration::instance().set(Device::CPU, Type::FP32); });
+    Configuration::instance().set(Device::CUDA, Type::FP32);
+
+    constexpr Index length = 16, width = 32;
+    Network network;
+    network.add_layer(make_unique<MultiHeadAttention>(Shape{length, width}, 2));
+    network.compile();
+    auto& attention = static_cast<MultiHeadAttention&>(*network.get_layer(0));
+    set_identity_projections(&attention, width);
+
+    // Each pass must use its own storage even after changing the threshold.
+    attention.set_sdpa_min_sequence_length(length);
+    ForwardPropagation fused(1, &network, ForwardPropagationMode::Inference);
+    attention.set_sdpa_min_sequence_length(length + 1);
+    ForwardPropagation separate(1, &network, ForwardPropagationMode::Training);
+
+    Tensor3 data(1, length, width);
+    for (Index i = 0; i < data.size(); ++i) data.data()[i] = float(i % 23 - 11) / 16.0f;
+    const vector<TensorView> inputs{{data.data(), {1, length, width}}};
+    MatrixR first, second;
+    network.calculate_outputs(inputs, fused, first);
+    attention.set_sdpa_min_sequence_length(length);
+    network.calculate_outputs(inputs, separate, second);
+
+    ASSERT_EQ(first.size(), data.size());
+    ASSERT_EQ(second.size(), data.size());
+    EXPECT_GT(first.cwiseAbs().maxCoeff(), 0.01f);
+    EXPECT_LT((first - second).cwiseAbs().maxCoeff(), 0.005f);
+
+    // Unlike the threshold, this setting changes the required result.
+    attention.set_zero_padded_queries(true);
+    EXPECT_THROW(network.calculate_outputs(inputs, fused, first), runtime_error);
+}
+
+TEST(MultiHeadAttentionTest, CompactSequenceCannotChangeTheHeadCount)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "CUDA unavailable.";
+    const ScopeExit restore([] { Configuration::instance().set(Device::CPU, Type::FP32); });
+    Configuration::instance().set(Device::CUDA, Type::FP32);
+
+    // Shortening the head axis instead of the sequence leaves the same element count.
+    Network network;
+    network.add_layer(make_unique<MultiHeadAttention>(Shape{8, 128}, 8));
+    network.compile();
+    network.set_attention_sdpa_min_sequence_length(1);
+    ForwardPropagation compact(1, &network, ForwardPropagationMode::Inference, {.sequence_capacity = 4});
+    Tensor3 data(1, 4, 128);
+    data.setZero();
+    MatrixR outputs;
+    const vector<TensorView> inputs{{data.data(), {1, 4, 128}}};
+    EXPECT_THROW(network.calculate_outputs(inputs, compact, outputs), runtime_error);
 }
 
 // Dropout runs inside the cuDNN SDPA graph, so it must not bring back the
@@ -104,17 +273,85 @@ TEST(MultiHeadAttentionTest, SdpaElidesUnfusedScratchEvenWithDropout)
         auto layer = make_unique<MultiHeadAttention>(Shape{192, 64}, 8);
         layer->set_compute_device(Device::CUDA);
         layer->set_dropout_rate(dropout_rate);
-        layer->set_compute_dtype(Type::FP32); // refreshes use_sdpa, as compile does
         return layer;
     };
 
     const auto layer_with_dropout = make_layer(0.1f);
     const auto layer_without_dropout = make_layer(0.0f);
 
-    ASSERT_TRUE(layer_with_dropout->should_use_sdpa());
-
     EXPECT_EQ(get_aligned_bytes(layer_with_dropout->get_forward_specs(batch_size)),
               get_aligned_bytes(layer_without_dropout->get_forward_specs(batch_size)));
+
+    // FP32 SDPA reuses the forward pack in backward, even when K and V are longer than Q.
+    MultiHeadAttention cross({192, 64}, {256, 64}, 8);
+    cross.set_compute_device(Device::CUDA);
+    for (const auto* layer : {layer_with_dropout.get(), layer_without_dropout.get(), &cross})
+    {
+        ASSERT_TRUE(layer->should_use_sdpa());
+        const Index stride = batch_size * layer->get_embedding_dimension();
+        const MultiHeadAttention::SdpaBf16Pack pack{stride * layer->get_query_sequence_length(),
+                                                   stride * layer->get_source_sequence_length()};
+        const TensorSpec expected{{pack.total_elements()}, Type::BF16, ForwardSlotKind::Transient};
+        EXPECT_EQ(ranges::count(layer->get_forward_specs(batch_size), expected), 1);
+        for (const auto& spec : layer->get_backward_specs(batch_size))
+            EXPECT_TRUE(spec.dtype != Type::BF16 || spec.shape.empty());
+    }
+}
+
+// Layers with one SDPA problem share one built cuDNN plan: two networks of two
+// layers each cost one forward build.
+TEST(MultiHeadAttentionTest, SdpaPlanIsBuiltOncePerProblemGpu)
+{
+    if (!device::has_cuda_device() || !MultiHeadAttention::sdpa_supported(Type::FP32, Device::CUDA))
+        GTEST_SKIP() << "SDPA is not available.";
+
+    Configuration::instance().set(Device::CUDA, Type::FP32);
+
+    const Index batch_size = 3, sequence_length = 40, embedding_dimension = 48, heads_number = 3;
+
+    const auto build = [&]
+    {
+        auto network = make_unique<Network>();
+        for (Index layer = 0; layer < 2; ++layer)
+        {
+            auto attention = make_unique<MultiHeadAttention>(
+                Shape{sequence_length, embedding_dimension}, heads_number);
+            attention->set_sdpa_min_sequence_length(1);
+            network->add_layer(std::move(attention), layer == 0 ? vector<Index>{} : vector<Index>{0});
+        }
+        network->compile();
+        return network;
+    };
+
+    const auto first = build();
+    const auto second = build();
+    VectorR parameters(first->get_parameters_number());
+    for (Index i = 0; i < parameters.size(); ++i)
+        parameters[i] = 0.02f * float(i % 13) - 0.12f;
+    first->set_parameters(parameters);
+    second->set_parameters(parameters);
+
+    Tensor3 inputs(batch_size, sequence_length, embedding_dimension);
+    for (Index i = 0; i < inputs.size(); ++i)
+        inputs.data()[i] = 0.05f * float(i % 11) - 0.25f;
+
+    const bool profiler_was_enabled = profiler::is_enabled();
+    profiler::stats().clear();
+    profiler::set_enabled(true);
+    const MatrixR first_outputs = first->calculate_outputs(inputs);
+    const MatrixR second_outputs = second->calculate_outputs(inputs);
+    profiler::set_enabled(profiler_was_enabled);
+
+    const long builds = profiler::stats().call_count("cudnn:build sdpa fwd");
+    profiler::stats().clear();
+
+    Configuration::instance().set(Device::CPU, Type::FP32);
+
+    EXPECT_EQ(builds, 1);
+    ASSERT_EQ(first_outputs.size(), second_outputs.size());
+    ASSERT_GT(first_outputs.array().abs().maxCoeff(), 1.0e-6f);
+    EXPECT_LT((first_outputs - second_outputs).array().abs().maxCoeff(),
+              1.0e-2f * first_outputs.array().abs().maxCoeff());
 }
 #endif
 
@@ -179,7 +416,6 @@ TEST(MultiHeadAttentionTest, EmptySampleAttendsToNothing)
     Network network;
     auto embedding = make_unique<Embedding>(Shape{vocabulary, sequence}, width, "embedding");
     embedding->set_add_positional_encoding(true);
-    embedding->set_export_valid_lengths(true);
     network.add_layer(std::move(embedding));
     network.add_layer(make_unique<MultiHeadAttention>(Shape{sequence, width}, heads));
     network.add_layer(make_unique<Flatten>(network.get_output_shape()));
@@ -245,6 +481,110 @@ TEST(MultiHeadAttentionTest, CausalMaskForward)
 
     EXPECT_NEAR(output_data[2], low,  1.0e-5f);
     EXPECT_NEAR(output_data[3], high, 1.0e-5f);
+}
+
+static void check_visible_sources(CausalMask mask)
+{
+    constexpr Index queries = 3;
+    constexpr Index sources = 5;
+    constexpr Index width = 8;
+    constexpr Index heads = 2;
+
+    auto attention = make_unique<MultiHeadAttention>(Shape{queries, width}, Shape{sources, width}, heads);
+    attention->set(queries, sources, width, heads, mask);
+
+    Network network;
+    network.add_layer(std::move(attention), {-1, -2});
+    network.compile();
+    set_identity_projections(network.get_layer(0).get(), width);
+
+    // Every visible key gets the same score. Each source carries its own
+    // coordinate, so averaging the visible prefix exposes the mask direction.
+    Tensor3 query(1, queries, width);
+    query.setZero();
+    Tensor3 source(1, sources, width);
+    for (Index i = 0; i < sources; ++i)
+        for (Index j = 0; j < width; ++j)
+            source(0, i, j) = float(i + j + 1);
+
+    ForwardPropagation fp(1, &network);
+    const vector<TensorView> inputs{{query.data(), {1, queries, width}}, {source.data(), {1, sources, width}}};
+    network.forward_propagate(inputs, fp, ForwardPropagationMode::Inference);
+    const float* output = fp.get_outputs().as<float>();
+    for (Index i = 0; i < queries; ++i)
+    {
+        const Index last = mask == CausalMask::Yes ? i : sources - 1;
+        for (Index j = 0; j < width; ++j)
+            EXPECT_NEAR(output[i * width + j], float(j + 1) + 0.5f * float(last), 1.0e-5f);
+    }
+}
+
+TEST(MultiHeadAttentionTest, CausalMaskLetsAQueryReadOnlyItselfAndThePast)
+{
+    check_visible_sources(CausalMask::Yes);
+}
+
+TEST(MultiHeadAttentionTest, WithoutCausalMaskingEveryQuerySeesEverySource)
+{
+    check_visible_sources(CausalMask::No);
+}
+
+// The causal mask is written by index over every sample and head: with
+// identity projections, query i of each head averages the values of positions
+// 0 to i, weighted by the softmax of their scaled dot products.
+TEST(MultiHeadAttentionTest, CausalMaskHoldsForEverySampleAndHead)
+{
+    constexpr Index batch = 3, length = 5, width = 4, heads = 2, head_width = width / heads;
+
+    auto attention = make_unique<MultiHeadAttention>(Shape{length, width}, heads);
+    attention->set(length, length, width, heads, CausalMask::Yes);
+
+    Network network;
+    network.add_layer(std::move(attention));
+    network.compile();
+    set_identity_projections(network.get_layer(0).get(), width);
+
+    Tensor3 input(batch, length, width);
+    for (Index i = 0; i < input.size(); ++i)
+        input.data()[i] = std::sin(0.37f * float(i) + 0.1f);
+
+    ForwardPropagation forward_propagation(batch, &network);
+    const vector<TensorView> inputs{TensorView(input.data(), {batch, length, width})};
+    network.forward_propagate(inputs, forward_propagation, ForwardPropagationMode::Inference);
+    const float* output = forward_propagation.get_outputs().as<float>();
+
+    const float scale = 1.0f / std::sqrt(float(head_width));
+    for (Index sample = 0; sample < batch; ++sample)
+        for (Index head = 0; head < heads; ++head)
+            for (Index query = 0; query < length; ++query)
+            {
+                const auto feature = [&](Index position, Index index)
+                {
+                    return input(sample, position, head * head_width + index);
+                };
+
+                vector<float> weights(size_t(query + 1));
+                for (Index key = 0; key <= query; ++key)
+                {
+                    float score = 0.0f;
+                    for (Index index = 0; index < head_width; ++index)
+                        score += feature(query, index) * feature(key, index);
+                    weights[size_t(key)] = std::exp(scale * score);
+                }
+                float total = 0.0f;
+                for (const float weight : weights) total += weight;
+
+                for (Index index = 0; index < head_width; ++index)
+                {
+                    float expected = 0.0f;
+                    for (Index key = 0; key <= query; ++key)
+                        expected += weights[size_t(key)] / total * feature(key, index);
+
+                    EXPECT_NEAR(output[(sample * length + query) * width + head * head_width + index],
+                                expected, 1.0e-5f)
+                        << "sample " << sample << ", head " << head << ", query " << query;
+                }
+            }
 }
 
 TEST(MultiHeadAttentionTest, CrossAttentionForwardOrGradient)

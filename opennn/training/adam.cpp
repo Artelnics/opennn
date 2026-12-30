@@ -21,31 +21,15 @@ static bool bf16_first_moment_default()
 }
 
 #ifdef OPENNN_HAS_CUDA
-// Adam does no arithmetic worth counting; it streams. Per parameter it reads the
-// gradient, reads and rewrites both moments and the parameter itself, and writes
-// a BF16 mirror when one exists. Counting those passes is what puts the
-// optimizer step on the same footing as the layer kernels in the OPENNN_PROFILE
-// bandwidth column, and it is usually a larger share than people expect.
-static double adam_bytes(const vector<BackPropagation::GradientSlice>& slices,
-                         bool has_mirror,
-                         bool first_moment_bf16)
+// Read the gradient, read and write both moments and the master parameter,
+// and write the optional BF16 mirror. Count traffic only when profiling.
+static double adam_bytes(const BackPropagation& backward, bool mirror, bool bf16_moment)
 {
-    constexpr double float_bytes = double(sizeof(float));
-
-    const double first_moment_bytes =
-        first_moment_bf16 ? double(sizeof(bfloat16)) : float_bytes;
-
-    const double per_parameter = float_bytes                                     // gradient, read
-                               + 2.0 * first_moment_bytes                        // first moment, read and written
-                               + 2.0 * float_bytes                               // second moment, read and written
-                               + 2.0 * float_bytes                               // parameters, read and written
-                               + (has_mirror ? double(sizeof(bfloat16)) : 0.0);  // mirror, written
-
-    double parameters = 0.0;
-    for (const BackPropagation::GradientSlice& slice : slices)
-        parameters += double(slice.values.size());
-
-    return per_parameter * parameters;
+    const double bytes = 5 * sizeof(float) + 2 * (bf16_moment ? sizeof(bfloat16) : sizeof(float))
+                       + (mirror ? sizeof(bfloat16) : 0);
+    Index parameters = 0;
+    for (const auto& slice : backward.get_gradient_slices()) parameters += slice.values.size();
+    return bytes * double(parameters);
 }
 
 // The first-moment slot is FP32 or BF16, so a per-slice offset has to be taken in
@@ -63,6 +47,7 @@ Adam::Adam(Loss* new_loss)
 {
     display_period = 100;
     name = "Adam";
+    supports_gradient_padding = true;
 
     // Only the first moment. At beta_1 = 0.9 its per-step increment is 0.1
     // relative, well above BF16's 3.9e-3 half-ULP; at beta_2 = 0.999 the second
@@ -105,171 +90,86 @@ void Adam::configure_for_task(NetworkTask task)
         learning_rate = language_model_learning_rate;
 }
 
-void Adam::setup_optimizer_data(OptimizerData& optimization_data,
-                                                    Index parameters_number,
-                                                    Device device)
+void Adam::setup_optimizer_data(OptimizerData& data, Index parameters_number, Device device)
 {
-    const bool use_graph = can_use_cuda_graph();
-
-    // Host training keeps the FP32 slot whatever the knob says: the CPU update
-    // reaches the moment through a VectorMap, which is FP32 by construction, and
-    // the resident bytes this would save are not on any measured host cell.
+    const bool use_graph = device == Device::CUDA && can_use_cuda_graph();
     const Type first_moment_type = bf16_first_moment && device == Device::CUDA
                                  ? Type::BF16
                                  : Type::FP32;
 
-    optimization_data.set({Shape{parameters_number},
-                           Shape{parameters_number},
-                           use_graph ? Shape{4} : Shape{}},
-                          {first_moment_type, Type::FP32, Type::FP32},
-                          device);
+    data.set({Shape{parameters_number}, Shape{parameters_number}, use_graph ? Shape{4} : Shape{}},
+             {first_moment_type, Type::FP32, Type::FP32}, device);
     update_step = 0;
+    on_epoch_begin(0, data);
+}
 
+void Adam::on_epoch_begin(Index, OptimizerData& data)
+{
 #ifdef OPENNN_HAS_CUDA
-    if (use_graph)
-        set_scalar_device_cuda(optimization_data.views[GraphScalars].as<float>() + 3,
-                               learning_rate,
-                               device::get_compute_stream());
+    if (float* scalars = data.device_scalars(GraphScalars, 4))
+        set_scalar_device_cuda(scalars + 3, learning_rate, device::get_compute_stream());
+#else
+    (void)data;
 #endif
 }
 
-void Adam::on_epoch_begin(Index, OptimizerData& optimization_data)
+void Adam::update_parameters(BackPropagation& backward, OptimizerData& data, UpdateMode mode)
 {
-#ifdef OPENNN_HAS_CUDA
-    if (can_use_cuda_graph() && optimization_data.views[GraphScalars].size() >= 4)
-        set_scalar_device_cuda(optimization_data.views[GraphScalars].as<float>() + 3,
-                               learning_rate,
-                               device::get_compute_stream());
-#else
-    (void)optimization_data;
-#endif
-}
-
-void Adam::update_parameters(BackPropagation& back_propagation,
-                                                 OptimizerData& optimization_data,
-                                                 UpdateMode mode)
-{
-    Network* network = loss->get_network();
-
-    const bool has_graph_scalars =
-        optimization_data.views.size() > size_t(GraphScalars)
-        && optimization_data.views[GraphScalars].size() >= 4;
-
-    const vector<BackPropagation::GradientSlice>& gradient_slices =
-        back_propagation.get_gradient_slices();
-
-#ifdef OPENNN_HAS_CUDA
-    const auto update_gpu = [&](const float* graph_scalars, DeviceStream stream,
-                                float correction_1 = 0.0f, float correction_2 = 0.0f)
-    {
-        float* const parameters = network->get_parameters_data();
-        const TensorView& first_moment = optimization_data.views[GradientMoment];
-        const bool first_moment_bf16 = first_moment.is_bf16();
-        float* const second_moment = optimization_data.views[SquareGradientMoment].as<float>();
-        bfloat16* const mirror = network->get_parameters_bf16_mirror_data();
-
-        PROFILE_SCOPE_BYTES(graph_scalars ? "optim:adam_update_capturable_cuda" : "optim:adam_update_cuda",
-                            adam_bytes(gradient_slices, mirror != nullptr, first_moment_bf16));
-
-        for (const BackPropagation::GradientSlice& slice : gradient_slices)
-        {
-            const Index offset = slice.parameter_offset;
-            void* const moment = get_moment_slice(first_moment, offset);
-            bfloat16* const slice_mirror = mirror ? mirror + offset : nullptr;
-            if (graph_scalars)
-                adam_update_prepared_cuda(
-                    slice.values.size(), parameters + offset, moment, first_moment_bf16,
-                    second_moment + offset, slice.values.as<float>(), beta_1, beta_2,
-                    graph_scalars + 1, graph_scalars + 2, slice_mirror, stream);
-            else
-                adam_update_cuda(
-                    slice.values.size(), parameters + offset, moment, first_moment_bf16,
-                    second_moment + offset, slice.values.as<float>(), beta_1, beta_2,
-                    learning_rate, epsilon, correction_1, correction_2, slice_mirror);
-        }
-    };
-#endif
-
-    if (mode == UpdateMode::Capturable
-        || (has_graph_scalars && network->is_gpu() && can_use_cuda_graph()))
+    // One bias correction per batch. A tail, callback or failed capture must
+    // advance the same step counter as the replayed batches.
+    float* scalars = prepare_update(backward, data, mode, GraphScalars, 4);
+    float rate = 0.0f;
+    float eps = 0.0f;
+    if (scalars)
     {
 #ifdef OPENNN_HAS_CUDA
-        clip_gradient_norm(back_propagation, gradient_clip_norm);
-
-        float* const graph_scalars = optimization_data.views[GraphScalars].as<float>();
-        int* const graph_step = reinterpret_cast<int*>(graph_scalars);
-        float* const graph_learning_rate = graph_scalars + 1;
-        float* const graph_epsilon = graph_scalars + 2;
-        const float* const graph_base_learning_rate = graph_scalars + 3;
-
-        DeviceStream stream = device::get_compute_stream();
-        adam_prepare_capturable_cuda(
-            beta_1, beta_2, graph_base_learning_rate, epsilon,
-            graph_step, graph_learning_rate, graph_epsilon, stream);
-
-        update_gpu(graph_scalars, stream);
-        return;
-#else
-        throw runtime_error("Capturable Adam parameter updates require CUDA support.");
+        adam_prepare_capturable_cuda(beta_1, beta_2, scalars + 3, epsilon,
+                                     reinterpret_cast<int*>(scalars), scalars + 1, scalars + 2,
+                                     device::get_compute_stream());
 #endif
     }
-
-    update_step++;
-
+    else
     {
-        PROFILE_SCOPE("optim:clip_gradient_norm");
-        clip_gradient_norm(back_propagation, gradient_clip_norm);
+        const float step = static_cast<float>(++update_step);
+        const float correction_1 = 1.0f - pow(beta_1, step);
+        const float sqrt_correction_2 = sqrt(1.0f - pow(beta_2, step));
+        rate = learning_rate * sqrt_correction_2 / correction_1;
+        eps = epsilon * sqrt_correction_2;
     }
 
-    const float step = static_cast<float>(update_step);
-
-    const float bias_correction_1 = 1.0f - pow(beta_1, step);
-    const float bias_correction_2 = 1.0f - pow(beta_2, step);
-
-    if (network->is_gpu())
-    {
+    const TensorView& first = data.views[GradientMoment];
+    float* second = data.views[SquareGradientMoment].as<float>();
 #ifdef OPENNN_HAS_CUDA
-        update_gpu(nullptr, nullptr, bias_correction_1, bias_correction_2);
-        return;
-#else
-        throw runtime_error("Adam parameter updates on GPU require CUDA support.");
-#endif
+    if (loss->get_network()->is_gpu())
+    {
+        PROFILE_SCOPE_NAMED(timer, scalars ? "optim:adam_update_capturable_cuda" : "optim:adam_update_cuda");
+        if (profiler::is_enabled())
+            timer.set_bytes(adam_bytes(backward, loss->get_network()->get_parameters_bf16_mirror_data() != nullptr,
+                                       first.is_bf16()));
+        return update_slices<Device::CUDA>(backward,
+            [&](Index n, Index offset, float* parameters, const float* gradient, bfloat16* mirror, GradientPadding padding)
+            {
+                adam_update_cuda(n, parameters, get_moment_slice(first, offset), first.is_bf16(), second + offset,
+                                 gradient, mirror, beta_1, beta_2, rate, eps, scalars ? scalars + 1 : nullptr, padding);
+            });
     }
-
-    VectorMap parameters = network->get_parameters_map();
-
-    VectorMap gradient_exponential_decay = optimization_data.views[GradientMoment].as_vector();
-    VectorMap square_gradient_exponential_decay = optimization_data.views[SquareGradientMoment].as_vector();
-
+#endif
     const float one_minus_beta_1 = 1.0f - beta_1;
     const float one_minus_beta_2 = 1.0f - beta_2;
-
-    const float sqrt_bias_correction_2 = sqrt(bias_correction_2);
-    const float effective_learning_rate = learning_rate * sqrt_bias_correction_2 / bias_correction_1;
-    const float effective_epsilon = epsilon * sqrt_bias_correction_2;
-
-    for (const BackPropagation::GradientSlice& slice : gradient_slices)
+    update_slices<Device::CPU>(backward, [&](Index n, Index offset, float* parameters, const float* gradient)
     {
-        const Index offset = slice.parameter_offset;
-        const VectorMap gradient = slice.values.as_vector();
         PROFILE_SCOPE_HOST("optim:adam_update_cpu");
-
-        const Index range_size = gradient.size();
-        #pragma omp parallel for if(range_size > 65536)
-        for (Index i = 0; i < range_size; ++i)
+        float* m = first.as<float>() + offset;
+        float* v = second + offset;
+        #pragma omp parallel for if(n > 65536)
+        for (Index i = 0; i < n; ++i)
         {
-            const float gradient_value = gradient(i);
-
-            auto& first_moment = gradient_exponential_decay(offset + i);
-            auto& second_moment = square_gradient_exponential_decay(offset + i);
-
-            first_moment = beta_1 * first_moment + one_minus_beta_1 * gradient_value;
-            second_moment = beta_2 * second_moment + one_minus_beta_2 * gradient_value * gradient_value;
-
-            parameters(offset + i) -= effective_learning_rate * first_moment
-                                    / (sqrt(second_moment) + effective_epsilon);
+            const float g = gradient[i];
+            m[i] = beta_1 * m[i] + one_minus_beta_1 * g;
+            v[i] = beta_2 * v[i] + one_minus_beta_2 * g * g;
+            parameters[i] -= rate * m[i] / (sqrt(v[i]) + eps);
         }
-    }
+    });
 }
 
 void Adam::to_JSON(Json& json) const

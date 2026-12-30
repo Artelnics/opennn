@@ -5,63 +5,100 @@
 #include "opennn/network/layers/layer_registry.h"
 #include "opennn/core/json.h"
 
-#include "opennn/core/tensor_operations.h"
+#include "opennn/core/box_geometry.h"
 #include "opennn/core/device_backend.h"
 #include "opennn/network/forward_propagation.h"
-#include "opennn/network/detection_head.h"
-#include <algorithm>
 
 namespace opennn
 {
 
-void NonMaxSuppressionOperator::set(const Shape& input_shape,
-                              Index new_boxes_per_cell,
-                              float new_confidence_threshold,
-                              float new_iou_threshold)
+// Scores and overlaps are fractions; NaN fails both comparisons.
+static void check_threshold(float threshold, string_view name)
 {
-    throw_if(input_shape.get_rank() != 3,
-             "NonMaxSuppressionOperator: input shape must be rank 3.");
-    throw_if(new_boxes_per_cell <= 0,
-             "NonMaxSuppressionOperator: boxes_per_cell must be positive.");
-
-    grid_size = input_shape[0];
-    grid_width = input_shape[1];
-    boxes_per_cell = new_boxes_per_cell;
-    confidence_threshold = new_confidence_threshold;
-    iou_threshold = new_iou_threshold;
-
-    const Index channels = input_shape[2];
-    throw_if(channels % boxes_per_cell != 0,
-             "NonMaxSuppressionOperator: channels must be divisible by boxes_per_cell.");
-
-    classes_number = channels / boxes_per_cell - 5;
-    throw_if(classes_number <= 0,
-             "NonMaxSuppressionOperator: classes_number must be positive.");
+    throw_if(!(threshold >= 0.0f && threshold <= 1.0f),
+             "NonMaxSuppression: the {} threshold must be finite and in [0, 1].", name);
 }
 
-void NonMaxSuppressionOperator::forward_propagate(ForwardPropagation& forward_propagation, size_t layer, ForwardPropagationMode pass)
+NonMaxSuppression::NonMaxSuppression(const Shape& new_input_shape,
+                                     Index new_boxes_per_cell,
+                                     float new_confidence_threshold,
+                                     float new_iou_threshold,
+                                     const string& new_label)
+    : Layer(LayerType::NonMaxSuppression, Trainability::Untrainable)
 {
-    const TensorView& input = get_input(forward_propagation, layer);
-    TensorView& output = get_output(forward_propagation, layer);
+    set(new_input_shape, new_boxes_per_cell, new_confidence_threshold, new_iou_threshold, new_label);
+}
 
+Shape NonMaxSuppression::get_output_shape() const
+{
+    if (input_shape.get_rank() != 3) return {};
+    return {input_shape[0] * input_shape[1] * boxes_per_cell, 6};
+}
+
+void NonMaxSuppression::set(const Shape& new_input_shape,
+                            Index new_boxes_per_cell,
+                            float new_confidence_threshold,
+                            float new_iou_threshold,
+                            const string& new_label)
+{
+    check_input_rank(new_input_shape);
+    check_threshold(new_confidence_threshold, "confidence");
+    check_threshold(new_iou_threshold, "IoU");
+
+    Index new_classes_number = 0;
+    if (!new_input_shape.empty())
+    {
+        const Index channels = new_input_shape[2];
+        throw_if(new_boxes_per_cell <= 0,
+                 "NonMaxSuppression: boxes_per_cell must be positive.");
+        throw_if(channels % new_boxes_per_cell != 0,
+                 "NonMaxSuppression: channels must be divisible by boxes_per_cell.");
+
+        new_classes_number = channels / new_boxes_per_cell - 5;
+        throw_if(new_classes_number <= 0,
+                 "NonMaxSuppression: classes_number must be positive.");
+    }
+
+    input_shape = new_input_shape;
+    boxes_per_cell = new_boxes_per_cell;
+    classes_number = new_classes_number;
+    confidence_threshold = new_confidence_threshold;
+    iou_threshold = new_iou_threshold;
+    set_label(new_label);
+}
+
+void NonMaxSuppression::set_confidence_threshold(float new_confidence_threshold)
+{
+    check_threshold(new_confidence_threshold, "confidence");
+    confidence_threshold = new_confidence_threshold;
+}
+
+void NonMaxSuppression::apply_input_shape(const Shape& new_input_shape)
+{
+    set(new_input_shape, boxes_per_cell, confidence_threshold, iou_threshold, label);
+}
+
+void NonMaxSuppression::forward_propagate(ForwardPropagation& forward_propagation, size_t layer, ForwardPropagationMode pass)
+{
     if (is_training(pass)) return;
 
+    const TensorView& input = forward_propagation.inputs[layer][Input];
+    TensorView& output = forward_propagation.slots[layer][Output];
+
     throw_if(input.get_type() != Type::FP32 || output.get_type() != Type::FP32,
-             "NonMaxSuppressionOperator: input and output must use FP32.");
+             "NonMaxSuppression: input and output must use FP32.");
 
 #ifdef OPENNN_HAS_CUDA
     if (input.is_cuda())
     {
         DeviceStream stream = device::get_compute_stream();
-        device::PinnedBuffer& staging =
-            forward_propagation.layer_pinned_storage[layer];
-        const Index input_bytes = input.size() * Index(sizeof(float));
-        const Index output_bytes = output.size() * Index(sizeof(float));
+        auto& staging = forward_propagation.layer_pinned_storage[layer];
+        const Index input_bytes = input.byte_size();
+        const Index output_bytes = output.byte_size();
         staging.resize_bytes(input_bytes + output_bytes);
 
         float* const cpu_input = staging.as<float>();
-        float* const cpu_output = reinterpret_cast<float*>(
-            staging.as<uint8_t>() + input_bytes);
+        float* const cpu_output = cpu_input + input.size();
 
         device::copy_async(cpu_input, input.as<float>(), input_bytes,
                            device::CopyKind::DeviceToHost, stream);
@@ -79,11 +116,12 @@ void NonMaxSuppressionOperator::forward_propagate(ForwardPropagation& forward_pr
     apply(input, output);
 }
 
-void NonMaxSuppressionOperator::apply(const TensorView& input, TensorView& output) const
+void NonMaxSuppression::apply(const TensorView& input, TensorView& output) const
 {
     const Index batch_size = input.get_shape()[0];
-    const Index channels = input.get_shape()[3];
-    const Index values_per_box = 5 + classes_number;
+    const Index grid_size = input_shape[0];
+    const Index grid_width = input_shape[1];
+    const Index sample_values = grid_size * grid_width * input_shape[2];
     const Index max_boxes = grid_size * grid_width * boxes_per_cell;
 
     const float* src = input.as<float>();
@@ -95,34 +133,8 @@ void NonMaxSuppressionOperator::apply(const TensorView& input, TensorView& outpu
     {
         vector<array<float, 6>> candidates;
         candidates.reserve(size_t(max_boxes));
-
-        for (Index row = 0; row < grid_size; ++row)
-            for (Index col = 0; col < grid_width; ++col)
-            {
-                const Index cell = ((b * grid_size + row) * grid_width + col) * channels;
-
-                for (Index box = 0; box < boxes_per_cell; ++box)
-                {
-                    const Index base = cell + box * values_per_box;
-
-                    const float* best = max_element(src + base + 5, src + base + 5 + classes_number);
-                    const Index best_class = best - (src + base + 5);
-                    const float best_probability = *best;
-
-                    const float score = src[base + 4] * best_probability;
-                    if (score < confidence_threshold)
-                        continue;
-
-                    candidates.push_back({
-                        (float(col) + src[base]) / float(grid_width),
-                        (float(row) + src[base + 1]) / float(grid_size),
-                        src[base + 2],
-                        src[base + 3],
-                        score,
-                        float(best_class)
-                    });
-                }
-            }
+        append_anchor_candidates(src + b * sample_values, grid_size, grid_width, boxes_per_cell,
+                                 classes_number, confidence_threshold, candidates);
 
         suppress_yolo_overlaps(candidates, iou_threshold);
         float* out = dst + b * max_boxes * 6;
@@ -131,70 +143,18 @@ void NonMaxSuppressionOperator::apply(const TensorView& input, TensorView& outpu
     }
 }
 
-NonMaxSuppression::NonMaxSuppression(const Shape& new_input_shape,
-                                     Index new_boxes_per_cell,
-                                     float new_confidence_threshold,
-                                     float new_iou_threshold,
-                                     const string& new_label)
-    : Layer(LayerType::NonMaxSuppression, Trainability::Frozen)
-{
-    operators = {&nms};
-
-    set(new_input_shape,
-        new_boxes_per_cell,
-        new_confidence_threshold,
-        new_iou_threshold,
-        new_label);
-}
-
-Shape NonMaxSuppression::get_output_shape() const
-{
-    if (input_shape.get_rank() != 3) return {};
-    return {input_shape[0] * input_shape[1] * nms.boxes_per_cell, 6};
-}
-
-void NonMaxSuppression::set(const Shape& new_input_shape,
-                            Index new_boxes_per_cell,
-                            float new_confidence_threshold,
-                            float new_iou_threshold,
-                            const string& new_label)
-{
-    check_input_rank(new_input_shape);
-
-    input_shape = new_input_shape;
-    nms.boxes_per_cell = new_boxes_per_cell;
-    nms.confidence_threshold = new_confidence_threshold;
-    nms.iou_threshold = new_iou_threshold;
-    set_label(new_label);
-    configure_operator();
-}
-
-void NonMaxSuppression::apply_input_shape(const Shape& new_input_shape)
-{
-    set(new_input_shape, nms.boxes_per_cell, nms.confidence_threshold,
-        nms.iou_threshold, label);
-}
-
-void NonMaxSuppression::configure_operator()
-{
-    if (input_shape.empty()) return;
-    nms.set(input_shape, nms.boxes_per_cell, nms.confidence_threshold, nms.iou_threshold);
-}
-
 void NonMaxSuppression::read_JSON_body(const Json* root)
 {
-    nms.boxes_per_cell = read_json_index(root, "BoxesPerCell");
-    nms.confidence_threshold = read_json_float(root, "ConfidenceThreshold");
-    nms.iou_threshold = read_json_float(root, "IouThreshold");
-    configure_operator();
+    set(input_shape, read_json_index(root, "BoxesPerCell"),
+        read_json_float(root, "ConfidenceThreshold"), read_json_float(root, "IouThreshold"), label);
 }
 
 void NonMaxSuppression::write_JSON_body(Json& json) const
 {
     json.set({
-        {"BoxesPerCell", nms.boxes_per_cell},
-        {"ConfidenceThreshold", nms.confidence_threshold},
-        {"IouThreshold", nms.iou_threshold}
+        {"BoxesPerCell", boxes_per_cell},
+        {"ConfidenceThreshold", confidence_threshold},
+        {"IouThreshold", iou_threshold}
     });
 }
 

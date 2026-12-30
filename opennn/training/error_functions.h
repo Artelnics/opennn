@@ -38,6 +38,29 @@ void cross_entropy_3d(const TensorView&, const TensorView&, float&, Index&, Inde
 void cross_entropy_3d_gradient(const TensorView&, const TensorView&, const TensorView&, Index);
 void cross_entropy_3d_gradient_device_count(const TensorView&, const TensorView&, const TensorView&, const float*);
 
+// Batch evaluation returns the error on the host or adds it to error_sum on CUDA.
+// Supplying a delta requests the gradient in the same pass where supported.
+float mean_squared_error_batch(const TensorView&, const TensorView&, const TensorView* delta,
+                               float* workspace, float* error_sum);
+float mean_absolute_error_batch(const TensorView&, const TensorView&, const TensorView* delta,
+                                float* workspace, float* error_sum);
+float normalized_squared_error_batch(const TensorView&, const TensorView&, float normalization, float batch_scale,
+                                     const TensorView* delta, float* workspace, float* error_sum);
+float weighted_squared_error_batch(const TensorView&, const TensorView&, float positive, float negative, float coefficient,
+                                   const TensorView* delta, float* workspace, float* error_sum);
+float binary_cross_entropy_logits_batch(const TensorView&, const TensorView&, const TensorView* delta,
+                                        float* workspace, float* error_sum);
+float cross_entropy_batch(const TensorView&, const TensorView&, bool binary, const TensorView& class_weights,
+                          const TensorView* delta, float* workspace, float* error_sum);
+#ifdef OPENNN_HAS_CUDA
+void cross_entropy_3d_device(const TensorView&, const TensorView&, const TensorView* delta, float* workspace,
+                              float* error_sum, float* accuracy_sum, double* token_sums);
+#endif
+float cross_entropy_3d_batch(const TensorView&, const TensorView&, Index& active_tokens, float& accuracy,
+                             const TensorView* delta, float* workspace, float* error_sum, float* accuracy_sum);
+float minkowski_error_batch(const TensorView&, const TensorView&, float power, const TensorView* delta,
+                            float* workspace, float* error_sum);
+
 void l1_regularization(const TensorView&, float, float&);
 void l1_regularization_gradient(const TensorView&, float, const TensorView&);
 

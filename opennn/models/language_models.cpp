@@ -44,7 +44,6 @@ TextClassificationNetwork::TextClassificationNetwork(const Shape& input_shape,
                                                   "embedding_layer");
     embedding_layer->set_scale_embedding(true);
     embedding_layer->set_add_positional_encoding(true);
-    embedding_layer->set_export_valid_lengths(true);
 
     add_layer(std::move(embedding_layer));
 
@@ -128,7 +127,6 @@ Transformer::Transformer(Index input_sequence_length,
         embedding_dimension, "decoder_embedding");
     decoder_embedding->set_scale_embedding(true);
     decoder_embedding->set_add_positional_encoding(true);
-    decoder_embedding->set_export_valid_lengths(true);
     Index current_decoder_index = add_layer(std::move(decoder_embedding), {decoder_tokenizer_index});
 
     const Index encoder_tokenizer_index = add_layer(make_unique<Tokenizer>(Shape{input_sequence_length}, "encoder_tokenizer"), {-2});
@@ -138,7 +136,6 @@ Transformer::Transformer(Index input_sequence_length,
         embedding_dimension, "encoder_embedding");
     encoder_embedding->set_scale_embedding(true);
     encoder_embedding->set_add_positional_encoding(true);
-    encoder_embedding->set_export_valid_lengths(true);
     Index current_encoder_index = add_layer(std::move(encoder_embedding), {encoder_tokenizer_index});
 
     const Shape encoder_shape{input_sequence_length, embedding_dimension};
@@ -337,12 +334,13 @@ static Index add_bert_encoder(Network& net,
     auto word_embeddings = make_unique<Embedding>(
         Shape{vocabulary_size, sequence_length}, hidden_size, "word_embeddings");
     word_embeddings->set_learned_positional(true);
-    word_embeddings->set_export_valid_lengths(true);
     const Index word_index = net.add_layer(std::move(word_embeddings), {-1});
 
-    const Index type_index = net.add_layer(make_unique<Embedding>(
-                                               Shape{type_vocabulary_size + 1, sequence_length}, hidden_size, "token_type_embeddings"),
-                                           {-2});
+    // The sum takes the lengths of its first input, the word embeddings.
+    auto type_embeddings = make_unique<Embedding>(
+        Shape{type_vocabulary_size + 1, sequence_length}, hidden_size, "token_type_embeddings");
+    type_embeddings->set_export_valid_lengths(false);
+    const Index type_index = net.add_layer(std::move(type_embeddings), {-2});
 
     Index current = add_residual_and_norm(net, seq_hidden, "embeddings_layer_norm", word_index, type_index);
 
@@ -545,6 +543,8 @@ void Qwen3::build(const Index sequence_length,
     auto embedding = make_unique<Embedding>(Shape{vocabulary_size + 1, sequence_length}, hidden_size, "embed_tokens");
     embedding->set_scale_embedding(false);
     embedding->set_weights_follow_compute_dtype(true);
+    // Grouped-query attention reads no lengths, so none are counted.
+    embedding->set_export_valid_lengths(false);
     Index current = add_layer(std::move(embedding), {-1});
 
     const Shape block{sequence_length, hidden_size};
@@ -611,12 +611,12 @@ void Transformer::set_target_vocabulary(const vector<string>& new_vocabulary)
     Network::set_vocabulary(new_vocabulary, "decoder_tokenizer");
 }
 
-const TokenizerOperator* Transformer::get_input_tokenizer() const
+const TextTokenizer* Transformer::get_input_tokenizer() const
 {
     return Network::get_tokenizer("encoder_tokenizer");
 }
 
-const TokenizerOperator* Transformer::get_target_tokenizer() const
+const TextTokenizer* Transformer::get_target_tokenizer() const
 {
     return Network::get_tokenizer("decoder_tokenizer");
 }

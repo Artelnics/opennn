@@ -5,8 +5,6 @@
 
 #include <algorithm>
 #include <array>
-#include <format>
-#include <stdexcept>
 #include <string_view>
 
 #include "opennn/network/layers/activation_layer.h"
@@ -205,8 +203,9 @@ unique_ptr<Layer> create_layer(const string& name)
 {
     const LayerRegistration* registration = find_layer_registration(name);
 
-    if (!registration || !registration->factory)
-        throw runtime_error(format("Component not found: {}", name));
+    throw_if(!registration, "Component not found: {}", name);
+    throw_if(!registration->factory,
+             "Layer {} is not available: OpenNN was built with OpenNN_BUILD_VISION=OFF.", name);
 
     unique_ptr<Layer> layer = registration->factory();
     throw_if(layer->get_type() != registration->type,

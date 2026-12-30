@@ -59,4 +59,23 @@ target_precompile_headers(opennn_tests PRIVATE common/pch.h)
 add_test(NAME run_tests COMMAND opennn_tests)
 add_test(NAME linear_forward_memory COMMAND opennn_linear_forward_memory_test)
 set(OpenNN_UNIT_TEST_TIMEOUT 600 CACHE STRING "Unit-suite timeout in seconds")
-set_tests_properties(run_tests linear_forward_memory PROPERTIES TIMEOUT ${OpenNN_UNIT_TEST_TIMEOUT})
+
+# The suites write their temporary files, the plan caches and the fixed
+# directories of the death tests among them, to a directory of this build, so
+# the suites of two builds can run at once. The rest of the environment is
+# passed on as it is. Configuring makes the directory, and so does
+# test_tmp_setup, which ctest runs first whenever it runs either suite.
+set(test_temporary_directory "${CMAKE_CURRENT_BINARY_DIR}/test_tmp")
+file(MAKE_DIRECTORY "${test_temporary_directory}")
+add_test(NAME test_tmp_setup COMMAND "${CMAKE_COMMAND}" -E make_directory "${test_temporary_directory}")
+set_tests_properties(test_tmp_setup PROPERTIES FIXTURES_SETUP test_tmp)
+cmake_path(NATIVE_PATH test_temporary_directory native_test_temporary_directory)
+set(test_environment)
+foreach(variable TMP TEMP TMPDIR TEST_TMPDIR)
+  list(APPEND test_environment "${variable}=${native_test_temporary_directory}")
+endforeach()
+
+set_tests_properties(run_tests linear_forward_memory PROPERTIES
+  TIMEOUT ${OpenNN_UNIT_TEST_TIMEOUT}
+  ENVIRONMENT "${test_environment}"
+  FIXTURES_REQUIRED test_tmp)

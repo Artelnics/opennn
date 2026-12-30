@@ -10,9 +10,10 @@
 // kernel fails to write comes back as the sentinel instead of silently reading
 // as a plausible zero. They also check the GPU result against the CPU path,
 // including the padded rows where the two implementations disagree about how
-// the zero gets there - CPU skips those rows, GPU multiplies by a zero mask.
+// the zero gets there - CPU writes it row by row, GPU multiplies by a zero mask.
 
 #include "tests/common/pch.h"
+#include "tests/common/device_test_helpers.h"
 
 #include "opennn/core/tensor_types.h"
 #include "opennn/core/tensor_operations.h"
@@ -26,7 +27,7 @@
 #include "opennn/network/layers/flatten_layer.h"
 #include "opennn/network/layers/upsampling_layer.h"
 #include "opennn/network/network.h"
-#include "opennn/network/operators/pool3d_operator.h"
+#include "opennn/network/layers/pooling_layer_3d.h"
 #include "opennn/training/loss.h"
 
 #ifdef OPENNN_HAS_CUDA
@@ -116,58 +117,29 @@ vector<float> pooling_backward_on_cpu(const PoolingCase& test_case)
 
 #ifdef OPENNN_HAS_CUDA
 
-// Owns one device allocation for the lifetime of a test body.
-struct DeviceArray
-{
-    float* data = nullptr;
-    Index bytes = 0;
-
-    explicit DeviceArray(const vector<float>& host)
-        : bytes(Index(host.size() * sizeof(float)))
-    {
-        data = static_cast<float*>(device::allocate(Device::CUDA, bytes));
-        device::copy_async(data, host.data(), bytes, device::CopyKind::HostToDevice);
-        device::synchronize();
-    }
-
-    vector<float> to_host() const
-    {
-        vector<float> host(size_t(bytes) / sizeof(float));
-        device::synchronize();
-        device::copy_async(host.data(), data, bytes, device::CopyKind::DeviceToHost);
-        device::synchronize();
-        return host;
-    }
-
-    ~DeviceArray() { device::deallocate(Device::CUDA, data, bytes); }
-
-    DeviceArray(const DeviceArray&) = delete;
-    DeviceArray& operator=(const DeviceArray&) = delete;
-};
+using opennn_test::DeviceBlock;
 
 vector<float> pooling_backward_on_gpu(const PoolingCase& test_case)
 {
     const vector<float> input = make_pooling_input(test_case);
     const vector<float> output_delta = make_pooling_output_delta(test_case);
-    const vector<float> poisoned(input.size(), poison);
 
-    DeviceArray input_device(input);
-    DeviceArray output_delta_device(output_delta);
-    DeviceArray input_delta_device(poisoned);
+    const DeviceBlock input_device(input);
+    const DeviceBlock output_delta_device(output_delta);
+    const DeviceBlock input_delta_device(Index(input.size()), Type::FP32, poison);
 
     const Shape input_shape{test_case.batch_size, test_case.sequence_length, test_case.features};
     const Shape delta_shape{test_case.batch_size, test_case.features};
 
-    const TensorView input_view(input_device.data, input_shape, Type::FP32, Device::CUDA);
-    const TensorView output_delta_view(output_delta_device.data, delta_shape, Type::FP32, Device::CUDA);
-    TensorView input_delta_view(input_delta_device.data, input_shape, Type::FP32, Device::CUDA);
+    const TensorView input_view = input_device.view(input_shape);
+    const TensorView output_delta_view = output_delta_device.view(delta_shape);
+    TensorView input_delta_view = input_delta_device.view(input_shape);
 
     // No exported lengths: this test is about the kernel writing every element,
     // so it stays on the path that reads the padding off the data.
     average_pooling_3d_backward(input_view, output_delta_view, input_delta_view, {});
-    device::synchronize();
 
-    return input_delta_device.to_host();
+    return input_delta_device.download();
 }
 
 #endif
@@ -175,7 +147,7 @@ vector<float> pooling_backward_on_gpu(const PoolingCase& test_case)
 }
 
 // The CPU upsampling gradient is not reachable on its own - it lives inside
-// UpsamplingOperator::back_propagate - so instead of poisoning one buffer this
+// Upsampling::back_propagate - so instead of poisoning one buffer this
 // stamps the whole delta arena and asks for the gradient twice. A layer that
 // accumulates into a delta it never cleared reads the stamp and produces a
 // different answer, which makes this a check on every layer in the network, not
@@ -344,14 +316,13 @@ TEST(BackwardFullWrite, UpsamplingGpuWritesEveryElementAndMatchesReference)
                     expected[size_t(((b * in_h + ih) * in_w + iw) * channels + c)] = accumulator;
                 }
 
-    DeviceArray output_delta_device(output_delta);
-    DeviceArray input_delta_device(vector<float>(input_size, poison));
+    const DeviceBlock output_delta_device(output_delta);
+    const DeviceBlock input_delta_device(Index(input_size), Type::FP32, poison);
 
     upsampling_backward_cuda(batch, in_h, in_w, channels, scale,
-                           output_delta_device.data, input_delta_device.data);
-    device::synchronize();
+                           output_delta_device.as<float>(), input_delta_device.as<float>());
 
-    const vector<float> result = input_delta_device.to_host();
+    const vector<float> result = input_delta_device.download();
 
     ASSERT_EQ(result.size(), expected.size());
 

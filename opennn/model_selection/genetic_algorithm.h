@@ -39,7 +39,7 @@ private:
     void initialize_population();
     void initialize_population_random();
     void initialize_population_correlations();
-    void evaluate_population();
+    void evaluate_population(InputSelectionResult&, const vector<vector<Index>>& fold_partition);
     void assign_fitness();
     void perform_selection();
     VectorB crossover(const VectorB&, const VectorB&) const;
@@ -48,8 +48,6 @@ private:
     vector<Index> get_selected_indices() const;
 
     vector<Index> genes_to_variable_indices(const VectorB&) const;
-
-    Tensor<VectorR, 1> individual_parameters;
 
     vector<Index> original_input_indices;
     vector<Index> original_target_indices;

@@ -21,73 +21,31 @@ void GraphExecDeleter::operator()(DeviceGraphExec exec) const noexcept
 #endif
 }
 
-static void* allocate_pinned_host(Index byte_count)
+PinnedBuffer::PinnedBuffer(Index byte_count) : allocated_bytes(byte_count)
 {
-    throw_if(byte_count < 0, "pinned host allocation size cannot be negative.");
-
-    if (byte_count == 0) return nullptr;
+    throw_if(byte_count < 0, "pinned buffer size cannot be negative.");
+    if (byte_count == 0) return;
 
 #ifdef OPENNN_HAS_CUDA
-    void* host_pointer = nullptr;
-    CHECK_CUDA(cudaMallocHost(&host_pointer, static_cast<size_t>(byte_count)));
-    return host_pointer;
+    CHECK_CUDA(cudaMallocHost(&pointer, static_cast<size_t>(byte_count)));
 #else
-    void* host_pointer = malloc(static_cast<size_t>(byte_count));
-    if (!host_pointer) throw bad_alloc();
-    return host_pointer;
+    pointer = malloc(static_cast<size_t>(byte_count));
+    if (!pointer) throw bad_alloc();
 #endif
-}
-
-static void deallocate_pinned_host(void* pointer) noexcept
-{
-    if (!pointer) return;
-
-#ifdef OPENNN_HAS_CUDA
-    cudaFreeHost(pointer);
-#else
-    free(pointer);
-#endif
-}
-
-static cudaEvent_t create_event_handle(unsigned flags)
-{
-#ifdef OPENNN_HAS_CUDA
-    cudaEvent_t event = nullptr;
-    CHECK_CUDA(cudaEventCreateWithFlags(&event, flags));
-    return event;
-#else
-    (void)flags;
-    return nullptr;
-#endif
-}
-
-static void destroy_event_handle(cudaEvent_t event) noexcept
-{
-    if (!event) return;
-
-#ifdef OPENNN_HAS_CUDA
-    cudaEventDestroy(event);
-#endif
-}
-
-PinnedBuffer::PinnedBuffer(const Index byte_count)
-{
-    resize_bytes(byte_count);
 }
 
 PinnedBuffer::PinnedBuffer(PinnedBuffer&& other) noexcept
-    : pointer(std::exchange(other.pointer, nullptr)),
-      allocated_bytes(std::exchange(other.allocated_bytes, 0))
 {
+    swap(other);
 }
 
 PinnedBuffer& PinnedBuffer::operator=(PinnedBuffer&& other) noexcept
 {
-    if (this == &other) return *this;
-
-    reset();
-    pointer = std::exchange(other.pointer, nullptr);
-    allocated_bytes = std::exchange(other.allocated_bytes, 0);
+    if (this != &other)
+    {
+        reset();
+        swap(other);
+    }
     return *this;
 }
 
@@ -98,12 +56,9 @@ PinnedBuffer::~PinnedBuffer() noexcept
 
 void PinnedBuffer::resize_bytes(const Index byte_count)
 {
-    throw_if(byte_count < 0, "pinned buffer size cannot be negative.");
     if (byte_count == allocated_bytes) return;
 
-    PinnedBuffer replacement;
-    replacement.pointer = allocate_pinned_host(byte_count);
-    replacement.allocated_bytes = byte_count;
+    PinnedBuffer replacement(byte_count);
     swap(replacement);
 }
 
@@ -115,7 +70,11 @@ void PinnedBuffer::grow_to(const Index minimum_bytes)
 
 void PinnedBuffer::reset() noexcept
 {
-    deallocate_pinned_host(pointer);
+#ifdef OPENNN_HAS_CUDA
+    if (pointer) cudaFreeHost(pointer);
+#else
+    free(pointer);
+#endif
     pointer = nullptr;
     allocated_bytes = 0;
 }
@@ -126,10 +85,19 @@ void PinnedBuffer::swap(PinnedBuffer& other) noexcept
     std::swap(allocated_bytes, other.allocated_bytes);
 }
 
-CudaEvent::CudaEvent(const unsigned flags)
-    : handle(create_event_handle(flags))
+static DeviceEvent create_event_handle(unsigned flags)
 {
+#ifdef OPENNN_HAS_CUDA
+    DeviceEvent event = nullptr;
+    CHECK_CUDA(cudaEventCreateWithFlags(&event, flags));
+    return event;
+#else
+    (void)flags;
+    return nullptr;
+#endif
 }
+
+CudaEvent::CudaEvent(const unsigned flags) : handle(create_event_handle(flags)) {}
 
 CudaEvent CudaEvent::try_create_timing() noexcept
 {
@@ -181,7 +149,9 @@ void CudaEvent::create_blocking()
 
 void CudaEvent::reset() noexcept
 {
-    destroy_event_handle(handle);
+#ifdef OPENNN_HAS_CUDA
+    if (handle) cudaEventDestroy(handle);
+#endif
     handle = nullptr;
 }
 

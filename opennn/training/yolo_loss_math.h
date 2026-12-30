@@ -3,7 +3,11 @@
 
 #pragma once
 
+#include <cfloat>
 #include <cmath>
+#include <cstring>
+
+#include "opennn/core/dfl_math.h"
 
 #ifdef __CUDACC__
 #define OPENNN_YOLO_INLINE __host__ __device__ __forceinline__
@@ -28,16 +32,18 @@ struct YoloLambdas
     float obj_focal_gamma = 0.0f;
 };
 
-// The epsilon of Ultralytics' bbox_iou, used in every YOLO denominator and logarithm.
+// The epsilon of the CIoU denominators and of the anchor-based logarithms and divisions.
 constexpr float YOLO_EPSILON        = 1e-7f;
 constexpr float YOLO_CORNER_EPSILON = 1e-6f;
 constexpr float YOLO_GRADIENT_CLIP  = 10.0f;
 constexpr float YOLO_INV_PI2        = 4.0f / (3.14159265f * 3.14159265f);
 
+// powf(x, 0) is 1 for every x, but __powf(0, 0) is NaN, and a class predicted right with
+// certainty meets that base under the default exponent 0.
 OPENNN_YOLO_INLINE float yolo_pow(float base, float exponent)
 {
 #ifdef __CUDA_ARCH__
-    return __powf(base, exponent);
+    return exponent == 0.0f ? 1.0f : __powf(base, exponent);
 #else
     return powf(base, exponent);
 #endif
@@ -264,8 +270,10 @@ OPENNN_YOLO_INLINE float yolo_background_log_likelihood(float objectness, float 
 }
 
 // Gradient of a slot that holds an object, written into its values. The box terms are
-// clipped. The 1/(p(1-p)+eps) factors cancel the sigmoid derivative that the Detection
-// layer applies afterwards. Softmax class entries without a label are not written.
+// clipped. The objectness and sigmoid-class entries are gradients with respect to their
+// logits, which the detection heads pass through when the loss sets
+// BackPropagation::logit_output_delta: a saturated sigmoid keeps p - y. Softmax class entries
+// without a label are not written.
 OPENNN_YOLO_INLINE void yolo_object_slot_gradient(const float* output, const float* target,
                                                   float column, float row, float cells,
                                                   int classes_number, bool sigmoid_classes,
@@ -288,7 +296,7 @@ OPENNN_YOLO_INLINE void yolo_object_slot_gradient(const float* output, const flo
 
     const float objectness = output[4];
     const float tau = target[4];
-    delta[4] = (objectness - tau) / (objectness * (1.0f - objectness) + YOLO_EPSILON) * inv_batch;
+    delta[4] = (objectness - tau) * inv_batch;
 
     for (int c = 0; c < classes_number; ++c)
     {
@@ -300,31 +308,349 @@ OPENNN_YOLO_INLINE void yolo_object_slot_gradient(const float* output, const flo
             // Focal factor held constant.
             const float correct_probability = label > 0.5f ? probability : 1.0f - probability;
             const float focal = yolo_pow(1.0f - correct_probability, lambdas.focal_gamma);
-            delta[5 + c] = lambdas.cls * focal * (probability - label)
-                         / (probability * (1.0f - probability) + YOLO_EPSILON) * inv_batch;
+            delta[5 + c] = lambdas.cls * focal * (probability - label) * inv_batch;
         }
         else if (label > 0.0f)
             delta[5 + c] = -lambdas.cls * label / (probability + YOLO_EPSILON) * inv_batch;
     }
 }
 
-// Objectness gradient of a background slot: d/do of -lambda o^gamma ln(1 - o), with both
-// arguments floored at eps when gamma > 0.
+// Objectness gradient of a background slot with respect to its logit: of -lambda o^gamma
+// ln(1 - o), lambda o^gamma (o - gamma (1 - o) ln(1 - o)), with the power's base and the
+// logarithm's argument floored at eps when gamma > 0.
 OPENNN_YOLO_INLINE float yolo_background_slot_gradient(float objectness, float inv_batch, const YoloLambdas& lambdas)
 {
-    float gradient;
+    float gradient = objectness;
 
-    if (lambdas.obj_focal_gamma == 0.0f)
-        gradient = lambdas.noobj * objectness / (objectness * (1.0f - objectness) + YOLO_EPSILON);
-    else
+    if (lambdas.obj_focal_gamma != 0.0f)
     {
-        const float complement = fmaxf(1.0f - objectness, YOLO_EPSILON);
-        const float floored = fmaxf(objectness, YOLO_EPSILON);
-        gradient = lambdas.noobj * yolo_pow(floored, lambdas.obj_focal_gamma - 1.0f)
-                 * (-lambdas.obj_focal_gamma * logf(complement) + objectness / complement);
+        const float complement = 1.0f - objectness;
+        gradient = yolo_pow(fmaxf(objectness, YOLO_EPSILON), lambdas.obj_focal_gamma)
+                 * (objectness - lambdas.obj_focal_gamma * complement * logf(fmaxf(complement, YOLO_EPSILON)));
     }
 
-    return gradient * inv_batch;
+    return lambdas.noobj * gradient * inv_batch;
+}
+
+// The anchor-free (YOLOv8) loss. A head holds, for each of batch images, grid x grid cells of
+// 4 * bins box values (four DFL distributions, or with one bin four sigmoid outputs) and the
+// class probabilities. An image has slots target boxes: cx, cy, w, h and the class plus one.
+struct YoloV8Head
+{
+    int batch = 0;
+    int grid = 0;
+    int bins = 1;
+    int classes = 0;
+    int slots = 0;
+
+    OPENNN_YOLO_INLINE int cells() const { return grid * grid; }
+    OPENNN_YOLO_INLINE int channels() const { return 4 * bins + classes; }
+};
+
+// The task-aligned assignment gives each box its ten best candidate cells.
+constexpr int YOLO_TAL_TOP_K = 10;
+
+// The epsilon of the class and DFL logarithms; the assignment's IoU keeps YOLO_EPSILON.
+constexpr float YOLO_V8_LOG_EPSILON = FLT_EPSILON;
+
+// A slot holds a box when its class field reaches 0.5, which a NaN field does not.
+OPENNN_YOLO_INLINE bool yolo_v8_box_present(const float* ground)
+{
+    return ground[4] >= 0.5f;
+}
+
+// The class of a present slot; a field past the head's classes gives classes, no channel.
+OPENNN_YOLO_INLINE int yolo_v8_box_class(const float* ground, int classes)
+{
+    return ground[4] < float(classes) + 1.0f ? int(ground[4]) - 1 : classes;
+}
+
+// The overlap of two intervals given by centre and size, compared as std::min and std::max
+// compare with the predicted interval first: a NaN predicted edge overlaps nothing and a NaN
+// target edge is passed over.
+OPENNN_YOLO_INLINE float yolo_tal_overlap(float a_centre, float a_size, float b_centre, float b_size)
+{
+    const float a_high = a_centre + a_size * 0.5f;
+    const float b_high = b_centre + b_size * 0.5f;
+    const float a_low = a_centre - a_size * 0.5f;
+    const float b_low = b_centre - b_size * 0.5f;
+    const float overlap = (b_high < a_high ? b_high : a_high) - (a_low < b_low ? b_low : a_low);
+    return 0.0f < overlap ? overlap : 0.0f;
+}
+
+// The IoU that ranks a box's candidates and is its owner's class target. The union is two
+// fused multiply-adds, so that every compiler ranks the cells alike.
+OPENNN_YOLO_INLINE float yolo_tal_iou(const DflBox& predicted, const float* ground)
+{
+    const float intersection = yolo_tal_overlap(predicted.cx, predicted.w, ground[0], ground[2])
+                             * yolo_tal_overlap(predicted.cy, predicted.h, ground[1], ground[3]);
+    return intersection / (fmaf(predicted.w, predicted.h, fmaf(ground[2], ground[3], -intersection))
+                           + YOLO_EPSILON);
+}
+
+// The first and one past the last cell, along an axis of grid cells, whose centre can lie
+// strictly between low and high: a cell wider on each side than yolo_tal_inside needs,
+// which then decides. A NaN bound gives the whole axis, as that test keeps every centre.
+OPENNN_YOLO_INLINE int yolo_tal_first(float low, int grid)
+{
+    const float t = low * float(grid) - 0.5f;
+    return t > 0.0f ? (t < float(grid) ? int(t) : grid) : 0;
+}
+
+OPENNN_YOLO_INLINE int yolo_tal_end(float high, int grid)
+{
+    const float t = high * float(grid) + 0.5f;
+    return t < float(grid) ? (t > 0.0f ? int(t) + 1 : 0) : grid;
+}
+
+OPENNN_YOLO_INLINE bool yolo_tal_inside(float centre, float low, float high)
+{
+    return !(centre <= low || centre >= high);
+}
+
+// A candidate packed for a maximum: the IoU's bits over the complemented index, so that the
+// larger IoU wins and then the lower index. Assignment IoUs are +0 or positive, whose bits
+// order as their values; -0 packs as +0, and the key 0 stands for no candidate.
+OPENNN_YOLO_INLINE unsigned long long yolo_tal_key(float iou, int index)
+{
+    const float value = iou + 0.0f;
+    unsigned int bits = 0;
+    memcpy(&bits, &value, sizeof(bits));
+    return (static_cast<unsigned long long>(bits) << 32) | (0xFFFFFFFFu - static_cast<unsigned int>(index));
+}
+
+OPENNN_YOLO_INLINE float yolo_tal_key_iou(unsigned long long key)
+{
+    const unsigned int bits = static_cast<unsigned int>(key >> 32);
+    float iou = 0.0f;
+    memcpy(&iou, &bits, sizeof(iou));
+    return iou;
+}
+
+OPENNN_YOLO_INLINE int yolo_tal_key_index(unsigned long long key)
+{
+    return static_cast<int>(0xFFFFFFFFu - static_cast<unsigned int>(key));
+}
+
+// A box's best candidates, largest key first, whatever order the cells come in. A NaN IoU
+// never ranks, nor a negative one, which only a box of negative size gives.
+struct YoloTalTop
+{
+    int count = 0;
+    unsigned long long key[YOLO_TAL_TOP_K];
+
+    OPENNN_YOLO_INLINE void offer(float iou, int cell)
+    {
+        if (!(iou >= 0.0f)) return;
+
+        const unsigned long long candidate = yolo_tal_key(iou, cell);
+        if (count == YOLO_TAL_TOP_K && !(key[count - 1] < candidate)) return;
+
+        int i = count < YOLO_TAL_TOP_K ? count++ : count - 1;
+        for (; i > 0 && key[i - 1] < candidate; --i)
+            key[i] = key[i - 1];
+        key[i] = candidate;
+    }
+};
+
+// visit(cell) for the candidates of a target slot, the cells whose centre lies strictly inside
+// its box, row by row. An empty slot has none.
+template<typename Visit>
+OPENNN_YOLO_INLINE void yolo_tal_candidates(const YoloV8Head& head, const float* ground, Visit&& visit)
+{
+    if (!yolo_v8_box_present(ground)) return;
+
+    const int grid = head.grid;
+    const float inv_g = 1.0f / float(grid);
+    const float left = ground[0] - ground[2] * 0.5f;
+    const float right = ground[0] + ground[2] * 0.5f;
+    const float top = ground[1] - ground[3] * 0.5f;
+    const float bottom = ground[1] + ground[3] * 0.5f;
+
+    const int first_column = yolo_tal_first(left, grid);
+    const int end_column = yolo_tal_end(right, grid);
+    const int end_row = yolo_tal_end(bottom, grid);
+
+    for (int row = yolo_tal_first(top, grid); row < end_row; ++row)
+    {
+        if (!yolo_tal_inside((float(row) + 0.5f) * inv_g, top, bottom)) continue;
+
+        for (int column = first_column; column < end_column; ++column)
+            if (yolo_tal_inside((float(column) + 0.5f) * inv_g, left, right))
+                visit(row * grid + column);
+    }
+}
+
+// The best candidates of a target slot among the boxes its image's cells predict.
+OPENNN_YOLO_INLINE YoloTalTop yolo_tal_top(const YoloV8Head& head, const DflBox* boxes, const float* ground)
+{
+    YoloTalTop best;
+    yolo_tal_candidates(head, ground, [&](int cell) { best.offer(yolo_tal_iou(boxes[cell], ground), cell); });
+    return best;
+}
+
+// std::clamp's rule, under which a NaN passes.
+OPENNN_YOLO_INLINE float yolo_clamp(float value, float low, float high)
+{
+    return value < low ? low : (high < value ? high : value);
+}
+
+// The DFL targets of a cell: the distances from its centre to its box's left, top, right and
+// bottom edges, in grid units, clamped to the bins.
+OPENNN_YOLO_INLINE void yolo_dfl_targets(const float* ground, int column, int row, int grid, int bins,
+                                         float* distance)
+{
+    const float inv_g = 1.0f / float(grid);
+    const float cell_cx = (float(column) + 0.5f) * inv_g;
+    const float cell_cy = (float(row) + 0.5f) * inv_g;
+    const float last = float(bins - 1);
+
+    distance[0] = yolo_clamp((cell_cx - (ground[0] - ground[2] * 0.5f)) * float(grid), 0.0f, last);
+    distance[1] = yolo_clamp((cell_cy - (ground[1] - ground[3] * 0.5f)) * float(grid), 0.0f, last);
+    distance[2] = yolo_clamp(((ground[0] + ground[2] * 0.5f) - cell_cx) * float(grid), 0.0f, last);
+    distance[3] = yolo_clamp(((ground[1] + ground[3] * 0.5f) - cell_cy) * float(grid), 0.0f, last);
+}
+
+// The lower of the two bins a DFL target lies between; a NaN target gives bin 0.
+OPENNN_YOLO_INLINE int yolo_dfl_lower_bin(float target, int bins)
+{
+    return target >= float(bins - 2) ? bins - 2 : (target >= 1.0f ? int(target) : 0);
+}
+
+// The DFL loss of one side, split between the two bins around its target distance, and with
+// dlogit the side's logit gradient: the DFL term, and the box term through the softmax mean,
+// box_derivative being the scaled box loss's derivative with respect to the side's distance.
+// The probabilities are recomputed rather than stored.
+OPENNN_YOLO_INLINE float yolo_dfl_side(const float* logits, int bins, float target,
+                                       float dfl_scale, float box_derivative, float* dlogit)
+{
+    float max_logit = logits[0];
+    for (int i = 1; i < bins; ++i)
+        if (max_logit < logits[i]) max_logit = logits[i];
+
+    float sum = 0.0f;
+    for (int i = 0; i < bins; ++i) sum += expf(logits[i] - max_logit);
+
+    const int lower = yolo_dfl_lower_bin(target, bins);
+    const float lower_weight = float(lower + 1) - target;
+    const float upper_weight = target - float(lower);
+    const float lower_probability = expf(logits[lower] - max_logit) / sum;
+    const float upper_probability = expf(logits[lower + 1] - max_logit) / sum;
+    const float loss = -(lower_weight * logf(lower_probability + YOLO_V8_LOG_EPSILON)
+                         + upper_weight * logf(upper_probability + YOLO_V8_LOG_EPSILON));
+    if (!dlogit) return loss;
+
+    float expected = 0.0f;
+    for (int i = 0; i < bins; ++i) expected += float(i) * (expf(logits[i] - max_logit) / sum);
+
+    for (int i = 0; i < bins; ++i)
+    {
+        const float p = expf(logits[i] - max_logit) / sum;
+        const float weight = i == lower ? lower_weight : (i == lower + 1 ? upper_weight : 0.0f);
+        dlogit[i] = dfl_scale * (p - weight) + box_derivative * p * (float(i) - expected);
+    }
+
+    return loss;
+}
+
+// The lambda-weighted box terms of a cell a target box owns: 1 - CIoU and, with bins, the DFL
+// loss of its four sides. With delta, their gradient: the clipped CIoU gradient straight onto
+// the four sigmoid box outputs, or through each side's softmax mean onto its logits.
+OPENNN_YOLO_INLINE float yolo_v8_box_loss(const YoloV8Head& head, const float* output, const DflBox& box,
+                                          const float* ground, int cell, const YoloLambdas& lambdas,
+                                          float inv_batch, float* delta)
+{
+    const float predicted[4] = {box.cx, box.cy, box.w, box.h};
+    const float loss = lambdas.giou * (1.0f - yolo_ciou(predicted, ground));
+    if (!delta && head.bins <= 1) return loss;
+
+    const float inv_g = 1.0f / float(head.grid);
+    const float box_scale = lambdas.giou * inv_batch;
+    YoloBoxGradient gradient;
+    if (delta) gradient = yolo_ciou_gradient(predicted, ground);
+    const float cx = yolo_clip_gradient(gradient.cx);
+    const float cy = yolo_clip_gradient(gradient.cy);
+    const float w = yolo_clip_gradient(gradient.w);
+    const float h = yolo_clip_gradient(gradient.h);
+
+    if (head.bins <= 1)
+    {
+        delta[0] = box_scale * inv_g * cx;
+        delta[1] = box_scale * inv_g * cy;
+        delta[2] = box_scale * w;
+        delta[3] = box_scale * h;
+        return loss;
+    }
+
+    float distance[4];
+    yolo_dfl_targets(ground, cell % head.grid, cell / head.grid, head.grid, head.bins, distance);
+    const float d_ciou_dd[4] = {cx * (-inv_g * 0.5f) + w * inv_g,
+                                cy * (-inv_g * 0.5f) + h * inv_g,
+                                cx * (inv_g * 0.5f) + w * inv_g,
+                                cy * (inv_g * 0.5f) + h * inv_g};
+
+    float dfl = 0.0f;
+    for (int side = 0; side < 4; ++side)
+        dfl += yolo_dfl_side(output + side * head.bins, head.bins, distance[side], lambdas.dfl * inv_batch,
+                             box_scale * d_ciou_dd[side], delta ? delta + side * head.bins : nullptr);
+
+    return loss + lambdas.dfl * dfl;
+}
+
+// The lambda-weighted class terms of a cell: -q ln p for its owner's class and
+// -p^gamma ln(1 - p) for every other. With delta, their gradients with respect to the logits,
+// which the detection heads pass through: -q (1 - p) and p^gamma (p - gamma (1 - p) ln(1 - p)).
+// powf, unlike __powf, keeps 0^0 = 1; gamma 0 skips it.
+OPENNN_YOLO_INLINE float yolo_v8_class_loss(const float* probabilities, int classes, int owner_class, float q,
+                                            const YoloLambdas& lambdas, float inv_batch, float* delta)
+{
+    const float gamma = lambdas.focal_gamma;
+    const float scale = lambdas.cls * inv_batch;
+    float loss = 0.0f;
+
+    for (int c = 0; c < classes; ++c)
+    {
+        const float p = probabilities[c];
+        if (c == owner_class)
+        {
+            loss -= q * logf(p + YOLO_V8_LOG_EPSILON);
+            if (delta) delta[c] = scale * (-q * (1.0f - p));
+            continue;
+        }
+
+        const float power = gamma == 0.0f ? 1.0f : powf(p, gamma);
+        const float log_complement = logf(1.0f - p + YOLO_V8_LOG_EPSILON);
+        loss -= power * log_complement;
+        if (delta) delta[c] = scale * (power * (p - gamma * (1.0f - p) * log_complement));
+    }
+
+    return lambdas.cls * loss;
+}
+
+// The lambda-weighted loss of a cell, given its predicted box, its image's target slots and
+// the owner key the assignment left it, 0 for none. With delta, the gradient of every channel
+// of the cell, so that the deltas need no clearing; the loss is the same either way.
+OPENNN_YOLO_INLINE float yolo_v8_cell_loss(const YoloV8Head& head, const float* output, const DflBox& box,
+                                           const float* targets, unsigned long long owner, int cell,
+                                           const YoloLambdas& lambdas, float inv_batch, float* delta)
+{
+    const int box_channels = 4 * head.bins;
+    int owner_class = -1;
+    float q = 0.0f;
+    float loss = 0.0f;
+
+    if (owner != 0)
+    {
+        const float* ground = targets + 5 * yolo_tal_key_index(owner);
+        owner_class = yolo_v8_box_class(ground, head.classes);
+        q = yolo_tal_key_iou(owner);
+        loss = yolo_v8_box_loss(head, output, box, ground, cell, lambdas, inv_batch, delta);
+    }
+    else if (delta)
+        for (int i = 0; i < box_channels; ++i) delta[i] = 0.0f;
+
+    return loss + yolo_v8_class_loss(output + box_channels, head.classes, owner_class, q, lambdas, inv_batch,
+                                     delta ? delta + box_channels : nullptr);
 }
 
 }

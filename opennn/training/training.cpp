@@ -3,10 +3,108 @@
 
 #include "opennn/training/training.h"
 
-#include "opennn/training/optimizer.h"
+#include "opennn/core/text_tokenizer.h"
+#include "opennn/dataset/dataset.h"
+#include "opennn/network/layers/scaling_layer.h"
+#include "opennn/network/layers/tokenizer_layer.h"
+#include "opennn/network/network.h"
 
 namespace opennn
 {
+
+static void set_training_names(Network& network, const Dataset& dataset)
+{
+    network.set_input_variables(dataset.get_model_input_variables());
+    network.set_output_variables(dataset.get_model_target_variables());
+}
+
+static bool fit_training_artifacts(Network& network, Dataset& dataset, bool refit_scaling)
+{
+    dataset.set_augmentation_epoch(0);
+    const Index source = dataset.get_input_source_index();
+    bool has_input_scaling = false;
+    for (const VariableRole role : {VariableRole::Input, VariableRole::Target})
+    {
+        Scaling* endpoint = find_scaling_endpoint(network, role, source);
+        if (!endpoint) continue;
+        if (role == VariableRole::Input) has_input_scaling = true;
+
+        FeatureScaling requested = endpoint->get_feature_scaling();
+        requested.keep_descriptives = !refit_scaling;
+        endpoint->set_feature_scaling(dataset.prepare_training_scaling(role, requested, requested.size()));
+    }
+
+    for (const auto& layer : network.get_layers())
+    {
+        auto* tokenizer = dynamic_cast<Tokenizer*>(layer.get());
+        if (!tokenizer) continue;
+        if (const auto* fitted = dataset.get_training_tokenizer(tokenizer->get_variable_role()))
+            tokenizer->set_tokenizer(fitted->clone());
+    }
+    return has_input_scaling;
+}
+
+bool prepare_training_data(Network& network, Dataset& dataset, bool refit_scaling)
+{
+    set_training_names(network, dataset);
+    const bool has_input_scaling = fit_training_artifacts(network, dataset, refit_scaling);
+
+    // A branch reading the original external input needs it in the model's input units.
+    const Index source = dataset.get_input_source_index();
+    const bool can_skip = has_input_scaling
+        && ranges::none_of(network.get_source_layers() | views::drop(1), [source](const auto& inputs)
+           { return ranges::find(inputs, source) != inputs.end(); });
+    return dataset.configure_training_inputs(can_skip);
+}
+
+// Keep the two individual preparation steps available to derived optimizers.
+void Optimizer::set_names()
+{
+    set_training_names(*loss->get_network(), *loss->get_dataset());
+}
+
+void Optimizer::prepare_training_artifacts()
+{
+    fit_training_artifacts(*loss->get_network(), *loss->get_dataset(), refit_scaling);
+}
+
+void Optimizer::prepare_full_batch_training(FullBatchContext& context, const char* banner)
+{
+    if (display) logging::info() << banner << "\n";
+
+    Dataset* dataset = loss->get_dataset();
+    Network* network = loss->get_network();
+
+    // The full batch is filled once, so its augmented copies stay fixed and the
+    // objective that second-order methods minimise does not change between epochs.
+    const vector<Index> training_sample_indices = dataset->get_augmented_sample_indices();
+    const vector<Index> validation_sample_indices = dataset->get_sample_indices(SampleRole::Validation);
+
+    const FeatureSelection features = dataset->get_feature_selection();
+
+    ScopeExit scaling_cleanup([dataset] { dataset->clear_training_scaling(); });
+    const bool inputs_pre_scaled = prepare_training_data(*network, *dataset, refit_scaling);
+
+    const EffectiveConfig batch_config = network->get_batch_config(dataset->get_input_source_index());
+    const auto fill = [&](const vector<Index>& rows, FillMode mode)
+    {
+        auto batch = make_unique<Batch>(ssize(rows), dataset, batch_config);
+        batch->fill(rows, features, mode);
+        return batch;
+    };
+    const Index last = loss->get_last_read_layer_index();
+    context.training_batch = fill(training_sample_indices, FillMode::Training);
+    context.forward.set(ssize(training_sample_indices), network, nullptr,
+                        ForwardPropagationMode::Training, {}, inputs_pre_scaled, last);
+    if (!validation_sample_indices.empty())
+    {
+        context.validation_batch = fill(validation_sample_indices, FillMode::Validation);
+        context.validation.emplace(ssize(validation_sample_indices), network, ForwardPropagationMode::Inference,
+                                   loss_inference_policy(*loss), inputs_pre_scaled, last);
+    }
+
+    loss->set_normalization_coefficient();
+}
 
 Training::Training(Network* new_network, Dataset* new_dataset)
 {

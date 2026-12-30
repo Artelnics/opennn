@@ -23,7 +23,7 @@ working rules; task reports and verification records belong in PRs or releases.
 | Path | Responsibility |
 | --- | --- |
 | `opennn/core/` | Configuration, types, tensors, device primitives, persistence; CUDA under `core/cuda/`. |
-| `opennn/network/` | Network, layers, operators, model I/O and exports. |
+| `opennn/network/` | Network, layers, model I/O and exports. |
 | `opennn/models/` | Ready-made architectures; shared execution belongs to Network. |
 | `opennn/dataset/` | Dataset, TabularDataset (including forecasting), TextDataset, ImageDataset and YoloDataset. |
 | `opennn/training/`, `evaluation/` | Losses, optimizers, training and quality analysis. |
@@ -85,27 +85,27 @@ Never use raw `Eigen::Tensor<float, N>` in new code without the `Layout|AlignedM
 
 All layers derive from `Layer` (`opennn/network/layers/layer.h`).
 
-Key virtual methods to override:
+Each layer declares the storage it needs. The base class derives parameter
+specifications and quantization from the ordered parameter slots.
 
 ```cpp
-Shape get_output_shape() const override;          // pure virtual – always required
-vector<TensorSpec> get_parameter_specs() const;   // learnable parameters
-vector<TensorSpec> get_state_specs() const;       // persistent state (e.g. BN stats)
-vector<TensorSpec> get_forward_specs(Index batch_size) const;   // intermediate slot shapes
-vector<TensorSpec> get_backward_specs(Index batch_size) const;  // input-delta slot shapes
+Shape get_output_shape() const override;                  // required
+vector<ParameterSlot> parameter_slots() override;         // learnable parameters
+vector<TensorSpec> get_state_specs() const override;      // persistent state
+vector<TensorSpec> get_forward_specs(Index batch_size) const override;
+vector<TensorSpec> get_backward_specs(Index batch_size) const override;
 ```
 
-Propagation delegates to owned `Operator*` objects in order (forward) and reverse (backward):
+Each layer calls the individual or fused kernels directly during propagation.
 
 ```cpp
 void forward_propagate(ForwardPropagation& fp, size_t layer, ForwardPropagationMode pass) override;
 void back_propagate(ForwardPropagation& fp, BackPropagation& bp, size_t layer) const override;
 ```
 
-Operators are stored in `protected vector<Operator*> operators` and registered in the
-constructor (e.g. `operators = {&combination, &batch_norm, &activation_operator, &dropout}`).
-Use a private `enum Forward { Input, CombinationView, ..., Output }` to name slot indices;
-never use magic numbers.
+Keep layer-specific math next to the layer and shared tensor functions in
+`opennn/core/`. Pass tensor views explicitly. Name slot indices with private
+`Forward` and `Backward` enums and keep their order consistent with the specs.
 
 Constructors must pass `LayerType` to `Layer(type, trainability)`.
 
@@ -120,8 +120,8 @@ arena. Access layer inputs via `fp.inputs[layer][ordinal]` and intermediate slot
 and a `Buffer arena` for intermediate deltas. Use `bp.output_deltas[layer]` for the loss
 gradient w.r.t. a layer's output; write input deltas into `bp.slots[layer][...]`.
 
-Operators receive `(ForwardPropagation&, size_t layer_index, ...)` and route their I/O
-via `input_slots` / `output_slots` index vectors declared on each operator.
+When choosing a fused path, preserve any values needed by the backward pass
+and keep the fallback consistent with the layer's slot declarations.
 
 ### Tests
 
@@ -207,7 +207,7 @@ when barrier latency matters; set these before starting the process.
 
 CUDA defaults to two batch workers (`OPENNN_BATCH_WORKERS`), one OpenMP thread
 per fill (`OPENNN_BATCH_THREADS`, capped by the caller's limit),
-`max(workers + 1, 3)` pinned host buffers and three eager device buffers
+`workers + 1` pinned host buffers per pool (at most the epoch's batches) and three eager device buffers
 (`set_device_batch_pool_size`); CUDA Graphs use their own pipeline. Preserve
 buffer/event lifetimes, thread-setting restoration and memory-budget accounting.
 More buffering consumes memory and cannot fix sustained slow preparation.

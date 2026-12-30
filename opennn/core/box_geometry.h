@@ -5,6 +5,7 @@
 
 #include <array>
 
+#include "opennn/core/dfl_math.h"
 #include "opennn/core/opennn_types.h"
 
 // Detection-box geometry shared by the YOLO dataset decoders, the detection layers and the
@@ -51,42 +52,45 @@ inline void suppress_yolo_overlaps(vector<std::array<float, 6>>& candidates, flo
     candidates.erase(kept_end, candidates.end());
 }
 
-// Expected bin of a distribution-focal-loss distance: the softmax mean of the bin indices.
-inline float dfl_decode(const float* logits, Index reg_max)
+// The boxes of an anchor-based head whose objectness times best class probability reaches
+// the threshold, which a NaN score does not, appended as (cx, cy, w, h, score, class) in
+// image units. The head holds rows x columns cells of boxes_per_cell boxes, each x, y, w,
+// h, objectness and the class probabilities; a tie keeps the first class.
+inline void append_anchor_candidates(const float* head, Index rows, Index columns,
+                                     Index boxes_per_cell, Index classes_number,
+                                     float confidence_threshold,
+                                     vector<std::array<float, 6>>& candidates)
 {
-    const float max_logit = *max_element(logits, logits + reg_max);
+    const Index values_per_box = 5 + classes_number;
 
-    float sum = 0.0f;
-    float weighted_sum = 0.0f;
-    for (Index i = 0; i < reg_max; ++i)
-    {
-        const float exponential = expf(logits[i] - max_logit);
-        sum += exponential;
-        weighted_sum += float(i) * exponential;
-    }
+    for (Index row = 0; row < rows; ++row)
+        for (Index column = 0; column < columns; ++column)
+            for (Index box = 0; box < boxes_per_cell; ++box)
+            {
+                const float* values = head + ((row * columns + column) * boxes_per_cell + box) * values_per_box;
+                const float* best = max_element(values + 5, values + 5 + classes_number);
+                const float score = values[4] * *best;
+                if (!(score >= confidence_threshold)) continue;
 
-    return weighted_sum / sum;
+                candidates.push_back({(float(column) + values[0]) / float(columns),
+                                      (float(row) + values[1]) / float(rows),
+                                      values[2],
+                                      values[3],
+                                      score,
+                                      float(best - (values + 5))});
+            }
 }
 
-// The box an anchor-free cell predicts: four DFL distances around the cell centre, in grid
-// units; without bins (reg_max <= 1), centre offsets in cells and a raw size.
+// dfl_expected_bin and dfl_cell_box (dfl_math.h) for the decoders' Index arguments.
+inline float dfl_decode(const float* logits, Index reg_max)
+{
+    return dfl_expected_bin(logits, int(reg_max));
+}
+
 inline std::array<float, 4> dfl_decode_box(const float* box_logits, Index reg_max, Index column, Index row, Index grid)
 {
-    const float inv_g = 1.0f / float(grid);
-
-    if (reg_max <= 1)
-        return {(float(column) + box_logits[0]) * inv_g, (float(row) + box_logits[1]) * inv_g,
-                box_logits[2], box_logits[3]};
-
-    const float cell_cx = (float(column) + 0.5f) * inv_g;
-    const float cell_cy = (float(row) + 0.5f) * inv_g;
-    const float d_l = dfl_decode(box_logits, reg_max);
-    const float d_t = dfl_decode(box_logits + reg_max, reg_max);
-    const float d_r = dfl_decode(box_logits + 2 * reg_max, reg_max);
-    const float d_b = dfl_decode(box_logits + 3 * reg_max, reg_max);
-
-    return {cell_cx + (d_r - d_l) * inv_g * 0.5f, cell_cy + (d_b - d_t) * inv_g * 0.5f,
-            (d_l + d_r) * inv_g, (d_t + d_b) * inv_g};
+    const DflBox box = dfl_cell_box(box_logits, int(reg_max), int(column), int(row), int(grid));
+    return {box.cx, box.cy, box.w, box.h};
 }
 
 }

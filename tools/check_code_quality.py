@@ -113,7 +113,7 @@ def main() -> int:
 
     if args.update:
         BASELINE.write_text(
-            json.dumps({"limits": metrics}, indent=2) + "\n", encoding="utf-8"
+            json.dumps({"limits": metrics}, indent=2) + "\n", encoding="utf-8", newline="\n"
         )
         print(f"Updated {BASELINE.name}")
         return 0

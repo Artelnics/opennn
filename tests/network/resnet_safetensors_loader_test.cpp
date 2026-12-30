@@ -298,6 +298,10 @@ TEST(ResNetSafetensorsLoader, FrozenBackboneKeepsItsBatchNormalizationStatistics
     for (const unique_ptr<Layer>& layer : network->get_layers())
         if (dynamic_cast<Convolutional*>(layer.get())) layer->set_is_trainable(true);
 
+    // The frozen backbone had no training buffers. Rebuild them before fine-tuning.
+    EXPECT_THROW(network->forward_propagate({batch}, forward_propagation, ForwardPropagationMode::Training),
+                 runtime_error);
+    forward_propagation.set(batch_size, network.get());
     network->forward_propagate({batch}, forward_propagation, ForwardPropagationMode::Training);
 
     Index changed = 0;

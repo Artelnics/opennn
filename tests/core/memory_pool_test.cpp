@@ -84,6 +84,32 @@ TEST(MemoryPoolTest, CompactLargestFirstEliminatesAvoidableFragmentation)
     EXPECT_EQ(plan.fragmentation_bytes(), 0);
 }
 
+TEST(MemoryPoolTest, SharedOffsetsRespectTheLongestConflictingBlock)
+{
+    const vector<MemoryPoolEntry> entries{{128, 0, 0}, {64, 1, 1}, {32, 0, 1}};
+    const auto plan = plan_memory_pool(entries, MemoryPoolStrategy::Compact);
+    EXPECT_EQ(plan.byte_offsets, (vector<Index>{0, 0, 128}));
+    EXPECT_EQ(plan.peak_bytes, 160);
+}
+
+TEST(MemoryPoolTest, BestPlanKeepsTheFirstOptimalPlacement)
+{
+    const vector<MemoryPoolEntry> entries{{16, 0, 1}, {64, 0, 1}, {0, 0, 1}};
+    const auto best = plan_memory_pool_best(entries);
+    EXPECT_EQ(best.byte_offsets, (vector<Index>{0, 16, -1}));
+    EXPECT_EQ(best.fragmentation_bytes(), 0);
+    EXPECT_THROW(plan_memory_pool_best({{8, 2, 1}}), runtime_error);
+    EXPECT_THROW(plan_memory_pool_best({{-1, 0, 1}}), runtime_error);
+}
+
+TEST(MemoryPoolTest, OverlayNeedsSpaceOnlyAtTheTwoRequestedSteps)
+{
+    const vector<MemoryPoolEntry> entries{{16, 0, 0}, {32, 1, 1}, {16, 2, 2}};
+    const auto plan = plan_memory_pool_best(entries);
+    EXPECT_EQ(find_memory_pool_overlay(entries, plan, 16, 0, 2), 16);
+    EXPECT_EQ(find_memory_pool_overlay(entries, plan, 17, 0, 2), -1);
+}
+
 TEST(MemoryPoolTest, AllStrategiesRespectRecordedLifetimesAndBreakTiesByInputOrder)
 {
     const vector<MemoryPoolEntry> entries = {
@@ -338,11 +364,10 @@ TEST(ForwardPropagationMemoryTest, TrainingRecomputeScratchUsesFutureActivations
 
     const auto specs = network.get_forward_specs(batch);
     Index expected_persistent_bytes = 0;
-    // get_recomputable_forward_slot answers in slot ids, and spec i is slot
-    // i + 1 -- slot 0 is the layer input, which is not allocated from a spec.
+    // Every slot but the recomputed ones is persistent.
     for (size_t layer = 0; layer < specs.size(); ++layer)
         for (size_t spec = 0; spec < specs[layer].size(); ++spec)
-            if (spec + 1 != network.get_layers()[layer]->get_recomputable_forward_slot())
+            if (!specs[layer][spec].recomputable)
                 expected_persistent_bytes += get_aligned_bytes(specs[layer][spec]);
 
     EXPECT_EQ(layout.arena.byte_size(), expected_persistent_bytes);
@@ -378,8 +403,15 @@ TEST(ForwardPropagationMemoryTest, RecomputeOverlayUsesLifetimesAcrossLayerTypes
 
     ForwardPropagation layout(batch, &network, ForwardPropagationMode::Training);
 
-    EXPECT_EQ(layout.slots[0][1].get_data(), layout.slots[1][2].get_data());
-    EXPECT_EQ(layout.slots[1][1].get_data(), layout.slots[2].back().get_data());
+    // Addition releases conv_3's output early. Compact placement reuses both future outputs.
+    for (size_t i = 0; i < 2; ++i)
+    {
+        const auto& scratch = layout.slots[i][1];
+        const auto& future = layout.slots[i + 1].back();
+        ASSERT_NE(scratch.get_data(), nullptr);
+        EXPECT_EQ(scratch.byte_size(), future.byte_size());
+        EXPECT_EQ(scratch.get_data(), future.get_data());
+    }
 }
 
 TEST(ForwardPropagationMemoryTest, TrainingDoesNotAllocateSkippedLeadingScaling)

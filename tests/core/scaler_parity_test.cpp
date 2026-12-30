@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
 #include "tests/common/pch.h"
+#include "tests/common/device_test_helpers.h"
 
 #include "opennn/core/tensor_types.h"
 #include "opennn/core/tensor_operations.h"
@@ -44,7 +45,9 @@ const vector<float> row_values = {0.0f, 1.0f, -1.0f, 2.5f, -7.0f, 255.0f, 1e-9f,
 struct ScalerInputs
 {
     Index rows = 0, features = 0;
-    vector<float> input, minimums, maximums, means, standard_deviations, scalers;
+    vector<float> input;
+    vector<Descriptives> descriptives;
+    vector<ScalerMethod> scalers;
 
     ScalerInputs(const vector<Feature>& columns = features_under_test, const vector<float>& values = row_values)
         : rows(Index(values.size())), features(Index(columns.size()))
@@ -56,11 +59,8 @@ struct ScalerInputs
 
         for (const Feature& feature : columns)
         {
-            minimums.push_back(feature.minimum);
-            maximums.push_back(feature.maximum);
-            means.push_back(feature.mean);
-            standard_deviations.push_back(feature.standard_deviation);
-            scalers.push_back(float(int(feature.scaler)));
+            descriptives.emplace_back(feature.minimum, feature.maximum, feature.mean, feature.standard_deviation);
+            scalers.push_back(feature.scaler);
         }
     }
 };
@@ -93,38 +93,29 @@ struct AlignedFloats
     Buffer buffer;
 };
 
-// Runs scale() or unscale() on the host and returns the result.
+// The features of `in` in a Scaling or Unscaling layer linked to `device`.
+unique_ptr<Scaling> make_layer(const ScalerInputs& in, bool inverse, float min_range, float max_range, Device device)
+{
+    auto layer = make_unique<Scaling>(inverse ? Scaling::Direction::Inverse : Scaling::Direction::Direct,
+                                      Shape{in.features});
+    layer->set_feature_scaling({in.descriptives, in.scalers, min_range, max_range});
+    layer->link_states(nullptr, device);
+    return layer;
+}
+
+// Runs the layer on the host and returns the result.
 vector<float> run_on_cpu(const ScalerInputs& in, bool inverse, float min_range, float max_range)
 {
-    ScalerInputs data = in;
+    const unique_ptr<Scaling> layer = make_layer(in, inverse, min_range, max_range, Device::CPU);
 
-    AlignedFloats input_data(data.input);
-    AlignedFloats minimums_data(data.minimums);
-    AlignedFloats maximums_data(data.maximums);
-    AlignedFloats means_data(data.means);
-    AlignedFloats deviations_data(data.standard_deviations);
-    AlignedFloats scalers_data(data.scalers);
-    AlignedFloats output_data(data.input.size());
+    AlignedFloats input_data(in.input);
+    AlignedFloats output_data(in.input.size());
 
-    const Shape matrix_shape{data.rows, data.features};
-    const Shape vector_shape{data.features};
-
-    const TensorView input_view(input_data.data(), matrix_shape);
-    const TensorView minimums_view(minimums_data.data(), vector_shape);
-    const TensorView maximums_view(maximums_data.data(), vector_shape);
-    const TensorView means_view(means_data.data(), vector_shape);
-    const TensorView deviations_view(deviations_data.data(), vector_shape);
-    const TensorView scalers_view(scalers_data.data(), vector_shape);
+    const Shape matrix_shape{in.rows, in.features};
     TensorView output_view(output_data.data(), matrix_shape);
+    layer->apply(TensorView(input_data.data(), matrix_shape), output_view);
 
-    if (inverse)
-        unscale(input_view, minimums_view, maximums_view, means_view, deviations_view,
-                scalers_view, min_range, max_range, output_view);
-    else
-        scale(input_view, minimums_view, maximums_view, means_view, deviations_view,
-              scalers_view, min_range, max_range, output_view);
-
-    return output_data.to_vector(data.input.size());
+    return output_data.to_vector(in.input.size());
 }
 
 // These expected values are independent of the production coefficient helpers.
@@ -137,9 +128,9 @@ struct ScalingCase
 vector<ScalingCase> boundary_cases()
 {
     using enum ScalerMethod;
-    const float below = nextafter(EPSILON, 0.0f);
-    const float above = nextafter(EPSILON, 1.0f);
     const float large = 8388608.0f;
+    // About 7e-9, with its multiples exact in BF16 inputs.
+    const float tiny = ldexp(1.0f, -27);
     vector<ScalingCase> cases = {
         {{"identity", None, 0, 0, 0, 0}, -2, -2, -2},
         {{"minmax", MinimumMaximum, 2, 10, 6, 3}, 4, -0.5f, 10},
@@ -149,19 +140,39 @@ vector<ScalingCase> boundary_cases()
         {{"deviation", StandardDeviation, 0, 0, 7, 4}, 2, 0.5f, 8},
         {{"negative_log", Logarithm, 0, 0, 0, 0}, -1, log(EPSILON), exp(-1.0f)},
         {{"zero_log", Logarithm, 0, 0, 0, 0}, 0, log(EPSILON), 1},
-        {{"image", ImageMinMax, 0, 0, 0, 0}, 255, 1, 65025}
+        {{"image", ImageMinMax, 0, 0, 0, 0}, 255, 1, 65025},
+        // Varying features of magnitude 1e-8 keep their spread.
+        {{"tiny_minmax", MinimumMaximum, tiny, 3 * tiny, 0, 0}, 2 * tiny,
+         1, (2 * tiny + 2) / 6 * (2 * tiny) + tiny},
+        {{"tiny_meanstd", MeanStandardDeviation, 0, 0, 2 * tiny, tiny}, 3 * tiny,
+         1, 3 * tiny * tiny + 2 * tiny},
     };
-    for (const float spread : {0.0f, below, EPSILON, above})
+
+    // A spread counts as constant up to EPSILON times the feature's magnitude: a minimum of 1
+    // allows one step of 1's float spacing, and a mean of 7 a deviation of 7 * EPSILON.
+    const float one_step = nextafter(1.0f, 2.0f);
+    for (const float maximum : {1.0f, one_step, nextafter(one_step, 2.0f), 1.0f + 1e-6f})
     {
-        cases.push_back({{"minmax_threshold", MinimumMaximum, 0, spread, 0, 0}, EPSILON,
-                         spread < EPSILON ? 0.0f : EPSILON / spread * 6 - 2,
-                         spread < EPSILON ? 0.0f : (EPSILON + 2) / 6 * spread});
-        cases.push_back({{"meanstd_threshold", MeanStandardDeviation, 0, 0, 7, spread}, large,
-                         spread <= EPSILON ? 0.0f : (large - 7) / spread,
-                         spread <= EPSILON ? 7.0f : large * spread + 7});
-        cases.push_back({{"std_threshold", StandardDeviation, 0, 0, 7, spread}, large,
-                         spread <= EPSILON ? 0.0f : large / spread,
-                         spread <= EPSILON ? 7.0f : large * spread});
+        const bool flat = maximum <= one_step;
+        cases.push_back({{"minmax_relative", MinimumMaximum, 1, maximum, 0, 0}, 1,
+                         flat ? 0.0f : -2.0f, flat ? 1.0f : 3.0f / 6 * (maximum - 1) + 1});
+    }
+    for (const float spread : {0.0f, 7 * EPSILON, nextafter(7 * EPSILON, 1.0f)})
+    {
+        const bool flat = spread <= 7 * EPSILON;
+        cases.push_back({{"meanstd_relative", MeanStandardDeviation, 0, 0, 7, spread}, large,
+                         flat ? 0.0f : (large - 7) / spread, flat ? 7.0f : large * spread + 7});
+        cases.push_back({{"std_relative", StandardDeviation, 0, 0, 7, spread}, large,
+                         flat ? 0.0f : large / spread, flat ? 7.0f : large * spread});
+    }
+
+    // Around zero the magnitude is no bound and the threshold is FLT_MIN.
+    const float floor = numeric_limits<float>::min();
+    for (const float spread : {0.0f, floor, nextafter(floor, 1.0f), 1e-8f})
+    {
+        const bool flat = spread <= floor;
+        cases.push_back({{"std_floor", StandardDeviation, 0, 0, 0, spread}, 2,
+                         flat ? 0.0f : 2 / spread, flat ? 0.0f : 2 * spread});
     }
     return cases;
 }
@@ -177,74 +188,22 @@ ScalerInputs mixed_inputs(const vector<ScalingCase>& cases)
 
 #ifdef OPENNN_HAS_CUDA
 
-// Owns one device allocation for the lifetime of a test body.
-struct DeviceArray
-{
-    float* data = nullptr;
-    Index bytes = 0;
+using opennn_test::DeviceBlock;
 
-    template<typename T>
-    explicit DeviceArray(const vector<T>& host)
-        : bytes(Index(host.size() * sizeof(T)))
-    {
-        data = static_cast<float*>(device::allocate(Device::CUDA, bytes));
-        device::copy_async(data, host.data(), bytes, device::CopyKind::HostToDevice);
-    }
-
-    explicit DeviceArray(Index float_count)
-        : bytes(float_count * Index(sizeof(float)))
-    {
-        data = static_cast<float*>(device::allocate(Device::CUDA, bytes));
-    }
-
-    template<typename T>
-    vector<float> to_host(size_t count) const
-    {
-        vector<T> host(count);
-        device::synchronize();
-        device::copy_async(host.data(), data, Index(count * sizeof(T)), device::CopyKind::DeviceToHost);
-        device::synchronize();
-        return vector<float>(host.begin(), host.end());
-    }
-
-    ~DeviceArray() { device::deallocate(Device::CUDA, data, bytes); }
-
-    DeviceArray(const DeviceArray&) = delete;
-    DeviceArray& operator=(const DeviceArray&) = delete;
-};
-
-template<typename T = float>
+template<typename TIn = float, typename TOut = TIn>
 vector<float> run_on_gpu(const ScalerInputs& in, bool inverse, float min_range, float max_range)
 {
-    const vector<T> values(in.input.begin(), in.input.end());
-    DeviceArray input(values);
-    constexpr Type precision = std::is_same_v<T, float> ? Type::FP32 : Type::BF16;
-    DeviceArray minimums(in.minimums);
-    DeviceArray maximums(in.maximums);
-    DeviceArray means(in.means);
-    DeviceArray deviations(in.standard_deviations);
-    DeviceArray scalers(in.scalers);
-    DeviceArray output(Index(in.input.size()));
+    constexpr Type input_precision = std::is_same_v<TIn, float> ? Type::FP32 : Type::BF16;
+    constexpr Type output_precision = std::is_same_v<TOut, float> ? Type::FP32 : Type::BF16;
+    const unique_ptr<Scaling> layer = make_layer(in, inverse, min_range, max_range, Device::CUDA);
+    const DeviceBlock input(in.input, input_precision);
+    const DeviceBlock output(Index(in.input.size()), output_precision, numeric_limits<float>::quiet_NaN());
 
     const Shape matrix_shape{in.rows, in.features};
-    const Shape vector_shape{in.features};
+    TensorView output_view = output.view(matrix_shape);
+    layer->apply(input.view(matrix_shape), output_view);
 
-    const TensorView input_view(input.data, matrix_shape, precision, Device::CUDA);
-    const TensorView minimums_view(minimums.data, vector_shape, Type::FP32, Device::CUDA);
-    const TensorView maximums_view(maximums.data, vector_shape, Type::FP32, Device::CUDA);
-    const TensorView means_view(means.data, vector_shape, Type::FP32, Device::CUDA);
-    const TensorView deviations_view(deviations.data, vector_shape, Type::FP32, Device::CUDA);
-    const TensorView scalers_view(scalers.data, vector_shape, Type::FP32, Device::CUDA);
-    TensorView output_view(output.data, matrix_shape, precision, Device::CUDA);
-
-    if (inverse)
-        unscale(input_view, minimums_view, maximums_view, means_view, deviations_view,
-                scalers_view, min_range, max_range, output_view);
-    else
-        scale(input_view, minimums_view, maximums_view, means_view, deviations_view,
-              scalers_view, min_range, max_range, output_view);
-
-    return output.to_host<T>(values.size());
+    return output.download();
 }
 
 // Reports the first mismatch by feature name, so a failure says which scaler
@@ -298,6 +257,23 @@ TEST(ScalerParity, MatchesBetweenCpuAndGpuOnAsymmetricRange)
     expect_paths_agree(true, 0.0f, 1.0f);
 }
 
+// A reshape refreshes the device copy of the configuration at once, not at the next link.
+TEST(ScalerParity, ReshapedLayerScalesEveryFeatureOnGpu)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+
+    Scaling layer(Shape{2}, ScalerMethod::ImageMinMax);
+    layer.link_states(nullptr, Device::CUDA);
+    layer.set_input_shape({3});
+
+    const DeviceBlock input(vector<float>{255.0f, 510.0f, 765.0f});
+    const DeviceBlock output(3, Type::FP32, numeric_limits<float>::quiet_NaN());
+    TensorView output_view = output.view({1, 3});
+    layer.apply(input.view({1, 3}), output_view);
+
+    EXPECT_EQ(output.download(), (vector<float>{255.0f, 510.0f, 765.0f}));
+}
+
 #endif
 
 // Runs in every build: a round trip through scale then unscale must return the
@@ -320,9 +296,10 @@ TEST(ScalerParity, CpuRoundTripRecoversInvertibleFeatures)
             if (feature.scaler == ScalerMethod::Logarithm && row_values[size_t(r)] <= EPSILON)
                 continue;
 
-            const bool has_spread = feature.scaler == ScalerMethod::MinimumMaximum
-                ? feature.maximum - feature.minimum >= EPSILON
-                : feature.standard_deviation >= EPSILON;
+            const bool minmax = feature.scaler == ScalerMethod::MinimumMaximum;
+            const float spread = minmax ? feature.maximum - feature.minimum : feature.standard_deviation;
+            const float magnitude = minmax ? max(abs(feature.minimum), abs(feature.maximum)) : abs(feature.mean);
+            const bool has_spread = spread > max(EPSILON * magnitude, numeric_limits<float>::min());
 
             // A feature with no spread held exactly one value, so that value -
             // not the input - is what a round trip must produce.
@@ -369,14 +346,23 @@ TEST(ScalerParity, MixedBoundaryCasesMatchCudaFp32AndBf16)
     const auto inputs = mixed_inputs(cases);
     for (bool inverse : {false, true})
     {
+        const auto cpu = run_on_cpu(inputs, inverse, -2, 4);
         const auto fp32 = run_on_gpu(inputs, inverse, -2, 4);
         const auto bf16 = run_on_gpu<Eigen::bfloat16>(inputs, inverse, -2, 4);
+        // The pair a BF16 network's Unscaling runs; the inputs are exact in BF16.
+        const auto widened = run_on_gpu<Eigen::bfloat16, float>(inputs, inverse, -2, 4);
         for (size_t i = 0; i < cases.size(); ++i)
         {
             SCOPED_TRACE(cases[i].feature.name);
             const float expected = inverse ? cases[i].unscaled : cases[i].scaled;
             EXPECT_FLOAT_EQ(fp32[i], expected);
             EXPECT_FLOAT_EQ(bf16[i], float(Eigen::bfloat16(expected)));
+            EXPECT_EQ(widened[i], fp32[i]);
+            // The host pass runs the kernels' operations, but the host compiler may fuse the
+            // multiply-add the kernel rounds in two steps (GCC with -march=native does), so
+            // the last bits can differ. Logarithms differ in the last bits on their own.
+            if (cases[i].feature.scaler != ScalerMethod::Logarithm)
+                EXPECT_FLOAT_EQ(cpu[i], fp32[i]);
         }
     }
 }

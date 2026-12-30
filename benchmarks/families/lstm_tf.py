@@ -12,7 +12,7 @@ from a window of past ones.
   lstm_tf.py capacity <csv>       [batch]              [hidden] [past] [dev] [prec]
 
 `keras.layers.LSTM` with its defaults reaches cuDNN's fused RNN on a GPU, as
-nn.LSTM and OpenNN's LSTMOperator do, and Keras then compiles the model without
+nn.LSTM and OpenNN's LSTM layer do, and Keras then compiles the model without
 XLA because cuDNN ops are not XLA-compatible -- its own default, recorded as
 `mode=graph`. Keras's LSTM has a single bias, like OpenNN's, so the
 parameter count matches without the frozen second bias the PyTorch driver

@@ -8,6 +8,7 @@
 #include "opennn/core/tensor_types.h"
 #include "opennn/network/layers/embedding_layer.h"
 #include "opennn/network/network.h"
+#include "opennn/training/loss.h"
 #include "opennn/core/random_utilities.h"
 #include <cmath>
 #include <iostream>
@@ -54,6 +55,115 @@ TEST(Embedding, GeneralConstructor)
     EXPECT_EQ(embedding_layer.get_embedding_dimension(), embedding_dimension);
     EXPECT_EQ(embedding_layer.get_input_shape(), (Shape{input_shape[1]}));
     EXPECT_EQ(embedding_layer.get_output_shape(), (Shape{input_shape[1], embedding_dimension}));
+}
+
+TEST(Embedding, DropoutSurvivesJsonAndReusesTheTrainingMaskInBackward)
+{
+    constexpr Index width = 32;
+    Embedding source({3, 2}, width);
+    source.set_dropout_rate(0.5f);
+    Json json = Json::make_object();
+    source.to_JSON(json);
+
+    auto embedding = make_unique<Embedding>();
+    embedding->from_JSON(json);
+    ASSERT_TRUE(embedding->has_active_dropout());
+    Network network;
+    network.add_layer(std::move(embedding));
+    network.compile();
+    Layer& layer = *network.get_layer(0);
+    layer.get_parameter_views()[0].as_matrix().setOnes();
+
+    MatrixR indices(1, 2);
+    indices << 1.0f, 2.0f;
+    vector<TensorView> inputs{TensorView(indices.data(), {1, 2})};
+    ForwardPropagation fp(1, &network);
+    network.forward_propagate(inputs, fp, ForwardPropagationMode::Training);
+    const MatrixR output = fp.get_outputs().as_flat_matrix();
+    EXPECT_EQ(output.minCoeff(), 0.0f);
+    EXPECT_EQ(output.maxCoeff(), 2.0f);
+
+    Loss loss(&network);
+    BackPropagation bp(1, loss);
+    MatrixR delta = MatrixR::Ones(2, width);
+    bp.output_deltas[0] = TensorView(delta.data(), {1, 2, width});
+    layer.back_propagate(fp, bp, 0);
+    const auto slots = layer.parameter_slots();
+    const MatrixMap gradient = slots.front().gradient->as_matrix();
+    EXPECT_TRUE(gradient.row(0).isZero());
+    EXPECT_EQ(gradient.bottomRows(2), output);
+
+    network.forward_propagate(inputs, fp, ForwardPropagationMode::Inference);
+    EXPECT_TRUE(fp.get_outputs().as_flat_matrix().isOnes());
+}
+
+TEST(Embedding, RejectsNegativeDimensions)
+{
+    Embedding embedding;
+    EXPECT_THROW(embedding.set(-1, 3, 4), runtime_error);
+    EXPECT_THROW(embedding.set(5, 3, -4), runtime_error);
+    EXPECT_NO_THROW(embedding.set(0, 0, 0));
+}
+
+TEST(Embedding, RemovingThePositionalEncodingRemovesTheLearnedTable)
+{
+    Embedding embedding({5, 3}, 4);
+    embedding.set_learned_positional(true);
+    EXPECT_EQ(embedding.get_parameters_number(), 5 * 4 + 3 * 4);
+
+    embedding.set_add_positional_encoding(false);
+    EXPECT_FALSE(embedding.get_learned_positional());
+    EXPECT_EQ(embedding.get_parameters_number(), 5 * 4);
+    EXPECT_TRUE(embedding.get_state_specs().empty());
+}
+
+TEST(Embedding, LearnedPositionalFromJsonAddsThePositionalEncoding)
+{
+    Embedding source({5, 3}, 4);
+    source.set_learned_positional(true);
+    Json json = Json::make_object();
+    source.to_JSON(json);
+    json["Embedding"].set("AddPositionalEncoding", false);
+
+    Embedding learned;
+    learned.from_JSON(json);
+    EXPECT_TRUE(learned.get_learned_positional());
+    EXPECT_EQ(learned.get_parameters_number(), 5 * 4 + 3 * 4);
+    Json written = Json::make_object();
+    learned.to_JSON(written);
+    EXPECT_TRUE(read_json_bool(written.find("Embedding"), "AddPositionalEncoding"));
+
+    source.set_learned_positional(false);
+    source.set_add_positional_encoding(true);
+    Json fixed_json = Json::make_object();
+    source.to_JSON(fixed_json);
+
+    Embedding fixed;
+    fixed.from_JSON(fixed_json);
+    EXPECT_FALSE(fixed.get_learned_positional());
+    EXPECT_EQ(fixed.get_parameters_number(), 5 * 4);
+    EXPECT_EQ(fixed.get_state_specs().size(), 1u);
+}
+
+TEST(Embedding, PositionalEncodingRejectsACachedPrefix)
+{
+    Network network;
+    auto layer = make_unique<Embedding>(Shape{4, 2}, 4);
+    layer->set_add_positional_encoding(true);
+    network.add_layer(std::move(layer));
+    network.compile();
+    network.set_parameters_random();
+
+    MatrixR indices(1, 2);
+    indices << 1.0f, 2.0f;
+    vector<TensorView> inputs{TensorView(indices.data(), {1, 2})};
+    ForwardPropagation forward_propagation(1, &network, ForwardPropagationMode::Inference);
+
+    EXPECT_NO_THROW(network.forward_propagate(inputs, forward_propagation, ForwardPropagationMode::Inference));
+
+    forward_propagation.past_length = 1;
+    EXPECT_THROW(network.forward_propagate(inputs, forward_propagation, ForwardPropagationMode::Inference),
+                 runtime_error);
 }
 
 TEST_P(EmbeddingLayerTest, ForwardPropagate)

@@ -10,6 +10,7 @@
 #include "opennn/core/cuda/kernel_normalization.cuh"
 #include "opennn/core/cuda/kernel_tensor.cuh"
 #include "opennn/core/device_backend.h"
+#include "opennn/core/profiler.h"
 #endif
 
 namespace opennn
@@ -67,7 +68,7 @@ static void validate_convolution_configuration(const Shape& input_shape,
 }
 
 template<typename Visit>
-static void for_each_kernel_weight(const ConvolutionOperator& convolution, Visit&& visit)
+static void for_each_kernel_weight(const ConvolutionKernel& convolution, Visit&& visit)
 {
     const Index O  = convolution.kernels_number;
     const Index kH = convolution.kernel_height;
@@ -90,8 +91,6 @@ Convolutional::Convolutional(const Shape& new_input_shape,
                              const string& new_label)
     : Layer(LayerType::Convolutional)
 {
-    operators = {&convolution, &batch_norm, &activation_operator};
-
     set(new_input_shape,
         new_kernel_shape,
         new_activation_function,
@@ -146,85 +145,89 @@ vector<TensorSpec> Convolutional::get_forward_specs(Index batch_size) const
     const Type act = compute_dtype;
 
     const Shape convolution_view_shape = batch_norm.active() ? output_shape          : Shape{};
-    const Shape bn_stat_shape          = batch_norm.active() ? Shape{convolution.kernels_number} : Shape{};
+    const TensorSpec stats = batch_norm.saved_statistic();
 
-    const bool relu_mask = batch_norm.active() && batch_norm.fuse_relu && convolution.kernels_number % 8 == 0;
+    // Only the CUDA batch normalization writes and reads the ReLU bitmask.
+    const bool relu_mask = batch_norm.fuse_relu && compute_device == Device::CUDA
+        && convolution.kernels_number % 8 == 0;
     const Shape relu_mask_shape = relu_mask
         ? Shape{batch_size, get_output_height(), get_output_width(), convolution.kernels_number / 8}
         : Shape{};
 
     // One image of the widened input in its largest layout.
     Index widened_size = 0;
-    for (const WidenedLayout& layout : widened_layouts())
-        widened_size = max(widened_size, widened_image_shape(layout).size());
-    const Shape padded_input_shape = widened_size > 0 ? Shape{batch_size, widened_size} : Shape{};
+#ifdef OPENNN_HAS_CUDA
+    if (widens_input())
+        for (const auto& candidate : widened_convolutions)
+            widened_size = max(widened_size, candidate.image.size());
+#endif
+    const Shape widened_input_shape = widened_size > 0 ? Shape{batch_size, widened_size} : Shape{};
 
+    // Folded inference convolves straight into the output and never writes
+    // ConvolutionView; the unfolded fallback does. Recomputing activations,
+    // a training pass convolves the input into it again for the backward.
     return {
-                                     {convolution_view_shape, act},
-                                     {bn_stat_shape,          Type::FP32},
-                                     {bn_stat_shape,          Type::FP32},
-                                     {relu_mask_shape,        Type::INT8},
-                                     {padded_input_shape,     act},
-                                     {output_shape,           act},
+            {.shape = convolution_view_shape, .dtype = act,
+             .inference_elidable = folds_inference(compute_device),
+             .recomputable = batch_norm.active()},
+            stats, stats,
+            {relu_mask_shape,        Type::INT8, ForwardSlotKind::TrainingOnly},
+            {widened_input_shape,    act,        ForwardSlotKind::InferenceOnly},
+            {output_shape,           act},
     };
 }
 
-Index Convolutional::padded_input_channels() const noexcept
+bool Convolutional::widens_input() const noexcept
 {
 #ifdef OPENNN_HAS_CUDA
-    const Index channels = convolution.kernel_channels;
-    if (compute_device != Device::CUDA || !batch_norm.active() || channels <= 0 || channels >= 4
-        || (weights_dtype != Type::FP32 && weights_dtype != Type::BF16))
-        return 0;
-    return 4;
+    return compute_device == Device::CUDA && !widened_convolutions.empty();
 #else
-    return 0;
+    return false;
 #endif
 }
 
-vector<Convolutional::WidenedLayout> Convolutional::widened_layouts() const
+#ifdef OPENNN_HAS_CUDA
+void Convolutional::configure_widened()
 {
-    const Index padded_channels = padded_input_channels();
-    if (padded_channels == 0) return {};
+    widened_convolutions.clear();
+    widened_choices.clear();
 
-    vector<WidenedLayout> layouts = {{padded_channels, false, false}};
+    // Device placement can change without reconfiguring the layer. Prepare
+    // the CUDA layouts here and reserve their input only on that device.
+    if (!folds_inference(Device::CUDA) || convolution.kernel_channels >= 4) return;
 
-    // A stride-2 convolution also reads its input in space-to-depth layout,
-    // with four times the channels and half the kernel. ResNet-50's 7x7 first
-    // layer in bf16 at batch 512 on an H100 took 3.39 ms widened, 2.61 ms over
-    // 12 channels, 1.75 ms over 16 and 1.33 ms over 16 with the scale in the
-    // weights; at batch 128 on an RTX 3060 Laptop 3.28, 2.39, 2.72 and 4.60 ms.
-    // Which serves best depends on the card and the batch, so each is timed.
+    // Pad one to three channels to four for vector loads. This first candidate
+    // also serves during capture, before any choice has been timed.
+    widened_convolutions.emplace_back().image = {convolution.input_height, convolution.input_width, 4};
     if (convolution.row_stride != 2 || convolution.column_stride != 2
         || convolution.kernel_height < 2 || convolution.kernel_width < 2)
-        return layouts;
+        return;
 
-    const bool bf16 = weights_dtype == Type::BF16 && compute_dtype == Type::BF16;
+    // With stride two, a half-sized kernel can read 2x2 blocks as channels.
+    // The fastest alignment and placement of the scale vary by card and batch.
+    const Index height = get_output_height() + ceil_div(convolution.kernel_height, Index(2)) - 1;
+    const Index width = get_output_width() + ceil_div(convolution.kernel_width, Index(2)) - 1;
     for (const Index multiple : {Index(4), Index(16)})
     {
         const Index channels = ceil_div(4 * convolution.kernel_channels, multiple) * multiple;
-        layouts.push_back({channels, true, false});
-        if (bf16) layouts.push_back({channels, true, true});
+        const auto append = [&](bool scaled)
+        {
+            auto& candidate = widened_convolutions.emplace_back();
+            candidate.image = {height, width, channels};
+            candidate.space_to_depth = true;
+            candidate.scale_in_weights = scaled;
+        };
+        append(false);
+        if (weights_dtype == Type::BF16 && compute_dtype == Type::BF16) append(true);
     }
-    return layouts;
 }
-
-Shape Convolutional::widened_image_shape(const WidenedLayout& layout) const
-{
-    if (!layout.space_to_depth)
-        return {convolution.input_height, convolution.input_width, layout.channels};
-
-    // The two-by-two blocks the halved kernel reads for the layer's output.
-    return {get_output_height() + ceil_div(convolution.kernel_height, Index(2)) - 1,
-            get_output_width() + ceil_div(convolution.kernel_width, Index(2)) - 1,
-            layout.channels};
-}
+#endif
 
 vector<TensorSpec> Convolutional::get_backward_specs(Index batch_size) const
 {
     vector<TensorSpec> specs = {{Shape{batch_size}.append(get_input_shape()), compute_dtype}};
 
-    if (residual)
+    if (get_residual())
         specs.push_back({Shape{batch_size}.append(get_output_shape()), compute_dtype});
 
     return specs;
@@ -235,41 +238,34 @@ void Convolutional::set_residual(bool new_residual)
     throw_if(new_residual && !batch_norm.active(),
              "Convolutional: a residual input requires batch normalization.");
 
-    residual = new_residual;
+    batch_norm.fuse_add = new_residual;
 
-    update_convolution_operator();
+    configure_convolution();
 }
 
-void Convolutional::update_convolution_operator()
+void Convolutional::configure_convolution()
 {
+    mark_parameter_layout_changed();
     convolution.use_bias = !batch_norm.active();
 
     convolution.padding_height = get_padding_height();
     convolution.padding_width  = get_padding_width();
 
-    convolution.output_slots = batch_norm.active()
-        ? vector<size_t>{ConvolutionView}
-        : vector<size_t>{Output};
+    convolution.compute_dtype = compute_dtype;
+    convolution.weights_dtype = weights_dtype;
 
-    if (batch_norm.active())
-    {
-        batch_norm.input_slots  = {ConvolutionView};
-        batch_norm.output_slots = {Output, BatchNormMean, BatchNormInverseVariance, ReluMask};
-    }
-
-    activation_operator.input_slots  = {Output};
-    activation_operator.output_slots = {Output};
-
-    const bool relu = (activation_operator.activation_function == ActivationFunction::ReLU);
-    const bool fuse_bn_relu = relu && batch_norm.active();
-    const bool fuse_bn_add  = residual && batch_norm.active();
-
+    const bool relu = activation_function == ActivationFunction::ReLU;
     convolution.fuse_relu = relu && !batch_norm.active();
-    batch_norm.fuse_relu          = fuse_bn_relu;
-    batch_norm.fuse_add           = fuse_bn_add;
-    batch_norm.residual_delta_slot = fuse_bn_add ? 2 : 0;
-    activation_operator.forward_fused      = relu;
-    activation_operator.backward_fused     = fuse_bn_relu;
+    batch_norm.fuse_relu = relu && batch_norm.active();
+
+    // What was built for the previous configuration only holds memory.
+    convolution.forget_graphs();
+    batch_norm.forget_graphs();
+    batch_norm.invalidate_inference_cache();
+#ifdef OPENNN_HAS_CUDA
+    folded_versions = {};
+    configure_widened();
+#endif
 }
 
 void Convolutional::set(const Shape& new_input_shape,
@@ -287,12 +283,11 @@ void Convolutional::set(const Shape& new_input_shape,
                                        new_stride_shape,
                                        new_convolution_type,
                                        use_batch_normalization,
-                                       residual,
+                                       get_residual(),
                                        new_label);
 
     convolution.input_height    = new_input_shape[0];
     convolution.input_width     = new_input_shape[1];
-    input_channels  = new_input_shape[2];
 
     convolution.kernel_height   = new_kernel_shape[0];
     convolution.kernel_width    = new_kernel_shape[1];
@@ -306,11 +301,8 @@ void Convolutional::set(const Shape& new_input_shape,
 
     set_label(new_label);
 
-    set_activation_function(new_activation_function);
-
     batch_norm.set_enabled(use_batch_normalization, convolution.kernels_number);
-
-    update_convolution_operator();
+    set_activation_function(new_activation_function);
 }
 
 void Convolutional::apply_input_shape(const Shape& new_input_shape)
@@ -319,51 +311,48 @@ void Convolutional::apply_input_shape(const Shape& new_input_shape)
 
     convolution.input_height = new_input_shape[0];
     convolution.input_width = new_input_shape[1];
-    input_channels = new_input_shape[2];
+    convolution.kernel_channels = new_input_shape[2];
 
-    update_convolution_operator();
+    configure_convolution();
 }
 
 void Convolutional::set_activation_function(const string& new_activation_function)
 {
-    apply_activation(ActivationOperator::from_string(new_activation_function));
-}
-
-void Convolutional::apply_activation(ActivationFunction function)
-{
+    const auto function = activation_function_from_string(new_activation_function);
     throw_if(function == ActivationFunction::Softmax,
              "Softmax is not a valid activation for a convolutional layer.");
     throw_if(activation_needs_input(function),
              "Convolutional: input-derivative activations (e.g. GELU, SiLU) are not supported; "
              "use a standalone Activation layer after the convolution.");
 
-    activation_operator.set_activation_function(function);
-    update_convolution_operator();
+    activation_function = function;
+    configure_convolution();
 }
 
 void Convolutional::set_batch_normalization(bool new_batch_normalization)
 {
+    throw_if(get_residual() && !new_batch_normalization,
+             "Convolutional layer '{}': a residual input requires batch normalization.", label);
     batch_norm.set_enabled(new_batch_normalization, convolution.kernels_number);
-    update_convolution_operator();
+    configure_convolution();
 }
 
 void Convolutional::read_JSON_body(const Json* convolutional_layer_element)
 {
     const auto read_index = [&](const char* field) { return read_json_index(convolutional_layer_element, field); };
 
-    // The activation follows from the operator's own JSON; set() validates the
-    // residual input against the batch normalization read here.
-    residual = read_json_bool(convolutional_layer_element, "Residual");
+    batch_norm.fuse_add = read_json_bool(convolutional_layer_element, "Residual");
 
     set(get_input_shape(),
         Shape{read_index("KernelsHeight"), read_index("KernelsWidth"),
               read_index("KernelsChannels"), read_index("KernelsNumber")},
-        ActivationOperator::to_string(get_activation_function()),
+        read_json_string(convolutional_layer_element, "Activation", activation_function_to_string(get_activation_function())),
         string_to_shape(read_json_string(convolutional_layer_element, "StrideDimensions")),
         read_json_string(convolutional_layer_element, "Convolution"),
         read_json_bool(convolutional_layer_element, "BatchNormalization")
             ? BatchNormalization::Yes : BatchNormalization::No,
         label);
+    batch_norm.from_JSON(convolutional_layer_element);
 }
 
 void Convolutional::write_JSON_body(Json& json) const
@@ -376,55 +365,36 @@ void Convolutional::write_JSON_body(Json& json) const
         {"StrideDimensions", shape_to_string({get_row_stride(), get_column_stride()})},
         {"Convolution", use_padding ? "Same" : "Valid"},
         {"BatchNormalization", batch_norm.active()},
-        {"Residual", residual}
+        {"Residual", get_residual()}
     });
+    batch_norm.to_JSON(json);
+    json.set("Activation", activation_function_to_string(activation_function));
 }
 
 void Convolutional::load_darknet_weights(FILE* f)
 {
     throw_if(!f, "Convolutional::load_darknet_weights: the weights file is not open.");
 
-    const auto read_floats = [f](float* destination, Index count, const char* part)
-    {
-        throw_if(fread(destination, sizeof(float), size_t(count), f) != size_t(count),
-                 "Convolutional::load_darknet_weights: cannot read the {} of the Darknet record.",
-                 part);
-    };
+    // Read the whole record before changing any parameter. A short read
+    // must leave the layer and its cached inference coefficients in sync.
+    const size_t filters = size_t(convolution.kernels_number);
+    const size_t header = (batch_norm.active() ? 4 : 1) * filters;
+    const size_t weights = filters * convolution.kernel_channels * convolution.kernel_height * convolution.kernel_width;
+    vector<float> record(header + weights);
+    throw_if(fread(record.data(), sizeof(float), record.size(), f) != record.size(),
+             "Convolutional::load_darknet_weights: incomplete Darknet record.");
 
-    const Index filters  = convolution.kernels_number;
-    const Index height   = convolution.kernel_height;
-    const Index width    = convolution.kernel_width;
-    const Index channels = convolution.kernel_channels;
+    // Both formats store kernels in OIHW order.
+    const float* kernel = record.data() + header;
+    if (!batch_norm.active()) return load_onnx_conv_bias(record.data(), kernel);
 
-    if (batch_norm.active())
-    {
-        const Index features = batch_norm.features;
-
-        read_floats(batch_norm.beta.as<float>(),             features, "batch normalization shifts");
-        read_floats(batch_norm.gamma.as<float>(),            features, "batch normalization scales");
-        read_floats(batch_norm.running_mean.as<float>(),     features, "batch normalization running means");
-        read_floats(batch_norm.running_variance.as<float>(), features, "batch normalization running variances");
-
-        // Pretrained running statistics describe the source domain, not ours, and
-        // produced NaN on the first validation pass; the EMA re-learns them.
-        fill_n(batch_norm.running_mean.as<float>(), features, 0.0f);
-        fill_n(batch_norm.running_variance.as<float>(), features, 1.0f);
-    }
-    else
-        read_floats(convolution.bias.as<float>(), filters, "biases");
-
-    // Darknet stores kernels as [F][C][R][S]; OpenNN keeps them as [F][R][S][C].
-    vector<float> darknet_weights(size_t(filters * channels * height * width));
-    read_floats(darknet_weights.data(), ssize(darknet_weights), "weights");
-
-    float* const weights = convolution.weights.as<float>();
-    for_each_kernel_weight(convolution, [&](Index ohwi, Index oihw, Index)
-                           { weights[ohwi] = darknet_weights[size_t(oihw)]; });
-
-    if (batch_norm.active())
-        batch_norm.invalidate_inference_cache();
-
-    invalidate_folded();
+    // Keep the learned shift and scale. The source domain's statistics
+    // produced NaNs on validation, so let training estimate them again.
+    float* const mean = record.data() + 2 * filters;
+    float* const variance = mean + filters;
+    fill_n(mean, filters, 0.0f);
+    fill_n(variance, filters, 1.0f);
+    load_conv_batch_normalization(kernel, record.data() + filters, record.data(), mean, variance);
 }
 
 void Convolutional::load_onnx_folded_conv_bn(const float* kernel_nchw,
@@ -457,8 +427,6 @@ void Convolutional::load_conv_batch_normalization(const float* kernel_oihw,
     copy_n(beta,             O, batch_norm.beta.as<float>());
     copy_n(running_mean,     O, batch_norm.running_mean.as<float>());
     copy_n(running_variance, O, batch_norm.running_variance.as<float>());
-    batch_norm.invalidate_inference_cache();
-
     invalidate_folded();
 }
 
@@ -478,36 +446,24 @@ void Convolutional::get_folded_parameters(vector<float>& kernel_oihw, vector<flo
 
     check_view(convolution.weights, O * kH * kW * I);
 
-    vector<float> scale(size_t(O), 1.0f);
-    bias.assign(size_t(O), 0.0f);
+    VectorR scale = VectorR::Ones(O);
 
     if (batch_norm.active())
     {
-        for (const TensorView* view : {&batch_norm.gamma, &batch_norm.beta,
-                                       &batch_norm.running_mean, &batch_norm.running_variance})
-            check_view(*view, O);
-
-        const float* gamma    = batch_norm.gamma.as<float>();
-        const float* beta     = batch_norm.beta.as<float>();
-        const float* mean     = batch_norm.running_mean.as<float>();
-        const float* variance = batch_norm.running_variance.as<float>();
-
-        for (Index o = 0; o < O; ++o)
-        {
-            scale[size_t(o)] = gamma[o] / sqrt(max(variance[o], 0.0f) + BN_EPSILON);
-            bias[size_t(o)]  = beta[o] - mean[o] * scale[size_t(o)];
-        }
+        VectorR shift;
+        batch_norm.host_affine(scale, shift);
+        bias.assign(shift.data(), shift.data() + O);
     }
-    else if (convolution.use_bias)
+    else
     {
         check_view(convolution.bias, O);
-        copy(convolution.bias.as<float>(), convolution.bias.as<float>() + O, bias.begin());
+        bias.assign(convolution.bias.as<float>(), convolution.bias.as<float>() + O);
     }
 
     const float* src = convolution.weights.as<float>();
     kernel_oihw.resize(size_t(O * I * kH * kW));
     for_each_kernel_weight(convolution, [&](Index ohwi, Index oihw, Index o)
-                           { kernel_oihw[size_t(oihw)] = src[ohwi] * scale[size_t(o)]; });
+                           { kernel_oihw[size_t(oihw)] = src[ohwi] * scale(o); });
 }
 
 string Convolutional::write_expression(const vector<string>& inputs, const vector<string>& outputs) const
@@ -516,8 +472,6 @@ string Convolutional::write_expression(const vector<string>& inputs, const vecto
     const Shape output = get_output_shape();
     throw_if(get_residual() || ssize(inputs) != shape.size() || ssize(outputs) != output.size(),
              "Convolutional::write_expression: expected a single input and matching tensor dimensions.");
-    throw_if(get_activation_function() == ActivationFunction::Softmax,
-             "Convolutional::write_expression: spatial softmax is not supported.");
     vector<float> kernel, bias;
     get_folded_parameters(kernel, bias);
     const string activation = activation_function_to_string(get_activation_function());
@@ -565,11 +519,49 @@ void Convolutional::reinit_onnx_cls_out(float prior_bias)
     invalidate_folded();
 }
 
+vector<ParameterSlot> Convolutional::parameter_slots()
+{
+    auto slots = convolution.parameter_slots();
+    const auto normalization = batch_norm.parameter_slots();
+    slots.insert(slots.end(), normalization.begin(), normalization.end());
+    return slots;
+}
+
+void Convolutional::on_parameters_linked()
+{
+    invalidate_folded();
+#ifdef OPENNN_HAS_CUDA
+    // A rebind can change the storage type without changing the layer's shape.
+    if (ranges::any_of(widened_convolutions, [&](const WidenedConvolution& candidate)
+        { return candidate.convolution && candidate.convolution->weights.get_type() != convolution.weights.get_type(); }))
+        configure_widened();
+#endif
+}
+
+void Convolutional::set_parameters_random()
+{
+    convolution.set_parameters_random();
+    if (batch_norm.active()) batch_norm.init_defaults();
+    invalidate_folded();
+}
+
+void Convolutional::set_parameters_glorot()
+{
+    convolution.set_parameters_glorot();
+    if (batch_norm.active()) batch_norm.init_defaults();
+    invalidate_folded();
+}
+
 void Convolutional::forward_propagate(ForwardPropagation& forward_propagation, size_t layer, ForwardPropagationMode pass)
 {
 #ifdef OPENNN_HAS_CUDA
+    // A pass that trains the layer leaves its fold stale, also for the
+    // propagation of a training run begun before it that holds the layer
+    // frozen ahead of its first trainable layer, which would otherwise keep
+    // the fold (ForwardPropagation::cache_holds). It is a step of a run, not a
+    // write from outside one, so no invalidation is counted.
     if (is_training(pass))
-        folded_dirty = true;
+        folded_versions = {};
     else if (forward_propagate_folded(forward_propagation, layer))
         return;
 
@@ -580,7 +572,70 @@ void Convolutional::forward_propagate(ForwardPropagation& forward_propagation, s
              "normalization folded in; recompile the network to train it.", label);
 #endif
 
-    Layer::forward_propagate(forward_propagation, layer, pass);
+    auto& slots = forward_propagation.slots[layer];
+    const auto& inputs = forward_propagation.inputs[layer];
+    TensorView& output = slots[Output];
+
+    // Inference on the host applies the batch normalization, the residual and
+    // ReLU in the convolution's epilogue and never writes ConvolutionView,
+    // which the arena then leaves out (folds_inference).
+    if (!is_training(pass) && !inputs[Input].is_cuda() && folds_inference(Device::CPU))
+    {
+        // The epilogue reads the residual with the output's layout.
+        throw_if(get_residual() && (inputs[1].get_shape() != output.get_shape() || inputs[1].get_type() != output.get_type()
+                              || inputs[1].is_cuda()),
+                 "Convolutional layer '{}': its residual input does not match its output.", label);
+        batch_norm.key_inference_cache(forward_propagation, layer);
+        const auto [scale, shift] = batch_norm.inference_affine();
+        const ConvolutionKernel::FoldedEpilogue folded{scale.data(), shift.data(),
+                                                       get_residual() ? inputs[1].as<float>() : nullptr,
+                                                       batch_norm.fuse_relu};
+        convolution.forward(inputs[Input], output, &folded);
+    }
+    else
+    {
+        const int64_t workspace_cap = forward_propagation.get_conv_workspace_cap();
+        TensorView& product = batch_norm.active() ? slots[ConvolutionView] : output;
+        convolution.forward(inputs[Input], product, nullptr, workspace_cap);
+        if (batch_norm.active())
+        {
+            const bool wrote_mask = batch_norm.forward(product, output, slots[BatchNormMean],
+                slots[BatchNormInverseVariance], is_training(pass), workspace_cap,
+                get_residual() ? inputs[1] : TensorView{}, slots[ReluMask]);
+            forward_propagation.relu_backward_by_layer[layer] = wrote_mask ? ReluBackward::OwnMask : ReluBackward::Pending;
+        }
+    }
+
+    if (activation_function != ActivationFunction::ReLU)
+        activation_forward(output, activation_function);
+}
+
+void Convolutional::back_propagate(ForwardPropagation& fp, BackPropagation& bp, size_t layer) const
+{
+    const auto& slots = fp.slots[layer];
+    TensorView& delta = bp.output_deltas[layer];
+    auto& gradients = bp.slots[layer];
+
+    // A frozen layer whose inputs all come from outside the trainable range
+    // has no backward slots: no layer reads its input delta.
+    if (gradients.size() <= InputDelta) return;
+
+    const int64_t workspace_cap = fp.get_conv_workspace_cap();
+    if (fp.needs_recomputation(layer))
+        convolution.forward(fp.inputs[layer][Input], fp.slots[layer][ConvolutionView], nullptr, workspace_cap);
+
+    if (!batch_norm.fuse_relu) activation_backward(slots[Output], delta, activation_function);
+    if (batch_norm.active())
+    {
+        const bool has_mask = fp.relu_backward_by_layer[layer] == ReluBackward::OwnMask;
+        batch_norm.backward(slots[ConvolutionView], slots[Output], slots[BatchNormMean],
+                            slots[BatchNormInverseVariance], delta, get_is_trainable(), workspace_cap,
+                            get_residual() ? gradients[ResidualDelta] : TensorView{},
+                            has_mask ? slots[ReluMask] : TensorView{});
+    }
+
+    convolution.backward(fp.inputs[layer][Input], delta, gradients[InputDelta],
+                         bp.input_delta_addend(layer, 0), workspace_cap, get_is_trainable());
 }
 
 bool Convolutional::forward_propagate_widened(ForwardPropagation& forward_propagation, size_t layer,
@@ -592,14 +647,6 @@ bool Convolutional::forward_propagate_widened(ForwardPropagation& forward_propag
     (void)forward_propagation; (void)layer; (void)fill;
     return false;
 #endif
-}
-
-void Convolutional::recompute_forward_slot(ForwardPropagation& forward_propagation,
-                                           size_t layer)
-{
-    throw_if(!batch_norm.active(),
-             "Convolutional::recompute_forward_slot requires batch normalization.");
-    convolution.forward_propagate(forward_propagation, layer, ForwardPropagationMode::Training);
 }
 
 #ifdef OPENNN_HAS_CUDA
@@ -616,18 +663,13 @@ static Index folded_tail_offset(Index kernels)
 void Convolutional::on_inference_deployment(bool deployed)
 {
     scale_in_weights = false;
-    folded_dirty = true;
+    invalidate_folded();
 
-    // bf16 weights only. In fp32 cuDNN runs the scale-and-shift graph on TF32
-    // engines that beat the shift-only graph's: ResNet-50 at batch 1 runs 30%
-    // faster with it. INT8 weights are dequantized per call, outside the
-    // folded pass. Inputs whose channels are not a multiple of 8, like an
-    // image network's three, keep the scale too: their shift-only graph gets a
-    // generic engine without tensor cores, nearly twice as slow on ResNet-50's
-    // first layer.
-    if (!deployed || !batch_norm.active() || !convolution.weights.is_bf16()
-        || !convolution.weights.is_cuda() || !batch_norm.running_variance.is_cuda()
-        || convolution.kernel_channels % 8 != 0)
+    // Only aligned bf16 convolutions benefit from storing the scale in the
+    // weights. For other shapes cuDNN's shift-only engines can be much slower.
+    if (!deployed || !batch_norm.active() || weights_dtype != Type::BF16 || convolution.kernel_channels % 8 != 0
+        || !convolution.weights.is_bf16() || !convolution.weights.is_cuda()
+        || !batch_norm.running_variance.is_cuda())
         return;
 
     scale_in_weights = true;
@@ -637,6 +679,13 @@ void Convolutional::on_inference_deployment(bool deployed)
     batchnorm_scale_weights_cuda(kernels, convolution.weights.size() / kernels,
                                  folded_parameters.as<float>(),
                                  convolution.weights.as<bfloat16>());
+
+    // The weights without the scale are gone, so every later fold has to give
+    // this scale again (check_deployed_scale).
+    deployed_scale.resize(kernels);
+    device::copy_async(deployed_scale.data(), folded_parameters.as<float>(), kernels * Index(sizeof(float)),
+                       device::CopyKind::DeviceToHost, device::get_compute_stream());
+    verified_versions = {};
 }
 
 // The batch normalization reduced to one fp32 scale and shift per channel and,
@@ -644,17 +693,15 @@ void Convolutional::on_inference_deployment(bool deployed)
 // of weights that carry the scale adds it in the activations' type.
 void Convolutional::update_folded_parameters()
 {
+    PROFILE_SCOPE_HOST("conv:bn_fold");
     const Index kernels = convolution.kernels_number;
 
+    // The callers fold fp32 or bf16 weights only.
     const bool shift_bf16 = convolution.weights.is_bf16();
     const bool pairs = convolution.weights.is_fp32();
 
-    folded_parameters.resize_bytes(shift_bf16
-                                       ? folded_tail_offset(kernels) + kernels * Index(sizeof(bfloat16))
-                                   : pairs
-                                       ? folded_tail_offset(kernels) + 2 * kernels * Index(sizeof(float))
-                                       : 2 * kernels * Index(sizeof(float)),
-                                   Device::CUDA);
+    const Index tail_bytes = shift_bf16 ? kernels * Index(sizeof(bfloat16)) : 2 * kernels * Index(sizeof(float));
+    folded_parameters.resize_bytes(folded_tail_offset(kernels) + tail_bytes, Device::CUDA);
 
     float* const scale = folded_parameters.as<float>();
     float* const shift = scale + kernels;
@@ -670,28 +717,49 @@ void Convolutional::update_folded_parameters()
     if (shift_bf16)
         cast_fp32_to_bf16(kernels, shift, reinterpret_cast<bfloat16*>(tail),
                           device::get_compute_stream());
+}
 
-    folded_dirty = false;
+// New variances or gammas give a fold another scale, which weights that carry
+// the deployed one cannot take. Compared on the host once per change of the
+// network's versions.
+void Convolutional::check_deployed_scale(const array<uint64_t, 2>& versions)
+{
+    if (versions[0] != 0 && versions == verified_versions) return;
+
+    VectorR scale(deployed_scale.size());
+    const DeviceStream stream = device::get_compute_stream();
+    device::copy_async(scale.data(), folded_parameters.as<float>(), scale.size() * Index(sizeof(float)),
+                       device::CopyKind::DeviceToHost, stream);
+    device::synchronize(stream);
+
+    throw_if(memcmp(scale.data(), deployed_scale.data(), size_t(scale.size()) * sizeof(float)) != 0,
+             "Convolutional layer '{}': its batch normalization scale changed after a bf16 inference "
+             "deployment multiplied the old one into its weights. Load the network, change its "
+             "statistics and deploy it again.", label);
+
+    verified_versions = versions;
 }
 
 // One graph: convolution, folded batch normalization, residual, activation.
 // The add used to be its own pass over the block output and became the
 // largest kernel in the network once the fold removed batch norm. Weights
 // that carry the scale leave the graph only the shift, in bf16.
-void Convolutional::apply_folded(const ConvolutionOperator& folded, const TensorView& input,
+void Convolutional::apply_folded(const ConvolutionKernel& folded, const TensorView& input,
                                  bool weights_carry_scale, ForwardPropagation& forward_propagation,
                                  size_t layer)
 {
     const Index kernels = convolution.kernels_number;
     char* const tail = folded_parameters.as<char>() + folded_tail_offset(kernels);
 
-    TensorView& output = batch_norm.get_output(forward_propagation, layer);
-    const TensorView* const residual = batch_norm.fuse_add ? &forward_propagation.inputs[layer][1] : nullptr;
+    TensorView& output = forward_propagation.slots[layer][Output];
+    const TensorView* const shortcut = batch_norm.fuse_add ? &forward_propagation.inputs[layer][1] : nullptr;
+    const int64_t workspace_cap = forward_propagation.get_conv_workspace_cap();
 
     if (weights_carry_scale)
     {
         const TensorView shift(tail, Shape{kernels}, Type::BF16, Device::CUDA);
-        folded.apply_gpu_folded(input, nullptr, shift, batch_norm.fuse_relu, output, residual, nullptr);
+        folded.apply_gpu_folded(input, nullptr, shift, batch_norm.fuse_relu, output, shortcut, nullptr,
+                                workspace_cap);
         return;
     }
 
@@ -700,71 +768,48 @@ void Convolutional::apply_folded(const ConvolutionOperator& folded, const Tensor
     const float* const scale_shift_pairs =
         convolution.weights.is_fp32() ? reinterpret_cast<const float*>(tail) : nullptr;
 
-    folded.apply_gpu_folded(input, &scale, shift, batch_norm.fuse_relu, output, residual, scale_shift_pairs);
+    folded.apply_gpu_folded(input, &scale, shift, batch_norm.fuse_relu, output, shortcut, scale_shift_pairs,
+                            workspace_cap);
 }
 
-// What the widened convolutions are built from: the layer's convolution
-// geometry and its weights' type.
-static array<Index, 14> widened_source_of(const ConvolutionOperator& op)
+// Images [n, h, w, c] into `to` [n, h', w', c']: in space-to-depth layout
+// with `blocks`, else with the channels padded with zeros.
+static void widen_cuda(const TensorView& from, const Shape& from_shape, TensorView& to,
+                       const SpaceToDepth* blocks)
 {
-    return {op.input_height, op.input_width, op.kernels_number, op.kernel_height, op.kernel_width,
-            op.kernel_channels, op.row_stride, op.column_stride, op.padding_height, op.padding_width,
-            Index(op.use_bias), Index(op.fuse_relu), Index(op.compute_dtype), Index(op.weights.get_type())};
+    const Shape& to_shape = to.get_shape();
+    from.dispatch([&]<typename T>() {
+        if (blocks)
+            space_to_depth_cuda<T>(from_shape[0], from_shape[1], from_shape[2], to_int(from_shape[3]),
+                                   blocks->pad_top, blocks->pad_left, to_shape[1], to_shape[2],
+                                   to_int(to_shape[3]), from.as<T>(), to.as<T>());
+        else
+            pad_channels_cuda<T>(from_shape[0] * from_shape[1] * from_shape[2], to_int(from_shape[3]),
+                                 to_int(to_shape[3]), from.as<T>(), to.as<T>());
+    });
 }
 
-const ConvolutionOperator& Convolutional::widened_convolution(const WidenedLayout& layout, size_t index)
+const ConvolutionKernel& Convolutional::widened_convolution(WidenedConvolution& widened)
 {
-    const ConvolutionOperator& source = convolution;
-    WidenedConvolution& widened = widened_convolutions[index];
-
+    const ConvolutionKernel& source = convolution;
     if (!widened.convolution)
-    {
-        auto built = make_unique<ConvolutionOperator>();
-        tie(built->kernels_number, built->kernel_height, built->kernel_width, built->row_stride,
-            built->column_stride, built->padding_height, built->padding_width,
-            built->use_bias, built->fuse_relu, built->compute_dtype) =
-            tie(source.kernels_number, source.kernel_height, source.kernel_width, source.row_stride,
-                source.column_stride, source.padding_height, source.padding_width,
-                source.use_bias, source.fuse_relu, source.compute_dtype);
+        widened.convolution = source.widened(widened.image, widened.space_to_depth);
 
-        const Shape image = widened_image_shape(layout);
-        built->input_height = image[0];
-        built->input_width = image[1];
-        built->kernel_channels = layout.channels;
-
-        if (layout.space_to_depth)
-        {
-            built->kernel_height = ceil_div(source.kernel_height, Index(2));
-            built->kernel_width = ceil_div(source.kernel_width, Index(2));
-            built->row_stride = built->column_stride = 1;
-            built->padding_height = built->padding_width = 0;
-        }
-        widened.convolution = move(built);
-    }
-
-    ConvolutionOperator& target = *widened.convolution;
+    ConvolutionKernel& target = *widened.convolution;
 
     if (widened.weights_stale)
     {
         const Type type = source.weights.get_type();
         const Index kernels = source.kernels_number;
-        const Shape shape{kernels, target.kernel_height, target.kernel_width, layout.channels};
+        const Shape shape{kernels, target.kernel_height, target.kernel_width, target.kernel_channels};
         widened.weights.resize_bytes(shape.size() * type_bytes(type), Device::CUDA);
         target.weights = TensorView(widened.weights.data(), shape, type, Device::CUDA);
 
-        source.weights.dispatch([&]<typename T>() {
-            if (layout.space_to_depth)
-                space_to_depth_cuda<T>(kernels, source.kernel_height, source.kernel_width,
-                                       to_int(source.kernel_channels), 0, 0,
-                                       target.kernel_height, target.kernel_width, to_int(layout.channels),
-                                       source.weights.as<T>(), target.weights.as<T>());
-            else
-                pad_channels_cuda<T>(kernels * source.kernel_height * source.kernel_width,
-                                     to_int(source.kernel_channels), to_int(layout.channels),
-                                     source.weights.as<T>(), target.weights.as<T>());
-        });
+        const SpaceToDepth unpadded{};
+        widen_cuda(source.weights, {kernels, source.kernel_height, source.kernel_width, source.kernel_channels},
+                   target.weights, widened.space_to_depth ? &unpadded : nullptr);
 
-        if (layout.scale_in_weights)
+        if (widened.scale_in_weights)
             batchnorm_scale_weights_cuda(kernels, shape.size() / kernels, folded_parameters.as<float>(),
                                          target.weights.as<bfloat16>());
 
@@ -774,107 +819,80 @@ const ConvolutionOperator& Convolutional::widened_convolution(const WidenedLayou
     return target;
 }
 
-bool Convolutional::forward_propagate_folded(ForwardPropagation& forward_propagation, size_t layer,
-                                             const function<bool(TensorView&, const SpaceToDepth*)>* fill_widened_input)
+Convolutional::WidenedConvolution& Convolutional::select_widened(ForwardPropagation& fp, size_t layer)
 {
-    // No longer restricted to 1x1: the fold scales the convolution output per
-    // channel inside the cuDNN forward graph, which convolves any shape. The restriction existed
-    // because the old folded path was a GEMM, which only expresses a pointwise
-    // convolution.
-    if (!batch_norm.active())
-        return false;
+    if (widened_convolutions.size() == 1) return widened_convolutions.front();
 
-    const TensorView& input = convolution.get_input(forward_propagation, layer);
-
-    if (!input.is_cuda() || !(input.is_fp32() || input.is_bf16())
-        || !(convolution.weights.is_fp32() || convolution.weights.is_bf16()))
-        return false;
-
-    // An input of one to three channels is widened, by fill_widened_input
-    // when given and otherwise copied, in the layout timed fastest.
-    const vector<WidenedLayout> layouts = scale_in_weights ? vector<WidenedLayout>{} : widened_layouts();
-    const TensorView& padded_slot = forward_propagation.slots[layer][PaddedInput];
-    const bool widen = !layouts.empty() && !padded_slot.empty();
-    if (fill_widened_input && !widen) return false;
-
-    if (convolution.weights_relinked)
+    const TensorView& input = fp.inputs[layer][Input];
+    const Index batch = input.get_shape()[0];
+    const int chosen = device::kept_choice(widened_choices, batch, 0, [&]
     {
-        convolution.weights_relinked = false;
-        folded_dirty = true;
-    }
+        // Time only the convolution. The selected input is filled after timing.
+        const auto run = [&](size_t index)
+        {
+            auto& candidate = widened_convolutions[index];
+            apply_folded(widened_convolution(candidate), candidate.input(fp.slots[layer][WidenedInput]),
+                         candidate.scale_in_weights, fp, layer);
+        };
 
-    // Only the per-channel scale and shift are folded, in fp32; the weights are
-    // convolved as stored. Folding into a rescaled copy of the weights kept a
-    // second set of convolution weights resident through inference. Weights
-    // deployed for bf16 inference are the exception: they are the only copy,
-    // so they took the scale in place, and only the shift remains.
-    const bool weights_changed = folded_dirty;
-    if (folded_dirty)
+        vector<float> milliseconds;
+        const int choice = 1 + device::fastest_variant([&] { run(0); },
+            [&](int variant) { run(size_t(variant) + 1); return true; },
+            int(widened_convolutions.size()) - 1, 1.0f, &milliseconds);
+        const auto& winner = widened_convolutions[size_t(choice)];
+        device::log_kernel_choice("Convolutional widened input", convolution.describe(batch, input.get_type()),
+                                  format("{} channels{}{}", winner.image[2],
+                                         winner.space_to_depth ? ", space-to-depth" : "",
+                                         winner.scale_in_weights ? ", scale in the weights" : ""),
+                                  milliseconds);
+        return choice;
+    });
+    return widened_convolutions[size_t(chosen)];
+}
+
+bool Convolutional::forward_propagate_folded(ForwardPropagation& fp, size_t layer,
+                                             const function<bool(TensorView&, const SpaceToDepth*)>* fill)
+{
+    const TensorView& input = fp.inputs[layer][Input];
+    if (!input.is_cuda() || !folds_inference(Device::CUDA)) return false;
+
+    const TensorView& slot = fp.slots[layer][WidenedInput];
+    const bool widen = widens_input() && !slot.empty();
+    if (fill && !widen) return false;
+
+    if (!fp.cache_holds(layer, folded_versions))
+    {
+        const array<uint64_t, 2> versions{fp.get_parameters_version(), fp.get_states_version()};
         update_folded_parameters();
+        if (scale_in_weights) check_deployed_scale(versions);
+        // A training arena can run inference without a widened input. The
+        // next widened pass must still rebuild its copy of the weights.
+        for (auto& candidate : widened_convolutions) candidate.weights_stale = true;
+        folded_versions = versions;
+    }
 
     throw_if(scale_in_weights && !input.is_bf16(),
-             "Convolutional layer '{}': weights deployed for bf16 inference need bf16 inputs.",
-             label);
+             "Convolutional layer '{}': weights deployed for bf16 inference need bf16 inputs.", label);
 
-    if (!widen)
+    if (widen)
     {
-        apply_folded(convolution, input, scale_in_weights, forward_propagation, layer);
-        activation_operator.forward_propagate(forward_propagation, layer, ForwardPropagationMode::Inference);
-        return true;
-    }
+        auto& candidate = select_widened(fp, layer);
+        TensorView widened = candidate.input(slot);
+        const SpaceToDepth blocks{convolution.padding_height, convolution.padding_width};
+        const auto* transform = candidate.space_to_depth ? &blocks : nullptr;
+        if (fill)
+        {
+            if (!(*fill)(widened, transform)) return false;
+        }
+        else
+            widen_cuda(input, input.get_shape(), widened, transform);
 
-    const array<Index, 14> source = widened_source_of(convolution);
-    if (source != widened_source || widened_convolutions.size() != layouts.size())
-    {
-        widened_convolutions.clear();
-        widened_choices.clear();
-        widened_source = source;
-    }
-    widened_convolutions.resize(layouts.size());
-    if (weights_changed)
-        for (WidenedConvolution& widened : widened_convolutions) widened.weights_stale = true;
-
-    const Shape& shape = input.get_shape();
-    const auto widened_input = [&](size_t index) {
-        return padded_slot.reshape_prefix(Shape{shape[0]}.append(widened_image_shape(layouts[index])));
-    };
-    const auto convolve = [&](size_t index) {
-        apply_folded(widened_convolution(layouts[index], index), widened_input(index),
-                     layouts[index].scale_in_weights, forward_propagation, layer);
-    };
-
-    // Timed once per batch size over whatever the slot holds, which does not
-    // change the time; the first layout serves until then.
-    const size_t chosen = layouts.size() == 1 ? 0 : size_t(device::kept_choice(widened_choices, shape[0], 0, [&] {
-        return 1 + device::fastest_variant([&] { convolve(0); },
-                                           [&](int variant) { convolve(size_t(variant) + 1); return true; },
-                                           int(layouts.size()) - 1);
-    }));
-
-    TensorView widened = widened_input(chosen);
-    const SpaceToDepth blocks{convolution.padding_height, convolution.padding_width};
-    const SpaceToDepth* const space_to_depth = layouts[chosen].space_to_depth ? &blocks : nullptr;
-
-    if (fill_widened_input)
-    {
-        if (!(*fill_widened_input)(widened, space_to_depth)) return false;
+        apply_folded(widened_convolution(candidate), widened, candidate.scale_in_weights, fp, layer);
     }
     else
-        input.dispatch([&]<typename T>() {
-            if (space_to_depth)
-                space_to_depth_cuda<T>(shape[0], shape[1], shape[2], to_int(shape[3]),
-                                       blocks.pad_top, blocks.pad_left,
-                                       widened.get_shape()[1], widened.get_shape()[2],
-                                       to_int(widened.get_shape()[3]), input.as<T>(), widened.as<T>());
-            else
-                pad_channels_cuda<T>(shape[0] * shape[1] * shape[2], to_int(shape[3]),
-                                     to_int(widened.get_shape()[3]), input.as<T>(), widened.as<T>());
-        });
+        apply_folded(convolution, input, scale_in_weights, fp, layer);
 
-    convolve(chosen);
-
-    activation_operator.forward_propagate(forward_propagation, layer, ForwardPropagationMode::Inference);
-
+    if (!batch_norm.fuse_relu) activation_forward(fp.slots[layer][Output], activation_function);
     return true;
 }
 

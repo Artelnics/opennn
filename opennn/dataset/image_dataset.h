@@ -89,6 +89,8 @@ private:
 
     vector<ImageAffineTransform> sample_augmentation_transforms(const AugmentedSamples&) const;
     void fill_augmented_batch(Batch&, const vector<Index>&, const FeatureSelection&) const;
+    void encode_targets(span<const Index> sources, Index targets_number, float*) const;
+    void read_image_record(Index, uint8_t*) const;
     void write_image_cache(const vector<filesystem::path>&, const string& trailer) const;
 
     ImageAugmentationPolicy augmentation_policy;

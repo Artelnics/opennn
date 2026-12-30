@@ -24,19 +24,6 @@ namespace opennn
         }
 
         auto export_factors(bool inverse) const;
-
-        // Per-feature slopes, offsets and logarithmic mask for model export.
-        auto export_coefficients(bool inverse) const;
-    };
-
-    class FeatureScalingEndpoint
-    {
-    public:
-        virtual ~FeatureScalingEndpoint() = default;
-
-        virtual VariableRole get_scaling_role() const noexcept = 0;
-        virtual const FeatureScaling& get_feature_scaling() const = 0;
-        virtual void set_feature_scaling(const FeatureScaling&) = 0;
     };
 
     inline void validate_scaling_range(float low, float high)
@@ -46,45 +33,16 @@ namespace opennn
                  "Scaling requires a finite range of width at least EPSILON.");
     }
 
-    template<typename Apply>
-    auto with_scaling_factors(bool inverse, ScalerMethod method, const Descriptives& d,
-                              float low, float high, Apply apply)
-    {
-        if (inverse) return scaling_detail::with_factors<true>(method, d.minimum, d.maximum, d.mean,
-                                                               d.standard_deviation, low, high, apply);
-        return scaling_detail::with_factors<false>(method, d.minimum, d.maximum, d.mean,
-                                                   d.standard_deviation, low, high, apply);
-    }
-
     inline scaling_detail::Factors scaling_factors(bool inverse, ScalerMethod method,
                                                    const Descriptives& d, float low, float high)
     {
         throw_if(method < ScalerMethod::None || method > ScalerMethod::ImageMinMax, "Invalid scaler method.");
-        return with_scaling_factors(inverse, method, d, low, high, [](auto f) { return f; });
-    }
-
-    template<typename Column>
-    void transform_scaling_column(Column& column, ScalerMethod method, const Descriptives& d,
-                                  float low, float high, bool inverse)
-    {
-        if (method == ScalerMethod::None) return;
-        if (method == ScalerMethod::Logarithm)
-        {
-            if (inverse) column = column.exp();
-            else column = column.max(EPSILON).log();
-            return;
-        }
-
-        with_scaling_factors(inverse, method, d, low, high, [&](auto f)
-        {
-            if (f.multiplier == 0.0f) column.setConstant(f.offset);
-            else if (f.center == 0.0f && f.offset == 0.0f && f.divisor == 1.0f) column *= f.multiplier;
-            // A pure division can reuse one normal reciprocal across the column.
-            else if (f.center == 0.0f && f.offset == 0.0f && f.multiplier == 1.0f
-                     && f.divisor <= 1.0f / numeric_limits<float>::min())
-                column *= 1.0f / f.divisor;
-            else column = f.apply(column);
-        });
+        const auto factors = [](scaling_detail::Factors f) { return f; };
+        return inverse
+            ? scaling_detail::with_factors<true>(method, d.minimum, d.maximum, d.mean, d.standard_deviation,
+                                                 low, high, factors)
+            : scaling_detail::with_factors<false>(method, d.minimum, d.maximum, d.mean, d.standard_deviation,
+                                                  low, high, factors);
     }
 
     inline float scale_value(ScalerMethod method, const Descriptives& d, float value,
@@ -94,26 +52,90 @@ namespace opennn
                                                 d.standard_deviation, min_range, max_range);
     }
 
+    // A column's scaler for scale_rows; the default leaves the column as it is.
+    struct ColumnScaler
+    {
+        ColumnScaler() = default;
+
+        ColumnScaler(bool inverse, ScalerMethod new_method, const Descriptives& d, float low, float high)
+            : method(new_method), factors(scaling_factors(inverse, new_method, d, low, high))
+        {
+        }
+
+        ScalerMethod method = ScalerMethod::None;
+        scaling_detail::Factors factors;
+    };
+
+    // Scales in place `rows` rows of `columns` consecutive floats, column j through
+    // scaler_of(j), with the operations of scaling_detail::transform, which the CUDA kernels
+    // run too. Affine columns go in chunks with their factors on the stack, so each row of a
+    // chunk is a contiguous, vectorized loop; identity factors keep every bit, -0 included.
+    template<typename ScalerOf>
+    void scale_rows(float* data, Index rows, Index columns, bool inverse, const ScalerOf& scaler_of)
+    {
+        constexpr Index chunk = 64;
+
+        for (Index first = 0; first < columns; first += chunk)
+        {
+            const Index width = min(chunk, columns - first);
+            float centers[chunk], divisors[chunk], multipliers[chunk], offsets[chunk];
+            bool affine = false;
+
+            for (Index j = 0; j < width; ++j)
+            {
+                const ColumnScaler scaler = scaler_of(first + j);
+                const bool column_affine = scaler.method != ScalerMethod::None
+                                        && scaler.method != ScalerMethod::Logarithm
+                                        && scaler.factors.multiplier != 0.0f;
+                const scaling_detail::Factors f = column_affine
+                    ? scaler.factors : scaling_detail::Factors{0.0f, 1.0f, 1.0f, -0.0f};
+                affine |= column_affine;
+                centers[j] = f.center;
+                divisors[j] = f.divisor;
+                multipliers[j] = f.multiplier;
+                offsets[j] = f.offset;
+            }
+
+            if (!affine) continue;
+
+            for (Index i = 0; i < rows; ++i)
+            {
+                float* const row = data + i * columns + first;
+                for (Index j = 0; j < width; ++j)
+                    row[j] = (row[j] - centers[j]) / divisors[j] * multipliers[j] + offsets[j];
+            }
+        }
+
+        // Logarithmic and constant columns go value by value.
+        for (Index j = 0; j < columns; ++j)
+        {
+            const ColumnScaler scaler = scaler_of(j);
+            const bool logarithmic = scaler.method == ScalerMethod::Logarithm;
+            if (scaler.method == ScalerMethod::None || (!logarithmic && scaler.factors.multiplier != 0.0f))
+                continue;
+
+            for (Index i = 0; i < rows; ++i)
+            {
+                float& value = data[i * columns + j];
+                value = !logarithmic ? scaler.factors.offset
+                      : inverse ? ::expf(value)
+                      : scaling_detail::scale_logarithm(value);
+            }
+        }
+    }
+
     struct AffineMap
     {
         float slope = 1.0f;
         float offset = 0.0f;
     };
 
-    inline AffineMap flat_affine(const scaling_detail::Factors& f)
+    // The scaler, or with inverse its undoing, as one slope and one offset.
+    inline AffineMap scaling_affine(bool inverse, ScalerMethod method, const Descriptives& d, float low, float high)
     {
+        const scaling_detail::Factors f = scaling_factors(inverse, method, d, low, high);
         const float slope = f.multiplier / f.divisor;
         return {slope, f.offset - f.center * slope};
-    }
-
-    inline AffineMap scaling_affine(ScalerMethod method, const Descriptives& d, float low, float high)
-    {
-        return flat_affine(scaling_factors(false, method, d, low, high));
-    }
-
-    inline AffineMap unscaling_affine(ScalerMethod method, const Descriptives& d, float low, float high)
-    {
-        return flat_affine(scaling_factors(true, method, d, low, high));
     }
 
     inline auto FeatureScaling::export_factors(bool inverse) const
@@ -134,17 +156,6 @@ namespace opennn
         }
         return tuple{std::move(centers), std::move(divisors), std::move(multipliers),
                      std::move(offsets), std::move(logarithmic)};
-    }
-
-    inline auto FeatureScaling::export_coefficients(bool inverse) const
-    {
-        auto [centers, divisors, slopes, offsets, logarithmic] = export_factors(inverse);
-        for (size_t i = 0; i < slopes.size(); ++i)
-        {
-            slopes[i] /= divisors[i];
-            offsets[i] -= centers[i] * slopes[i];
-        }
-        return tuple{std::move(slopes), std::move(offsets), std::move(logarithmic)};
     }
 
 }

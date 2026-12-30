@@ -154,3 +154,38 @@ TEST(SingleOutputActivationFusion, Bf16RefusedShapeStillGetsItsActivation)
 
     Configuration::instance().set(Device::CUDA, Type::FP32);
 }
+
+TEST(SingleOutputActivationFusion, BiasFreeTanhRunsOnceOnBothPaths)
+{
+    if (!device::has_cuda_device()) GTEST_SKIP() << "No CUDA device.";
+    const ScopeExit reset([] { Configuration::instance().set(Device::CPU, Type::FP32); });
+
+    for (const auto& [precision, transposed] : {pair{Type::FP32, false}, pair{Type::BF16, false},
+                                                pair{Type::BF16, true}})
+        for (const Index features : {fused_features, refused_features})
+        {
+            SCOPED_TRACE(format("features={}, bf16={}, transposed={}", features, precision == Type::BF16, transposed));
+            Configuration::instance().set(Device::CUDA, precision);
+            Network network;
+            auto head = make_unique<opennn::Dense>(Shape{features}, Shape{1}, "Tanh");
+            head->set_use_bias(false);
+            head->set_transposed_inference(transposed);
+            const auto& projection = head->get_projection();
+            network.add_layer(std::move(head));
+            network.compile();
+            network.set_parameters(VectorR::Ones(network.get_parameters_buffer_size()));
+
+            if (transposed) network.upload_parameters_for_inference();
+            ASSERT_EQ(projection.transposed_inference_active, transposed);
+
+            // Exact sums of +/-1 distinguish tanh(x) from x and tanh(tanh(x)).
+            MatrixR inputs = MatrixR::Zero(rows, features);
+            for (Index row = 0; row < rows; ++row)
+                inputs(row, 0) = inputs(row, features - 1) = row % 2 ? -0.5f : 0.5f;
+
+            const MatrixR outputs = network.calculate_outputs(inputs);
+            for (Index row = 0; row < rows; ++row)
+                EXPECT_NEAR(outputs(row, 0), tanhf(row % 2 ? -1.0f : 1.0f),
+                            precision == Type::BF16 ? 3.0e-3f : 1.0e-5f) << "row " << row;
+        }
+}

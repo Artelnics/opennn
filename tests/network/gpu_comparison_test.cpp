@@ -4,6 +4,7 @@
 #include "tests/common/pch.h"
 #include "tests/common/numerical_derivatives.h"
 #include "tests/common/test_helpers.h"
+#include "tests/common/device_test_helpers.h"
 
 #include <barrier>
 #include <chrono>
@@ -18,11 +19,13 @@
 #include "opennn/dataset/dataset.h"
 #include "opennn/dataset/tabular_dataset.h"
 #include "opennn/dataset/text_dataset.h"
-#include "opennn/network/operators/cudnn_rnn.h"
+#include "opennn/network/layers/cudnn_rnn.h"
+#include "opennn/network/layers/convolution_kernel.h"
 #include "opennn/network/layers/convolutional_layer.h"
 #include "opennn/network/layers/dense_layer.h"
 #include "opennn/network/layers/embedding_layer.h"
 #include "opennn/network/layers/flatten_layer.h"
+#include "opennn/network/layers/linear_projection.h"
 #include "opennn/network/layers/lstm_layer.h"
 #include "opennn/network/layers/multihead_attention_layer.h"
 #include "opennn/network/layers/normalization_layer_3d.h"
@@ -48,6 +51,7 @@
 #include "opennn/network/layers/layer_registry.h"
 
 using namespace opennn;
+using opennn_test::DeviceBlock;
 
 namespace
 {
@@ -119,7 +123,11 @@ public:
     }
 
     bool accepts_input_rank(Index rank) const override { return rank == 1; }
-    bool allows_bf16_input_cast(size_t) const noexcept override { return false; }
+    bool allows_bf16_input_cast(size_t) const noexcept override
+    {
+        ++cast_checks;
+        return false;
+    }
     Shape get_output_shape() const override { return input_shape; }
     vector<TensorSpec> get_forward_specs(Index) const override { return {}; }
 
@@ -129,10 +137,151 @@ public:
         observed_input = propagation.inputs[layer].front();
     }
 
+    mutable int cast_checks = 0;
     bool called = false;
     TensorView observed_input;
 };
 
+}
+
+// Every value of a device tensor as fp32, once the device has finished.
+static vector<float> to_host(const TensorView& view)
+{
+    vector<float> host(size_t(view.size()));
+    device::synchronize();
+    copy_device_to_host_float(view.get_data(), view.get_type(), view.size(), host.data(),
+                              device::get_compute_stream());
+    return host;
+}
+
+// Dense layers of the given widths, `hidden` on all but the last, compiled.
+static void add_dense_layers(Network& network, const vector<Index>& widths, const string& last,
+                             const string& hidden = "ReLU")
+{
+    for (size_t i = 0; i + 1 < widths.size(); ++i)
+        network.add_layer(make_unique<opennn::Dense>(Shape{widths[i]}, Shape{widths[i + 1]},
+                                                     i + 2 == widths.size() ? last : hidden));
+    network.compile();
+}
+
+// How far the MSE gradient on gpu_type is from the CPU's, relative to the
+// latter, for Dense layers of the given widths with an identity output, on
+// random data. inspect sees the GPU network before its gradient is taken.
+static float dense_gradient_difference(Index samples, const vector<Index>& widths, Type gpu_type,
+                                       const string& hidden = "ReLU",
+                                       const function<void(Network&)>& inspect = {})
+{
+    Configuration::instance().set(Device::CPU, Type::FP32);
+    TabularDataset dataset(samples, {widths.front()}, {widths.back()});
+    dataset.set_data_random();
+    dataset.set_sample_roles("Training");
+
+    Network cpu_network;
+    add_dense_layers(cpu_network, widths, "Identity", hidden);
+    cpu_network.set_parameters_random();
+    const VectorR parameters = read_host_parameters(cpu_network);
+
+    Loss cpu_loss(&cpu_network, &dataset);
+    const VectorR cpu_gradient = calculate_gradient(cpu_loss);
+
+    Configuration::instance().set(Device::CUDA, gpu_type);
+    Network gpu_network;
+    add_dense_layers(gpu_network, widths, "Identity", hidden);
+    gpu_network.set_parameters(parameters);
+    if (inspect) inspect(gpu_network);
+    if (::testing::Test::HasFatalFailure()) return numeric_limits<float>::infinity();
+
+    Loss gpu_loss(&gpu_network, &dataset);
+    const VectorR gpu_gradient = calculate_gradient(gpu_loss);
+
+    return cpu_gradient.size() == gpu_gradient.size() ? relative_difference(cpu_gradient, gpu_gradient)
+                                                      : numeric_limits<float>::infinity();
+}
+
+// Pixel values, each image brighter than the one before: the scaling layer
+// divides by 255, and the global average pooling makes images of identically
+// distributed pixels all look alike to the classifier.
+static Tensor4 brightening_images(Index samples, const Shape& image_shape)
+{
+    Tensor4 images(samples, image_shape[0], image_shape[1], image_shape[2]);
+    const Index pixels = images.size() / samples;
+    for (Index sample = 0; sample < samples; ++sample)
+        set_random_uniform(VectorMap(images.data() + sample * pixels, pixels),
+                           0.0f, 255.0f * float(sample + 1) / float(samples));
+    return images;
+}
+
+// Running means in [-0.1, 0.1] and variances in [0.5, 1.5]: away from their
+// initial zero and one, so that a fold has a scale and a shift to carry, but
+// not so far that the ReLUs zero every activation and hide any error in it.
+// Each batch normalization keeps its means, then its variances.
+static VectorR random_batch_norm_states(const Network& network)
+{
+    VectorR states = VectorR::Zero(network.get_states_buffer_size());
+    Index offset = 0;
+    for (const auto& layer : network.get_layers())
+    {
+        const vector<TensorSpec> specs = layer->get_state_specs();
+        for (size_t i = 0; i < specs.size(); ++i)
+        {
+            const Index size = specs[i].shape.size();
+            set_random_uniform(VectorMap(states.data() + offset, size),
+                               i % 2 == 0 ? -0.1f : 0.5f, i % 2 == 0 ? 0.1f : 1.5f);
+            offset += get_aligned_size(size);
+        }
+    }
+    return states;
+}
+
+// act(scale[k] * conv(input, weights) + shift[k] (+ residual)) in double, on
+// NHWC activations and KRSC weights, each operand as the device holds it.
+static vector<double> convolution_reference(const CutlassConvolutionShape& d,
+                                            const vector<float>& input, const vector<float>& weights,
+                                            const vector<float>& scale, const vector<float>& shift,
+                                            const vector<float>* residual, bool relu,
+                                            Type held = Type::FP32)
+{
+    const auto operand = [held](float value) {
+        return double(held == Type::BF16 ? bfloat16_to_float_host(float_to_bfloat16_host(value)) : value);
+    };
+
+    vector<double> reference(size_t(d.batch) * d.output_height * d.output_width * d.kernels);
+    for (int n = 0; n < d.batch; ++n)
+        for (int p = 0; p < d.output_height; ++p)
+            for (int q = 0; q < d.output_width; ++q)
+                for (int k = 0; k < d.kernels; ++k)
+                {
+                    double sum = 0.0;
+                    for (int r = 0; r < d.kernel_height; ++r)
+                        for (int s = 0; s < d.kernel_width; ++s)
+                        {
+                            const int h = p * d.row_stride - d.padding_height + r;
+                            const int w = q * d.column_stride - d.padding_width + s;
+                            if (h < 0 || h >= d.height || w < 0 || w >= d.width) continue;
+                            for (int c = 0; c < d.channels; ++c)
+                                sum += operand(input[((size_t(n) * d.height + h) * d.width + w) * d.channels + c])
+                                     * operand(weights[((size_t(k) * d.kernel_height + r) * d.kernel_width + s) * d.channels + c]);
+                        }
+                    const size_t index = ((size_t(n) * d.output_height + p) * d.output_width + q) * d.kernels + k;
+                    double value = double(scale[size_t(k)]) * sum + double(shift[size_t(k)]);
+                    if (residual) value += double((*residual)[size_t(index)]);
+                    reference[index] = relu ? max(value, 0.0) : value;
+                }
+    return reference;
+}
+
+// The largest difference from the reference as a fraction of its largest
+// magnitude; infinite when an output was left unwritten, as its NaN poison.
+static double relative_error(const vector<float>& observed, const vector<double>& reference)
+{
+    double worst = 0.0, largest = 0.0;
+    for (size_t i = 0; i < reference.size(); ++i)
+    {
+        if (!isfinite(observed[i])) return numeric_limits<double>::infinity();
+        worst = max(worst, abs(double(observed[i]) - reference[i]));
+        largest = max(largest, abs(reference[i]));
+    }
+    return worst / largest;
 }
 
 class GpuComparison : public ::testing::Test
@@ -148,24 +297,43 @@ TEST_F(GpuComparison, LayerContractPreservesExactExternalInput)
 
     Network network;
     network.add_layer(std::move(probe));
+    network.add_layer(make_unique<Flatten>(Shape{1}), {-1});
+    network.add_layer(make_unique<Flatten>(Shape{1}), {-3});
     network.compile();
+    ASSERT_EQ(probe_ptr->cast_checks, 1);
 
     Tensor2 input(1, 1);
     input(0, 0) = 257.0f; // BF16 rounds this identifier to 256.
 
-    ForwardPropagation propagation(1, &network, ForwardPropagationMode::Inference);
-    network.forward_propagate({TensorView(input.data(), {1, 1})}, propagation,
-                              ForwardPropagationMode::Inference);
+    const TensorView view(input.data(), {1, 1});
+    const vector<TensorView> inputs{view, {}, view}; // The middle input is unused.
+    const auto check_inputs = [&](Network& model)
+    {
+        ForwardPropagation propagation(1, &model, ForwardPropagationMode::Inference);
+        model.forward_propagate(inputs, propagation, ForwardPropagationMode::Inference);
+        ASSERT_TRUE(probe_ptr->called);
+        ASSERT_EQ(probe_ptr->observed_input.get_device(), Device::CUDA);
+        EXPECT_EQ(probe_ptr->observed_input.get_type(), Type::FP32);
+        EXPECT_EQ(propagation.inputs[1][0].get_data(), probe_ptr->observed_input.get_data());
+        EXPECT_EQ(to_host(probe_ptr->observed_input), vector<float>{257.0f});
+        EXPECT_EQ(propagation.inputs[2][0].get_type(), Type::BF16);
+        EXPECT_EQ(to_host(propagation.inputs[2][0]), vector<float>{256.0f});
+    };
+    check_inputs(network);
+    check_inputs(network);
+    Network moved;
+    moved.steal_from(network);
+    check_inputs(moved);
+    EXPECT_EQ(probe_ptr->cast_checks, 1);
 
-    ASSERT_TRUE(probe_ptr->called);
-    ASSERT_EQ(probe_ptr->observed_input.get_type(), Type::FP32);
-    ASSERT_EQ(probe_ptr->observed_input.get_device(), Device::CUDA);
-
-    float observed = 0.0f;
-    device::copy_async(&observed, probe_ptr->observed_input.get_data(), sizeof(float),
-                       device::CopyKind::DeviceToHost);
-    device::synchronize();
-    EXPECT_EQ(observed, 257.0f);
+    // Recompiling with an exact reader of the third input must preserve it too.
+    moved.add_layer(make_unique<ExactInputProbe>(), {-3});
+    moved.compile();
+    EXPECT_EQ(probe_ptr->cast_checks, 2);
+    ForwardPropagation propagation(1, &moved, ForwardPropagationMode::Inference);
+    moved.forward_propagate(inputs, propagation, ForwardPropagationMode::Inference);
+    EXPECT_EQ(propagation.inputs[2][0].get_type(), Type::FP32);
+    EXPECT_EQ(to_host(propagation.inputs[2][0]), vector<float>{257.0f});
 }
 
 TEST_F(GpuComparison, ApproximationForward)
@@ -209,7 +377,6 @@ TEST_F(GpuComparison, ApproximationGradient)
     const VectorR parameters = read_host_parameters(cpu_network);
 
     Loss cpu_loss(&cpu_network, &dataset);
-    cpu_loss.set_error(Loss::Error::MeanSquaredError);
     const VectorR cpu_gradient = calculate_gradient(cpu_loss);
 
     Configuration::instance().set(Device::CUDA, Type::FP32);
@@ -217,7 +384,6 @@ TEST_F(GpuComparison, ApproximationGradient)
     gpu_network.set_parameters(parameters);
 
     Loss gpu_loss(&gpu_network, &dataset);
-    gpu_loss.set_error(Loss::Error::MeanSquaredError);
     const VectorR gpu_gradient = calculate_gradient(gpu_loss);
 
     ASSERT_EQ(cpu_gradient.size(), gpu_gradient.size());
@@ -236,18 +402,14 @@ TEST_F(GpuComparison, DenseGeluTanhFusedForward)
 
     Configuration::instance().set(Device::CPU, Type::FP32);
     Network cpu_network;
-    cpu_network.add_layer(make_unique<opennn::Dense>(Shape{inputs_number}, Shape{hidden_number}, "GELUTanh"));
-    cpu_network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{outputs_number}, "Identity"));
-    cpu_network.compile();
+    add_dense_layers(cpu_network, {inputs_number, hidden_number, outputs_number}, "Identity", "GELUTanh");
     cpu_network.set_parameters_random();
     const VectorR parameters = read_host_parameters(cpu_network);
     const MatrixR cpu_outputs = cpu_network.calculate_outputs(inputs);
 
     Configuration::instance().set(Device::CUDA, Type::FP32);
     Network gpu_network;
-    gpu_network.add_layer(make_unique<opennn::Dense>(Shape{inputs_number}, Shape{hidden_number}, "GELUTanh"));
-    gpu_network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{outputs_number}, "Identity"));
-    gpu_network.compile();
+    add_dense_layers(gpu_network, {inputs_number, hidden_number, outputs_number}, "Identity", "GELUTanh");
     gpu_network.set_parameters(parameters);
     const MatrixR gpu_outputs = gpu_network.calculate_outputs(inputs);
 
@@ -258,175 +420,26 @@ TEST_F(GpuComparison, DenseGeluTanhFusedForward)
 
 TEST_F(GpuComparison, DenseGeluTanhFusedGradient)
 {
-    const Index samples_number = 6;
-    const Index inputs_number = 4;
-    const Index hidden_number = 16;
-    const Index outputs_number = 2;
+    EXPECT_LT(dense_gradient_difference(6, {4, 16, 2}, Type::FP32, "GELUTanh"), 1.0e-3f);
 
-    Configuration::instance().set(Device::CPU, Type::FP32);
-    TabularDataset dataset(samples_number, {inputs_number}, {outputs_number});
-    dataset.set_data_random();
-    dataset.set_sample_roles("Training");
-
-    Network cpu_network;
-    cpu_network.add_layer(make_unique<opennn::Dense>(Shape{inputs_number}, Shape{hidden_number}, "GELUTanh"));
-    cpu_network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{outputs_number}, "Identity"));
-    cpu_network.compile();
-    cpu_network.set_parameters_random();
-    const VectorR parameters = read_host_parameters(cpu_network);
-
-    Loss cpu_loss(&cpu_network, &dataset);
-    cpu_loss.set_error(Loss::Error::MeanSquaredError);
-    const VectorR cpu_gradient = calculate_gradient(cpu_loss);
-
-    Configuration::instance().set(Device::CUDA, Type::FP32);
-    Network gpu_network;
-    gpu_network.add_layer(make_unique<opennn::Dense>(Shape{inputs_number}, Shape{hidden_number}, "GELUTanh"));
-    gpu_network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{outputs_number}, "Identity"));
-    gpu_network.compile();
-    gpu_network.set_parameters(parameters);
-
-    Loss gpu_loss(&gpu_network, &dataset);
-    gpu_loss.set_error(Loss::Error::MeanSquaredError);
-    const VectorR gpu_gradient = calculate_gradient(gpu_loss);
-
-    ASSERT_EQ(cpu_gradient.size(), gpu_gradient.size());
-    EXPECT_LT(relative_difference(cpu_gradient, gpu_gradient), 1.0e-3f);
+    // This shape also fits the BF16 small-K kernel, which cannot save the GELU input.
+    if (device::cuda_compute_capability() >= 80)
+        EXPECT_LT(dense_gradient_difference(64, {28, 256, 2}, Type::BF16, "GELUTanh"), 2.0e-2f);
 }
 
-#ifdef _WIN32
-#define setenv(name, value, overwrite) _putenv_s(name, value)
-#define unsetenv(name) _putenv_s(name, "")
-#endif
-
-namespace
-{
-struct ScopedDreluFusionEnv
-{
-    ScopedDreluFusionEnv()  { setenv("OPENNN_DRELU_FUSION", "1", 1); }
-    ~ScopedDreluFusionEnv() { unsetenv("OPENNN_DRELU_FUSION"); }
-};
-}
-
-TEST_F(GpuComparison, DenseDreluFusedGradient)
-{
-    const ScopedDreluFusionEnv fusion_env;
-
-    const Index samples_number = 6;
-    const Index inputs_number = 4;
-    const Index hidden_number = 128;
-    const Index outputs_number = 2;
-
-    Configuration::instance().set(Device::CPU, Type::FP32);
-    TabularDataset dataset(samples_number, {inputs_number}, {outputs_number});
-    dataset.set_data_random();
-    dataset.set_sample_roles("Training");
-
-    Network cpu_network;
-    cpu_network.add_layer(make_unique<opennn::Dense>(Shape{inputs_number}, Shape{hidden_number}, "ReLU"));
-    cpu_network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{hidden_number}, "ReLU"));
-    cpu_network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{outputs_number}, "Identity"));
-    cpu_network.compile();
-    cpu_network.set_parameters_random();
-    const VectorR parameters = read_host_parameters(cpu_network);
-
-    Loss cpu_loss(&cpu_network, &dataset);
-    cpu_loss.set_error(Loss::Error::MeanSquaredError);
-    const VectorR cpu_gradient = calculate_gradient(cpu_loss);
-
-    Configuration::instance().set(Device::CUDA, Type::FP32);
-    Network gpu_network;
-    gpu_network.add_layer(make_unique<opennn::Dense>(Shape{inputs_number}, Shape{hidden_number}, "ReLU"));
-    gpu_network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{hidden_number}, "ReLU"));
-    gpu_network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{outputs_number}, "Identity"));
-    gpu_network.compile();
-    gpu_network.set_parameters(parameters);
-
-    const auto* hidden_2 = dynamic_cast<const opennn::Dense*>(gpu_network.get_layers()[1].get());
-    const auto* output_layer = dynamic_cast<const opennn::Dense*>(gpu_network.get_layers()[2].get());
-    ASSERT_NE(hidden_2, nullptr);
-    ASSERT_NE(output_layer, nullptr);
-    EXPECT_TRUE(hidden_2->drelu_fusion_wired());
-    EXPECT_TRUE(output_layer->drelu_fusion_wired());
-
-    MatrixR fusion_inputs(samples_number, inputs_number);
-    fusion_inputs.setRandom();
-    const vector<TensorView> fusion_input_views = {
-        TensorView(fusion_inputs.data(), {samples_number, inputs_number})
-    };
-    ForwardPropagation first_forward(samples_number, &gpu_network);
-    ForwardPropagation second_forward(samples_number, &gpu_network);
-    gpu_network.forward_propagate(fusion_input_views, first_forward, ForwardPropagationMode::Training);
-    gpu_network.forward_propagate(fusion_input_views, second_forward, ForwardPropagationMode::Training);
-
-    ASSERT_EQ(first_forward.drelu_fused_by_layer[0], 1);
-    ASSERT_EQ(first_forward.drelu_fused_by_layer[1], 1);
-    ASSERT_EQ(second_forward.drelu_fused_by_layer[0], 1);
-
-    const auto first_mask = ranges::find_if(
-        first_forward.slots[0],
-        [](const TensorView& slot) { return slot.is_int8() && !slot.empty(); });
-    const auto second_mask = ranges::find_if(
-        second_forward.slots[0],
-        [](const TensorView& slot) { return slot.is_int8() && !slot.empty(); });
-    ASSERT_NE(first_mask, first_forward.slots[0].end());
-    ASSERT_NE(second_mask, second_forward.slots[0].end());
-    EXPECT_NE(first_mask->get_data(), second_mask->get_data());
-
-    Loss gpu_loss(&gpu_network, &dataset);
-    gpu_loss.set_error(Loss::Error::MeanSquaredError);
-    const VectorR gpu_gradient = calculate_gradient(gpu_loss);
-
-    ASSERT_EQ(cpu_gradient.size(), gpu_gradient.size());
-    EXPECT_LT(relative_difference(cpu_gradient, gpu_gradient), 1.0e-3f);
-}
-
-// Without the DReLU epilogue each ReLU layer reduces its own bias gradient:
-// the first in the pass that applies its derivative, the second inside the
-// one-output head's backward kernel. Both reductions against the CPU.
+// Each ReLU layer reduces its own bias gradient: the first in the pass that
+// applies its derivative, the second inside the one-output head's backward
+// kernel. Both reductions against the CPU.
 TEST_F(GpuComparison, DenseFusedBiasReductionGradient)
 {
-    const Index samples_number = 37;
-    const Index inputs_number = 4;
-    const Index hidden_number = 128;
-
-    Configuration::instance().set(Device::CPU, Type::FP32);
-    TabularDataset dataset(samples_number, {inputs_number}, {1});
-    dataset.set_data_random();
-    dataset.set_sample_roles("Training");
-
-    const auto build = [&](Network& network)
+    const auto output_absorbs_relu = [](Network& network)
     {
-        network.add_layer(make_unique<opennn::Dense>(Shape{inputs_number}, Shape{hidden_number}, "ReLU"));
-        network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{hidden_number}, "ReLU"));
-        network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{1}, "Identity"));
-        network.compile();
+        const auto* output_layer = dynamic_cast<const opennn::Dense*>(network.get_layers()[2].get());
+        ASSERT_NE(output_layer, nullptr);
+        EXPECT_TRUE(output_layer->single_output_relu_fusion_wired());
     };
 
-    Network cpu_network;
-    build(cpu_network);
-    cpu_network.set_parameters_random();
-    const VectorR parameters = read_host_parameters(cpu_network);
-
-    Loss cpu_loss(&cpu_network, &dataset);
-    cpu_loss.set_error(Loss::Error::MeanSquaredError);
-    const VectorR cpu_gradient = calculate_gradient(cpu_loss);
-
-    Configuration::instance().set(Device::CUDA, Type::FP32);
-    Network gpu_network;
-    build(gpu_network);
-    gpu_network.set_parameters(parameters);
-
-    const auto* output_layer = dynamic_cast<const opennn::Dense*>(gpu_network.get_layers()[2].get());
-    ASSERT_NE(output_layer, nullptr);
-    EXPECT_TRUE(output_layer->single_output_relu_fusion_wired());
-
-    Loss gpu_loss(&gpu_network, &dataset);
-    gpu_loss.set_error(Loss::Error::MeanSquaredError);
-    const VectorR gpu_gradient = calculate_gradient(gpu_loss);
-
-    ASSERT_EQ(cpu_gradient.size(), gpu_gradient.size());
-    EXPECT_LT(relative_difference(cpu_gradient, gpu_gradient), 1.0e-3f);
+    EXPECT_LT(dense_gradient_difference(37, {4, 128, 128, 1}, Type::FP32, "ReLU", output_absorbs_relu), 1.0e-3f);
 }
 
 // A first layer over 28 features, rows that are not 16-byte multiples, and a
@@ -438,42 +451,7 @@ TEST_F(GpuComparison, NarrowInputBf16WeightGradientMatchesCpu)
     if (device::cuda_compute_capability() < 80)
         GTEST_SKIP() << "BF16 training needs compute capability 8.0.";
 
-    const Index samples_number = 4096;
-    const Index inputs_number = 28;
-    const Index hidden_number = 256;
-
-    Configuration::instance().set(Device::CPU, Type::FP32);
-    TabularDataset dataset(samples_number, {inputs_number}, {1});
-    dataset.set_data_random();
-    dataset.set_sample_roles("Training");
-
-    const auto build = [&](Network& network)
-    {
-        network.add_layer(make_unique<opennn::Dense>(Shape{inputs_number}, Shape{hidden_number}, "ReLU"));
-        network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{1}, "Identity"));
-        network.compile();
-    };
-
-    Network cpu_network;
-    build(cpu_network);
-    cpu_network.set_parameters_random();
-    const VectorR parameters = read_host_parameters(cpu_network);
-
-    Loss cpu_loss(&cpu_network, &dataset);
-    cpu_loss.set_error(Loss::Error::MeanSquaredError);
-    const VectorR cpu_gradient = calculate_gradient(cpu_loss);
-
-    Configuration::instance().set(Device::CUDA, Type::BF16);
-    Network gpu_network;
-    build(gpu_network);
-    gpu_network.set_parameters(parameters);
-
-    Loss gpu_loss(&gpu_network, &dataset);
-    gpu_loss.set_error(Loss::Error::MeanSquaredError);
-    const VectorR gpu_gradient = calculate_gradient(gpu_loss);
-
-    ASSERT_EQ(cpu_gradient.size(), gpu_gradient.size());
-    EXPECT_LT(relative_difference(cpu_gradient, gpu_gradient), 2.0e-2f);
+    EXPECT_LT(dense_gradient_difference(4096, {28, 256, 1}, Type::BF16), 2.0e-2f);
 }
 
 // The same narrow first layer feeding a second ReLU layer: the small-K kernel
@@ -489,69 +467,40 @@ TEST_F(GpuComparison, NarrowInputBf16ReluMaskMatchesCpu)
     const Index inputs_number = 28;
     const Index hidden_number = 256;
 
-    Configuration::instance().set(Device::CPU, Type::FP32);
-    TabularDataset dataset(samples_number, {inputs_number}, {1});
-    dataset.set_data_random();
-    dataset.set_sample_roles("Training");
-
-    const auto build = [&](Network& network)
+    const auto mask_matches_output = [&](Network& gpu_network)
     {
-        network.add_layer(make_unique<opennn::Dense>(Shape{inputs_number}, Shape{hidden_number}, "ReLU"));
-        network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{hidden_number}, "ReLU"));
-        network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{1}, "Identity"));
-        network.compile();
+        MatrixR inputs(samples_number, inputs_number);
+        inputs.setRandom();
+        ForwardPropagation forward(samples_number, &gpu_network);
+        gpu_network.forward_propagate({TensorView(inputs.data(), {samples_number, inputs_number})},
+                                      forward, ForwardPropagationMode::Training);
+        ASSERT_EQ(forward.relu_backward_by_layer[0], opennn::ReluBackward::OwnMask);
+
+        const auto mask = ranges::find_if(forward.slots[0],
+            [](const TensorView& slot) { return slot.is_int8() && !slot.empty(); });
+        ASSERT_NE(mask, forward.slots[0].end());
+        const TensorView& hidden = forward.slots[0].back();
+        ASSERT_EQ(hidden.size(), samples_number * hidden_number);
+
+        const vector<float> hidden_host = to_host(hidden);
+        vector<uint8_t> bits(static_cast<size_t>(mask->size()));
+        device::copy_async(bits.data(), mask->get_data(), Index(bits.size()), device::CopyKind::DeviceToHost);
+        device::synchronize(device::get_compute_stream());
+
+        Index mismatches = 0;
+        for (Index row = 0; row < samples_number; ++row)
+            for (Index feature = 0; feature < hidden_number; ++feature)
+            {
+                const uint8_t byte = bits[static_cast<size_t>(row * (hidden_number / 8) + feature / 8)];
+                mismatches += bool((byte >> (feature % 8)) & 1)
+                              != (hidden_host[static_cast<size_t>(row * hidden_number + feature)] > 0.0f);
+            }
+        EXPECT_EQ(mismatches, 0);
     };
 
-    Network cpu_network;
-    build(cpu_network);
-    cpu_network.set_parameters_random();
-    const VectorR parameters = read_host_parameters(cpu_network);
-
-    Loss cpu_loss(&cpu_network, &dataset);
-    cpu_loss.set_error(Loss::Error::MeanSquaredError);
-    const VectorR cpu_gradient = calculate_gradient(cpu_loss);
-
-    Configuration::instance().set(Device::CUDA, Type::BF16);
-    Network gpu_network;
-    build(gpu_network);
-    gpu_network.set_parameters(parameters);
-
-    MatrixR inputs(samples_number, inputs_number);
-    inputs.setRandom();
-    ForwardPropagation forward(samples_number, &gpu_network);
-    gpu_network.forward_propagate({TensorView(inputs.data(), {samples_number, inputs_number})},
-                                  forward, ForwardPropagationMode::Training);
-    ASSERT_EQ(forward.drelu_fused_by_layer[0], CombinationOperator::relu_mask_for_own_backward);
-
-    const auto mask = ranges::find_if(forward.slots[0],
-        [](const TensorView& slot) { return slot.is_int8() && !slot.empty(); });
-    ASSERT_NE(mask, forward.slots[0].end());
-    const TensorView& hidden = forward.slots[0].back();
-    ASSERT_EQ(hidden.size(), samples_number * hidden_number);
-
-    vector<float> hidden_host(static_cast<size_t>(hidden.size()));
-    vector<uint8_t> bits(static_cast<size_t>(mask->size()));
-    copy_device_to_host_float(hidden.get_data(), hidden.get_type(), hidden.size(),
-                              hidden_host.data(), device::get_compute_stream());
-    device::copy_async(bits.data(), mask->get_data(), Index(bits.size()), device::CopyKind::DeviceToHost);
-    device::synchronize(device::get_compute_stream());
-
-    Index mismatches = 0;
-    for (Index row = 0; row < samples_number; ++row)
-        for (Index feature = 0; feature < hidden_number; ++feature)
-        {
-            const uint8_t byte = bits[static_cast<size_t>(row * (hidden_number / 8) + feature / 8)];
-            mismatches += bool((byte >> (feature % 8)) & 1)
-                          != (hidden_host[static_cast<size_t>(row * hidden_number + feature)] > 0.0f);
-        }
-    EXPECT_EQ(mismatches, 0);
-
-    Loss gpu_loss(&gpu_network, &dataset);
-    gpu_loss.set_error(Loss::Error::MeanSquaredError);
-    const VectorR gpu_gradient = calculate_gradient(gpu_loss);
-
-    ASSERT_EQ(cpu_gradient.size(), gpu_gradient.size());
-    EXPECT_LT(relative_difference(cpu_gradient, gpu_gradient), 2.0e-2f);
+    EXPECT_LT(dense_gradient_difference(samples_number, {inputs_number, hidden_number, hidden_number, 1},
+                                        Type::BF16, "ReLU", mask_matches_output),
+              2.0e-2f);
 }
 
 // Inference with weights held transposed: a layer that asks for it, with its
@@ -566,26 +515,19 @@ TEST_F(GpuComparison, TransposedInferenceWeightsMatchCpu)
 
     const auto build = [&](Network& network)
     {
-        auto first = make_unique<opennn::Dense>(Shape{inputs_number}, Shape{hidden_number}, "ReLU");
-        first->set_transposed_inference(true);
-        network.add_layer(std::move(first));
-        network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{hidden_number}, "ReLU"));
-        network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{1}, "Sigmoid"));
-        network.compile();
+        add_dense_layers(network, {inputs_number, hidden_number, hidden_number, 1}, "Sigmoid");
+        static_cast<opennn::Dense*>(network.get_layer(0).get())->set_transposed_inference(true);
     };
 
     const auto transposed = [](Network& network, Index layer)
     {
-        for (Operator* op : network.get_layer(layer)->get_operators())
-            if (const auto* combination = dynamic_cast<const CombinationOperator*>(op))
-                return combination->transposed_inference_active;
-        return false;
+        const auto& dense = dynamic_cast<const opennn::Dense&>(*network.get_layer(layer));
+        return dense.get_projection().transposed_inference_active;
     };
 
     MatrixR inputs(samples_number, inputs_number);
     inputs.setRandom();
 
-    Configuration::instance().set(Device::CPU, Type::FP32);
     Network cpu_network;
     build(cpu_network);
     cpu_network.set_parameters_random();
@@ -603,14 +545,11 @@ TEST_F(GpuComparison, TransposedInferenceWeightsMatchCpu)
         build(network);
         network.set_parameters(parameters);
 
-        Buffer input_buffer;
-        const Index input_bytes = inputs.size() * Index(sizeof(float));
-        input_buffer.resize_bytes(input_bytes, Device::CUDA);
-        device::copy_async(input_buffer.data(), inputs.data(), input_bytes, device::CopyKind::HostToDevice);
-        const TensorView input_view(input_buffer.data(), {samples_number, inputs_number}, Type::FP32, Device::CUDA);
+        const DeviceBlock device_inputs(inputs.data(), inputs.size());
+        const TensorView input_view = device_inputs.view({samples_number, inputs_number});
 
         ForwardPropagation forward_propagation(samples_number, &network, ForwardPropagationMode::Inference);
-        network.upload_parameters_bf16_inference();
+        network.upload_parameters_for_inference();
 
         // fp32 is deployed to compact storage only where it is transposed.
         const bool deployed = type == Type::BF16 || fp32_inference_weights_transposed();
@@ -622,12 +561,8 @@ TEST_F(GpuComparison, TransposedInferenceWeightsMatchCpu)
         // The first pass may time the fused head against the two layers in turn.
         for (int pass = 0; pass < 2; ++pass)
         {
-            const TensorView outputs = network.calculate_outputs_resident({input_view}, forward_propagation, true);
-            vector<float> host(size_t(outputs.size()));
-            device::synchronize();
-            copy_device_to_host_float(outputs.get_data(), outputs.get_type(), outputs.size(), host.data(),
-                                      device::get_compute_stream());
-            device::synchronize();
+            const vector<float> host =
+                to_host(network.calculate_outputs_resident({input_view}, forward_propagation, true));
 
             ASSERT_EQ(Index(host.size()), samples_number);
             const float tolerance = type == Type::BF16 ? 3.0e-2f : 1.0e-2f;
@@ -768,75 +703,38 @@ TEST_F(GpuComparison, CutlassFoldedConvolutionMatchesReference)
         const size_t weight_size = size_t(d.kernels) * d.kernel_height * d.kernel_width * d.channels;
         const size_t output_size = size_t(d.batch) * d.output_height * d.output_width * d.kernels;
 
-        vector<float> input(input_size), weights(weight_size), residual(output_size), pairs(2 * size_t(d.kernels));
+        vector<float> input(input_size), weights(weight_size), residual(output_size),
+                      scale(size_t(d.kernels)), shift(size_t(d.kernels)), pairs;
         for (float& value : input) value = uniform(generator);
         for (float& value : weights) value = 0.2f * uniform(generator);
         for (float& value : residual) value = uniform(generator);
-        for (Index k = 0; k < d.kernels; ++k)
+        for (size_t k = 0; k < scale.size(); ++k)
         {
-            pairs[2 * size_t(k)] = 1.0f + 0.5f * uniform(generator);
-            pairs[2 * size_t(k) + 1] = 0.25f * uniform(generator);
+            scale[k] = 1.0f + 0.5f * uniform(generator);
+            shift[k] = 0.25f * uniform(generator);
+            pairs.insert(pairs.end(), {scale[k], shift[k]});
         }
 
-        vector<double> reference(output_size);
-        for (int n = 0; n < d.batch; ++n)
-            for (int p = 0; p < d.output_height; ++p)
-                for (int q = 0; q < d.output_width; ++q)
-                    for (int k = 0; k < d.kernels; ++k)
-                    {
-                        double sum = 0.0;
-                        for (int r = 0; r < d.kernel_height; ++r)
-                            for (int s = 0; s < d.kernel_width; ++s)
-                            {
-                                const int h = p * d.row_stride - d.padding_height + r;
-                                const int w = q * d.column_stride - d.padding_width + s;
-                                if (h < 0 || h >= d.height || w < 0 || w >= d.width) continue;
-                                for (int c = 0; c < d.channels; ++c)
-                                    sum += double(input[((size_t(n) * d.height + h) * d.width + w) * d.channels + c])
-                                         * double(weights[((size_t(k) * d.kernel_height + r) * d.kernel_width + s) * d.channels + c]);
-                            }
-                        const size_t index = ((size_t(n) * d.output_height + p) * d.output_width + q) * d.kernels + k;
-                        double value = double(pairs[2 * size_t(k)]) * sum + double(pairs[2 * size_t(k) + 1]);
-                        if (test_case.residual) value += double(residual[index]);
-                        reference[index] = test_case.relu ? max(value, 0.0) : value;
-                    }
+        const vector<double> reference = convolution_reference(d, input, weights, scale, shift,
+                                                                test_case.residual ? &residual : nullptr,
+                                                                test_case.relu);
 
-        double largest = 0.0;
-        for (const double value : reference) largest = max(largest, abs(value));
-
-        Buffer device_input, device_weights, device_residual, device_pairs, device_output;
-        device_input.resize_bytes(Index(input_size * sizeof(float)), Device::CUDA);
-        device_weights.resize_bytes(Index(weight_size * sizeof(float)), Device::CUDA);
-        device_residual.resize_bytes(Index(output_size * sizeof(float)), Device::CUDA);
-        device_pairs.resize_bytes(Index(pairs.size() * sizeof(float)), Device::CUDA);
-        device_output.resize_bytes(Index(output_size * sizeof(float)), Device::CUDA);
-        ASSERT_EQ(cudaMemcpy(device_input.as<float>(), input.data(), input_size * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
-        ASSERT_EQ(cudaMemcpy(device_weights.as<float>(), weights.data(), weight_size * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
-        ASSERT_EQ(cudaMemcpy(device_residual.as<float>(), residual.data(), output_size * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
-        ASSERT_EQ(cudaMemcpy(device_pairs.as<float>(), pairs.data(), pairs.size() * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+        const DeviceBlock device_input(input), device_weights(weights), device_residual(residual),
+                          device_pairs(pairs);
 
         for (int variant = 0; variant < cutlass_convolution_variant_count(); ++variant)
         {
-            ASSERT_EQ(cudaMemset(device_output.as<float>(), 0xff, output_size * sizeof(float)), cudaSuccess);
+            const DeviceBlock output(Index(output_size), Type::FP32, numeric_limits<float>::quiet_NaN());
             ASSERT_TRUE(cutlass_convolution_forward(variant, d, device_input.as<float>(), device_weights.as<float>(),
                                                     device_pairs.as<float>(),
                                                     test_case.residual ? device_residual.as<float>() : nullptr,
-                                                    device_output.as<float>(), test_case.relu, nullptr))
+                                                    output.as<float>(), test_case.relu, nullptr))
                 << "variant " << variant;
             ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
-            vector<float> output(output_size);
-            ASSERT_EQ(cudaMemcpy(output.data(), device_output.as<float>(), output_size * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
-
-            double worst = 0.0;
-            for (size_t i = 0; i < output_size; ++i)
-            {
-                ASSERT_TRUE(isfinite(output[i])) << "variant " << variant << " left element " << i << " unwritten";
-                worst = max(worst, abs(double(output[i]) - reference[i]));
-            }
-            EXPECT_LT(worst / largest, 5.0e-3) << "variant " << variant << ", case " << d.height << "x" << d.width
-                                               << "x" << d.channels << " k" << d.kernel_height << "x" << d.kernels
-                                               << " s" << d.row_stride;
+            EXPECT_LT(relative_error(output.download(), reference), 5.0e-3)
+                << "variant " << variant << ", case " << d.height << "x" << d.width << "x" << d.channels
+                << " k" << d.kernel_height << "x" << d.kernels << " s" << d.row_stride;
         }
     }
 
@@ -1044,7 +942,6 @@ TEST_F(GpuComparison, ProjectionResidualGradient)
     const VectorR parameters = read_host_parameters(cpu_network);
 
     Loss cpu_loss(&cpu_network, &dataset);
-    cpu_loss.set_error(Loss::Error::MeanSquaredError);
     const VectorR cpu_gradient = calculate_gradient(cpu_loss);
 
     Configuration::instance().set(Device::CUDA, Type::FP32);
@@ -1053,7 +950,6 @@ TEST_F(GpuComparison, ProjectionResidualGradient)
     gpu_network.set_parameters(parameters);
 
     Loss gpu_loss(&gpu_network, &dataset);
-    gpu_loss.set_error(Loss::Error::MeanSquaredError);
     const VectorR gpu_gradient = calculate_gradient(gpu_loss);
 
     ASSERT_EQ(cpu_gradient.size(), gpu_gradient.size());
@@ -1165,7 +1061,6 @@ TEST_F(GpuComparison, ResidualNetworkGradientMatchesNumericalOnGpu)
     const VectorR parameters = read_host_parameters(cpu_network);
 
     Loss cpu_loss(&cpu_network, &dataset);
-    cpu_loss.set_error(Loss::Error::MeanSquaredError);
     const VectorR numerical_gradient = calculate_numerical_gradient(cpu_loss);
 
     Configuration::instance().set(Device::CUDA, Type::FP32);
@@ -1174,7 +1069,6 @@ TEST_F(GpuComparison, ResidualNetworkGradientMatchesNumericalOnGpu)
     gpu_network.set_parameters(parameters);
 
     Loss gpu_loss(&gpu_network, &dataset);
-    gpu_loss.set_error(Loss::Error::MeanSquaredError);
     const VectorR gpu_gradient = calculate_gradient(gpu_loss);
 
     ASSERT_EQ(gpu_gradient.size(), numerical_gradient.size());
@@ -1206,7 +1100,6 @@ TEST_F(GpuComparison, ResidualBlockGradientBf16PerBackwardRung)
     const VectorR parameters = read_host_parameters(cpu_network);
 
     Loss cpu_loss(&cpu_network, &dataset);
-    cpu_loss.set_error(Loss::Error::MeanSquaredError);
     const VectorR cpu_gradient = calculate_gradient(cpu_loss);
 
     struct RestoreRung
@@ -1222,7 +1115,6 @@ TEST_F(GpuComparison, ResidualBlockGradientBf16PerBackwardRung)
         build_network(gpu_network);
         gpu_network.set_parameters(parameters);
         Loss gpu_loss(&gpu_network, &dataset);
-        gpu_loss.set_error(Loss::Error::MeanSquaredError);
         return calculate_gradient(gpu_loss);
     };
 
@@ -1278,6 +1170,104 @@ TEST_F(GpuComparison, ResidualBlockGradientBf16PerBackwardRung)
     EXPECT_LT(auto_error, 2.0e-1f);
 }
 
+// Batch-normalization statistics written after an inference reach the next
+// one: the scale and shift folded into the convolution are rebuilt from them.
+TEST_F(GpuComparison, FoldedConvolutionFollowsNewStates)
+{
+    const Shape input_shape{4, 4, 8};
+    Tensor4 inputs(3, 4, 4, 8);
+    inputs.setRandom();
+
+    const auto build_network = [&](Network& network)
+    {
+        network.add_layer(make_unique<Convolutional>(input_shape, Shape{1, 1, 8, 8}, "ReLU",
+                                                     Shape{1, 1}, "Same", BatchNormalization::Yes),
+                          {-1});
+        network.add_layer(make_unique<Flatten>(input_shape), {0});
+        network.compile();
+    };
+
+    Configuration::instance().set(Device::CPU, Type::FP32);
+    Network cpu_network;
+    build_network(cpu_network);
+    cpu_network.set_parameters_random();
+    const VectorR parameters = read_host_parameters(cpu_network);
+    const VectorR first_states = random_batch_norm_states(cpu_network);
+    const VectorR second_states = random_batch_norm_states(cpu_network);
+    cpu_network.set_states(second_states);
+    const MatrixR expected = cpu_network.calculate_outputs(inputs);
+
+    Configuration::instance().set(Device::CUDA, Type::FP32);
+    Network gpu_network;
+    build_network(gpu_network);
+    gpu_network.set_parameters(parameters);
+    gpu_network.set_states(first_states);
+    gpu_network.calculate_outputs(inputs);
+    gpu_network.set_states(second_states);
+    const MatrixR outputs = gpu_network.calculate_outputs(inputs);
+
+    EXPECT_LT(relative_difference(expected, outputs), 1.0e-2f);
+}
+
+// With the stem frozen, the residual layer's shortcut comes from a layer that
+// gets no gradient, so its backward writes no residual delta. Its ReLU then
+// still gates by the output, which includes the residual the forward added:
+// both in a backward first planned that way and in one whose plan, cached by
+// an earlier unfrozen pass, wrote the residual delta. The frozen stem runs on
+// its running statistics, which that unfrozen pass moves: they are set back
+// before the comparison, and its folded inference has to follow them.
+TEST_F(GpuComparison, ResidualBlockGradientWithFrozenShortcutSource)
+{
+    constexpr Index samples_number = 32;
+    const Shape input_shape{4, 4, 16};
+
+    TabularDataset dataset(samples_number, input_shape, Shape{1});
+    dataset.set_data_random();
+    dataset.set_sample_roles("Training");
+
+    Configuration::instance().set(Device::CPU, Type::FP32);
+    Network cpu_network;
+    build_residual_block(cpu_network, input_shape);
+    cpu_network.set_parameters_random();
+    const VectorR parameters = read_host_parameters(cpu_network);
+    const VectorR states = random_batch_norm_states(cpu_network);
+    cpu_network.set_states(states);
+    cpu_network.get_layer(Index(0))->set_is_trainable(false);
+
+    Loss cpu_loss(&cpu_network, &dataset);
+    const VectorR cpu_gradient = calculate_gradient(cpu_loss);
+
+    // The frozen stem's gradient is not computed, so only the rest is compared.
+    const Index trainable = cpu_gradient.size() - cpu_network.get_layer(Index(0))->get_parameters_number();
+    const VectorR cpu_trainable = cpu_gradient.tail(trainable);
+
+    Configuration::instance().set(Device::CUDA, Type::FP32);
+
+    Network first_frozen;
+    build_residual_block(first_frozen, input_shape);
+    first_frozen.set_parameters(parameters);
+    first_frozen.set_states(states);
+    first_frozen.get_layer(Index(0))->set_is_trainable(false);
+    Loss first_frozen_loss(&first_frozen, &dataset);
+    const VectorR first_frozen_gradient = calculate_gradient(first_frozen_loss);
+
+    Network frozen_later;
+    build_residual_block(frozen_later, input_shape);
+    frozen_later.set_parameters(parameters);
+    Loss frozen_later_loss(&frozen_later, &dataset);
+    calculate_gradient(frozen_later_loss);
+    frozen_later.set_states(states);
+    frozen_later.get_layer(Index(0))->set_is_trainable(false);
+    const VectorR frozen_later_gradient = calculate_gradient(frozen_later_loss);
+
+    ASSERT_EQ(first_frozen_gradient.size(), cpu_gradient.size());
+    ASSERT_EQ(frozen_later_gradient.size(), cpu_gradient.size());
+
+    // As loose as ResidualBlockGradientBf16PerBackwardRung's fp32 bound, for the same reason.
+    EXPECT_LT(relative_difference(cpu_trainable, VectorR(first_frozen_gradient.tail(trainable))), 5.0e-2f);
+    EXPECT_LT(relative_difference(cpu_trainable, VectorR(frozen_later_gradient.tail(trainable))), 5.0e-2f);
+}
+
 // The library's own batch-norm training forward (BatchNormForwardRung::
 // OwnKernel: batch statistics, running-statistics update, scale/shift with the
 // residual add and ReLU, and the packed ReLU mask) against cuDNN's fused graph
@@ -1308,7 +1298,6 @@ TEST_F(GpuComparison, ResidualBlockBatchNormForwardRungParity)
     const VectorR parameters = read_host_parameters(cpu_network);
 
     Loss cpu_loss(&cpu_network, &dataset);
-    cpu_loss.set_error(Loss::Error::MeanSquaredError);
     const VectorR cpu_gradient = calculate_gradient(cpu_loss);
     const MatrixR cpu_outputs = cpu_network.calculate_outputs(inputs);
 
@@ -1331,7 +1320,6 @@ TEST_F(GpuComparison, ResidualBlockBatchNormForwardRungParity)
         build_residual_block(gpu_network, input_shape);
         gpu_network.set_parameters(parameters);
         Loss gpu_loss(&gpu_network, &dataset);
-        gpu_loss.set_error(Loss::Error::MeanSquaredError);
         Run run;
         run.gradient = calculate_gradient(gpu_loss);
         run.outputs = gpu_network.calculate_outputs(inputs);
@@ -1439,7 +1427,6 @@ TEST_F(GpuComparison, AutotuneLeavesInPlaceStatisticsIntact)
         build_residual_block(gpu_network, input_shape);
         gpu_network.set_parameters(parameters);
         Loss gpu_loss(&gpu_network, &dataset);
-        gpu_loss.set_error(Loss::Error::MeanSquaredError);
         Run run;
         run.gradient = calculate_gradient(gpu_loss);
         run.outputs = gpu_network.calculate_outputs(inputs);
@@ -1500,7 +1487,6 @@ TEST_F(GpuComparison, MaxPoolingGradientPerRung)
     const VectorR parameters = read_host_parameters(cpu_network);
 
     Loss cpu_loss(&cpu_network, &dataset);
-    cpu_loss.set_error(Loss::Error::MeanSquaredError);
     const VectorR cpu_gradient = calculate_gradient(cpu_loss);
     const MatrixR cpu_outputs = cpu_network.calculate_outputs(inputs);
 
@@ -1518,7 +1504,6 @@ TEST_F(GpuComparison, MaxPoolingGradientPerRung)
         build_network(gpu_network);
         gpu_network.set_parameters(parameters);
         Loss gpu_loss(&gpu_network, &dataset);
-        gpu_loss.set_error(Loss::Error::MeanSquaredError);
         Run run;
         run.gradient = calculate_gradient(gpu_loss);
         run.outputs = gpu_network.calculate_outputs(inputs);
@@ -1662,44 +1647,24 @@ TEST_F(GpuComparison, ResidentInferenceGraphReplay)
                    Shape{classes_number}, true);
     network.set_parameters_random();
 
-    const Index input_bytes = inputs.size() * Index(sizeof(float));
-    Buffer input_buffer;
-    input_buffer.resize_bytes(input_bytes, Device::CUDA);
-    device::copy_async(input_buffer.data(), inputs.data(), input_bytes,
-                       device::CopyKind::HostToDevice);
-    device::synchronize();
-
-    const TensorView input_view(input_buffer.data(),
-                                Shape{samples_number, height, width, channels},
-                                Type::FP32, Device::CUDA);
+    const DeviceBlock device_inputs(inputs.data(), inputs.size());
+    const TensorView input_view = device_inputs.view({samples_number, height, width, channels});
 
     ForwardPropagation forward_propagation(samples_number, &network);
 
-    const auto read_outputs = [](const TensorView& outputs)
-    {
-        vector<float> host(size_t(outputs.size()));
-        device::synchronize();
-        copy_device_to_host_float(outputs.get_data(), outputs.get_type(), outputs.size(),
-                                  host.data(), device::get_compute_stream());
-        device::synchronize();
-        return host;
-    };
-
     network.calculate_outputs_resident({input_view}, forward_propagation, true);
-    const TensorView eager_view =
-        network.calculate_outputs_resident({input_view}, forward_propagation, false);
-    const vector<float> reference = read_outputs(eager_view);
+    const vector<float> reference =
+        to_host(network.calculate_outputs_resident({input_view}, forward_propagation, false));
 
     forward_propagation.set_cuda_graph(true);
     network.calculate_outputs_resident({input_view}, forward_propagation, true);
     network.calculate_outputs_resident({input_view}, forward_propagation, false);
-    ASSERT_TRUE(static_cast<bool>(forward_propagation.inference_graph_exec));
+    ASSERT_TRUE(forward_propagation.get_cuda_graph());
 
     for (Index i = 0; i < 3; ++i)
     {
-        const TensorView replay_view =
-            network.calculate_outputs_resident({input_view}, forward_propagation, false);
-        const vector<float> replayed = read_outputs(replay_view);
+        const vector<float> replayed =
+            to_host(network.calculate_outputs_resident({input_view}, forward_propagation, false));
 
         ASSERT_EQ(reference.size(), replayed.size());
         for (size_t j = 0; j < reference.size(); ++j)
@@ -1724,50 +1689,93 @@ TEST_F(GpuComparison, ResidentInferenceKeepsTheGraphWhenParametersDidNotMove)
                    Shape{classes_number}, true);
     network.set_parameters_random();
 
-    const Index input_bytes = inputs.size() * Index(sizeof(float));
-    Buffer input_buffer;
-    input_buffer.resize_bytes(input_bytes, Device::CUDA);
-    device::copy_async(input_buffer.data(), inputs.data(), input_bytes,
-                       device::CopyKind::HostToDevice);
-    device::synchronize();
-
-    const TensorView input_view(input_buffer.data(),
-                                Shape{samples_number, height, width, channels},
-                                Type::FP32, Device::CUDA);
+    const DeviceBlock device_inputs(inputs.data(), inputs.size());
+    const TensorView input_view = device_inputs.view({samples_number, height, width, channels});
 
     ForwardPropagation forward_propagation(samples_number, &network);
     forward_propagation.set_cuda_graph(true);
 
     network.calculate_outputs_resident({input_view}, forward_propagation, true);
     network.calculate_outputs_resident({input_view}, forward_propagation, false);
-    ASSERT_TRUE(static_cast<bool>(forward_propagation.inference_graph_exec));
-
-    const auto read_outputs = [](const TensorView& outputs)
-    {
-        vector<float> host(size_t(outputs.size()));
-        device::synchronize();
-        copy_device_to_host_float(outputs.get_data(), outputs.get_type(), outputs.size(),
-                                  host.data(), device::get_compute_stream());
-        device::synchronize();
-        return host;
-    };
+    ASSERT_TRUE(forward_propagation.get_cuda_graph());
 
     const vector<float> reference =
-        read_outputs(network.calculate_outputs_resident({input_view}, forward_propagation, false));
+        to_host(network.calculate_outputs_resident({input_view}, forward_propagation, false));
 
     // upload_parameters = true re-uploads into the buffers the graph already
     // captured, so the addresses do not move and the graph stays valid. It used
     // to be reset unconditionally here, which discarded the graph on every call
     // and left the argument's default -- true -- as the slow path.
     const vector<float> uploaded =
-        read_outputs(network.calculate_outputs_resident({input_view}, forward_propagation, true));
+        to_host(network.calculate_outputs_resident({input_view}, forward_propagation, true));
 
-    EXPECT_TRUE(static_cast<bool>(forward_propagation.inference_graph_exec))
+    EXPECT_TRUE(forward_propagation.get_cuda_graph())
         << "re-uploading unchanged parameters discarded the captured CUDA graph";
 
     ASSERT_EQ(reference.size(), uploaded.size());
     for (size_t i = 0; i < reference.size(); ++i)
         EXPECT_NEAR(reference[i], uploaded[i], 1.0e-6f);
+}
+
+TEST_F(GpuComparison, ResidentInferenceReusesGraphAfterTemporaryInputChange)
+{
+    Configuration::instance().set(Device::CUDA, Type::FP32);
+    Network network;
+    add_dense_layers(network, {1, 1}, "Identity");
+    network.set_parameters(VectorR::Ones(network.get_parameters_buffer_size())); // y = x + 1
+
+    const DeviceBlock original(1, Type::FP32, 2.0f), temporary(1, Type::FP32, 5.0f);
+    ForwardPropagation fp(1, &network);
+    fp.set_cuda_graph(true);
+    const auto run = [&](const DeviceBlock& input, bool upload = false)
+    {
+        return to_host(network.calculate_outputs_resident({input.view({1, 1})}, fp, upload));
+    };
+
+    // Host inputs run directly and leave capture available for resident inputs.
+    MatrixR host = MatrixR::Constant(1, 1, 4.0f), output;
+    const vector<TensorView> views{TensorView(host.data(), {1, 1})};
+    network.calculate_outputs(views, fp, output);
+    network.calculate_outputs(views, fp, output);
+    EXPECT_FLOAT_EQ(output(0, 0), 5.0f);
+    EXPECT_STREQ(fp.get_cuda_graph_status(), "warming");
+    run(original, true);
+    EXPECT_FALSE(fp.get_cuda_graph());
+    ASSERT_EQ(run(original), vector<float>{3.0f});
+    EXPECT_STREQ(fp.get_cuda_graph_status(), "captured");
+    const auto graph = fp.get_cuda_graph();
+    ASSERT_NE(graph, nullptr);
+
+    network.calculate_outputs(views, fp, output);
+    EXPECT_FLOAT_EQ(output(0, 0), 5.0f);
+    network.calculate_outputs({original.view({1, 1})}, fp, output);
+    EXPECT_FLOAT_EQ(output(0, 0), 3.0f);
+    EXPECT_EQ(run(temporary), vector<float>{6.0f});
+    EXPECT_EQ(fp.get_cuda_graph(), graph);
+    // A replay would silently skip the layer's shape validation at this address.
+    const TensorView reshaped = original.view({1, 1, 1});
+    EXPECT_THROW(network.calculate_outputs_resident({reshaped}, fp, false), runtime_error);
+    EXPECT_EQ(fp.get_cuda_graph(), graph);
+    EXPECT_EQ(run(original), vector<float>{3.0f});
+    EXPECT_EQ(fp.get_cuda_graph(), graph);
+
+    Network other;
+    EXPECT_THROW(other.calculate_outputs_resident({original.view({1, 1})}, fp, false), runtime_error);
+
+    fp.set_cuda_graph(false);
+    EXPECT_STREQ(fp.get_cuda_graph_status(), "off");
+    EXPECT_FALSE(fp.get_cuda_graph());
+    EXPECT_EQ(run(temporary), vector<float>{6.0f});
+    fp.set_cuda_graph(true);
+    run(original);
+    EXPECT_FALSE(fp.get_cuda_graph());
+    EXPECT_EQ(run(original), vector<float>{3.0f});
+    EXPECT_TRUE(fp.get_cuda_graph());
+
+    // Reject incompatible changes before replay or an upload can rebind the views.
+    network.get_layer(0)->set_output_shape({2});
+    EXPECT_THROW(run(original), runtime_error);
+    EXPECT_THROW(run(original, true), runtime_error);
 }
 
 TEST_F(GpuComparison, ResidentInferenceGraphInvalidation)
@@ -1788,79 +1796,47 @@ TEST_F(GpuComparison, ResidentInferenceGraphInvalidation)
     VectorR shifted_parameters = read_host_parameters(network);
     shifted_parameters.array() += 0.25f;
 
-    const Index input_bytes = inputs.size() * Index(sizeof(float));
-    Buffer input_buffer;
-    input_buffer.resize_bytes(input_bytes, Device::CUDA);
-    device::copy_async(input_buffer.data(), inputs.data(), input_bytes,
-                       device::CopyKind::HostToDevice);
-    Buffer second_input_buffer;
-    second_input_buffer.resize_bytes(input_bytes, Device::CUDA);
-    device::copy_async(second_input_buffer.data(), inputs.data(), input_bytes,
-                       device::CopyKind::HostToDevice);
-    device::synchronize();
-
-    const TensorView input_view(input_buffer.data(),
-                                Shape{samples_number, height, width, channels},
-                                Type::FP32, Device::CUDA);
-    const TensorView second_input_view(second_input_buffer.data(),
-                                       Shape{samples_number, height, width, channels},
-                                       Type::FP32, Device::CUDA);
+    const DeviceBlock device_inputs(inputs.data(), inputs.size());
+    const TensorView input_view = device_inputs.view({samples_number, height, width, channels});
 
     ForwardPropagation forward_propagation(samples_number, &network);
 
-    const auto read_outputs = [](const TensorView& outputs)
-    {
-        vector<float> host(size_t(outputs.size()));
-        device::synchronize();
-        copy_device_to_host_float(outputs.get_data(), outputs.get_type(), outputs.size(),
-                                  host.data(), device::get_compute_stream());
-        device::synchronize();
-        return host;
-    };
-
     forward_propagation.set_cuda_graph(true);
     network.calculate_outputs_resident({input_view}, forward_propagation, true);
-    const TensorView first_eager_view =
-        network.calculate_outputs_resident({input_view}, forward_propagation, false);
-    const vector<float> first_outputs = read_outputs(first_eager_view);
-    ASSERT_TRUE(static_cast<bool>(forward_propagation.inference_graph_exec));
-
-    const TensorView mismatch_view =
-        network.calculate_outputs_resident({second_input_view}, forward_propagation, false);
-    const vector<float> mismatch_outputs = read_outputs(mismatch_view);
-    ASSERT_TRUE(static_cast<bool>(forward_propagation.inference_graph_exec));
-    for (size_t j = 0; j < first_outputs.size(); ++j)
-        ASSERT_NEAR(first_outputs[j], mismatch_outputs[j], 1.0e-6f);
+    const vector<float> first_outputs =
+        to_host(network.calculate_outputs_resident({input_view}, forward_propagation, false));
+    ASSERT_TRUE(forward_propagation.get_cuda_graph());
 
     network.set_parameters(shifted_parameters);
 
-    // set_parameters copies into the device buffer the graph already captured,
-    // so the addresses do not move and a replay reads the new values. This used
-    // to discard the graph unconditionally, which made upload_parameters = true
-    // -- the argument's default -- recapture on every single call.
+    // set_parameters moves the parameters version, so the next call drops the
+    // graph and captures it again, and its replays read the new values.
+    // Uploading parameters that did not change moves no version and keeps the
+    // graph.
     network.calculate_outputs_resident({input_view}, forward_propagation, true);
-    ASSERT_TRUE(static_cast<bool>(forward_propagation.inference_graph_exec));
+    ASSERT_TRUE(forward_propagation.get_cuda_graph());
+    EXPECT_EQ(forward_propagation.get_cuda_graph_versions(),
+              (std::array<uint64_t, 2>{network.get_parameters_version(), network.get_states_version()}));
 
     // The reference comes from a propagation of its own with no graph, so it is
     // independent of whatever the graph under test does.
     ForwardPropagation eager_propagation(samples_number, &network);
     const vector<float> second_reference =
-        read_outputs(network.calculate_outputs_resident({input_view}, eager_propagation, true));
+        to_host(network.calculate_outputs_resident({input_view}, eager_propagation, true));
 
-    const TensorView replay_view =
-        network.calculate_outputs_resident({input_view}, forward_propagation, false);
-    const vector<float> replayed = read_outputs(replay_view);
+    const vector<float> replayed =
+        to_host(network.calculate_outputs_resident({input_view}, forward_propagation, false));
 
-    ASSERT_TRUE(static_cast<bool>(forward_propagation.inference_graph_exec));
+    ASSERT_TRUE(forward_propagation.get_cuda_graph());
 
     float max_change = 0.0f;
     for (size_t j = 0; j < first_outputs.size(); ++j)
         max_change = max(max_change, abs(first_outputs[j] - second_reference[j]));
     EXPECT_GT(max_change, 1.0e-4f);
 
-    // The point of the test: the graph that survived the parameter change still
-    // produces the values that change implies, rather than the ones it was
-    // captured with.
+    // The point of the test: after the parameter change, the graph captured
+    // again gives the values that change implies, not the ones the first graph
+    // was captured with.
     for (size_t j = 0; j < second_reference.size(); ++j)
         ASSERT_NEAR(second_reference[j], replayed[j], 1.0e-6f);
 
@@ -1882,14 +1858,7 @@ TEST_F(GpuComparison, Bf16InferenceDeploymentFoldsBatchNormalizationIntoWeights)
 
     set_seed(23);
 
-    // Pixel values, each image brighter than the one before: the scaling layer
-    // divides by 255, and the global average pooling makes images of
-    // identically distributed pixels all look alike to the classifier.
-    Tensor4 inputs(samples_number, input_shape[0], input_shape[1], input_shape[2]);
-    const Index pixels = inputs.size() / samples_number;
-    for (Index sample = 0; sample < samples_number; ++sample)
-        set_random_uniform(VectorMap(inputs.data() + sample * pixels, pixels),
-                           0.0f, 255.0f * float(sample + 1) / float(samples_number));
+    Tensor4 inputs = brightening_images(samples_number, input_shape);
 
     Configuration::instance().set(Device::CUDA, Type::BF16);
     // Glorot, not set_parameters_random: weights in [-1, 1] grow the
@@ -1899,37 +1868,12 @@ TEST_F(GpuComparison, Bf16InferenceDeploymentFoldsBatchNormalizationIntoWeights)
     mirrored_network.set_parameters_glorot();
     const VectorR parameters = read_host_parameters(mirrored_network);
 
-    // Running means in [-0.1, 0.1] and variances in [0.5, 1.5]: away from their
-    // initial zero and one, so that the fold has a scale and a shift to carry,
-    // but not so far that the ReLUs zero every activation and hide any error
-    // in it. Each batch normalization keeps its means, then its variances.
-    VectorR states = VectorR::Zero(mirrored_network.get_states_buffer_size());
-    Index offset = 0;
-    for (const auto& layer : mirrored_network.get_layers())
-    {
-        const vector<TensorSpec> specs = layer->get_state_specs();
-        for (size_t i = 0; i < specs.size(); ++i)
-        {
-            const Index size = specs[i].shape.size();
-            if (i % 2 == 0)
-                set_random_uniform(VectorMap(states.data() + offset, size), -0.1f, 0.1f);
-            else
-                set_random_uniform(VectorMap(states.data() + offset, size), 0.5f, 1.5f);
-            offset += get_aligned_size(size);
-        }
-    }
+    const VectorR states = random_batch_norm_states(mirrored_network);
     mirrored_network.set_states(states);
 
-    const Index input_bytes = inputs.size() * Index(sizeof(float));
-    Buffer input_buffer;
-    input_buffer.resize_bytes(input_bytes, Device::CUDA);
-    device::copy_async(input_buffer.data(), inputs.data(), input_bytes,
-                       device::CopyKind::HostToDevice);
-    device::synchronize();
-
-    const TensorView input_view(input_buffer.data(),
-                                Shape{samples_number, input_shape[0], input_shape[1], input_shape[2]},
-                                Type::FP32, Device::CUDA);
+    const DeviceBlock device_inputs(inputs.data(), inputs.size());
+    const TensorView input_view =
+        device_inputs.view({samples_number, input_shape[0], input_shape[1], input_shape[2]});
 
     // The features the classifier reads, not its probabilities: a softmax over
     // five nearly equal logits squeezes any difference into the last bf16 step.
@@ -1937,13 +1881,8 @@ TEST_F(GpuComparison, Bf16InferenceDeploymentFoldsBatchNormalizationIntoWeights)
     {
         ForwardPropagation forward_propagation(samples_number, &served);
         served.calculate_outputs_resident({input_view}, forward_propagation, true);
-        const TensorView& features = forward_propagation.inputs[served.get_layers().size() - 1][0];
-        VectorR host(features.size());
-        device::synchronize();
-        copy_device_to_host_float(features.get_data(), features.get_type(), features.size(),
-                                  host.data(), device::get_compute_stream());
-        device::synchronize();
-        return host;
+        const vector<float> host = to_host(forward_propagation.inputs[served.get_layers().size() - 1][0]);
+        return VectorR(Map<const VectorR>(host.data(), Index(host.size())));
     };
 
     const VectorR mirrored = features_of(mirrored_network);
@@ -1958,7 +1897,7 @@ TEST_F(GpuComparison, Bf16InferenceDeploymentFoldsBatchNormalizationIntoWeights)
     ResNet network(input_shape, {1, 1, 1, 1}, Shape{8, 16, 32, 64}, Shape{5}, true);
     network.set_parameters(parameters);
     network.set_states(states);
-    network.upload_parameters_bf16_inference();
+    network.upload_parameters_for_inference();
     const VectorR deployed = features_of(network);
     const VectorR uploaded_again = features_of(network);
 
@@ -2106,8 +2045,7 @@ TEST_F(GpuComparison, LstmInferenceSpansMatchCpu)
     inputs.setRandom();
 
     const opennn_test::ScopedEnvironmentVariable span_budget("OPENNN_RNN_SPAN_MB", "1");
-    const bool profiling = profiler::is_enabled();
-    profiler::set_enabled(true);
+    const opennn_test::ScopedProfiler profiling;
 
     for (const bool return_sequences : {false, true})
     {
@@ -2139,8 +2077,6 @@ TEST_F(GpuComparison, LstmInferenceSpansMatchCpu)
         ASSERT_EQ(cpu_outputs.cols(), gpu_outputs.cols());
         EXPECT_LT(relative_difference(cpu_outputs, gpu_outputs), 1.0e-3f);
     }
-
-    profiler::set_enabled(profiling);
 }
 
 TEST_F(GpuComparison, ForecastingLstmForward)
@@ -2222,28 +2158,36 @@ TEST_F(GpuComparison, RnnStateSurvivesRepeatedShapeChanges)
     constexpr Index past = 5;
     constexpr Index features = 3;
 
-    // Straddles the batch<=64 boundary the LSTM setup keys its bias mode on,
-    // and returns to sizes already seen so cached slots are reused, not just
-    // created.
-    const vector<Index> batch_cycle = {2, 70, 5, 2, 96, 70, 2};
+    // An LSTM descriptor keeps the bias mode and math type of the batch it was
+    // built for, and is rebuilt when a batch cannot use its algorithm. At
+    // width 6 the persistent algorithm serves the batches below 512 until 600
+    // rebuilds the descriptor on the standard one, which then serves the
+    // rest. At width 136, too wide for the persistent one, a first batch of 2
+    // builds double biases and default math for every batch, a first batch of
+    // 70 single biases and tensor-op math. Each cycle returns to sizes already
+    // seen so cached slots are reused, not just created.
+    const vector<Index> batch_cycle = {2, 70, 5, 2, 96, 600, 70, 2};
+    const vector<Index> mid_batch_first_cycle = {70, 2, 5, 96, 600, 70, 2};
 
-    const auto check = [&](ForecastingNetwork::Cell cell)
+    const auto check = [&](ForecastingNetwork::Cell cell, const Shape& widths,
+                           const vector<Index>& cycle, float tolerance)
     {
         SCOPED_TRACE(cell == ForecastingNetwork::Cell::LSTM ? "LSTM" : "Recurrent");
+        SCOPED_TRACE("first width " + to_string(widths[0]));
 
         Configuration::instance().set(Device::CPU, Type::FP32);
-        ForecastingNetwork cpu({past, features}, {6, 5}, {1}, cell);
+        ForecastingNetwork cpu({past, features}, widths, {1}, cell);
         cpu.set_parameters_random();
         const VectorR parameters = read_host_parameters(cpu);
 
         Configuration::instance().set(Device::CUDA, Type::FP32);
-        ForecastingNetwork gpu({past, features}, {6, 5}, {1}, cell);
+        ForecastingNetwork gpu({past, features}, widths, {1}, cell);
         gpu.set_parameters(parameters);
         gpu.copy_parameters_device();
 
-        for (size_t step = 0; step < batch_cycle.size(); ++step)
+        for (size_t step = 0; step < cycle.size(); ++step)
         {
-            const Index batch_size = batch_cycle[step];
+            const Index batch_size = cycle[step];
 
             SCOPED_TRACE("step " + to_string(step) + ", batch " + to_string(batch_size));
 
@@ -2255,12 +2199,15 @@ TEST_F(GpuComparison, RnnStateSurvivesRepeatedShapeChanges)
             const MatrixR reference = cpu.calculate_outputs(inputs);
             const MatrixR actual = gpu.calculate_outputs(inputs);
 
-            EXPECT_LT(relative_difference(reference, actual), 1.0e-3f);
+            EXPECT_LT(relative_difference(reference, actual), tolerance);
         }
     };
 
-    check(ForecastingNetwork::Cell::Recurrent);
-    check(ForecastingNetwork::Cell::LSTM);
+    check(ForecastingNetwork::Cell::Recurrent, {6, 5}, batch_cycle, 1.0e-3f);
+    check(ForecastingNetwork::Cell::LSTM, {6, 5}, batch_cycle, 1.0e-3f);
+    // Tensor-op math may convert FP32 operands to a narrower format.
+    check(ForecastingNetwork::Cell::LSTM, {136, 5}, batch_cycle, 5.0e-3f);
+    check(ForecastingNetwork::Cell::LSTM, {136, 5}, mid_batch_first_cycle, 5.0e-3f);
 }
 
 
@@ -2277,7 +2224,6 @@ TEST_F(GpuComparison, ForecastingRecurrentGradient)
     const VectorR parameters = read_host_parameters(cpu_network);
 
     Loss cpu_loss(&cpu_network, &dataset);
-    cpu_loss.set_error(Loss::Error::MeanSquaredError);
     const VectorR cpu_gradient = calculate_gradient(cpu_loss);
 
     Configuration::instance().set(Device::CUDA, Type::FP32);
@@ -2285,7 +2231,6 @@ TEST_F(GpuComparison, ForecastingRecurrentGradient)
     gpu_network.set_parameters(parameters);
 
     Loss gpu_loss(&gpu_network, &dataset);
-    gpu_loss.set_error(Loss::Error::MeanSquaredError);
     const VectorR gpu_gradient = calculate_gradient(gpu_loss);
 
     ASSERT_EQ(cpu_gradient.size(), gpu_gradient.size());
@@ -2305,7 +2250,6 @@ TEST_F(GpuComparison, ForecastingLstmGradient)
     const VectorR parameters = read_host_parameters(cpu_network);
 
     Loss cpu_loss(&cpu_network, &dataset);
-    cpu_loss.set_error(Loss::Error::MeanSquaredError);
     const VectorR cpu_gradient = calculate_gradient(cpu_loss);
 
     Configuration::instance().set(Device::CUDA, Type::FP32);
@@ -2313,11 +2257,41 @@ TEST_F(GpuComparison, ForecastingLstmGradient)
     gpu_network.set_parameters(parameters);
 
     Loss gpu_loss(&gpu_network, &dataset);
-    gpu_loss.set_error(Loss::Error::MeanSquaredError);
     const VectorR gpu_gradient = calculate_gradient(gpu_loss);
 
     ASSERT_EQ(cpu_gradient.size(), gpu_gradient.size());
     EXPECT_LT(relative_difference(cpu_gradient, gpu_gradient), 1.0e-3f);
+}
+
+TEST_F(GpuComparison, StackedLstmGradientMatchesNumerical)
+{
+    // On CUDA neither LSTM's backward reads its input or its output, so the
+    // scaled input and the first LSTM's output are released once read forward.
+    // The numerical reference is a CPU finite difference, so the network is
+    // built on the CPU first and its parameters copied to the GPU one verbatim.
+    set_seed(7);
+    TabularDataset dataset(30, {2}, {1});
+    dataset.set_data_random();
+    dataset.configure_forecasting(5);
+    dataset.set_sample_roles("Training");
+
+    Configuration::instance().set(Device::CPU, Type::FP32);
+    ForecastingNetwork cpu_network(dataset.get_input_shape(), {6, 5}, dataset.get_target_shape(), ForecastingNetwork::Cell::LSTM);
+    cpu_network.set_parameters_random();
+    const VectorR parameters = read_host_parameters(cpu_network);
+
+    Loss cpu_loss(&cpu_network, &dataset);
+    const VectorR numerical_gradient = calculate_numerical_gradient(cpu_loss);
+
+    Configuration::instance().set(Device::CUDA, Type::FP32);
+    ForecastingNetwork gpu_network(dataset.get_input_shape(), {6, 5}, dataset.get_target_shape(), ForecastingNetwork::Cell::LSTM);
+    gpu_network.set_parameters(parameters);
+
+    Loss gpu_loss(&gpu_network, &dataset);
+    const VectorR gpu_gradient = calculate_gradient(gpu_loss);
+
+    ASSERT_EQ(gpu_gradient.size(), numerical_gradient.size());
+    EXPECT_LT(relative_difference(numerical_gradient, gpu_gradient), 2.0e-3f);
 }
 
 TEST_F(GpuComparison, ForecastingRecurrentAndLstmBf16Gradient)
@@ -2342,14 +2316,12 @@ TEST_F(GpuComparison, ForecastingRecurrentAndLstmBf16Gradient)
         cpu.set_parameters_random();
         const VectorR parameters = read_host_parameters(cpu);
         Loss cpu_loss(&cpu, &dataset);
-        cpu_loss.set_error(Loss::Error::MeanSquaredError);
         const VectorR reference = calculate_gradient(cpu_loss);
 
         Configuration::instance().set(Device::CUDA, Type::BF16);
         ForecastingNetwork gpu(dataset.get_input_shape(), {6, 5}, dataset.get_target_shape(), cell);
         gpu.set_parameters(parameters);
         Loss gpu_loss(&gpu, &dataset);
-        gpu_loss.set_error(Loss::Error::MeanSquaredError);
         const VectorR actual = calculate_gradient(gpu_loss);
 
         ASSERT_EQ(reference.size(), actual.size());
@@ -2373,7 +2345,6 @@ TEST_F(GpuComparison, ForecastingLstmFusedGradient)
     const VectorR parameters = read_host_parameters(cpu_network);
 
     Loss cpu_loss(&cpu_network, &dataset);
-    cpu_loss.set_error(Loss::Error::MeanSquaredError);
     const VectorR cpu_gradient = calculate_gradient(cpu_loss);
 
     Configuration::instance().set(Device::CUDA, Type::FP32);
@@ -2381,7 +2352,6 @@ TEST_F(GpuComparison, ForecastingLstmFusedGradient)
     gpu_network.set_parameters(parameters);
 
     Loss gpu_loss(&gpu_network, &dataset);
-    gpu_loss.set_error(Loss::Error::MeanSquaredError);
     const VectorR gpu_gradient = calculate_gradient(gpu_loss);
 
     ASSERT_EQ(cpu_gradient.size(), gpu_gradient.size());
@@ -2401,7 +2371,6 @@ TEST_F(GpuComparison, ForecastingRecurrentWideGradient)
     const VectorR parameters = read_host_parameters(cpu_network);
 
     Loss cpu_loss(&cpu_network, &dataset);
-    cpu_loss.set_error(Loss::Error::MeanSquaredError);
     const VectorR cpu_gradient = calculate_gradient(cpu_loss);
 
     Configuration::instance().set(Device::CUDA, Type::FP32);
@@ -2409,7 +2378,6 @@ TEST_F(GpuComparison, ForecastingRecurrentWideGradient)
     gpu_network.set_parameters(parameters);
 
     Loss gpu_loss(&gpu_network, &dataset);
-    gpu_loss.set_error(Loss::Error::MeanSquaredError);
     const VectorR gpu_gradient = calculate_gradient(gpu_loss);
 
     ASSERT_EQ(cpu_gradient.size(), gpu_gradient.size());
@@ -2740,7 +2708,6 @@ TEST_F(GpuComparison, DenseSingleOutputBackwardFoldsProducerRelu)
         << "the single-output layer no longer absorbs the ReLU backward of its producer";
 
     Loss loss(&network, &dataset);
-    loss.set_error(Loss::Error::MeanSquaredError);
 
     Batch batch(samples_number, &dataset, network.get_config());
     batch.fill(dataset.get_sample_indices("Training"), dataset.get_feature_selection());
@@ -2753,9 +2720,9 @@ TEST_F(GpuComparison, DenseSingleOutputBackwardFoldsProducerRelu)
     network.forward_propagate(batch.get_inputs(), forward_propagation, ForwardPropagationMode::Training);
     loss.back_propagate(batch, forward_propagation, back_propagation);
 
-    // The consumer reports through the same per-layer flag the DReLU epilogue
-    // uses, and the producer's activation backward reads it to stay out.
-    EXPECT_NE(forward_propagation.drelu_fused_by_layer[0], 0)
+    // The consumer reports the fold through the producer's per-layer ReLU
+    // flag, which the producer's activation backward reads to stay out.
+    EXPECT_NE(forward_propagation.relu_backward_by_layer[0], opennn::ReluBackward::Pending)
         << "the one-pass backward ran but did not report the fold, so the ReLU "
            "backward of layer 0 ran a second time over the same tensor";
 
@@ -2770,164 +2737,95 @@ TEST_F(GpuComparison, DenseSingleOutputBackwardFoldsProducerRelu)
 }
 
 // In inference the one-output layer may compute through its ReLU producer as
-// one kernel, the hidden layer never stored, when the timing keeps that kernel:
-// either way the outputs match the CPU's.
+// one kernel, the hidden layer never stored, when the timing keeps that kernel.
+// Once a timing has kept it, a later plan leaves the hidden layer room only for
+// the partial sums. Where the kernel then declines, here for 250 hidden inputs
+// its accesses cannot load, the hidden layer gets its full room back and the
+// two layers run in turn. Either way the outputs match the CPU's.
 TEST_F(GpuComparison, DenseReluHeadInferenceMatchesCpu)
 {
-    const Index samples_number = 1000;
-    const Index inputs_number = 32;
-    const Index hidden_number = 264;   // two 128-unit blocks and part of a third
+    // 264 and 392 hidden units: two or three 128-unit blocks and part of another.
+    struct Case { Index samples, inputs, first, hidden; bool kept; };
+    const vector<Case> cases = {{1000, 32, 256, 264, false}, {384, 48, 256, 392, true}, {384, 48, 250, 392, true}};
 
-    const auto build = [&](Network& network)
-    {
-        network.add_layer(make_unique<opennn::Dense>(Shape{inputs_number}, Shape{256}, "ReLU"));
-        network.add_layer(make_unique<opennn::Dense>(Shape{256}, Shape{hidden_number}, "ReLU"));
-        network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{1}, "Sigmoid"));
-        network.compile();
-    };
-
-    MatrixR inputs(samples_number, inputs_number);
-    inputs.setRandom();
-
-    for (const Type type : {Type::FP32, Type::BF16})
-    {
-        Configuration::instance().set(Device::CPU, Type::FP32);
-        Network cpu_network;
-        build(cpu_network);
-        cpu_network.set_parameters_random();
-        const MatrixR reference = cpu_network.calculate_outputs(inputs);
-
-        Configuration::instance().set(Device::CUDA, type);
-        Network gpu_network;
-        build(gpu_network);
-        gpu_network.set_parameters(read_host_parameters(cpu_network));
-        gpu_network.copy_parameters_device();
-
-        const ForwardPropagation inference(samples_number, &gpu_network, ForwardPropagationMode::Inference);
-        EXPECT_TRUE(inference.output_may_stay_unwritten(1));
-        EXPECT_FALSE(inference.output_may_stay_unwritten(2));
-
-        // The first call times the two ways, unless an earlier run kept the
-        // verdict, and the second runs the one kept.
-        const float tolerance = type == Type::BF16 ? 2.0e-2f : 2.0e-3f;
-        EXPECT_LT(relative_difference(reference, gpu_network.calculate_outputs(inputs)), tolerance);
-        EXPECT_LT(relative_difference(reference, gpu_network.calculate_outputs(inputs)), tolerance);
-    }
-
-    Configuration::instance().set(Device::CPU, Type::FP32);
-}
-
-// Once a timing has kept the one kernel, a later plan leaves the hidden layer
-// room only for the partial sums. Where the kernel then declines, here for 250
-// hidden inputs its accesses cannot load, the hidden layer gets its full room
-// back and the two layers run in turn. Either way the outputs match the CPU's.
-TEST_F(GpuComparison, DenseReluHeadScratchOnlyHiddenMatchesCpu)
-{
-    const Index samples_number = 384;
-    const Index inputs_number = 48;
-    const Index hidden_number = 392;   // three 128-unit blocks and part of a fourth
-
-    MatrixR inputs(samples_number, inputs_number);
-    inputs.setRandom();
-    const TensorView input_view(inputs.data(), Shape{samples_number, inputs_number}, Type::FP32);
-
-    for (const Index hidden_inputs : {Index(256), Index(250)})
+    for (const Case& c : cases)
         for (const Type type : {Type::FP32, Type::BF16})
         {
-            SCOPED_TRACE(format("{} hidden inputs, {}", hidden_inputs, type == Type::BF16 ? "bf16" : "fp32"));
+            // remember_choice keeps nothing in deterministic mode, so there a
+            // kept case is only compared with the CPU, as the others are.
+            const bool kept = c.kept && !device::deterministic_algorithms();
+            SCOPED_TRACE(format("{} hidden inputs, {}{}", c.first, type == Type::BF16 ? "bf16" : "fp32",
+                                kept ? ", one kernel kept" : ""));
 
-            const auto build = [&](Network& network)
-            {
-                network.add_layer(make_unique<opennn::Dense>(Shape{inputs_number}, Shape{hidden_inputs}, "ReLU"));
-                network.add_layer(make_unique<opennn::Dense>(Shape{hidden_inputs}, Shape{hidden_number}, "ReLU"));
-                network.add_layer(make_unique<opennn::Dense>(Shape{hidden_number}, Shape{1}, "Sigmoid"));
-                network.compile();
-            };
+            MatrixR inputs(c.samples, c.inputs);
+            inputs.setRandom();
+            const TensorView input_view(inputs.data(), Shape{c.samples, c.inputs}, Type::FP32);
 
             Configuration::instance().set(Device::CPU, Type::FP32);
             Network cpu_network;
-            build(cpu_network);
+            add_dense_layers(cpu_network, {c.inputs, c.first, c.hidden, 1}, "Sigmoid");
             cpu_network.set_parameters_random();
             const MatrixR reference = cpu_network.calculate_outputs(inputs);
 
             Configuration::instance().set(Device::CUDA, type);
             Network gpu_network;
-            build(gpu_network);
+            add_dense_layers(gpu_network, {c.inputs, c.first, c.hidden, 1}, "Sigmoid");
             gpu_network.set_parameters(read_host_parameters(cpu_network));
             gpu_network.copy_parameters_device();
 
-            // As though an earlier process had timed the one kernel faster.
-            // On Hopper an fp32 network infers with its hidden weights transposed,
-            // and the timing it reuses is the one for that layout.
-            const bool transposed = type == Type::FP32 && fp32_inference_weights_transposed()
-                                    && relu_head_reads_transposed_weights(Type::FP32);
-            device::remember_choice(relu_head_choice_name(samples_number, hidden_inputs, hidden_number, type,
-                                                          transposed), 0);
-            if (relu_head_remembered_scratch_bytes(samples_number, hidden_inputs, hidden_number, type,
-                                                   transposed) == 0)
-                continue;   // Without CUTLASS, TF32 or the plan cache, no plan is made smaller.
+            if (kept)
+            {
+                // As though an earlier process had timed the one kernel faster.
+                // On Hopper an fp32 network infers with its hidden weights
+                // transposed, and the timing it reuses is the one for that layout.
+                const bool transposed = type == Type::FP32 && fp32_inference_weights_transposed()
+                                        && relu_head_reads_transposed_weights(Type::FP32);
+                device::remember_choice(relu_head_choice_name(c.samples, c.first, c.hidden, type, transposed), 0);
+                if (relu_head_remembered_scratch_bytes(c.samples, c.first, c.hidden, type, transposed) == 0)
+                    continue;   // Without CUTLASS, TF32 or the plan cache, no plan is made smaller.
+            }
 
-            ForwardPropagation inference(samples_number, &gpu_network, ForwardPropagationMode::Inference);
-            ASSERT_TRUE(inference.output_holds_only_scratch(1));
-            EXPECT_FALSE(inference.output_holds_only_scratch(0));
+            ForwardPropagation inference(c.samples, &gpu_network, ForwardPropagationMode::Inference);
+            EXPECT_TRUE(inference.output_may_stay_unwritten(1));
+            EXPECT_FALSE(inference.output_may_stay_unwritten(2));
+            if (kept)
+            {
+                ASSERT_TRUE(inference.output_holds_only_scratch(1));
+                EXPECT_FALSE(inference.output_holds_only_scratch(0));
+            }
 
             const auto run = [&]
             {
                 gpu_network.forward_propagate({input_view}, inference, ForwardPropagationMode::Inference);
-                const TensorView outputs = inference.get_outputs();
-                MatrixR host(samples_number, 1);
-                device::synchronize();
-                copy_device_to_host_float(outputs.get_data(), outputs.get_type(), outputs.size(),
-                                          host.data(), device::get_compute_stream());
-                device::synchronize();
-                return host;
+                const vector<float> host = to_host(inference.get_outputs());
+                return MatrixR(Map<const MatrixR>(host.data(), c.samples, 1));
             };
 
+            // The first run times the two ways, unless an earlier run kept the
+            // verdict, and the second runs the one kept.
             const float tolerance = type == Type::BF16 ? 2.0e-2f : 2.0e-3f;
             EXPECT_LT(relative_difference(reference, run()), tolerance);
-            EXPECT_EQ(inference.output_holds_only_scratch(1), hidden_inputs == 256);
+            if (kept) EXPECT_EQ(inference.output_holds_only_scratch(1), c.first == 256);
             EXPECT_LT(relative_difference(reference, run()), tolerance);
         }
-
-    Configuration::instance().set(Device::CPU, Type::FP32);
 }
 
 // An image's three channels are widened to four with zeros for the folded
 // convolution on the GPU, and its weights with them, in fp32 and bf16.
 TEST_F(GpuComparison, WidenedImageChannelsInferenceMatchesCpu)
 {
+    if (!device::has_cuda_device()) GTEST_SKIP() << "CUDA device unavailable.";
+
     const Index samples_number = 5;
     const Shape input_shape{32, 32, 3};
 
     set_seed(29);
 
-    // Each image brighter than the one before, so that the global average
-    // pooling still tells them apart.
-    Tensor4 inputs(samples_number, input_shape[0], input_shape[1], input_shape[2]);
-    const Index pixels = inputs.size() / samples_number;
-    for (Index sample = 0; sample < samples_number; ++sample)
-        set_random_uniform(VectorMap(inputs.data() + sample * pixels, pixels),
-                           0.0f, 255.0f * float(sample + 1) / float(samples_number));
+    Tensor4 inputs = brightening_images(samples_number, input_shape);
 
-    Configuration::instance().set(Device::CPU, Type::FP32);
     ResNet cpu_network(input_shape, {1}, Shape{8}, Shape{5}, true);
     cpu_network.set_parameters_glorot();
-
-    // Running statistics away from zero and one, so that the fold has a scale
-    // and a shift to carry.
-    VectorR states = VectorR::Zero(cpu_network.get_states_buffer_size());
-    Index offset = 0;
-    for (const auto& layer : cpu_network.get_layers())
-    {
-        const vector<TensorSpec> specs = layer->get_state_specs();
-        for (size_t i = 0; i < specs.size(); ++i)
-        {
-            const Index size = specs[i].shape.size();
-            set_random_uniform(VectorMap(states.data() + offset, size),
-                               i % 2 == 0 ? -0.1f : 0.5f, i % 2 == 0 ? 0.1f : 1.5f);
-            offset += get_aligned_size(size);
-        }
-    }
+    const VectorR states = random_batch_norm_states(cpu_network);
     cpu_network.set_states(states);
     const MatrixR reference = cpu_network.calculate_outputs(inputs);
     ASSERT_GT((reference.row(0) - reference.row(samples_number - 1)).cwiseAbs().maxCoeff(), 1.0e-3f);
@@ -2942,13 +2840,20 @@ TEST_F(GpuComparison, WidenedImageChannelsInferenceMatchesCpu)
         gpu_network.set_states(states);
 
         // The first call times the convolutions, the second runs the ones kept.
-        // The scaling layer writes the first convolution's widened input.
+        // From host inputs the scaling layer writes the first convolution's widened
+        // input in FP32; in BF16 the host scales the inputs and the convolution widens
+        // them. From device inputs it writes the widened input in both.
         const float tolerance = type == Type::BF16 ? 3.0e-2f : 2.0e-3f;
         EXPECT_LT(relative_difference(reference, gpu_network.calculate_outputs(inputs)), tolerance);
         EXPECT_LT(relative_difference(reference, gpu_network.calculate_outputs(inputs)), tolerance);
-    }
 
-    Configuration::instance().set(Device::CPU, Type::FP32);
+        const DeviceBlock device_inputs(inputs.data(), inputs.size());
+        ForwardPropagation resident(samples_number, &gpu_network, ForwardPropagationMode::Inference);
+        MatrixR outputs;
+        gpu_network.calculate_outputs(
+            {device_inputs.view({samples_number, input_shape[0], input_shape[1], input_shape[2]})}, resident, outputs);
+        EXPECT_LT(relative_difference(reference, outputs), tolerance);
+    }
 }
 
 // A stride-2 convolution is a stride-1 one over its input in space-to-depth
@@ -2971,35 +2876,10 @@ TEST_F(GpuComparison, SpaceToDepthConvolutionMatchesReference)
         {1, 8, 8, 3, 2, 2, 0, 0, 12},
     };
     constexpr int kernels = 8;
+    constexpr float unwritten = numeric_limits<float>::quiet_NaN();
 
     mt19937 generator(13);
     uniform_real_distribution<float> uniform(-1.0f, 1.0f);
-
-    const auto upload = [](const vector<float>& host, Type type, Buffer& buffer)
-    {
-        buffer.resize_bytes(Index(host.size()) * type_bytes(type), Device::CUDA);
-        if (type == Type::BF16)
-        {
-            vector<uint16_t> staged(host.size());
-            for (size_t i = 0; i < host.size(); ++i) staged[i] = float_to_bfloat16_host(host[i]);
-            ASSERT_EQ(cudaMemcpy(buffer.data(), staged.data(), staged.size() * 2, cudaMemcpyHostToDevice), cudaSuccess);
-        }
-        else
-            ASSERT_EQ(cudaMemcpy(buffer.data(), host.data(), host.size() * 4, cudaMemcpyHostToDevice), cudaSuccess);
-    };
-    const auto download = [](const Buffer& buffer, size_t size, Type type)
-    {
-        vector<float> host(size);
-        if (type == Type::BF16)
-        {
-            vector<uint16_t> staged(size);
-            EXPECT_EQ(cudaMemcpy(staged.data(), buffer.data(), size * 2, cudaMemcpyDeviceToHost), cudaSuccess);
-            for (size_t i = 0; i < size; ++i) host[i] = bfloat16_to_float_host(staged[i]);
-        }
-        else
-            EXPECT_EQ(cudaMemcpy(host.data(), buffer.data(), size * 4, cudaMemcpyDeviceToHost), cudaSuccess);
-        return host;
-    };
 
     for (const Case& c : cases)
     {
@@ -3011,12 +2891,12 @@ TEST_F(GpuComparison, SpaceToDepthConvolutionMatchesReference)
         const int blocked_width = output_width + blocked_kernel_width - 1;
 
         const size_t input_size = size_t(c.batch) * c.height * c.width * c.channels;
-        const size_t weight_size = size_t(kernels) * c.kernel_height * c.kernel_width * c.channels;
         const size_t output_size = size_t(c.batch) * output_height * output_width * kernels;
         const size_t blocked_size = size_t(c.batch) * blocked_height * blocked_width * c.blocked_channels;
         const size_t blocked_weight_size = size_t(kernels) * blocked_kernel_height * blocked_kernel_width * c.blocked_channels;
 
-        vector<float> input(input_size), weights(weight_size), scale(kernels), shift(kernels);
+        vector<float> input(input_size), weights(size_t(kernels) * c.kernel_height * c.kernel_width * c.channels),
+                      scale(kernels), shift(kernels);
         for (float& value : input) value = uniform(generator);
         for (float& value : weights) value = 0.2f * uniform(generator);
         for (int k = 0; k < kernels; ++k)
@@ -3024,6 +2904,12 @@ TEST_F(GpuComparison, SpaceToDepthConvolutionMatchesReference)
             scale[size_t(k)] = 1.0f + 0.5f * uniform(generator);
             shift[size_t(k)] = 0.25f * uniform(generator);
         }
+
+        const CutlassConvolutionShape shape{
+            .batch = c.batch, .height = c.height, .width = c.width, .channels = c.channels, .kernels = kernels,
+            .kernel_height = c.kernel_height, .kernel_width = c.kernel_width,
+            .padding_height = c.padding_height, .padding_width = c.padding_width,
+            .row_stride = 2, .column_stride = 2, .output_height = output_height, .output_width = output_width};
 
         const string name = format("{}x{}x{} k{}x{} pad {},{} into {} channels", c.height, c.width, c.channels,
                                    c.kernel_height, c.kernel_width, c.padding_height, c.padding_width,
@@ -3033,48 +2919,15 @@ TEST_F(GpuComparison, SpaceToDepthConvolutionMatchesReference)
         {
             if (type == Type::BF16 && device::cuda_compute_capability() < 80) continue;
 
-            // The reference takes the operands as the device holds them.
-            const auto held = [&](float value) {
-                return type == Type::BF16 ? bfloat16_to_float_host(float_to_bfloat16_host(value)) : value;
-            };
+            const vector<double> reference = convolution_reference(shape, input, weights, scale, shift,
+                                                                    nullptr, true, type);
 
-            vector<double> reference(output_size);
-            double largest = 0.0;
-            for (int n = 0; n < c.batch; ++n)
-                for (int p = 0; p < output_height; ++p)
-                    for (int q = 0; q < output_width; ++q)
-                        for (int k = 0; k < kernels; ++k)
-                        {
-                            double sum = 0.0;
-                            for (int r = 0; r < c.kernel_height; ++r)
-                                for (int t = 0; t < c.kernel_width; ++t)
-                                {
-                                    const int h = 2 * p - c.padding_height + r;
-                                    const int w = 2 * q - c.padding_width + t;
-                                    if (h < 0 || h >= c.height || w < 0 || w >= c.width) continue;
-                                    for (int channel = 0; channel < c.channels; ++channel)
-                                        sum += double(held(input[((size_t(n) * c.height + h) * c.width + w) * c.channels + channel]))
-                                             * double(held(weights[((size_t(k) * c.kernel_height + r) * c.kernel_width + t) * c.channels + channel]));
-                                }
-                            const double value = max(double(scale[size_t(k)]) * sum + double(shift[size_t(k)]), 0.0);
-                            reference[((size_t(n) * output_height + p) * output_width + q) * kernels + k] = value;
-                            largest = max(largest, value);
-                        }
-            ASSERT_GT(largest, 0.0) << name;
+            const DeviceBlock device_input(input, type), device_weights(weights, type), device_scale(scale),
+                              device_shift(shift), device_shift_bf16(shift, Type::BF16);
+            const DeviceBlock blocked(Index(blocked_size), type, unwritten),
+                              blocked_weights(Index(blocked_weight_size), type, unwritten);
 
-            Buffer device_input, device_weights, device_scale, device_shift, device_shift_bf16;
-            upload(input, type, device_input);
-            upload(weights, type, device_weights);
-            upload(scale, Type::FP32, device_scale);
-            upload(shift, Type::FP32, device_shift);
-            upload(shift, Type::BF16, device_shift_bf16);
-
-            Buffer blocked, blocked_weights, output;
-            blocked.resize_bytes(Index(blocked_size) * type_bytes(type), Device::CUDA);
-            blocked_weights.resize_bytes(Index(blocked_weight_size) * type_bytes(type), Device::CUDA);
-            output.resize_bytes(Index(output_size) * type_bytes(type), Device::CUDA);
-
-            const TensorView input_view(device_input.data(), Shape{c.batch, c.height, c.width, c.channels}, type, Device::CUDA);
+            const TensorView input_view = device_input.view(Shape{c.batch, c.height, c.width, c.channels});
             input_view.dispatch([&]<typename T>() {
                 space_to_depth_cuda<T>(c.batch, c.height, c.width, c.channels, c.padding_height, c.padding_width,
                                        blocked_height, blocked_width, c.blocked_channels,
@@ -3088,19 +2941,12 @@ TEST_F(GpuComparison, SpaceToDepthConvolutionMatchesReference)
             {
                 if (scale_in_weights && type != Type::BF16) continue;
 
-                Buffer scaled_weights;
-                const void* weights_data = blocked_weights.data();
+                // The weights' last use, so they take the scale in place.
                 if (scale_in_weights)
-                {
-                    scaled_weights.resize_bytes(Index(blocked_weight_size) * 2, Device::CUDA);
-                    ASSERT_EQ(cudaMemcpy(scaled_weights.data(), blocked_weights.data(), blocked_weight_size * 2,
-                                         cudaMemcpyDeviceToDevice), cudaSuccess);
                     batchnorm_scale_weights_cuda(kernels, Index(blocked_weight_size) / kernels,
-                                                 device_scale.as<float>(), scaled_weights.as<__nv_bfloat16>());
-                    weights_data = scaled_weights.data();
-                }
+                                                 device_scale.as<float>(), blocked_weights.as<__nv_bfloat16>());
 
-                ConvolutionOperator convolution;
+                ConvolutionKernel convolution;
                 convolution.input_height = blocked_height;
                 convolution.input_width = blocked_width;
                 convolution.kernels_number = kernels;
@@ -3111,31 +2957,21 @@ TEST_F(GpuComparison, SpaceToDepthConvolutionMatchesReference)
                 convolution.padding_height = convolution.padding_width = 0;
                 convolution.use_bias = false;
                 convolution.compute_dtype = type;
-                convolution.weights = TensorView(const_cast<void*>(weights_data),
-                                                 Shape{kernels, blocked_kernel_height, blocked_kernel_width, c.blocked_channels},
-                                                 type, Device::CUDA);
+                convolution.weights = blocked_weights.view(
+                    Shape{kernels, blocked_kernel_height, blocked_kernel_width, c.blocked_channels});
 
-                const TensorView blocked_view(blocked.data(), Shape{c.batch, blocked_height, blocked_width, c.blocked_channels},
-                                              type, Device::CUDA);
-                const TensorView scale_view(device_scale.data(), Shape{kernels}, Type::FP32, Device::CUDA);
-                const TensorView shift_view = scale_in_weights
-                    ? TensorView(device_shift_bf16.data(), Shape{kernels}, Type::BF16, Device::CUDA)
-                    : TensorView(device_shift.data(), Shape{kernels}, Type::FP32, Device::CUDA);
-                TensorView output_view(output.data(), Shape{c.batch, output_height, output_width, kernels}, type, Device::CUDA);
+                const TensorView blocked_view =
+                    blocked.view(Shape{c.batch, blocked_height, blocked_width, c.blocked_channels});
+                const TensorView scale_view = device_scale.view(Shape{kernels});
+                const TensorView shift_view = (scale_in_weights ? device_shift_bf16 : device_shift).view(Shape{kernels});
+                const DeviceBlock output(Index(output_size), type, unwritten);
+                TensorView output_view = output.view(Shape{c.batch, output_height, output_width, kernels});
 
-                ASSERT_EQ(cudaMemset(output.data(), 0xff, output_size * type_bytes(type)), cudaSuccess);
                 convolution.apply_gpu_folded(blocked_view, scale_in_weights ? nullptr : &scale_view, shift_view,
                                              true, output_view);
                 ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
-                const vector<float> observed = download(output, output_size, type);
-                double worst = 0.0;
-                for (size_t i = 0; i < output_size; ++i)
-                {
-                    ASSERT_TRUE(isfinite(observed[i])) << name << " left element " << i << " unwritten";
-                    worst = max(worst, abs(double(observed[i]) - reference[i]));
-                }
-                EXPECT_LT(worst / largest, type == Type::BF16 ? 3.0e-2 : 5.0e-3)
+                EXPECT_LT(relative_error(output.download(), reference), type == Type::BF16 ? 3.0e-2 : 5.0e-3)
                     << name << (type == Type::BF16 ? ", bf16" : ", fp32")
                     << (scale_in_weights ? ", scale in the weights" : "");
             }
@@ -3153,19 +2989,11 @@ TEST_F(GpuComparison, SpaceToDepthConvolutionMatchesReference)
             for (size_t i = 0; i < input_size; ++i)
                 raw[i] = means[i % size_t(c.channels)] + deviations[i % size_t(c.channels)] * input[i];
 
-            Buffer device_raw, device_means, device_deviations, device_minimums, device_maximums, device_scalers;
-            upload(raw, Type::FP32, device_raw);
-            upload(means, Type::FP32, device_means);
-            upload(deviations, Type::FP32, device_deviations);
-            upload(minimums, Type::FP32, device_minimums);
-            upload(maximums, Type::FP32, device_maximums);
-            upload(scalers, Type::FP32, device_scalers);
-
-            Buffer scaled, via_copy, direct;
-            scaled.resize_bytes(Index(input_size) * type_bytes(type), Device::CUDA);
-            via_copy.resize_bytes(Index(blocked_size) * type_bytes(type), Device::CUDA);
-            direct.resize_bytes(Index(blocked_size) * type_bytes(type), Device::CUDA);
-            ASSERT_EQ(cudaMemset(direct.data(), 0xff, blocked_size * type_bytes(type)), cudaSuccess);
+            const DeviceBlock device_raw(raw), device_means(means), device_deviations(deviations),
+                              device_minimums(minimums), device_maximums(maximums), device_scalers(scalers);
+            const DeviceBlock scaled(Index(input_size), type, unwritten),
+                              via_copy(Index(blocked_size), type, unwritten),
+                              direct(Index(blocked_size), type, unwritten);
 
             const FeatureScalers feature_scalers{
                 .minimums = device_minimums.as<float>(), .maximums = device_maximums.as<float>(),
@@ -3184,8 +3012,7 @@ TEST_F(GpuComparison, SpaceToDepthConvolutionMatchesReference)
                                                     device_raw.as<float>(), feature_scalers, direct.as<T>());
             });
             ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-            EXPECT_EQ(download(via_copy, blocked_size, type), download(direct, blocked_size, type))
-                << name << (type == Type::BF16 ? ", bf16" : ", fp32");
+            EXPECT_EQ(via_copy.download(), direct.download()) << name << (type == Type::BF16 ? ", bf16" : ", fp32");
         }
     }
 }
@@ -3231,7 +3058,6 @@ static float transformer_forward_difference(Index batch_size, Type gpu_type)
     gpu_network.set_parameters(parameters);
     const Tensor3 gpu_outputs = gpu_network.calculate_outputs(decoder_inputs, encoder_inputs);
 
-    Configuration::instance().set(Device::CPU, Type::FP32);
     if (cpu_outputs.size() != gpu_outputs.size()) return numeric_limits<float>::infinity();
     const VectorR cpu_flat = Map<const VectorR>(cpu_outputs.data(), cpu_outputs.size());
     const VectorR gpu_flat = Map<const VectorR>(gpu_outputs.data(), gpu_outputs.size());
@@ -3264,7 +3090,6 @@ TEST_F(GpuComparison, WideEmbeddingForwardMatchesCpu)
         auto embedding = make_unique<Embedding>(Shape{vocabulary, sequence}, width, "embedding");
         embedding->set_scale_embedding(true);
         embedding->set_add_positional_encoding(true);
-        embedding->set_export_valid_lengths(true);
         network->add_layer(std::move(embedding));
         network->compile();
         return network;
@@ -3353,7 +3178,6 @@ TEST_F(GpuComparison, EmptySequenceAttentionForwardMatchesCpu)
         auto network = make_unique<Network>();
         auto embedding = make_unique<Embedding>(Shape{vocabulary, sequence}, width, "embedding");
         embedding->set_add_positional_encoding(true);
-        embedding->set_export_valid_lengths(true);
         network->add_layer(std::move(embedding));
         network->add_layer(make_unique<Normalization3d>(Shape{sequence, width}, "normalization"));
 
@@ -3412,7 +3236,6 @@ TEST_F(GpuComparison, EmptySampleAttentionGradientMatchesCpu)
         auto network = make_unique<Network>();
         auto embedding = make_unique<Embedding>(Shape{vocabulary, sequence}, width, "embedding");
         embedding->set_add_positional_encoding(true);
-        embedding->set_export_valid_lengths(true);
         network->add_layer(std::move(embedding));
 
         auto attention = make_unique<MultiHeadAttention>(Shape{sequence, width}, heads, "attention");
@@ -3428,7 +3251,6 @@ TEST_F(GpuComparison, EmptySampleAttentionGradientMatchesCpu)
     const auto gradient_of = [&](Network& network)
     {
         Loss loss(&network, &dataset);
-        loss.set_error(Loss::Error::MeanSquaredError);
         return calculate_gradient(loss);
     };
 
@@ -3443,7 +3265,7 @@ TEST_F(GpuComparison, EmptySampleAttentionGradientMatchesCpu)
     unfused_network->set_parameters(parameters);
     EXPECT_LT(relative_difference(cpu_gradient, gradient_of(*unfused_network)), 1.0e-3f);
 
-    if (!AttentionOperator::sdpa_supported(Type::FP32, Device::CUDA))
+    if (!MultiHeadAttention::sdpa_supported(Type::FP32, Device::CUDA))
         GTEST_SKIP() << "SDPA is not available in this build.";
 
     const auto fused_network = build(true);
@@ -3511,10 +3333,9 @@ static void initialize_transformer_quality_weights(Network& network,
     const Network::HostParametersGuard guard(network);
     for (const char* label : embeddings)
     {
-        auto* lookup = dynamic_cast<EmbeddingLookupOperator*>(
-            network.get_layer(label)->get_operators().front());
-        if (!lookup) throw runtime_error("Transformer quality embedding lookup missing");
-        lookup->set_parameters_random();
+        auto* embedding = dynamic_cast<Embedding*>(network.get_layer(label).get());
+        if (!embedding) throw runtime_error("Transformer quality embedding layer missing");
+        embedding->set_parameters_random();
     }
 }
 
@@ -3537,7 +3358,6 @@ TEST_F(GpuComparison, WideEncoderBlockForwardMatchesCpu)
         auto embedding = make_unique<Embedding>(Shape{vocabulary, sequence}, width, "embedding");
         embedding->set_scale_embedding(true);
         embedding->set_add_positional_encoding(true);
-        embedding->set_export_valid_lengths(true);
         const Index embed_index = network->add_layer(std::move(embedding), {-1});
         if (stage >= 2)
         {
@@ -3629,72 +3449,89 @@ TEST_F(GpuComparison, FullSizePaddedTransformerForwardMatchesCpu)
 
 TEST_F(GpuComparison, SdpaAttentionRefreshesPaddingBetweenBatches)
 {
-    if (!AttentionOperator::sdpa_supported(Type::FP32, Device::CUDA))
+    if (!MultiHeadAttention::sdpa_supported(Type::FP32, Device::CUDA))
         GTEST_SKIP() << "SDPA is not available in this build.";
 
-    Configuration::instance().set(Device::CUDA, Type::FP32);
-    set_seed(7);
-
     const Index batch_size = 2;
+    const Index vocabulary = 32;
     const Index sequence_length = 64;
     const Index embedding_dimension = 64;
     const Index heads_number = 4;
 
-    auto attention = make_unique<MultiHeadAttention>(
-        Shape{sequence_length, embedding_dimension}, heads_number);
-    attention->set_sdpa_min_sequence_length(1);
+    const auto build = [&]
+    {
+        auto network = make_unique<Network>();
+        network->add_layer(make_unique<Embedding>(Shape{vocabulary, sequence_length}, embedding_dimension,
+                                                  "embedding"));
+        auto attention = make_unique<MultiHeadAttention>(
+            Shape{sequence_length, embedding_dimension}, heads_number, "attention");
+        attention->set_dropout_rate(0.0f);
+        attention->set_sdpa_min_sequence_length(1);
+        network->add_layer(std::move(attention));
+        network->compile();
+        return network;
+    };
 
-    Network network;
-    network.add_layer(std::move(attention));
-    network.compile();
-    network.set_parameters_random();
-
-    ASSERT_TRUE(static_cast<MultiHeadAttention*>(network.get_layer(0).get())->should_use_sdpa());
-
+    // Token ids up to each sample's length and the padding id 0 after it, so
+    // that the embedding exports the lengths the attention masks by.
     const auto make_batch = [&](const std::array<Index, 2>& valid_lengths)
     {
-        VectorR data(batch_size * sequence_length * embedding_dimension);
-        data.setRandom();
+        MatrixR ids = MatrixR::Zero(batch_size, sequence_length);
         for (Index sample = 0; sample < batch_size; ++sample)
-            for (Index row = valid_lengths[size_t(sample)]; row < sequence_length; ++row)
-                data.segment((sample * sequence_length + row) * embedding_dimension,
-                             embedding_dimension).setZero();
-        return data;
+            for (Index position = 0; position < valid_lengths[size_t(sample)]; ++position)
+                ids(sample, position) = float(1 + (sample * 7 + position * 13) % (vocabulary - 1));
+        return ids;
     };
 
-    VectorR batch_short = make_batch({24, 40});
-    VectorR batch_long  = make_batch({64, 56});
+    MatrixR batch_short = make_batch({24, 40});
+    MatrixR batch_long  = make_batch({64, 56});
 
-    const auto forward_outputs = [&](ForwardPropagation& forward_propagation, VectorR& batch)
+    Configuration::instance().set(Device::CPU, Type::FP32);
+    set_seed(7);
+    const auto cpu_network = build();
+    cpu_network->set_parameters_random();
+    const MatrixR cpu_short = cpu_network->calculate_outputs(batch_short);
+    const MatrixR cpu_long = cpu_network->calculate_outputs(batch_long);
+
+    Configuration::instance().set(Device::CUDA, Type::FP32);
+    const auto network = build();
+    network->set_parameters(read_host_parameters(*cpu_network));
+
+    ASSERT_TRUE(static_cast<MultiHeadAttention*>(network->get_layer(1).get())->should_use_sdpa());
+
+    const auto forward_outputs = [&](ForwardPropagation& forward_propagation, MatrixR& batch)
     {
-        vector<TensorView> inputs = {
-            TensorView(batch.data(), {batch_size, sequence_length, embedding_dimension})};
-        network.forward_propagate(inputs, forward_propagation, ForwardPropagationMode::Training);
+        vector<TensorView> inputs = {TensorView(batch.data(), {batch_size, sequence_length})};
+        network->forward_propagate(inputs, forward_propagation, ForwardPropagationMode::Training);
 
-        const TensorView outputs = forward_propagation.get_outputs();
-        VectorR host(outputs.size());
-        device::copy_async(host.data(), outputs.get_data(),
-                           outputs.size() * Index(sizeof(float)),
-                           device::CopyKind::DeviceToHost,
-                           device::get_compute_stream());
-        device::synchronize(device::get_compute_stream());
-        return host;
+        const vector<float> host = to_host(forward_propagation.get_outputs());
+        return VectorR(Map<const VectorR>(host.data(), Index(host.size())));
     };
 
-    ForwardPropagation reused_propagation(batch_size, &network);
-    forward_outputs(reused_propagation, batch_short);
+    ForwardPropagation reused_propagation(batch_size, network.get());
+    const VectorR outputs_short = forward_outputs(reused_propagation, batch_short);
     const VectorR outputs_after_reuse = forward_outputs(reused_propagation, batch_long);
 
-    ForwardPropagation fresh_propagation(batch_size, &network);
+    ForwardPropagation fresh_propagation(batch_size, network.get());
     const VectorR outputs_fresh = forward_outputs(fresh_propagation, batch_long);
 
     ASSERT_EQ(outputs_after_reuse.size(), outputs_fresh.size());
     EXPECT_LT(relative_difference(outputs_fresh, outputs_after_reuse), 1.0e-5f);
+
+    // The CPU masks each sample's padded keys, so the GPU matches it only by
+    // reading the lengths of the batch it runs; cuDNN computes an FP32 network
+    // in BF16.
+    const auto flat = [](const MatrixR& outputs)
+    {
+        return VectorR(Map<const VectorR>(outputs.data(), outputs.size()));
+    };
+    EXPECT_LT(relative_difference(flat(cpu_short), outputs_short), 2.0e-2f);
+    EXPECT_LT(relative_difference(flat(cpu_long), outputs_after_reuse), 2.0e-2f);
 }
 
 TEST_F(GpuComparison, SdpaAttentionBackwardGradient)
 {
-    if (!AttentionOperator::sdpa_supported(Type::FP32, Device::CUDA))
+    if (!MultiHeadAttention::sdpa_supported(Type::FP32, Device::CUDA))
         GTEST_SKIP() << "SDPA is not available in this build.";
 
     const Index samples_number = 4;
@@ -3719,7 +3556,6 @@ TEST_F(GpuComparison, SdpaAttentionBackwardGradient)
     const VectorR parameters = read_host_parameters(cpu_network);
 
     Loss cpu_loss(&cpu_network, &dataset);
-    cpu_loss.set_error(Loss::Error::MeanSquaredError);
     const VectorR cpu_gradient = calculate_gradient(cpu_loss);
 
     Configuration::instance().set(Device::CUDA, Type::FP32);
@@ -3734,7 +3570,6 @@ TEST_F(GpuComparison, SdpaAttentionBackwardGradient)
     ASSERT_TRUE(static_cast<MultiHeadAttention*>(gpu_network.get_layer(0).get())->should_use_sdpa());
 
     Loss gpu_loss(&gpu_network, &dataset);
-    gpu_loss.set_error(Loss::Error::MeanSquaredError);
     const VectorR gpu_gradient = calculate_gradient(gpu_loss);
 
     ASSERT_EQ(cpu_gradient.size(), gpu_gradient.size());
@@ -3743,7 +3578,7 @@ TEST_F(GpuComparison, SdpaAttentionBackwardGradient)
 
 TEST_F(GpuComparison, SdpaDropoutBackwardUsesForwardState)
 {
-    if (!AttentionOperator::sdpa_supported(Type::FP32, Device::CUDA))
+    if (!MultiHeadAttention::sdpa_supported(Type::FP32, Device::CUDA))
         GTEST_SKIP() << "SDPA is not available in this build.";
 
     constexpr Index samples_number = 4;
@@ -3774,11 +3609,20 @@ TEST_F(GpuComparison, SdpaDropoutBackwardUsesForwardState)
                     ->should_use_sdpa());
 
     Loss loss(&network, &dataset);
-    loss.set_error(Loss::Error::MeanSquaredError);
+    const opennn_test::ScopedProfiler profiling;
+    const long forward_builds = profiler::stats().call_count("cudnn:build sdpa fwd");
+    const long backward_builds = profiler::stats().call_count("cudnn:build sdpa bwd");
 
-    const VectorR gradient = calculate_gradient(loss);
-    EXPECT_TRUE(gradient.allFinite());
-    EXPECT_GT(gradient.squaredNorm(), 0.0f);
+    // Dropout changes its mask each step while reusing both cuDNN plans.
+    for (int step = 0; step < 2; ++step)
+    {
+        const VectorR gradient = calculate_gradient(loss);
+        EXPECT_TRUE(gradient.allFinite());
+        EXPECT_GT(gradient.squaredNorm(), 0.0f);
+    }
+
+    EXPECT_EQ(profiler::stats().call_count("cudnn:build sdpa fwd"), forward_builds + 1);
+    EXPECT_EQ(profiler::stats().call_count("cudnn:build sdpa bwd"), backward_builds + 1);
 }
 
 // The padding an activation scan cannot see. An Embedding zeroes the row of a
@@ -3793,7 +3637,7 @@ TEST_F(GpuComparison, SdpaDropoutBackwardUsesForwardState)
 // graph masks with the same two tensors the forward filled.
 TEST_F(GpuComparison, SdpaAttentionMatchesUnfusedOnExportedValidLengths)
 {
-    if (!AttentionOperator::sdpa_supported(Type::FP32, Device::CUDA))
+    if (!MultiHeadAttention::sdpa_supported(Type::FP32, Device::CUDA))
         GTEST_SKIP() << "SDPA is not available in this build.";
 
     const Index samples_number = 4;
@@ -3829,7 +3673,6 @@ TEST_F(GpuComparison, SdpaAttentionMatchesUnfusedOnExportedValidLengths)
         auto embedding = make_unique<Embedding>(Shape{vocabulary_size, sequence_length},
                                                 embedding_dimension, "embedding");
         embedding->set_add_positional_encoding(true);
-        embedding->set_export_valid_lengths(true);
         network->add_layer(std::move(embedding), {-1});
 
         network->add_layer(make_unique<Normalization3d>(
@@ -3850,7 +3693,6 @@ TEST_F(GpuComparison, SdpaAttentionMatchesUnfusedOnExportedValidLengths)
     const auto gradient_of = [&](Network& network)
     {
         Loss loss(&network, &dataset);
-        loss.set_error(Loss::Error::MeanSquaredError);
         return calculate_gradient(loss);
     };
 
@@ -3908,7 +3750,7 @@ TEST_F(GpuComparison, SdpaAttentionMatchesUnfusedOnExportedValidLengths)
 // because zeroing it is exactly the thing this network no longer asks for.
 TEST_F(GpuComparison, SdpaMatchesUnfusedThroughAveragePoolingOnPaddedBatches)
 {
-    if (!AttentionOperator::sdpa_supported(Type::FP32, Device::CUDA))
+    if (!MultiHeadAttention::sdpa_supported(Type::FP32, Device::CUDA))
         GTEST_SKIP() << "SDPA is not available in this build.";
 
     const Index samples_number = 4;
@@ -3941,7 +3783,6 @@ TEST_F(GpuComparison, SdpaMatchesUnfusedThroughAveragePoolingOnPaddedBatches)
         auto embedding = make_unique<Embedding>(Shape{vocabulary_size, sequence_length},
                                                 embedding_dimension, "embedding");
         embedding->set_add_positional_encoding(true);
-        embedding->set_export_valid_lengths(true);
         network->add_layer(std::move(embedding), {-1});
 
         auto attention = make_unique<MultiHeadAttention>(
@@ -3962,7 +3803,6 @@ TEST_F(GpuComparison, SdpaMatchesUnfusedThroughAveragePoolingOnPaddedBatches)
     const auto gradient_of = [&](Network& network)
     {
         Loss loss(&network, &dataset);
-        loss.set_error(Loss::Error::MeanSquaredError);
         return calculate_gradient(loss);
     };
 

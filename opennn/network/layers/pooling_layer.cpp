@@ -2,193 +2,186 @@
 // Copyright (C) 2026 Artificial Intelligence Techniques, S.L. and Roberto López González
 
 #include "opennn/network/layers/pooling_layer.h"
-#ifdef OPENNN_HAS_CUDA
-#include "opennn/core/cuda/kernel_pooling.cuh"
-#endif
+#include "opennn/network/layers/kernel_pooling.cuh"
 #include "opennn/network/layers/layer_registry.h"
 #include "opennn/core/enum_map.h"
-
-#include "opennn/core/tensor_operations.h"
 #include "opennn/core/device_backend.h"
-#include "opennn/network/forward_propagation.h"
-#include "opennn/network/back_propagation.h"
 
 namespace opennn
 {
 
 namespace {
 
-struct PoolWindow
+// One pass over a batch of NHWC images.
+struct PoolGeometry
 {
-    Index batch, channel, out_row, out_col;
-    Index in_row_start, pr_start, pr_end;
-    Index in_col_start, pc_start, pc_end;
+    Index batch, height, width, channels;
+    Index out_height, out_width;
+    Index pool_height, pool_width;
+    Index row_stride, column_stride;
+    Index padding_height, padding_width;
 };
 
-template<typename Visit>
-void for_each_pool_window(Index batch_size, Index input_channels,
-                          Index input_height, Index input_width,
-                          Index output_height, Index output_width,
-                          Index pool_height, Index pool_width,
-                          Index row_stride, Index column_stride,
-                          Index padding_height, Index padding_width,
-                          Visit&& visit)
+// The window of one output pixel: it starts at input row top and column left,
+// and its rows [row_begin, row_end) and columns [column_begin, column_end)
+// fall inside the image; the rest of it is padding.
+struct PoolWindow
 {
-    const Index slices_count = batch_size * input_channels;
+    Index top, row_begin, row_end;
+    Index left, column_begin, column_end;
+};
+
+// Visits the windows of one output row from left to right.
+template<typename Visit>
+void for_each_pool_window(const PoolGeometry& g, Index out_row, Visit&& visit)
+{
+    const Index top = out_row * g.row_stride - g.padding_height;
+    const Index row_begin = max(Index(0), -top);
+    const Index row_end = min(g.pool_height, g.height - top);
+
+    for (Index out_column = 0; out_column < g.out_width; ++out_column)
+    {
+        const Index left = out_column * g.column_stride - g.padding_width;
+        visit(out_column, PoolWindow{top, row_begin, row_end,
+                                     left, max(Index(0), -left), min(g.pool_width, g.width - left)});
+    }
+}
+
+}
+
+static PoolGeometry pool_geometry(const Pooling& layer, const TensorView& images)
+{
+    const Shape image_shape = layer.get_input_shape();
+    return {images.size() / image_shape.size(), image_shape[0], image_shape[1], image_shape[2],
+            layer.get_output_height(), layer.get_output_width(),
+            layer.get_pool_height(), layer.get_pool_width(),
+            layer.get_row_stride(), layer.get_column_stride(),
+            layer.get_padding_height(), layer.get_padding_width()};
+}
+
+// Parallel over the output rows of every image, with the channels, contiguous
+// in NHWC, as the vectorized inner loop. Each channel visits its window in row
+// order, so a tie keeps the first maximum and a sum adds in the same order.
+// NaN never compares greater, so a max skips it.
+static void pooling_2d_forward(const PoolGeometry& g, const float* input, float* output,
+                               float* maximal_indices, bool max_pooling)
+{
+    const Index channels = g.channels;
+    const float inverse_pool_size = 1.0f / float(g.pool_height * g.pool_width);
 
     #pragma omp parallel for schedule(static)
-    for (Index slice = 0; slice < slices_count; ++slice)
+    for (Index row = 0; row < g.batch * g.out_height; ++row)
     {
-        const Index b = slice / input_channels;
-        const Index c = slice % input_channels;
-        for (Index out_row = 0; out_row < output_height; ++out_row)
+        const float* image = input + (row / g.out_height) * g.height * g.width * channels;
+
+        for_each_pool_window(g, row % g.out_height, [&](Index out_column, const PoolWindow& w)
         {
-            const Index in_row_start = out_row * row_stride - padding_height;
-            const Index pr_start = max(Index(0), -in_row_start);
-            const Index pr_end = min(pool_height, input_height - in_row_start);
+            const Index offset = (row * g.out_width + out_column) * channels;
+            float* pooled = output + offset;
+            float* argmax = max_pooling && maximal_indices ? maximal_indices + offset : nullptr;
 
-            for (Index out_col = 0; out_col < output_width; ++out_col)
-            {
-                const Index in_col_start = out_col * column_stride - padding_width;
-                const Index pc_start = max(Index(0), -in_col_start);
-                const Index pc_end = min(pool_width, input_width - in_col_start);
+            fill_n(pooled, channels, max_pooling ? NEG_INFINITY : 0.0f);
+            if (argmax) fill_n(argmax, channels, 0.0f);
 
-                visit(PoolWindow{b, c, out_row, out_col,
-                                 in_row_start, pr_start, pr_end,
-                                 in_col_start, pc_start, pc_end});
-            }
+            for (Index i = w.row_begin; i < w.row_end; ++i)
+                for (Index j = w.column_begin; j < w.column_end; ++j)
+                {
+                    const float* pixel = image + ((w.top + i) * g.width + w.left + j) * channels;
+
+                    if (!max_pooling)
+                    {
+                        for (Index c = 0; c < channels; ++c) pooled[c] += pixel[c];
+                        continue;
+                    }
+
+                    const float position = float(i * g.pool_width + j);
+                    if (argmax)
+                        for (Index c = 0; c < channels; ++c)
+                            argmax[c] = pixel[c] > pooled[c] ? position : argmax[c];
+                    for (Index c = 0; c < channels; ++c)
+                        pooled[c] = pixel[c] > pooled[c] ? pixel[c] : pooled[c];
+                }
+
+            if (!max_pooling)
+                for (Index c = 0; c < channels; ++c) pooled[c] *= inverse_pool_size;
+        });
+    }
+}
+
+// Parallel over the images: windows overlap within an image and never across
+// images, so each thread clears its own image's delta and accumulates into it
+// in the window order of the forward pass.
+static void pooling_2d_backward(const PoolGeometry& g, const float* output_delta,
+                                const float* maximal_indices, float* input_delta, bool max_pooling)
+{
+    const Index channels = g.channels;
+    const Index image_size = g.height * g.width * channels;
+    const float inverse_pool_size = 1.0f / float(g.pool_height * g.pool_width);
+
+    #pragma omp parallel
+    {
+        // An average window adds the same scaled delta to each of its pixels:
+        // scaled once per window, every pixel adds that rounded product rather
+        // than a fused multiply-add of its own.
+        vector<float> scaled_delta_storage(max_pooling ? 0 : size_t(channels));
+        float* const scaled_delta = scaled_delta_storage.data();
+
+        #pragma omp for schedule(static)
+        for (Index b = 0; b < g.batch; ++b)
+        {
+            float* image_delta = input_delta + b * image_size;
+            fill_n(image_delta, image_size, 0.0f);
+
+            for (Index out_row = 0; out_row < g.out_height; ++out_row)
+                for_each_pool_window(g, out_row, [&](Index out_column, const PoolWindow& w)
+                {
+                    const Index offset = ((b * g.out_height + out_row) * g.out_width + out_column) * channels;
+                    const float* delta = output_delta + offset;
+
+                    if (max_pooling)
+                    {
+                        const float* argmax = maximal_indices + offset;
+                        for (Index c = 0; c < channels; ++c)
+                        {
+                            const Index position = Index(argmax[c]);
+                            const Index in_row = w.top + position / g.pool_width;
+                            const Index in_column = w.left + position % g.pool_width;
+                            if (in_row < 0 || in_row >= g.height || in_column < 0 || in_column >= g.width) continue;
+                            image_delta[(in_row * g.width + in_column) * channels + c] += delta[c];
+                        }
+                        return;
+                    }
+
+                    for (Index c = 0; c < channels; ++c) scaled_delta[c] = delta[c] * inverse_pool_size;
+
+                    for (Index i = w.row_begin; i < w.row_end; ++i)
+                        for (Index j = w.column_begin; j < w.column_end; ++j)
+                        {
+                            float* pixel_delta = image_delta + ((w.top + i) * g.width + w.left + j) * channels;
+                            for (Index c = 0; c < channels; ++c) pixel_delta[c] += scaled_delta[c];
+                        }
+                });
         }
     }
 }
 
-template<typename Visit>
-void for_each_pool_element(const PoolWindow& window, Visit&& visit)
+static PoolingMethod spatial_pooling_method(PoolingMethod method)
 {
-    for (Index pool_row = window.pr_start; pool_row < window.pr_end; ++pool_row)
-        for (Index pool_column = window.pc_start; pool_column < window.pc_end; ++pool_column)
-            visit(pool_row, pool_column);
+    // Spatial pooling treats FirstToken as average in existing models.
+    return method == PoolingMethod::MaxPooling ? PoolingMethod::MaxPooling : PoolingMethod::AveragePooling;
 }
 
-}
-
-void pooling_2d_forward(const TensorView& input, TensorView& output, TensorView& maximal_indices,
-                        Index input_height, Index input_width, Index input_channels,
-                        Index pool_height, Index pool_width,
-                        Index row_stride, Index column_stride,
-                        Index padding_height, Index padding_width,
-                        bool max_pooling)
-{
-    const TensorMap4 inputs = input.as_tensor<4>();
-    TensorMap4 outputs      = output.as_tensor<4>();
-
-    const Index batch_size    = inputs.dimension(0);
-    const Index output_height = outputs.dimension(1);
-    const Index output_width  = outputs.dimension(2);
-
-    const bool write_indices = max_pooling && !maximal_indices.empty();
-    TensorMap4 indices_map = write_indices
-                           ? maximal_indices.as_tensor<4>()
-                           : TensorMap4(nullptr, 0, 0, 0, 0);
-
-    const auto max_pool_window = [&](const PoolWindow& window) {
-        float best = NEG_INFINITY;
-        Index argmax = 0;
-
-        for_each_pool_element(window, [&](Index pool_row, Index pool_column) {
-            const float value = inputs(window.batch, window.in_row_start + pool_row,
-                                       window.in_col_start + pool_column, window.channel);
-            if (value > best)
-            {
-                best = value;
-                argmax = pool_row * pool_width + pool_column;
-            }
-        });
-
-        outputs(window.batch, window.out_row, window.out_col, window.channel) = best;
-        if (write_indices)
-            indices_map(window.batch, window.out_row, window.out_col, window.channel) = argmax;
-    };
-
-    const float inv_pool_size = 1.0f / (pool_height * pool_width);
-    const auto average_pool_window = [&](const PoolWindow& window) {
-        float sum = 0;
-        for_each_pool_element(window, [&](Index pool_row, Index pool_column) {
-            sum += inputs(window.batch, window.in_row_start + pool_row,
-                          window.in_col_start + pool_column, window.channel);
-        });
-        outputs(window.batch, window.out_row, window.out_col, window.channel) = sum * inv_pool_size;
-    };
-
-    if (max_pooling)
-        for_each_pool_window(batch_size, input_channels, input_height, input_width,
-                             output_height, output_width, pool_height, pool_width,
-                             row_stride, column_stride, padding_height, padding_width,
-                             max_pool_window);
-    else
-        for_each_pool_window(batch_size, input_channels, input_height, input_width,
-                             output_height, output_width, pool_height, pool_width,
-                             row_stride, column_stride, padding_height, padding_width,
-                             average_pool_window);
-}
-
-void pooling_2d_backward(const TensorView& output_delta, const TensorView& maximal_indices,
-                         TensorView& input_delta,
-                         Index input_height, Index input_width, Index input_channels,
-                         Index pool_height, Index pool_width,
-                         Index row_stride, Index column_stride,
-                         Index padding_height, Index padding_width,
-                         bool max_pooling)
-{
-    const TensorMap4 output_deltas = output_delta.as_tensor<4>();
-    TensorMap4       input_deltas  = input_delta.as_tensor<4>().setZero();
-
-    const Index batch_size    = output_deltas.dimension(0);
-    const Index output_height = output_deltas.dimension(1);
-    const Index output_width  = output_deltas.dimension(2);
-
-    if (max_pooling)
-    {
-        const TensorMap4 max_indices = maximal_indices.as_tensor<4>();
-        for_each_pool_window(batch_size, input_channels, input_height, input_width,
-                             output_height, output_width, pool_height, pool_width,
-                             row_stride, column_stride, padding_height, padding_width,
-            [&](const PoolWindow& window) {
-                const Index argmax = static_cast<Index>(max_indices(
-                    window.batch, window.out_row, window.out_col, window.channel));
-                const Index in_row = window.in_row_start + argmax / pool_width;
-                const Index in_col = window.in_col_start + argmax % pool_width;
-
-                if (in_row < 0 || in_row >= input_height || in_col < 0 || in_col >= input_width)
-                    return;
-
-                input_deltas(window.batch, in_row, in_col, window.channel)
-                    += output_deltas(window.batch, window.out_row, window.out_col, window.channel);
-            });
-        return;
-    }
-
-    const float inv_pool_size = 1.0f / (pool_height * pool_width);
-    for_each_pool_window(batch_size, input_channels, input_height, input_width,
-                         output_height, output_width, pool_height, pool_width,
-                         row_stride, column_stride, padding_height, padding_width,
-        [&](const PoolWindow& window) {
-            const float avg_delta = output_deltas(window.batch, window.out_row, window.out_col, window.channel) * inv_pool_size;
-            for_each_pool_element(window, [&](Index pool_row, Index pool_column) {
-                input_deltas(window.batch, window.in_row_start + pool_row,
-                             window.in_col_start + pool_column, window.channel) += avg_delta;
-            });
-        });
-}
-
-void PoolOperator::refresh_descriptor()
+void Pooling::refresh_descriptor()
 {
 #ifdef OPENNN_HAS_CUDA
+    // NaN is dropped, as the CPU path and the own kernel drop it, so the max
+    // of a window does not depend on which of them runs.
     CudnnDescriptor<cudnnPoolingDescriptor_t> descriptor;
     CHECK_CUDNN(descriptor.create());
     CHECK_CUDNN(cudnnSetPooling2dDescriptor(
         descriptor,
-        method == Max ? CUDNN_POOLING_MAX : CUDNN_POOLING_AVERAGE_COUNT_INCLUDE_PADDING,
-        CUDNN_PROPAGATE_NAN,
+        method == PoolingMethod::MaxPooling ? CUDNN_POOLING_MAX : CUDNN_POOLING_AVERAGE_COUNT_INCLUDE_PADDING,
+        CUDNN_NOT_PROPAGATE_NAN,
         to_int(pool_height), to_int(pool_width),
         to_int(padding_height), to_int(padding_width),
         to_int(row_stride), to_int(column_stride)));
@@ -196,42 +189,31 @@ void PoolOperator::refresh_descriptor()
 #endif
 }
 
-Index PoolOperator::get_output_height() const noexcept
+Index Pooling::get_output_height() const noexcept
 {
-    return (input_height - pool_height + 2 * padding_height) / row_stride + 1;
+    return (input_shape[0] - pool_height + 2 * padding_height) / row_stride + 1;
 }
 
-Index PoolOperator::get_output_width() const noexcept
+Index Pooling::get_output_width() const noexcept
 {
-    return (input_width - pool_width + 2 * padding_width) / column_stride + 1;
+    return (input_shape[1] - pool_width + 2 * padding_width) / column_stride + 1;
 }
 
 #ifdef OPENNN_HAS_CUDA
 
-cudnnPoolingDescriptor_t PoolOperator::get_pooling_descriptor() const
+static MaxPoolGeometry max_pool_geometry(const PoolGeometry& g)
 {
-    throw_if(!pooling_descriptor,
-             "PoolOperator: pooling descriptor requested before the pool was configured.");
-    return pooling_descriptor;
+    return {g.batch, to_int(g.height), to_int(g.width), to_int(g.channels),
+            to_int(g.out_height), to_int(g.out_width),
+            to_int(g.pool_height), to_int(g.pool_width),
+            to_int(g.row_stride), to_int(g.column_stride),
+            to_int(g.padding_height), to_int(g.padding_width)};
 }
 
-#endif
-
-#ifdef OPENNN_HAS_CUDA
-
-MaxPoolGeometry PoolOperator::max_pool_geometry(const TensorView& input) const noexcept
+static bool own_max_pooling(const Pooling& layer, const TensorView& input, const TensorView& mask)
 {
-    return {input.size() / (input_height * input_width * input_channels),
-            to_int(input_height), to_int(input_width), to_int(input_channels),
-            to_int(get_output_height()), to_int(get_output_width()),
-            to_int(pool_height), to_int(pool_width),
-            to_int(row_stride), to_int(column_stride),
-            to_int(padding_height), to_int(padding_width)};
-}
-
-bool PoolOperator::own_max_pooling(const TensorView& input, const TensorView& mask) const noexcept
-{
-    if (method != Max || pool_height * pool_width > 255) return false;
+    if (layer.get_pooling_method() != PoolingMethod::MaxPooling
+        || layer.get_pool_height() * layer.get_pool_width() > MAX_POOLING_MASK_WINDOW) return false;
     if (!input.is_fp32() && !input.is_bf16()) return false;
     switch (device::rung<device::MaxPoolingRung>())
     {
@@ -244,74 +226,69 @@ bool PoolOperator::own_max_pooling(const TensorView& input, const TensorView& ma
 
 #endif
 
-void PoolOperator::forward_propagate(ForwardPropagation& forward_propagation, size_t layer, ForwardPropagationMode)
+void Pooling::forward_propagate(ForwardPropagation& fp, size_t layer, ForwardPropagationMode)
 {
-    auto& forward_slots = forward_propagation.slots[layer];
-    const TensorView& input = get_input(forward_propagation, layer);
-    TensorView& output      = get_output(forward_propagation, layer);
+    if (is_passthrough()) return;
 
-    TensorView empty_indices;
-    TensorView& indices = slot_or(forward_slots, output_slots, 1, empty_indices);
+    const TensorView& input = fp.inputs[layer][Input];
+    TensorView& output = fp.slots[layer][Output];
+    TensorView& indices = fp.slots[layer][MaximalIndices];
 
 #ifdef OPENNN_HAS_CUDA
     if (input.is_cuda())
     {
-        if (own_max_pooling(input, indices))
+        if (own_max_pooling(*this, input, indices))
         {
             input.dispatch([&]<typename T>()
             {
                 max_pooling_forward_cuda<T>(input.as<T>(), output.as<T>(),
                                             indices.empty() ? nullptr : indices.as<uint8_t>(),
-                                            max_pool_geometry(input));
+                                            max_pool_geometry(pool_geometry(*this, input)));
             });
             return;
         }
 
         CHECK_CUDNN(cudnnPoolingForward(device::get_cudnn_handle(),
-            get_pooling_descriptor(),
+            pooling_descriptor,
             &one,  input.get_descriptor(),  input.get_data(),
             &zero, output.get_descriptor(), output.get_data()));
         return;
     }
 #endif
 
-    pooling_2d_forward(input, output, indices,
-                       input_height, input_width, input_channels,
-                       pool_height, pool_width,
-                       row_stride, column_stride,
-                       padding_height, padding_width,
-                       method == Max);
+    pooling_2d_forward(pool_geometry(*this, input), input.as<float>(), output.as<float>(),
+                       indices.empty() ? nullptr : indices.as<float>(),
+                       method == PoolingMethod::MaxPooling);
 }
 
-void PoolOperator::back_propagate(ForwardPropagation& forward_propagation, BackPropagation& back_propagation, size_t layer) const
+void Pooling::back_propagate(ForwardPropagation& fp, BackPropagation& bp, size_t layer) const
 {
-    auto& forward_slots = forward_propagation.slots[layer];
+    if (is_passthrough()) return;
 
-    const TensorView& output_delta = get_output_delta(back_propagation, layer);
-    TensorView& input_delta        = get_input_delta(back_propagation, layer);
+    TensorView& input_delta = bp.slots[layer][InputDelta];
     if (input_delta.empty()) return;
 
-    TensorView empty_indices;
-    const TensorView& indices = slot_or(forward_slots, output_slots, 1, empty_indices);
+    const TensorView& output_delta = bp.output_deltas[layer];
+    const TensorView& indices = fp.slots[layer][MaximalIndices];
 
 #ifdef OPENNN_HAS_CUDA
     if (output_delta.is_cuda())
     {
-        const TensorView& input  = get_input(forward_propagation, layer);
-        const TensorView& output = get_output(forward_propagation, layer);
+        const TensorView& input  = fp.inputs[layer][Input];
+        const TensorView& output = fp.slots[layer][Output];
 
-        if (own_max_pooling(input, indices) && !indices.empty())
+        if (own_max_pooling(*this, input, indices))
         {
             output_delta.dispatch([&]<typename T>()
             {
                 max_pooling_backward_cuda<T>(output_delta.as<T>(), indices.as<uint8_t>(), input_delta.as<T>(),
-                                             max_pool_geometry(input));
+                                             max_pool_geometry(pool_geometry(*this, input)));
             });
             return;
         }
 
         CHECK_CUDNN(cudnnPoolingBackward(device::get_cudnn_handle(),
-            get_pooling_descriptor(),
+            pooling_descriptor,
             &one,  output.get_descriptor(),       output.get_data(),
                    output_delta.get_descriptor(), output_delta.get_data(),
                    input.get_descriptor(),        input.get_data(),
@@ -320,12 +297,10 @@ void PoolOperator::back_propagate(ForwardPropagation& forward_propagation, BackP
     }
 #endif
 
-    pooling_2d_backward(output_delta, indices, input_delta,
-                        input_height, input_width, input_channels,
-                        pool_height, pool_width,
-                        row_stride, column_stride,
-                        padding_height, padding_width,
-                        method == Max);
+    const bool max_pooling = method == PoolingMethod::MaxPooling;
+    pooling_2d_backward(pool_geometry(*this, input_delta), output_delta.as<float>(),
+                        max_pooling ? indices.as<float>() : nullptr, input_delta.as<float>(),
+                        max_pooling);
 }
 
 static const EnumMap<PoolingMethod>& pooling_method_map()
@@ -399,7 +374,6 @@ Pooling::Pooling(const Shape& new_input_shape,
                  const string& new_name)
     : Layer(LayerType::Pooling)
 {
-    operators = {&pool};
     set(new_input_shape,
         new_pool_dimensions,
         new_stride_shape,
@@ -410,32 +384,22 @@ Pooling::Pooling(const Shape& new_input_shape,
 
 Shape Pooling::get_output_shape() const
 {
-    throw_if(pool.input_height + 2 * pool.padding_height < pool.pool_height
-             || pool.input_width + 2 * pool.padding_width < pool.pool_width,
+    throw_if(input_shape[0] + 2 * padding_height < pool_height
+             || input_shape[1] + 2 * padding_width < pool_width,
              "Pooling layer '{}': pool size {}x{} does not fit an input of {}x{}.",
-             get_label(), pool.pool_height, pool.pool_width, pool.input_height, pool.input_width);
+             get_label(), pool_height, pool_width, input_shape[0], input_shape[1]);
 
-    return { get_output_height(), get_output_width(), pool.input_channels };
-}
-
-Index Pooling::get_output_height() const
-{
-    return pool.get_output_height();
-}
-
-Index Pooling::get_output_width() const
-{
-    return pool.get_output_width();
+    return { get_output_height(), get_output_width(), input_shape[2] };
 }
 
 bool Pooling::is_passthrough() const noexcept
 {
-    return pool.pool_height == 1
-        && pool.pool_width == 1
-        && pool.row_stride == 1
-        && pool.column_stride == 1
-        && pool.padding_height == 0
-        && pool.padding_width == 0;
+    return pool_height == 1
+        && pool_width == 1
+        && row_stride == 1
+        && column_stride == 1
+        && padding_height == 0
+        && padding_width == 0;
 }
 
 vector<TensorSpec> Pooling::get_forward_specs(Index batch_size) const
@@ -443,15 +407,15 @@ vector<TensorSpec> Pooling::get_forward_specs(Index batch_size) const
     if (is_passthrough())
         return {};
 
-    const Shape out_shape = get_output_shape();
+    const Shape output_shape = Shape{batch_size}.append(get_output_shape());
 
-    const bool max_pooling = pool.method == PoolOperator::Max;
+    const bool max_pooling = method == PoolingMethod::MaxPooling;
     const bool cuda = compute_device == Device::CUDA;
-    const bool argmax_saved = max_pooling && (!cuda || pool.pool_height * pool.pool_width <= 255);
+    const bool argmax_saved = max_pooling && (!cuda || pool_height * pool_width <= MAX_POOLING_MASK_WINDOW);
 
     return {
-        {argmax_saved ? Shape{batch_size}.append(out_shape) : Shape{}, cuda ? Type::INT8 : Type::FP32},
-        {Shape{batch_size}.append(out_shape),                          compute_dtype},
+        {argmax_saved ? output_shape : Shape{}, cuda ? Type::INT8 : Type::FP32, ForwardSlotKind::TrainingOnly},
+        {output_shape, compute_dtype},
     };
 }
 
@@ -461,33 +425,6 @@ vector<TensorSpec> Pooling::get_backward_specs(Index batch_size) const
         return {};
 
     return Layer::get_backward_specs(batch_size);
-}
-
-void Pooling::forward_propagate(ForwardPropagation& forward_propagation,
-                                size_t layer,
-                                ForwardPropagationMode pass)
-{
-    if (is_passthrough())
-        return;
-
-    Layer::forward_propagate(forward_propagation, layer, pass);
-}
-
-void Pooling::back_propagate(ForwardPropagation& forward_propagation,
-                             BackPropagation& back_propagation,
-                             size_t layer) const
-{
-    if (is_passthrough())
-        return;
-
-    Layer::back_propagate(forward_propagation, back_propagation, layer);
-}
-
-void Pooling::update_pool_operator()
-{
-    pool.refresh_descriptor();
-
-    pool.output_slots = {Output, MaximalIndices};
 }
 
 void Pooling::set(const Shape& new_input_shape,
@@ -503,21 +440,21 @@ void Pooling::set(const Shape& new_input_shape,
                                    new_padding_dimensions,
                                    new_label);
 
-    pool.input_height    = new_input_shape[0];
-    pool.input_width     = new_input_shape[1];
-    pool.input_channels  = new_input_shape[2];
+    input_shape = new_input_shape;
 
-    pool.pool_height     = new_pool_dimensions[0];
-    pool.pool_width      = new_pool_dimensions[1];
+    pool_height     = new_pool_dimensions[0];
+    pool_width      = new_pool_dimensions[1];
 
-    pool.row_stride      = new_stride_shape[0];
-    pool.column_stride   = new_stride_shape[1];
+    row_stride      = new_stride_shape[0];
+    column_stride   = new_stride_shape[1];
 
-    pool.padding_height  = new_padding_dimensions[0];
-    pool.padding_width   = new_padding_dimensions[1];
+    padding_height  = new_padding_dimensions[0];
+    padding_width   = new_padding_dimensions[1];
+
+    method = spatial_pooling_method(new_pooling_method);
 
     set_label(new_label);
-    set_pooling_method(new_pooling_method);
+    refresh_descriptor();
 }
 
 void Pooling::apply_input_shape(const Shape& new_input_shape)
@@ -529,20 +466,13 @@ void Pooling::apply_input_shape(const Shape& new_input_shape)
     // over a 1x1 map met the default 2x2 pool here and the model could not be
     // read back. set() and read_JSON_body validate the whole configuration,
     // and a pool left larger than its input is caught at get_output_shape.
-    pool.input_height = new_input_shape[0];
-    pool.input_width = new_input_shape[1];
-    pool.input_channels = new_input_shape[2];
-
-    update_pool_operator();
+    input_shape = new_input_shape;
 }
 
 void Pooling::set_pooling_method(PoolingMethod new_pooling_method)
 {
-    // Spatial pooling treats FirstToken as average in existing models.
-    pool.method = new_pooling_method == PoolingMethod::MaxPooling
-        ? PoolingMethod::MaxPooling : PoolingMethod::AveragePooling;
-
-    update_pool_operator();
+    method = spatial_pooling_method(new_pooling_method);
+    refresh_descriptor();
 }
 
 void Pooling::set_pooling_method(const string& new_pooling_method)

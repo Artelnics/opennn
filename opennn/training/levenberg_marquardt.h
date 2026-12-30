@@ -16,10 +16,6 @@ struct BackPropagationLM
 {
     explicit BackPropagationLM(const Index = 0, Loss* = nullptr);
 
-    float error = 0.0f;
-    float regularization = 0.0f;
-    float loss = 0.0f;
-
     VectorR errors;
     MatrixR squared_errors_jacobian;
 
@@ -51,14 +47,10 @@ public:
 
 private:
 
-   void back_propagate(const Batch&, const ForwardPropagation&, BackPropagationLM&) const;
+   float back_propagate(const Batch&, const ForwardPropagation&, BackPropagationLM&) const;
 
-   void update_full_batch_parameters(const Batch&,
-                                     ForwardPropagation&,
-                                     BackPropagationLM&,
-                                     OptimizerData&);
-
-   void calculate_errors(const Batch&, const ForwardPropagation&, BackPropagationLM&) const;
+   void update_full_batch_parameters(const Batch&, ForwardPropagation&, const BackPropagationLM&,
+                                     OptimizerData&, float current_loss);
 
    void compute_jacobian(const Batch&,
                          const ForwardPropagation&,

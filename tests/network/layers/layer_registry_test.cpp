@@ -95,7 +95,7 @@ unique_ptr<Layer> make_serializable_layer(LayerType type)
         auto layer = make_unique<opennn::Embedding>(Shape{11, 4}, 6, "embedding_roundtrip");
         layer->set_scale_embedding(true);
         layer->set_learned_positional(true);
-        layer->set_export_valid_lengths(true);
+        layer->set_export_valid_lengths(false);
         layer->set_weights_follow_compute_dtype(true);
         layer->set_dropout_rate(0.125f);
         return layer;
@@ -170,7 +170,7 @@ unique_ptr<Layer> make_serializable_layer(LayerType type)
     {
         auto layer = make_unique<opennn::Tokenizer>(
             Shape{4}, "tokenizer_roundtrip", VariableRole::Decoder);
-        layer->set_vocabulary({"<unk>", "alpha", "beta", "gamma"});
+        layer->set_vocabulary({"[PAD]", "[UNK]", "[START]", "[END]", "alpha", "beta", "gamma"});
         return layer;
     }
 
@@ -215,20 +215,21 @@ void expect_nondefault_fields(const LayerType type, const Json& document)
     switch (type)
     {
     case Dense:
-        EXPECT_FALSE(read_json_bool(root, "UseBias"));
+        EXPECT_FALSE(read_json_bool(root, "UseBias", true));   // A missing field reads true.
         EXPECT_TRUE(read_json_bool(root, "TransposedInference"));
         EXPECT_FLOAT_EQ(read_json_float(root, "DropoutRate"), 0.125f);
         break;
 
     case Embedding:
         EXPECT_TRUE(read_json_bool(root, "WeightsFollowComputeDtype"));
+        EXPECT_FALSE(read_json_bool(root, "ExportValidLengths", true));   // A missing field reads true.
         EXPECT_FLOAT_EQ(read_json_float(root, "DropoutRate"), 0.125f);
         break;
 
     case MultiHeadAttention:
         EXPECT_TRUE(read_json_bool(root, "ZeroPaddedQueries"));
         EXPECT_FLOAT_EQ(read_json_float(root, "DropoutRate"), 0.125f);
-        EXPECT_FALSE(read_json_bool(root, "SdpaAuto"));
+        EXPECT_FALSE(read_json_bool(root, "SdpaAuto", true));   // A missing field reads true.
         EXPECT_EQ(read_json_index(root, "SdpaMinSequenceLength"), 37);
         break;
 

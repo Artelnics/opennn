@@ -227,8 +227,8 @@ public:
 
     void set_input_vocabulary(const vector<string>&);
     void set_target_vocabulary(const vector<string>&);
-    const TokenizerOperator* get_input_tokenizer() const;
-    const TokenizerOperator* get_target_tokenizer() const;
+    const TextTokenizer* get_input_tokenizer() const;
+    const TextTokenizer* get_target_tokenizer() const;
     const vector<string>& get_input_vocabulary() const;
     const vector<string>& get_target_vocabulary() const;
 

@@ -24,6 +24,9 @@ public:
 
     void save(const filesystem::path&, ProgrammingLanguage) const;
 
+    // Nine significant digits, which read back as the same float, and the C suffix f.
+    static string c_float_literal(float);
+
 private:
 
     const Network* network = nullptr;
@@ -36,7 +39,6 @@ private:
     string get_expression_csharp() const;
 
     static string c_string_literal(string_view);
-    static string c_float_literal(float);
 
     vector<string> get_flat_input_names() const;
 

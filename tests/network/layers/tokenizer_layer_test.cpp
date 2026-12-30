@@ -8,7 +8,7 @@
 #include "opennn/network/layers/tokenizer_layer.h"
 
 #ifdef OPENNN_HAS_CUDA
-#include "opennn/core/cuda/kernel_attention.cuh"
+#include "opennn/network/kernel_sampling.cuh"
 #include <bit>
 #endif
 
@@ -140,7 +140,7 @@ TEST(SampleToken, CudaCandidatesMatchSortedLogitsAcrossBlocksAndTies)
     constexpr int threads = 256;
     vector<float> logits(vocabulary_size);
     for (int i = 0; i < vocabulary_size; ++i) logits[size_t(i)] = float(i % 97) * 0.125f - 7.0f;
-    logits[0] = 1000.0f; // Padding must never enter the candidates.
+    logits[0] = 1000.0f; // Padding enters the candidates only from first token 0.
     for (int i : {17, 257, 32785, 65537}) logits[size_t(i)] = 20.0f;
 
     vector<vector<int>> sorted_blocks(LOGITS_SAMPLE_BLOCKS);
@@ -172,7 +172,7 @@ TEST(SampleToken, CudaCandidatesMatchSortedLogitsAcrossBlocksAndTies)
             for (const int k : {1, 7, 32})
             {
                 SCOPED_TRACE(k);
-                sample_logits_row_cuda<T>(vocabulary_size, k == 1 ? 0.0f : 1.0f, k, 1.0e-8f,
+                sample_logits_row_cuda<T>(1, vocabulary_size, k == 1 ? 0.0f : 1.0f, k, 1.0e-8f,
                     42, 3, input_device.as<T>(), candidates, id, token);
                 vector<float2> actual(size_t(LOGITS_SAMPLE_BLOCKS * k));
                 int sampled_id = -1;
@@ -192,6 +192,17 @@ TEST(SampleToken, CudaCandidatesMatchSortedLogitsAcrossBlocksAndTies)
                         EXPECT_EQ(std::bit_cast<int>(candidate.y), expected_id);
                         EXPECT_FLOAT_EQ(candidate.x, logits[size_t(expected_id)]);
                     }
+            }
+
+            for (const int k : {1, 7})
+            {
+                SCOPED_TRACE(k);
+                sample_logits_row_cuda<T>(0, vocabulary_size, k == 1 ? 0.0f : 1.0f, k, 1.0e-8f,
+                    42, 3, input_device.as<T>(), candidates, id, token);
+                int sampled_id = -1;
+                device::copy_async(&sampled_id, id, sizeof(int), device::CopyKind::DeviceToHost, stream);
+                device::synchronize(stream);
+                EXPECT_EQ(sampled_id, 0);
             }
         });
     }
@@ -231,25 +242,40 @@ TEST(TokenizerLayer, VocabularyRoundTrip)
     EXPECT_EQ(tokenizer_layer.get_tokenizer()->get_kind(), "WordLevel");
 }
 
-TEST(TokenizerLayer, SetTokenizerRegistersOperator)
+TEST(TokenizerLayer, WordLevelVocabularyMustBeginWithTheReservedTokens)
 {
     Tokenizer tokenizer_layer(Shape{4});
 
-    EXPECT_TRUE(tokenizer_layer.get_operators().empty());
+    // Without the reserved prefix "alpha" would take id 0, the padding id.
+    EXPECT_THROW(tokenizer_layer.set_vocabulary({"alpha", "beta"}), runtime_error);
+    EXPECT_THROW(tokenizer_layer.set_vocabulary({"[PAD]", "[UNK]", "alpha", "beta"}), runtime_error);
 
-    tokenizer_layer.set_tokenizer(make_unique<WordLevelTokenizer>());
-
-    ASSERT_EQ(tokenizer_layer.get_operators().size(), size_t(1));
-    EXPECT_EQ(tokenizer_layer.get_operators()[0], tokenizer_layer.get_tokenizer());
+    auto custom = make_unique<WordLevelTokenizer>(vector<string>{"[PAD]", "[UNK]"});
+    tokenizer_layer.set_tokenizer(std::move(custom));
+    EXPECT_NO_THROW(tokenizer_layer.set_vocabulary({"[PAD]", "[UNK]", "alpha", "beta"}));
+    EXPECT_EQ(tokenizer_layer.get_vocabulary_size(), Index(4));
 }
 
-TEST(TokenizerOperatorTest, BytePairCloneKeepsVocabularyAndMerges)
+TEST(TokenizerLayer, SetTokenizerTransfersOwnership)
+{
+    Tokenizer layer(Shape{4});
+    EXPECT_EQ(layer.get_tokenizer(), nullptr);
+
+    auto tokenizer = make_unique<WordLevelTokenizer>();
+    const auto* expected = tokenizer.get();
+    layer.set_tokenizer(std::move(tokenizer));
+    EXPECT_EQ(layer.get_tokenizer(), expected);
+    layer.set_tokenizer(nullptr);
+    EXPECT_EQ(layer.get_tokenizer(), nullptr);
+}
+
+TEST(TextTokenizerTest, BytePairCloneKeepsVocabularyAndMerges)
 {
     BytePairTokenizer tokenizer;
     tokenizer.set_vocabulary({"[PAD]", "a", "b", "ab"});
     tokenizer.set_merges({"a b"});
 
-    const unique_ptr<TokenizerOperator> cloned = tokenizer.clone();
+    const unique_ptr<TextTokenizer> cloned = tokenizer.clone();
 
     ASSERT_NE(cloned, nullptr);
     EXPECT_EQ(cloned->get_kind(), "BytePair");
@@ -262,13 +288,13 @@ TEST(TokenizerOperatorTest, BytePairCloneKeepsVocabularyAndMerges)
     EXPECT_EQ(cloned->encode("ab"), (vector<Index>{3}));
 }
 
-TEST(TokenizerOperatorTest, FactoryCreatesEachKind)
+TEST(TextTokenizerTest, FactoryCreatesEachKind)
 {
-    EXPECT_EQ(make_tokenizer_operator("WordLevel")->get_kind(), "WordLevel");
-    EXPECT_EQ(make_tokenizer_operator("WordPiece")->get_kind(), "WordPiece");
-    EXPECT_EQ(make_tokenizer_operator("BytePair")->get_kind(), "BytePair");
-    EXPECT_EQ(make_tokenizer_operator("Qwen3")->get_kind(), "Qwen3");
-    EXPECT_THROW(make_tokenizer_operator("Unknown"), runtime_error);
+    EXPECT_EQ(make_text_tokenizer("WordLevel")->get_kind(), "WordLevel");
+    EXPECT_EQ(make_text_tokenizer("WordPiece")->get_kind(), "WordPiece");
+    EXPECT_EQ(make_text_tokenizer("BytePair")->get_kind(), "BytePair");
+    EXPECT_EQ(make_text_tokenizer("Qwen3")->get_kind(), "Qwen3");
+    EXPECT_THROW(make_text_tokenizer("Unknown"), runtime_error);
 }
 
 TEST(TransformerInference, DimensionGettersSurviveTokenizerLayers)
@@ -347,7 +373,7 @@ TEST(TransformerInference, DecoderOnlySessionRequiresGpu)
 {
     TextGenerationNetwork network(6, 10, 8, 2, 16, 1, true);
 
-    network.set_vocabulary({"[PAD]", "[UNK]", "alpha", "beta"});
+    network.set_vocabulary({"[PAD]", "[UNK]", "[START]", "[END]", "alpha", "beta"});
 
     EXPECT_FALSE(network.is_gpu());
 

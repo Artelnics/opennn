@@ -33,8 +33,7 @@ struct ScopedBlas
 // shares, each running its GEMM and then the bias and the ReLU on its own rows
 // (blocked_linear_forward in tensor_operations.cpp), so a share placed at the
 // wrong offset shows up past the first rows: the rows checked are spread over
-// the whole batch, the last one included. Nothing else in the suite selects
-// MKL.
+// the whole batch, the last one included.
 //
 // MKL and Eigen sum in their own order, not the reference's, so this asks for
 // agreement with the definition to a tolerance, not to the bit.
@@ -116,4 +115,35 @@ TEST(LargeBatchDenseForwardTest, MklMatchesTheDefinition)
     const ScopedBlas blas(Blas::Mkl);
 
     expect_large_batch_forward_matches_the_definition();
+}
+
+TEST(LargeBatchDenseBackwardTest, MklHandlesPartialTilesAndAccumulation)
+{
+    if (!blas_mkl_available()) GTEST_SKIP() << "this build has no MKL kernels";
+    const ScopedBlas blas(Blas::Mkl);
+
+    // Both products exceed the parallel threshold and end in partial blocks.
+    constexpr Index rows = 1025, inputs = 257, outputs = 259;
+    MatrixR x(rows, inputs), w(inputs, outputs), dy(rows, outputs);
+    for (MatrixR* matrix : {&x, &w, &dy})
+        for (Index i = 0; i < matrix->size(); ++i)
+            matrix->data()[i] = float(i % 13 - 6);
+
+    MatrixR dw(inputs, outputs), dx = MatrixR::Ones(rows, inputs);
+    const MatrixR expected_dw = x.transpose() * dy;
+    const MatrixR expected_dx = dy * w.transpose();
+    TensorView input_delta(dx.data(), {rows, inputs});
+    for (const bool accumulate : {false, true})
+    {
+        dw.setConstant(numeric_limits<float>::quiet_NaN());
+        linear_backward({dy.data(), {rows, outputs}}, {x.data(), {rows, inputs}},
+                        {w.data(), {inputs, outputs}}, {dw.data(), {inputs, outputs}}, {},
+                        input_delta, accumulate);
+        EXPECT_TRUE(dw == expected_dw);
+        EXPECT_TRUE(dx == (accumulate ? 2.0f : 1.0f) * expected_dx);
+    }
+
+    linear_backward({dy.data(), {rows, outputs}}, {x.data(), {rows, inputs}},
+                    {w.data(), {inputs, outputs}}, {}, {}, input_delta, true);
+    EXPECT_TRUE(dx == 3.0f * expected_dx);
 }

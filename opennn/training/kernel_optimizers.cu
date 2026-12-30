@@ -4,6 +4,27 @@
 #include "opennn/core/cuda/kernel_common.cuh"
 #include "opennn/training/kernel_optimizers.cuh"
 
+using opennn::GradientPadding;
+
+// The joint arena can leave arbitrary values, even NaNs, in alignment gaps.
+// Select zero before any arithmetic. The unpadded kernels omit the checks.
+template<bool padded>
+static __device__ __forceinline__ float gradient_value(float value, Index i, GradientPadding gap)
+{
+    if constexpr (!padded) return value;
+    return (i >= gap.begin && i < gap.end) || (i >= gap.second_begin && i < gap.second_end)
+         ? 0.0f : value;
+}
+
+template<bool padded>
+static __device__ __forceinline__ float4 gradient_vector(float4 value, Index i, GradientPadding gap)
+{
+    return make_float4(gradient_value<padded>(value.x, 4 * i, gap),
+                       gradient_value<padded>(value.y, 4 * i + 1, gap),
+                       gradient_value<padded>(value.z, 4 * i + 2, gap),
+                       gradient_value<padded>(value.w, 4 * i + 3, gap));
+}
+
 __device__ __forceinline__ void store_bf16_mirror4(__nv_bfloat162* __restrict__ mirror2, const Index i, const float4& P)
 {
     if (!mirror2) return;
@@ -41,7 +62,7 @@ __device__ __forceinline__ void adam_update_one(
 // divide by a stale denominator for the rest of the run. v and p stay FP32.
 // Moment is storage only: it is widened on load and rounded on store, so the
 // arithmetic in adam_update_one is the same in both instantiations.
-template<typename Moment>
+template<typename Moment, bool padded>
 __global__ void adam_update_kernel(
     const int n_vec,
     const int n,
@@ -56,11 +77,11 @@ __global__ void adam_update_kernel(
     const float one_minus_beta_2,
     const float lr_scalar,
     const float eps_scalar,
-    const float* __restrict__ effective_lr,
-    const float* __restrict__ effective_eps)
+    const float* __restrict__ device_rates,
+    const GradientPadding padding)
 {
-    const float lr  = effective_lr  ? *effective_lr  : lr_scalar;
-    const float eps = effective_eps ? *effective_eps : eps_scalar;
+    const float lr  = device_rates ? device_rates[0] : lr_scalar;
+    const float eps = device_rates ? device_rates[1] : eps_scalar;
 
     const Index tid = Index(blockIdx.x) * blockDim.x + threadIdx.x;
     const Index stride = Index(blockDim.x) * gridDim.x;
@@ -74,7 +95,7 @@ __global__ void adam_update_kernel(
     {
         float4 P = p4[i];
         float4 V = v4[i];
-        const float4 G = g4[i];
+        const float4 G = gradient_vector<padded>(g4[i], i, padding);
 
         float M[4];
         VecIO<Moment, 4>::load_float(m + i * 4, M);
@@ -96,7 +117,7 @@ __global__ void adam_update_kernel(
     {
         float moment = element_to_float(m[i]);
 
-        adam_update_one(parameters[i], moment, v[i], gradients[i],
+        adam_update_one(parameters[i], moment, v[i], gradient_value<padded>(gradients[i], i, padding),
                         beta_1, one_minus_beta_1, beta_2, one_minus_beta_2,
                         lr, eps);
 
@@ -105,21 +126,12 @@ __global__ void adam_update_kernel(
     }
 }
 
-static void launch_adam_update(cudaStream_t stream,
-                               const Index n,
-                               float* parameters,
-                               void* m,
-                               const bool m_is_bf16,
-                               float* v,
-                               const float* gradients,
-                               __nv_bfloat16* parameters_bf16_mirror,
-                               const float beta_1,
-                               const float beta_2,
-                               const float effective_lr,
-                               const float effective_eps,
-                               const float* effective_lr_device,
-                               const float* effective_eps_device)
+void adam_update_cuda(Index n, float* parameters, void* m, bool m_is_bf16, float* v,
+                      const float* gradients, __nv_bfloat16* parameters_bf16_mirror,
+                      float beta_1, float beta_2, float effective_lr, float effective_eps,
+                      const float* device_rates, GradientPadding padding)
 {
+    const auto stream = opennn::device::get_compute_stream();
     dispatch_float_bf16(m_is_bf16, [&]<typename Moment>()
     {
         // A four-wide moment access is 16 B in FP32 but only 8 B in BF16. Every slot
@@ -130,37 +142,12 @@ static void launch_adam_update(cudaStream_t stream,
                           && is_aligned<int(sizeof(Moment)) * 4>(m)
                           && is_aligned<4>(parameters_bf16_mirror);
 
-        launch_vec_on<4>(stream, n, aligned, adam_update_kernel<Moment>,
+        const auto kernel = padding.end ? adam_update_kernel<Moment, true> : adam_update_kernel<Moment, false>;
+        launch_vec_on<4>(stream, n, aligned, kernel,
                        parameters, static_cast<Moment*>(m), v, gradients, parameters_bf16_mirror,
                        beta_1, 1.0f - beta_1, beta_2, 1.0f - beta_2,
-                       effective_lr, effective_eps,
-                       effective_lr_device, effective_eps_device);
+                       effective_lr, effective_eps, device_rates, padding);
     });
-}
-
-void adam_update_cuda(
-    const Index n,
-    float* parameters,
-    void* m,
-    const bool m_is_bf16,
-    float* v,
-    const float* gradients,
-    const float beta_1,
-    const float beta_2,
-    const float learning_rate,
-    const float epsilon,
-    const float bias_correction_1,
-    const float bias_correction_2,
-    __nv_bfloat16* parameters_bf16_mirror)
-{
-    const float sqrt_bias_correction_2 = sqrtf(bias_correction_2);
-
-    const float effective_lr = learning_rate * sqrt_bias_correction_2 / bias_correction_1;
-    const float effective_eps = epsilon * sqrt_bias_correction_2;
-
-    launch_adam_update(opennn::device::get_compute_stream(), n,
-                       parameters, m, m_is_bf16, v, gradients, parameters_bf16_mirror,
-                       beta_1, beta_2, effective_lr, effective_eps, nullptr, nullptr);
 }
 
 __global__ void adam_prepare_kernel(int* __restrict__ step,
@@ -198,28 +185,6 @@ void adam_prepare_capturable_cuda(
                   effective_lr_device, effective_eps_device);
 }
 
-void adam_update_prepared_cuda(
-    const Index n,
-    float* parameters,
-    void* m,
-    const bool m_is_bf16,
-    float* v,
-    const float* gradients,
-    const float beta_1,
-    const float beta_2,
-    const float* effective_lr_device,
-    const float* effective_eps_device,
-    __nv_bfloat16* parameters_bf16_mirror,
-    cudaStream_t stream)
-{
-    if (n == 0) return;
-    if (stream == nullptr) stream = opennn::device::get_compute_stream();
-
-    launch_adam_update(stream, n,
-                       parameters, m, m_is_bf16, v, gradients, parameters_bf16_mirror,
-                       beta_1, beta_2, 0.0f, 0.0f, effective_lr_device, effective_eps_device);
-}
-
 __device__ __forceinline__ void sgd_update_one(
     float& p,
     float& v,
@@ -234,6 +199,7 @@ __device__ __forceinline__ void sgd_update_one(
     p += nesterov ? fmaf(momentum, v_new, -lr_g) : v_new;
 }
 
+template<bool padded>
 __global__ void sgd_update_kernel(
     const int n_vec,
     const int n,
@@ -244,7 +210,8 @@ __global__ void sgd_update_kernel(
     const float learning_rate_scalar,
     const float* __restrict__ learning_rate_device,
     const float momentum,
-    const bool nesterov)
+    const bool nesterov,
+    const GradientPadding padding)
 {
     const float lr = learning_rate_device ? *learning_rate_device : learning_rate_scalar;
 
@@ -263,7 +230,7 @@ __global__ void sgd_update_kernel(
         {
             float4 P = p4[i];
             float4 V = v4[i];
-            const float4 G = g4[i];
+            const float4 G = gradient_vector<padded>(g4[i], i, padding);
 
             sgd_update_one(P.x, V.x, G.x, lr, momentum, nesterov);
             sgd_update_one(P.y, V.y, G.y, lr, momentum, nesterov);
@@ -279,7 +246,7 @@ __global__ void sgd_update_kernel(
         const int tail_start = n_vec * 4;
         for (Index i = tail_start + tid; i < n; i += stride)
         {
-            sgd_update_one(parameters[i], velocity[i], gradients[i],
+            sgd_update_one(parameters[i], velocity[i], gradient_value<padded>(gradients[i], i, padding),
                            lr, momentum, nesterov);
             store_bf16_mirror(parameters_bf16_mirror, i, parameters[i]);
         }
@@ -289,7 +256,7 @@ __global__ void sgd_update_kernel(
         for (Index i = tid; i < n_vec; i += stride)
         {
             float4 P = p4[i];
-            const float4 G = g4[i];
+            const float4 G = gradient_vector<padded>(g4[i], i, padding);
 
             P.x -= lr * G.x;
             P.y -= lr * G.y;
@@ -304,35 +271,20 @@ __global__ void sgd_update_kernel(
         const int tail_start = n_vec * 4;
         for (Index i = tail_start + tid; i < n; i += stride)
         {
-            parameters[i] -= lr * gradients[i];
+            parameters[i] -= lr * gradient_value<padded>(gradients[i], i, padding);
             store_bf16_mirror(parameters_bf16_mirror, i, parameters[i]);
         }
     }
 }
 
-static bool sgd_vector_aligned(const float* parameters, const float* velocity,
-                               const float* gradients, const __nv_bfloat16* mirror)
+void sgd_update_cuda(Index n, float* parameters, float* velocity, const float* gradients,
+                     __nv_bfloat16* mirror, float learning_rate, const float* device_rate,
+                     float momentum, bool nesterov, GradientPadding padding)
 {
-    return are_aligned<16>(parameters, gradients, velocity) && is_aligned<4>(mirror);
-}
-
-void sgd_update_cuda(
-    const Index n,
-    float* parameters,
-    float* velocity,
-    const float* gradients,
-    const float learning_rate,
-    const float momentum,
-    const bool nesterov,
-    __nv_bfloat16* parameters_bf16_mirror)
-{
-    if (learning_rate == 0.0f) return;
-
-    const bool aligned = sgd_vector_aligned(parameters, velocity, gradients, parameters_bf16_mirror);
-
-    launch_vec_on<4>(opennn::device::get_compute_stream(), n, aligned, sgd_update_kernel,
-                   parameters, velocity, gradients, parameters_bf16_mirror,
-                   learning_rate, static_cast<const float*>(nullptr), momentum, nesterov);
+    const bool aligned = are_aligned<16>(parameters, gradients, velocity) && is_aligned<4>(mirror);
+    const auto kernel = padding.end ? sgd_update_kernel<true> : sgd_update_kernel<false>;
+    launch_vec_on<4>(opennn::device::get_compute_stream(), n, aligned, kernel,
+                     parameters, velocity, gradients, mirror, learning_rate, device_rate, momentum, nesterov, padding);
 }
 
 __global__ void set_scalar_kernel(float* __restrict__ dst, const float value)
@@ -343,26 +295,6 @@ __global__ void set_scalar_kernel(float* __restrict__ dst, const float value)
 void set_scalar_device_cuda(float* dst, const float value, cudaStream_t stream)
 {
     launch_single(stream, set_scalar_kernel, dst, value);
-}
-
-void sgd_update_capturable_cuda(
-    const Index n,
-    float* parameters,
-    float* velocity,
-    const float* gradients,
-    const float* learning_rate_device,
-    const float momentum,
-    const bool nesterov,
-    __nv_bfloat16* parameters_bf16_mirror,
-    cudaStream_t stream)
-{
-    if (stream == nullptr) stream = opennn::device::get_compute_stream();
-
-    const bool aligned = sgd_vector_aligned(parameters, velocity, gradients, parameters_bf16_mirror);
-
-    launch_vec_on<4>(stream, n, aligned, sgd_update_kernel,
-                   parameters, velocity, gradients, parameters_bf16_mirror,
-                   0.0f, learning_rate_device, momentum, nesterov);
 }
 
 __global__ void clip_apply_kernel(const int n,

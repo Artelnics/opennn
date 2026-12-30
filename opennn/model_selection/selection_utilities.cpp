@@ -5,7 +5,6 @@
 
 #include "opennn/core/json.h"
 #include "opennn/dataset/dataset.h"
-#include "opennn/model_selection/cross_validation.h"
 #include "opennn/network/network.h"
 #include "opennn/network/layers/scaling_layer.h"
 #include "opennn/training/training_result.h"
@@ -18,8 +17,8 @@ void validate_selection_training(const Training* training,
                                  const Index folds_number,
                                  const string_view algorithm)
 {
-    throw_if(!training || !training->get_dataset() || !training->get_network(),
-             "{} requires a training configuration with a dataset and network.", algorithm);
+    throw_if(!training || !training->get_dataset() || !training->get_network() || !training->get_optimization_algorithm(),
+             "{} requires a dataset, network and optimizer.", algorithm);
     throw_if(folds_number <= 1 && !training->get_dataset()->has_validation(),
              "{} requires validation samples or cross-validation to rank candidates.", algorithm);
 }
@@ -30,44 +29,26 @@ vector<vector<Index>> selection_folds(Training* training, Index folds_number)
 }
 
 CandidateEvaluation evaluate_candidate(Training* training,
-                                       Network* network,
-                                       const Index folds_number,
                                        const vector<vector<Index>>& fold_partition,
-                                       const Index trials_number,
-                                       [[maybe_unused]] const bool use_validation_history_minimum,
+                                       Index trials_number,
                                        const function<void(Index, float, float, bool)>& on_trial,
                                        const function<void(Index)>& initialize_trial)
 {
+    if (!fold_partition.empty()) return evaluate_folds(training, fold_partition);
+
     CandidateEvaluation evaluation;
-
-    if (folds_number > 1)
-    {
-        const FoldEvaluation fold_evaluation = evaluate_folds(training, fold_partition);
-        return {fold_evaluation.training_error, fold_evaluation.validation_error};
-    }
-
     for (Index trial = 0; trial < trials_number; ++trial)
     {
-        initialize_trial ? initialize_trial(trial) : network->set_parameters_random();
+        initialize_trial ? initialize_trial(trial) : training->get_network()->set_parameters_random();
 
-        const TrainingResult training_results = training->train();
-
-        const float training_error = training_results.get_training_error();
-
-        // Keep the legacy argument for callers, but score the model that train()
-        // actually returned, including its optional best-epoch restoration.
-        const float validation_error = training_results.get_validation_error();
-
+        const TrainingResult result = training->train();
+        const float training_error = result.get_training_error();
+        const float validation_error = result.get_validation_error();
         const bool improved = isfinite(training_error) && isfinite(validation_error)
                            && validation_error < evaluation.validation_error;
 
-        if (improved)
-        {
-            evaluation.training_error = training_error;
-            evaluation.validation_error = validation_error;
-        }
-
-        on_trial(trial, training_error, validation_error, improved);
+        if (improved) evaluation = {training_error, validation_error};
+        if (on_trial) on_trial(trial, training_error, validation_error, improved);
     }
 
     return evaluation;
@@ -75,7 +56,7 @@ CandidateEvaluation evaluate_candidate(Training* training,
 
 ParameterSnapshot capture_parameter_snapshot(Network* network)
 {
-    network->copy_parameters_host();
+    if (network->get_parameters_device() == Device::CUDA) network->copy_parameters_host();
 
     const auto& layers = network->get_layers();
 
@@ -168,26 +149,33 @@ void seed_parameters_from_snapshot(Network* network,
     if (was_on_device) network->copy_parameters_device();
 }
 
-void finalize_selected_model(Training* training,
-                             Network* network,
-                             const VectorR& optimal_parameters,
-                             const Index folds_number,
-                             const bool display,
-                             const char* selected_label)
+void capture_selected_model(const Network& network, VectorR& parameters, VectorR& states)
 {
-    if (optimal_parameters.size() == network->get_parameters_buffer_size())
-        network->set_parameters(optimal_parameters);
-    else if (folds_number > 1)
+    // Training has already returned the model to host memory.
+    parameters = network.get_parameters_map();
+    states = Map<const VectorR>(network.get_states_data(), network.get_states_buffer_size());
+}
+
+void finalize_selected_model(Training* training, const VectorR& parameters, const VectorR& states,
+                             Index refit_epochs, bool display)
+{
+    if (refit_epochs > 0)
     {
         if (display) logging::info() << "Refitting the final model on all development samples.\n";
-        refit_final_model_on_development(training, folds_number);
+        return refit_on_development(training, refit_epochs);
     }
-    else
+
+    Network* network = training->get_network();
+    if (parameters.size() == network->get_parameters_buffer_size())
     {
-        if (display) logging::info() << "Refitting the final model on the selected " << selected_label << ".\n";
-        network->set_parameters_random();
-        training->train();
+        network->set_parameters(parameters);
+        network->set_states(states);
+        return;
     }
+
+    if (display) logging::info() << "Refitting the final model on the selected architecture.\n";
+    network->set_parameters_random();
+    training->train();
 }
 
 float read_json_float_alias(const Json* root, const string_view primary, const string_view legacy)
@@ -200,18 +188,13 @@ long long read_json_index_alias(const Json* root, const string_view primary, con
     return read_json_index(root, root->has(primary) ? primary : legacy);
 }
 
-FeatureScaling capture_input_scaling(Dataset* dataset)
-{
-    return dataset->calculate_used_feature_scaling(VariableRole::Input);
-}
-
 void apply_input_scaling(Network* network, FeatureScaling input_scaling)
 {
     if (auto* endpoint = find_scaling_endpoint(*network, VariableRole::Input))
         apply_input_scaling(*endpoint, std::move(input_scaling));
 }
 
-void apply_input_scaling(FeatureScalingEndpoint& endpoint, FeatureScaling input_scaling)
+void apply_input_scaling(Scaling& endpoint, FeatureScaling input_scaling)
 {
     const FeatureScaling& current = endpoint.get_feature_scaling();
     input_scaling.min_range = current.min_range;

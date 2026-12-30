@@ -14,6 +14,7 @@
 #include "opennn/models/models.h"
 #include "opennn/network/network.h"
 #include "opennn/network/layers/grouped_query_attention_layer.h"
+#include "opennn/network/layers/normalization_layer_3d.h"
 #include "opennn/core/configuration.h"
 #ifdef OPENNN_HAS_CUDA
 #include "opennn/core/device_backend.h"
@@ -23,7 +24,9 @@
 using namespace opennn;
 using namespace opennn_test;
 
-TEST(Qwen3NetworkTest, CompactScratchIsLimitedToBf16CudaInference)
+// Slots 3 and 5 are Value and RotatedKey: a single sequence writes them
+// straight into the KV cache, whatever the mode and the weights.
+TEST(Qwen3NetworkTest, KeyValueStagingSlotsExistOnlyForBatches)
 {
 #ifdef OPENNN_HAS_CUDA
     if (!device::has_cuda_device()) GTEST_SKIP();
@@ -43,15 +46,13 @@ TEST(Qwen3NetworkTest, CompactScratchIsLimitedToBf16CudaInference)
         for (const size_t slot : {size_t(3), size_t(5)})
         {
             EXPECT_EQ(compact.slots[i][slot].size(), 0);
-            EXPECT_GT(training.slots[i][slot].size(), 0);
+            EXPECT_EQ(training.slots[i][slot].size(), 0);
             EXPECT_GT(batched.slots[i][slot].size(), 0);
-            EXPECT_FALSE(attention->is_forward_slot_inference_elidable(slot, Device::CPU, 1));
         }
     }
     EXPECT_TRUE(found);
     GroupedQueryAttention generic({64, 32}, 4, 2, 8);
     EXPECT_FALSE(generic.uses_compact_inference());
-    EXPECT_FALSE(generic.is_forward_slot_inference_elidable(3, Device::CUDA, 1));
     Configuration::instance().set(Device::CUDA, Type::INT8);
     Qwen3 quantized(64, 96, 32, 1, 4, 2, 8, 64);
     ForwardPropagation int8_inference(1, &quantized, ForwardPropagationMode::Inference);
@@ -59,8 +60,8 @@ TEST(Qwen3NetworkTest, CompactScratchIsLimitedToBf16CudaInference)
     for (size_t i = 0; i < quantized.get_layers().size(); ++i)
         if (dynamic_cast<GroupedQueryAttention*>(quantized.get_layers()[i].get()))
         {
-            EXPECT_GT(int8_inference.slots[i][3].size(), 0);
-            EXPECT_GT(int8_inference.slots[i][5].size(), 0);
+            EXPECT_EQ(int8_inference.slots[i][3].size(), 0);
+            EXPECT_EQ(int8_inference.slots[i][5].size(), 0);
         }
     Configuration::instance().set(Device::CUDA, Type::BF16);
 #else
@@ -146,8 +147,8 @@ float multi_turn_max_logit_diff(const Dims& d, bool bf16_upload = false)
 #ifdef OPENNN_HAS_CUDA
     if (bf16_upload)
     {
-        used.upload_parameters_bf16_inference();
-        fresh.upload_parameters_bf16_inference();
+        used.upload_parameters_for_inference();
+        fresh.upload_parameters_for_inference();
     }
 #else
     (void)bf16_upload;
@@ -186,7 +187,7 @@ float compact_last_row_max_diff(const Dims& d, bool bf16_upload)
 {
     unique_ptr<Qwen3> network = make_filled_qwen(d);
 #ifdef OPENNN_HAS_CUDA
-    if (bf16_upload) network->upload_parameters_bf16_inference();
+    if (bf16_upload) network->upload_parameters_for_inference();
 #else
     (void)bf16_upload;
 #endif
@@ -221,8 +222,8 @@ float chunked_prefill_and_decode_max_diff(const Dims& d,
 #ifdef OPENNN_HAS_CUDA
     if (bf16_upload)
     {
-        full_network->upload_parameters_bf16_inference();
-        chunked_network->upload_parameters_bf16_inference();
+        full_network->upload_parameters_for_inference();
+        chunked_network->upload_parameters_for_inference();
     }
 #else
     (void)bf16_upload;
@@ -420,7 +421,7 @@ TEST(Qwen3NetworkTest, DirectLogicalBf16WeightsMatchUploadGpu)
         / "opennn_qwen3_logical_bf16_gpu.bin";
     write_logical_bf16_parameters(uploaded, path);
     direct.load_parameters_bf16_inference_binary(path);
-    uploaded.upload_parameters_bf16_inference();
+    uploaded.upload_parameters_for_inference();
 
     vector<float> uploaded_window(size_t(TINY.seq), 0.0f);
     vector<float> direct_window(size_t(TINY.seq), 0.0f);
@@ -460,12 +461,24 @@ TEST(Qwen3NetworkTest, DecodeGraphSurvivesFiveSuffixPrefillsGpu)
 {
     Configuration::instance().set(Device::CUDA, Type::BF16);
 
-    const Dims d { 64, 50, 32, 2, 4, 2, 8, 64, 4, 0, 0 };
+    // A head size the split decode kernel covers: only that kernel reads the
+    // past length from the device, as a replayed graph needs.
+    const Dims d { 64, 50, 32, 2, 4, 2, 64, 64, 4, 0, 0 };
     Qwen3 network(d.seq, d.vocab, d.hidden, d.layers,
                   d.q_heads, d.kv_heads, d.head_dim, d.intermediate,
                   1000000.0f, 1.0e-6f);
     fill_parameters(network);
-    network.upload_parameters_bf16_inference();
+    // Unit norm gains keep the attention far from uniform, so a replay over a
+    // stale past length moves the logits well beyond the bound below. For
+    // these two layers the initializer sets only the gains.
+    for (const auto& layer : network.get_layers())
+        if (dynamic_cast<const Normalization3d*>(layer.get())
+            || dynamic_cast<const GroupedQueryAttention*>(layer.get()))
+            layer->set_parameters_glorot();
+    network.upload_parameters_for_inference();
+    for (const auto& layer : network.get_layers())
+        if (const auto* attention = dynamic_cast<const GroupedQueryAttention*>(layer.get()))
+            ASSERT_TRUE(attention->decode_reads_device_length());
 
     ForwardPropagation prefill(
         1, &network, ForwardPropagationMode::Inference);
@@ -498,9 +511,9 @@ TEST(Qwen3NetworkTest, DecodeGraphSurvivesFiveSuffixPrefillsGpu)
 
     decode_token(17);
     decode_token(19);
-    ASSERT_TRUE(static_cast<bool>(decode.inference_graph_exec));
+    ASSERT_TRUE(decode.get_cuda_graph());
     ASSERT_FALSE(decode.cuda_graph_workspaces_need_growth());
-    auto* const graph_identity = decode.inference_graph_exec.get();
+    auto* const graph_identity = decode.get_cuda_graph();
 
     const vector<vector<Index>> suffixes = {
         {2, 5},
@@ -536,7 +549,7 @@ TEST(Qwen3NetworkTest, DecodeGraphSurvivesFiveSuffixPrefillsGpu)
             ASSERT_NEAR(graph_logits[i], eager_logits[i], 1.0e-2f)
                 << "turn=" << turn << " logit=" << i;
 
-        EXPECT_EQ(decode.inference_graph_exec.get(), graph_identity);
+        EXPECT_EQ(decode.get_cuda_graph(), graph_identity);
         EXPECT_FALSE(decode.cuda_graph_workspaces_need_growth());
     }
 }

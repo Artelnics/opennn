@@ -105,15 +105,16 @@ struct NeuronsSelectionResult
 
    Index optimal_neurons_number = 1;
 
-   VectorR optimal_parameters;
+   VectorR optimal_parameters, optimal_states;
+   Index refit_epochs = 0;
 
    VectorR training_error_history;
 
    VectorR validation_error_history;
 
-   float optimum_training_error = 10.0f;
+   float optimum_training_error = MAX;
 
-   float optimum_validation_error = 10.0f;
+   float optimum_validation_error = MAX;
 
    optional<GrowingNeurons::StoppingCondition> stopping_condition;
 

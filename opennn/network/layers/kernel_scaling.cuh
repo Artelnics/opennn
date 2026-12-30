@@ -8,9 +8,6 @@
 
 #include "opennn/core/cuda/kernel_prelude.cuh"
 
-template<typename TIn, typename TOut>
-void clamping_cuda(const Index n, const int features, const TIn* input, const float* lower, const float* upper, TOut* output);
-
 // One scaler per feature, on the device: the code in scalers[f] picks the
 // method, the descriptives and the range are its operands, inverse undoes it.
 struct FeatureScalers

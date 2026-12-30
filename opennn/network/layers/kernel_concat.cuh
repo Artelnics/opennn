@@ -8,17 +8,23 @@
 
 #include "opennn/core/cuda/kernel_prelude.cuh"
 
-template<typename T, bool Scatter>
-void slice_channels_cuda(int batch, int H, int W,
-                         int slice_ch, int total_ch, int ch_offset,
-                         const T* src, T* dst);
+// The slices of a row-major tensor that one launch copies: every row of slice
+// i holds channels [offset[i], offset[i] + channels[i]) of the same row of
+// the combined tensor. The arrays travel by value as a kernel argument.
+struct ConcatSlices
+{
+    static constexpr int capacity = 8;
 
-void concat_forward_slice_cuda(int batch, int H, int W,
-                               int slice_ch, int total_ch, int ch_offset,
-                               const float* src, float* dst);
-void concat_backward_slice_cuda(int batch, int H, int W,
-                                int slice_ch, int total_ch, int ch_offset,
-                                const float* out_delta, float* in_delta);
+    float* data[capacity] = {};
+    int channels[capacity] = {};
+    int offset[capacity] = {};
+    int count = 0;
+};
+
+// Join copies the slices into combined, which has total_channels columns;
+// otherwise combined is copied out into the slices.
+template<bool Join>
+void concat_slices_cuda(Index rows, int total_channels, const ConcatSlices& slices, float* combined);
 
 #endif
 

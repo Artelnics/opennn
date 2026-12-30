@@ -12,15 +12,7 @@
 #include "cutlass/conv/kernel/default_conv2d_fprop_with_broadcast.h"
 #include "cutlass/conv/device/implicit_gemm_convolution.h"
 
-#include "opennn/core/device_backend.h"
-
-// The tiles are built on Ampere's TF32 and BF16 mma, which trap below compute
-// capability 8.0: there the kernels report no variants and callers use cuDNN.
-static bool has_tensor_core_tiles()
-{
-    static const bool supported = opennn::device::cuda_compute_capability() >= 80;
-    return supported;
-}
+#include "opennn/core/cuda/cutlass_launch.cuh"
 
 namespace
 {
@@ -157,12 +149,7 @@ struct TiledConvolution
             0,
             problem.K);
 
-        Convolution convolution;
-        if (convolution.can_implement(arguments) != cutlass::Status::kSuccess) return false;
-        if (Convolution::get_workspace_size(arguments) != 0) return false;
-        if (convolution.initialize(arguments, nullptr, stream) != cutlass::Status::kSuccess) return false;
-
-        return convolution(stream) == cutlass::Status::kSuccess;
+        return launch_cutlass<Convolution>(arguments, stream);
     }
 };
 
@@ -183,16 +170,13 @@ constexpr Runner runners[] = {
 
 constexpr int variant_count = int(std::size(runners));
 
-bool aligned(const void* pointer, size_t bytes)
-{
-    return reinterpret_cast<uintptr_t>(pointer) % bytes == 0;
 }
 
-}
-
+// The tiles are built on Ampere's TF32 mma, which traps below compute
+// capability 8.0: there the kernels report no variants and callers use cuDNN.
 int cutlass_convolution_variant_count()
 {
-    return has_tensor_core_tiles() ? variant_count : 0;
+    return opennn::device::has_tensor_core_tiles() ? variant_count : 0;
 }
 
 bool cutlass_convolution_forward(int variant, const CutlassConvolutionShape& shape,
@@ -204,9 +188,7 @@ bool cutlass_convolution_forward(int variant, const CutlassConvolutionShape& sha
     if (variant < 0 || variant >= cutlass_convolution_variant_count()
         || shape.channels % 4 != 0 || shape.kernels % 4 != 0)
         return false;
-    if (!aligned(input, 16) || !aligned(weights, 16) || !aligned(output, 16)
-        || (residual && !aligned(residual, 16)) || !aligned(scale_shift, 32))
-        return false;
+    if (!are_aligned<16>(input, weights, output, residual) || !is_aligned<32>(scale_shift)) return false;
 
     const long long input_elements = 1ll * shape.batch * shape.height * shape.width * shape.channels;
     const long long output_elements = 1ll * shape.batch * shape.output_height * shape.output_width * shape.kernels;

@@ -160,6 +160,22 @@ TEST(SegmentationDataset, ConstructFromImageAndMaskDirectories)
     EXPECT_EQ(dataset.get_variable_type(1), VariableType::Binary);
 }
 
+TEST(SegmentationDataset, PairsMasksByStemAndKeepsFirstMatchingExtension)
+{
+    SegmentationFixture fixture(4, 2, 1);
+    write_bmp_24(fixture.images() / "sample_1.bmp", 4, 2, 200, 100, 50);
+    // The decoder detects the format by signature, independently of the extension.
+    write_mask_bmp(fixture.masks() / "sample_0.png", 4, 2, 0, 255);
+    write_mask_bmp(fixture.masks() / "sample_1.png", 4, 2, 0, 255);
+
+    SegmentationDataset dataset(fixture.images(), fixture.masks());
+    const auto targets = dataset.get_feature_indices("Target");
+    ASSERT_EQ(targets.size(), 8u);
+    vector<float> masks(4, -1.0f);
+    dataset.fill_targets({1, 0}, {targets[3], targets[0]}, masks.data(), FillMode::Inference);
+    EXPECT_EQ(masks, (vector<float>{1.0f, 0.0f, 0.0f, 1.0f}));
+}
+
 TEST(SegmentationDataset, RequestedShapeResizesImages)
 {
     SegmentationFixture fixture(8, 8, 1);

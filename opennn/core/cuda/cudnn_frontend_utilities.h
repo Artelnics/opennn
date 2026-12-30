@@ -6,6 +6,7 @@
 #ifdef OPENNN_HAS_CUDA
 
 #include <cudnn_frontend.h>
+#include <filesystem>
 #include "opennn/core/log.h"
 
 #include "opennn/core/device_backend.h"
@@ -18,8 +19,7 @@ using namespace ::cudnn_frontend;
 
 inline constexpr size_t graph_cache_capacity = 8;
 
-// Encoded as 100 * major + 10 * minor (8.6 -> 860, 12.0 -> 1200); the plan-cache
-// directory name embeds it, so the encoding must stay fixed. Cached, since
+// Encoded as 100 * major + 10 * minor (8.6 -> 860, 12.0 -> 1200). Cached, since
 // frontend_enabled() sits on hot paths; a failed query disables the frontend.
 inline int device_sm_version()
 {
@@ -32,21 +32,9 @@ inline bool frontend_enabled()
     return device_sm_version() >= 700;
 }
 
-inline bool frontend_verbose()
-{
-    static const bool verbose = env_flag_enabled("OPENNN_CUDNN_FRONTEND_VERBOSE");
-    return verbose;
-}
-
 inline bool bn_frontend_enabled()
 {
     return device_sm_version() >= 800;
-}
-
-inline bool graph_timing_enabled()
-{
-    static const bool enabled = env_flag_enabled("OPENNN_GRAPH_TIMING");
-    return enabled;
 }
 
 template<typename GraphCache, typename Body>
@@ -69,9 +57,9 @@ bool run_frontend(GraphCache& cache, const char* label, Body&& body)
         cache.disabled = true;
 
         // throw_frontend_unavailable points at this message, so it is not left to the
-        // verbose flag; one line per call site, not one per layer.
+        // debug level; one line per call site, not one per layer.
         static atomic_bool reported{false};
-        if (!reported.exchange(true) || frontend_verbose())
+        if (!reported.exchange(true) || logging::enabled(logging::Level::Debug))
             logging::warning() << label << ": cudnn-frontend path unavailable ("
                                << e.what() << ").\n";
         return false;
@@ -179,13 +167,6 @@ inline void set_per_channel_output(shared_ptr<graph::Tensor_attributes>& tensor,
            .set_stride(nhwc_strides(channels, 1, 1));
 }
 
-template <typename... Args>
-inline string timing_label(format_string<Args...> fmt, Args&&... args)
-{
-    if (!graph_timing_enabled()) return {};
-    return format(fmt, std::forward<Args>(args)...);
-}
-
 inline shared_ptr<graph::Tensor_attributes>
 scalar_tensor(graph::Graph& graph, const char* name, DataType_t dtype,
               bool pass_by_value = false, int64_t batch = 1)
@@ -202,8 +183,9 @@ scalar_tensor(graph::Graph& graph, const char* name, DataType_t dtype,
 // Q, K and V. That is the same rule the convolution path applies -- bound the
 // workspace by the tensors the layer already pays for -- but it has to be
 // re-derived here rather than reused, because
-// device::conv_workspace_limit_bytes() is the largest *convolution* activation
-// slot (forward_propagation.cpp) and the cnn benchmark pins it flat at 16 MiB.
+// device::conv_workspace_limit_bytes() is the largest layer of the propagation
+// running the convolution (ForwardPropagation::get_conv_workspace_cap) and the
+// cnn benchmark pins it flat at 16 MiB.
 // Neither number is a statement about an attention node, and 16 MiB would bar
 // every plan the transformer cell needs.
 //
@@ -223,32 +205,83 @@ seq_len_scalar(graph::Graph& graph, const char* name, int64_t batch = 1)
     return scalar_tensor(graph, name, DataType_t::INT32, false, batch);
 }
 
+// Autotuning ranks plans by device time. Only convolutions also compare energy.
+struct PlanPolicy
+{
+    enum Operation { BatchNorm, Convolution, Attention };
+    Operation operation;
+    bool autotune;
+    size_t workspace_cap;
+
+    auto operator<=>(const PlanPolicy&) const = default;
+};
+
+// Convolution and normalization share the same workspace and tuning settings.
+// Resolve them once so the cache lookup and the plan use the same limits.
+inline PlanPolicy convolution_plan_policy(PlanPolicy::Operation operation, int64_t workspace_cap)
+{
+    return {operation, device::conv_autotune_enabled(),
+            size_t(device::conv_workspace_limit_bytes(workspace_cap))};
+}
+
 struct GraphSlot
 {
     shared_ptr<graph::Graph> graph;
     int64_t workspace_bytes = 0;
     bool autotune_pending = false;
+    bool compare_energy = false;
+    std::filesystem::path cache_file;
+
+    string problem;
 
     explicit operator bool() const noexcept { return graph != nullptr; }
 
-    void build(shared_ptr<graph::Graph> built, const string& tag, bool fp32_graph = false);
+    void build(shared_ptr<graph::Graph> built, const string& tag, bool fp32_graph, PlanPolicy policy);
 
-    // Attention finalizes under its own policy -- its own autotune switch, its
-    // own heuristic modes and its own workspace cap -- so it cannot share
-    // build()'s convolution one. Keeping it a named second entry point makes
-    // that difference visible instead of hiding it behind a slot that looks
-    // interchangeable. The cap comes from the caller because it is a function
-    // of the node's extents, and the graph exposes those only through a full
-    // serialise, not an accessor; sdpa_workspace_cap_bytes() derives it from
-    // the cache key instead, and 0 leaves the candidates uncapped.
+    // Attention's workspace cap applies only to tuning. If it excludes every
+    // candidate, cuDNN can still use its heuristic plan.
     void build_attention(shared_ptr<graph::Graph> built, const string& tag,
                          bool allow_autotune, int64_t workspace_cap = 0);
 };
 
 // Autotunes the slot's plan on its first run when its build asked for it, then
-// executes the plan in the shared workspace.
-void run_slot(GraphSlot& slot, VariantPack& tensors, const char* what,
-              const string& timing_label, bool scratch_aliased);
+// executes the plan in the shared workspace. Where nothing may be timed
+// (device::variant_timing_allowed()) the heuristic's plan serves for good.
+void run_slot(GraphSlot& slot, VariantPack& tensors, const char* what, bool scratch_aliased);
+
+enum class SdpaCausal { None, TopLeft, BottomRight };
+
+// The forward attention node of MultiHeadAttention and of the GroupedQueryAttention
+// prefill: bf16 Q, K and V laid out by bhsd_tensor(), K and V with kv_heads, INT32
+// per-sample lengths under the padding mask, and O in Q's layout. statistics keeps
+// the fp32 softmax statistics, [batch, heads, query, 1], for the backward graph; a
+// dropout rate above zero adds the INT64 Seed and Offset inputs. Names are part of
+// the serialised graph that keys the plan cache on disk, so each caller keeps the
+// names its plans are stored under.
+struct SdpaForwardSpec
+{
+    int64_t batch = 1, query_heads = 0, kv_heads = 0;
+    int64_t query_sequence = 0, kv_sequence = 0, head_dim = 0;
+    float scale = 1.0f;
+    SdpaCausal causal = SdpaCausal::None;
+    bool statistics = false;
+    float dropout = 0.0f;
+    const char* name = "";
+    const char* query_lengths_name = "";
+    const char* kv_lengths_name = "";
+};
+
+// Stats, Seed and Offset stay null unless the spec asks for them.
+struct SdpaForwardTensors
+{
+    shared_ptr<graph::Tensor_attributes> Q, K, V, O, SeqQ, SeqKV, Stats, Seed, Offset;
+};
+
+// Builds the node into the slot through build_attention(), under the caller's
+// autotune switch and workspace cap.
+SdpaForwardTensors build_sdpa_forward(GraphSlot& slot, const SdpaForwardSpec& spec,
+                                      const string& tag, bool allow_autotune,
+                                      int64_t workspace_cap = 0);
 
 }
 

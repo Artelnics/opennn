@@ -4,174 +4,30 @@
 #pragma once
 
 #include "opennn/network/layers/layer.h"
-#include "opennn/network/operators/operator.h"
-#include "opennn/network/operators/activation_operator.h"
-#include "opennn/network/operators/cudnn_rnn.h"
+#include "opennn/network/layers/cudnn_rnn.h"
 
 namespace opennn
 {
-
-class LSTMOperator : public Operator
-{
-public:
-    enum ForwardSlot
-    {
-        InputSlot = 0,
-        ForgetGateSlot,
-        InputGateSlot,
-        CandidateGateSlot,
-        OutputGateSlot,
-        CellStateSlot,
-        HiddenStateSlot,
-        CellActivationSlot,
-        CudnnInputSequenceSlot,
-        CudnnOutputSequenceSlot,
-        OutputSlot
-    };
-
-    enum BackwardSlot
-    {
-        OutputDeltaSlot = 0,
-        InputDeltaSlot,
-        HiddenDeltaScratchSlot,
-        CellDeltaScratchSlot,
-        ForgetDeltaScratchSlot,
-        InputDeltaScratchSlot,
-        CandidateDeltaScratchSlot,
-        OutputDeltaScratchSlot,
-        CudnnOutputDeltaScratchSlot,
-        CudnnInputDeltaScratchSlot
-    };
-
-    Index input_features  = 0;
-    Index output_features = 0;
-    Index time_steps      = 0;
-
-    bool return_sequences = false;
-
-    ActivationFunction activation_function = ActivationFunction::Tanh;
-    ActivationFunction recurrent_activation_function = ActivationFunction::Sigmoid;
-
-    // The four gates are always taken in this order, and every site that
-    // touches them -- specs, linking, initialization, the oneDNN and cuDNN
-    // packs -- loops over these arrays instead of spelling the quartet out.
-    enum Gate { Forget, Input, Candidate, Output, GateCount };
-    using Gates = array<TensorView, GateCount>;
-
-    // oneDNN and cuDNN put the input gate before the forget gate.
-    static constexpr array<Gate, GateCount> native_gate_order{Input, Forget, Candidate, Output};
-
-    Gates biases;
-    Gates weights;
-    Gates recurrent_weights;
-
-    Gates bias_gradients;
-    Gates weight_gradients;
-    Gates recurrent_weight_gradients;
-
-    void set(Index,
-             Index,
-             Index,
-             ActivationFunction new_activation_function = ActivationFunction::Tanh,
-             ActivationFunction new_recurrent_activation_function = ActivationFunction::Sigmoid,
-             Type new_compute_dtype = Type::FP32);
-
-    vector<ParameterSlot> parameter_slots() override;
-
-    void set_parameters_random() override;
-    void set_parameters_glorot() override;
-    void set_parameters_pytorch() override;
-
-    void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
-    void back_propagate(ForwardPropagation&, BackPropagation&, size_t) const override;
-
-    // On CPU this layer runs on oneDNN's LSTM primitive, which keeps its gates
-    // in the layer state: the scalar fallback's slots are then not planned.
-    bool runs_on_onednn() const;
-
-private:
-#ifdef OPENNN_HAS_CUDA
-    CudnnRnnState cudnn;
-#endif
-    void apply(const TensorView&,
-               TensorView&,
-               TensorView&,
-               TensorView&,
-               TensorView&,
-               TensorView&,
-               TensorView&,
-               TensorView&,
-               TensorView&,
-               bool training) const;
-
-    void apply_delta(const TensorView&,
-                     const TensorView&,
-                     TensorView&,
-                     TensorView&,
-                     TensorView&,
-                     TensorView&,
-                     TensorView&,
-                     TensorView&,
-                     TensorView&,
-                     const TensorView&,
-                     const TensorView&,
-                     const TensorView&,
-                     const TensorView&,
-                     const TensorView&,
-                     const TensorView&,
-                     const TensorView&) const;
-
-    bool apply_onednn(const TensorView&,
-                      TensorView&,
-                      TensorView&,
-                      Buffer&,
-                      bool is_training,
-                      uint64_t parameters_version) const;
-
-    bool apply_delta_onednn(const TensorView&,
-                            const TensorView&,
-                            TensorView&,
-                            const Buffer&,
-                            Buffer&,
-                            bool return_seq) const;
-
-    void apply_gpu(const TensorView&,
-                   TensorView&,
-                   TensorView&,
-                   TensorView&,
-                   TensorView&,
-                   Buffer&,
-                   bool return_seq,
-                   bool is_training,
-                   uint64_t parameters_version) const;
-
-    void apply_delta_gpu(const TensorView&,
-                         const TensorView&,
-                         const TensorView&,
-                         const TensorView&,
-                         const TensorView&,
-                         TensorView&,
-                         TensorView&,
-                         TensorView&,
-                         const Buffer&,
-                         Buffer&,
-                         bool return_seq) const;
-
-    CudnnRnnConfig cudnn_config_() const;
-
-};
 
 class LSTM final : public Layer
 {
 public:
 
-    LSTM(const Shape& = {},
-                        const Shape& = {},
-                        const string& = "Tanh",
-                        const string& = "Sigmoid",
-                        const string& = "lstm_layer");
+    // The four gates are always taken in this order, and every site that
+    // touches them -- specs, linking, initialization, the oneDNN and cuDNN
+    // packs -- loops over these arrays instead of spelling the quartet out.
+    enum Gate { ForgetGate, InputGate, CandidateGate, OutputGate, GateCount };
+    using Gates = array<TensorView, GateCount>;
 
-    Shape get_input_shape()  const noexcept override { return input_shape; }
+    // oneDNN and cuDNN put the input gate before the forget gate.
+    static constexpr array<Gate, GateCount> native_gate_order{InputGate, ForgetGate, CandidateGate, OutputGate};
+
+    LSTM(const Shape& = {},
+         const Shape& = {},
+         const string& = "Tanh",
+         const string& = "Sigmoid",
+         const string& = "lstm_layer");
+
     Shape get_output_shape() const override
     {
         return return_sequences ? Shape{get_time_steps(), output_features}
@@ -183,16 +39,23 @@ public:
     Index get_output_features() const noexcept { return output_features; }
 
     bool get_return_sequences() const noexcept { return return_sequences; }
-    void set_return_sequences(bool value);
+    void set_return_sequences(bool value) { return_sequences = value; }
 
-    const TensorView& get_forget_bias()    const noexcept { return lstm_op.biases[LSTMOperator::Forget]; }
+    const TensorView& get_forget_bias() const noexcept { return biases[ForgetGate]; }
 
-    const ActivationFunction& get_activation_function() const noexcept { return lstm_op.activation_function; }
-    const ActivationFunction& get_recurrent_activation_function() const noexcept { return lstm_op.recurrent_activation_function; }
-    ActivationFunction get_output_activation() const noexcept override { return lstm_op.activation_function; }
+    // The output o * act(c) is no activation of a combination of the inputs,
+    // so the layer keeps the base class's Identity output activation.
+    const ActivationFunction& get_activation_function() const noexcept { return activation_function; }
+    const ActivationFunction& get_recurrent_activation_function() const noexcept { return recurrent_activation_function; }
 
     vector<TensorSpec> get_forward_specs(Index)  const override;
     vector<TensorSpec> get_backward_specs(Index) const override;
+
+    // No backward pass reads the output: the CPU ones read the hidden states
+    // in their own slot, oneDNN runs each slice forward again, and cuDNN reads
+    // its own time-major copies of both sequences, the input only for its shape.
+    bool backward_uses_forward_output() const noexcept override { return false; }
+    bool backward_uses_input(size_t) const noexcept override { return get_compute_device() != Device::CUDA; }
 
     void set(const Shape& = {},
              const Shape& = {},
@@ -203,9 +66,7 @@ public:
     bool accepts_input_rank(Index rank) const override { return is_one_of(rank, 2); }
     bool is_recurrent() const noexcept override { return true; }
 
-    void apply_input_shape(const Shape&) override;
     void set_output_shape(const Shape&) override;
-    void on_compute_dtype_changed() override { configure_operators(); }
 
     void set_activation_function(const string&);
     void set_recurrent_activation_function(const string&);
@@ -216,14 +77,84 @@ public:
     string write_expression(const vector<string>&,
                             const vector<string>&) const override;
 
+    vector<ParameterSlot> parameter_slots() override;
+
+    void set_parameters_random() override;
+    void set_parameters_glorot() override;
+    void set_parameters_pytorch() override;
+
+    void forward_propagate(ForwardPropagation&, size_t, ForwardPropagationMode) override;
+    void back_propagate(ForwardPropagation&, BackPropagation&, size_t) const override;
+
 private:
 
+    // Every step's gates, cell and hidden states and cell activations, and
+    // cuDNN's time-major sequence copies.
+    enum Forward
+    {
+        Input,
+        ForgetGates,
+        InputGates,
+        CandidateGates,
+        OutputGates,
+        CellStates,
+        HiddenStates,
+        CellActivations,
+        CudnnInputSequence,
+        CudnnOutputSequence,
+        Output
+    };
+
+    // One step's hidden, cell and gate deltas, and the deltas of cuDNN's
+    // sequence copies.
+    enum Backward
+    {
+        OutputDelta,
+        InputDelta,
+        HiddenDeltaScratch,
+        CellDeltaScratch,
+        ForgetGateDeltaScratch,
+        InputGateDeltaScratch,
+        CandidateGateDeltaScratch,
+        OutputGateDeltaScratch,
+        CudnnOutputSequenceDelta,
+        CudnnInputSequenceDelta
+    };
+
     Index output_features = 0;
-    bool  return_sequences = false;
 
-    LSTMOperator lstm_op;
+    bool return_sequences = false;
 
-    void configure_operators();
+    ActivationFunction activation_function = ActivationFunction::Tanh;
+    ActivationFunction recurrent_activation_function = ActivationFunction::Sigmoid;
+
+    Gates biases;
+    Gates weights;
+    Gates recurrent_weights;
+
+    Gates bias_gradients;
+    Gates weight_gradients;
+    Gates recurrent_weight_gradients;
+
+    // The Tanh cell with Sigmoid gates: the one oneDNN and cuDNN implement and
+    // the CPU kernels vectorise.
+    bool standard_activations() const noexcept
+    {
+        return activation_function == ActivationFunction::Tanh
+            && recurrent_activation_function == ActivationFunction::Sigmoid;
+    }
+
+#ifdef OPENNN_HAS_CUDA
+    CudnnRnnState cudnn;
+    CudnnRnnState::CudnnRnnDims cudnn_dims() const;
+#endif
+    void apply_cpu(const TensorView&, vector<TensorView>&, bool training) const;
+    void apply_delta_cpu(const TensorView&, const TensorView&, const vector<TensorView>&,
+                         vector<TensorView>&) const;
+
+    bool uses_onednn(const TensorView&, const vector<TensorView>&) const;
+    void apply_onednn(const TensorView&, TensorView&, Buffer&, bool training, uint64_t parameters_version) const;
+    void apply_delta_onednn(const TensorView&, const TensorView&, TensorView&, const Buffer&, Buffer&) const;
 };
 
 }

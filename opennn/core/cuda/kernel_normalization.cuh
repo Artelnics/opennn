@@ -30,9 +30,8 @@ void batchnorm_forward_fused_cuda(const Index rows, const Index channels,
 template<typename T>
 void batchnorm_backward_fused_cuda(const Index rows, const Index channels,
                                    const T* x, T* dy_dx, const T* y, const uint8_t* mask,
-                                   const float* gamma, const float* beta,
+                                   const float* gamma, const float* beta_without_residual,
                                    const float* mean, const float* inv_var,
-                                   const bool xhat_from_y,
                                    T* dpre, float* dgamma, float* dbeta,
                                    float* partials);
 
@@ -46,23 +45,23 @@ void batchnorm_scale_weights_cuda(const Index kernels, const Index kernel_size,
                                   const float* scale, __nv_bfloat16* weights);
 
 template<typename T>
-void add_relu_cuda(const Index total, const T* a, const T* b,
-                   const bool apply_relu, T* y);
+void add_cuda(const Index total, const T* a, const T* b, T* y);
 
+// Normalizes N rows of D values: LayerNorm when means is given, RMSNorm when it
+// is null (beta is then unused). R, when given, is added to X first, LayerNorm
+// only, and sum, when given, keeps X + R for the backward. inv_vars receives
+// each row's 1 / sqrt(variance + eps) and may be null for RMSNorm.
 template<typename T>
-void layernorm_forward_cuda(const int N, const int D, const T* X, T* Y, float* means, float* inv_vars, const float* gamma, const float* beta, const float eps);
+void norm_forward_cuda(const int N, const int D, const T* X, const T* R, T* sum, T* Y,
+                       float* means, float* inv_vars, const float* gamma, const float* beta, const float eps);
 
+// The backward of norm_forward_cuda from the statistics it stored, with X the
+// rows it normalized (X + R when it added a residual). dX may be null; dX2,
+// when given, receives a second copy of dX. dBeta is LayerNorm only.
 template<typename T>
-void layernorm_add_forward_cuda(const int N, const int D, const T* X, const T* R, T* sum, T* Y, float* means, float* inv_vars, const float* gamma, const float* beta, const float eps);
-
-template<typename T>
-void layernorm_backward_cuda(const int N, const int D, const T* dY, const T* X, const float* means, const float* inv_vars, const float* gamma, T* dX, T* dX2, float* dGamma, float* dBeta);
-
-template<typename T>
-void rmsnorm_forward_cuda(const int N, const int D, const T* X, T* Y, float* inv_rms, const float* weight, const float eps);
-
-template<typename T>
-void rmsnorm_backward_cuda(const int N, const int D, const T* dY, const T* X, const float* inv_rms, const float* weight, T* dX, float* dWeight);
+void norm_backward_cuda(const int N, const int D, const T* dY, const T* X,
+                        const float* means, const float* inv_vars, const float* gamma,
+                        T* dX, T* dX2, float* dGamma, float* dBeta);
 
 #endif
 

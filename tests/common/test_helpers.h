@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 
+#include "opennn/core/profiler.h"
 #include "opennn/core/tensor_types.h"
 
 namespace opennn_test
@@ -29,6 +30,31 @@ private:
     std::string original;
     bool had_original = false;
 };
+
+// The profiler on while in scope, and as it was again on exit, a failed
+// ASSERT's early return included.
+class ScopedProfiler
+{
+public:
+    ScopedProfiler() : was_enabled(opennn::profiler::is_enabled()) { opennn::profiler::set_enabled(true); }
+    ~ScopedProfiler() { opennn::profiler::set_enabled(was_enabled); }
+
+    ScopedProfiler(const ScopedProfiler&) = delete;
+    ScopedProfiler& operator=(const ScopedProfiler&) = delete;
+
+private:
+    bool was_enabled;
+};
+
+// The network passes (ForwardPropagation::set calls) that work makes.
+template<typename Work>
+long count_forward_passes(Work&& work)
+{
+    const ScopedProfiler profiling;
+    const long previous_calls = opennn::profiler::stats().call_count("fp:set");
+    work();
+    return opennn::profiler::stats().call_count("fp:set") - previous_calls;
+}
 
 inline bool logical_parameters_are_approx(
     const std::vector<std::vector<opennn::TensorSpec>>& specs,

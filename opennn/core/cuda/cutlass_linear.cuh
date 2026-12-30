@@ -7,6 +7,7 @@
 #ifdef OPENNN_HAS_CUDA
 
 #include "opennn/core/cuda/kernel_prelude.cuh"
+#include "opennn/core/cuda/cutlass_relu_head_sm90.cuh"
 
 // output = act(input * weights (+ bias)) in fp32 on TF32 tensor cores,
 // row-major: input [rows, inputs], weights [inputs, outputs] as the library
@@ -19,6 +20,15 @@ bool cutlass_linear_forward(int variant, int rows, int inputs, int outputs, cons
                             const float* weights, const float* bias, float* output, bool relu,
                             cudaStream_t stream);
 
+// output = relu?(input * weights + bias) in bf16 for a contraction of at most
+// 32, a multiple of four, into a multiple of eight outputs, laid out as above;
+// the bias is required and every pointer 16-byte aligned. Which of its tiles
+// serves a shape is timed once. Returns false, having launched nothing, for a
+// shape it does not serve, and always without CUTLASS.
+bool narrow_k_linear_forward_cutlass(Index rows, Index contraction, Index out_features,
+                                     const void* input, const void* weights, const void* bias,
+                                     void* output, bool relu, cudaStream_t stream);
+
 // A ReLU layer and a one-output layer after it, the hidden layer never stored:
 // each row leaves one partial sum per block of hidden units, each the sum over
 // the block's units h of relu(input[row] * weights[:, h] + bias[h]) * head[h],
@@ -30,23 +40,18 @@ bool cutlass_linear_forward(int variant, int rows, int inputs, int outputs, cons
 // multiples of eight bf16 or four fp32 values. head holds one value per hidden
 // unit, bias may be null, and partials holds
 // cutlass_relu_head_partial_floats(rows, outputs) values. Returns where the
-// partials went: the t-th of a row at partials[row * row_stride + t *
-// tile_stride] for t < tiles, tiles 0 when the variant cannot serve the shape
-// and has launched nothing, or the launch fails. On a compute capability 9.0
-// device the bf16 variants include Hopper's (cutlass_relu_head_sm90.cuh), and
+// partials went (ReluHeadPartials), no tiles when the variant cannot serve the
+// shape and has launched nothing, or the launch fails. On a compute capability
+// 9.0 device the bf16 variants include Hopper's (cutlass_relu_head_sm90.cuh), and
 // Hopper's TF32 tiles are the only ones that read transposed weights.
-struct ReluHeadPartials
-{
-    int tiles = 0;
-    int row_stride = 0;
-    int tile_stride = 0;
-};
-
 long long cutlass_relu_head_partial_floats(int rows, int outputs);
 int cutlass_relu_head_variant_count(bool bf16, bool weights_transposed = false);
 ReluHeadPartials cutlass_relu_head_forward(int variant, bool bf16, bool weights_transposed, int rows, int inputs,
                                            int outputs, const void* input, const void* weights, const void* bias,
                                            const void* head, float* partials, cudaStream_t stream);
+
+// What a kernel-choice trace calls a variant: its architecture and tile.
+const char* cutlass_relu_head_variant_name(int variant, bool weights_transposed);
 
 #endif
 

@@ -12,7 +12,7 @@
 
 #include "opennn/network/chat.h"
 #include "opennn/models/models.h"
-#include "opennn/network/operators/tokenizer_operator.h"
+#include "opennn/core/text_tokenizer.h"
 
 using namespace opennn;
 

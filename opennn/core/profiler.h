@@ -168,9 +168,9 @@ public:
                     // A scope on a CUDA-graph path is a different problem and
                     // does not land here: it reports honestly, but only for the
                     // eager warmup calls, since capture disables the profiler
-                    // and the replays never enter the scope at all. Set
-                    // OPENNN_GRAPH_TIMING to keep the run eager when what you
-                    // want is bandwidth rather than throughput.
+                    // and the replays never enter the scope at all. Call
+                    // ForwardPropagation::set_cuda_graph(false) to keep the run
+                    // eager when what you want is bandwidth rather than throughput.
                     if (measured && gbps <= peak)
                         os << setw(7) << fixed << setprecision(1) << (gbps / peak * 100.0) << "%";
                     else if (measured)
@@ -236,6 +236,13 @@ inline bool is_enabled() noexcept
 inline void set_enabled(bool enabled) noexcept
 {
     detail::enabled_flag().store(enabled, std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline auto pause()
+{
+    const bool previous = is_enabled();
+    set_enabled(false);
+    return ScopeExit([previous] { set_enabled(previous); });
 }
 
 class ScopedTimer

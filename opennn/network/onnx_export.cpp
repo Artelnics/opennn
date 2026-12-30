@@ -320,7 +320,7 @@ string add_activation(GraphBuilder& graph, ActivationFunction activation, const 
 }
 
 // Dense: y = activation(x W + b), W stored row-major as [inputs, outputs] and
-// the bias first when the layer has one (CombinationOperator::parameter_specs).
+// the bias first when the layer has one (LinearProjection::parameter_slots).
 string add_dense(GraphBuilder& graph, const Dense& layer, const string& input)
 {
     const string& label = layer.get_label();

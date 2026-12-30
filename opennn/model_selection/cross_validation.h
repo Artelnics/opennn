@@ -10,22 +10,23 @@ namespace opennn
 
 class Training;
 
-struct FoldEvaluation
+struct CandidateEvaluation
 {
-    float validation_error = 0.0f;
-    float training_error = 0.0f;
+    float training_error = MAX;
+    float validation_error = MAX;
+    // Cross-validation supplies the epoch budget for refitting on all development samples.
     Index epochs = 0;
 };
+
+// Neural Designer declares the result of evaluate_folds with this name.
+using FoldEvaluation = CandidateEvaluation;
 
 vector<vector<Index>> build_fold_partition(Training* training,
                                            Index folds_number,
                                            Index folds_seed = 0);
 
-FoldEvaluation evaluate_folds(Training* training,
-                              const vector<vector<Index>>& fold_partition);
+CandidateEvaluation evaluate_folds(Training*, const vector<vector<Index>>& fold_partition);
 
-void refit_final_model_on_development(Training* training,
-                                      Index folds_number,
-                                      Index folds_seed = 0);
+void refit_on_development(Training*, Index epochs);
 
 }

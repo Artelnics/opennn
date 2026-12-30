@@ -5,7 +5,7 @@
 
 #include "opennn/dataset/dataset.h"
 #include "opennn/core/io_utilities.h"
-#include "opennn/network/operators/tokenizer_operator.h"
+#include "opennn/core/text_tokenizer.h"
 
 #include <mutex>
 
@@ -32,8 +32,8 @@ public:
 
     const Options& get_options() const noexcept { return options; }
     void read_txt(const filesystem::path&);
-    void set_tokenizer(unique_ptr<TokenizerOperator>, VariableRole = VariableRole::Input);
-    const TokenizerOperator* get_tokenizer(VariableRole = VariableRole::Input) const noexcept;
+    void set_tokenizer(unique_ptr<TextTokenizer>, VariableRole = VariableRole::Input);
+    const TextTokenizer* get_tokenizer(VariableRole = VariableRole::Input) const noexcept;
     const vector<string>& get_vocabulary(VariableRole = VariableRole::Input) const noexcept;
     Index get_vocabulary_size(VariableRole role = VariableRole::Input) const noexcept
     {
@@ -81,7 +81,7 @@ public:
     // The tokenizer the network keeps: words absent from the Training samples are
     // renamed [unused_N], so that the network reads them as [UNK].
     using Dataset::get_training_tokenizer;
-    const TokenizerOperator* get_training_tokenizer(VariableRole) const override;
+    const TextTokenizer* get_training_tokenizer(VariableRole) const override;
     bool supports_bf16_inputs() const override { return options.input_layout == InputLayout::TokensAndMask; }
     VectorI calculate_target_distribution() const override;
 
@@ -123,14 +123,14 @@ private:
     struct TrainingVocabulary
     {
         vector<Index> ids;
-        unique_ptr<TokenizerOperator> tokenizer;
+        unique_ptr<TextTokenizer> tokenizer;
     };
 
     VariableRole token_role() const noexcept;
+    void reset_records();
     void configure(Index samples, Index input_length, Index target_length);
     void load_documents(Documents&) const;
-    void prepare_tokenizer();
-    vector<Index> encode_input(span<const string> tokens, span<const Index> lengths, Index length) const;
+    void prepare_tokenizer(span<const string> markers);
     void build_labels(const vector<vector<string>>&);
     void read_rows();
     void read_corpus();
@@ -142,7 +142,7 @@ private:
     void fill_sequences(VariableRole, const vector<Index>&, const vector<Index>&,
                         float*, ColumnContiguity) const;
     void on_sample_roles_changed() noexcept override;
-    TrainingVocabulary fit_training_vocabulary(const TokenizerOperator&, VariableRole) const;
+    TrainingVocabulary fit_training_vocabulary(const TextTokenizer&, VariableRole) const;
     const TrainingVocabulary& get_training_vocabulary(VariableRole) const;
     void write_configuration(Json&) const;
     void read_configuration(const Json*);
@@ -150,8 +150,8 @@ private:
     void save_cache(const filesystem::path&, const string& source) const;
 
     Options options;
-    unique_ptr<TokenizerOperator> tokenizer;
-    unique_ptr<TokenizerOperator> target_tokenizer;
+    unique_ptr<TextTokenizer> tokenizer;
+    unique_ptr<TextTokenizer> target_tokenizer;
     bool fixed_vocabulary = false;
     bool fixed_target_vocabulary = false;
     string tokenizer_identity;

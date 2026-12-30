@@ -4,50 +4,42 @@
 #include "opennn/core/cuda/kernel_common.cuh"
 #include "opennn/network/layers/kernel_concat.cuh"
 
-template<typename T, bool Scatter>
-__global__ void concat_slice_kernel(
+// Element i is column i % width of row i / width, width being the slices'
+// channels together, in slice order. Every index fits in an int: the launcher
+// checks the combined tensor's element count.
+template<bool Join>
+static __global__ void concat_slices_kernel(
     const int n,
-    const T* __restrict__ src,
-    T* __restrict__ dst,
-    const int H, const int W,
-    const int slice_ch, const int total_ch, const int ch_offset)
+    const ConcatSlices slices,
+    const int width,
+    const int total_channels,
+    float* __restrict__ combined)
 {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x)
     {
-        Index b; int h, w, c;
-        nhwc_decompose(i, slice_ch, W, H, b, h, w, c);
-        const Index strided = ((b * H + h) * W + w) * total_ch + ch_offset + c;
-        if constexpr (Scatter) dst[strided] = src[i];
-        else                   dst[i] = src[strided];
+        const int row = i / width;
+        int column = i - row * width;
+        int slice = 0;
+        while (column >= slices.channels[slice]) column -= slices.channels[slice++];
+
+        float* const part = slices.data[slice] + row * slices.channels[slice] + column;
+        float* const whole = combined + row * total_channels + slices.offset[slice] + column;
+        if constexpr (Join) *whole = *part;
+        else                *part = *whole;
     }
 }
 
-template<typename T, bool Scatter>
-void slice_channels_cuda(const int batch, const int H, const int W,
-                         const int slice_ch, const int total_ch, const int ch_offset,
-                         const T* src, T* dst)
+template<bool Join>
+void concat_slices_cuda(const Index rows, const int total_channels, const ConcatSlices& slices, float* combined)
 {
-    launch_elementwise_strided(Index(batch) * H * W * slice_ch, concat_slice_kernel<T, Scatter>,
-                               src, dst, H, W, slice_ch, total_ch, ch_offset);
+    checked_int(rows * total_channels);
+
+    int width = 0;
+    for (int i = 0; i < slices.count; ++i) width += slices.channels[i];
+
+    launch_elementwise_strided(rows * width, concat_slices_kernel<Join>,
+                               slices, width, total_channels, combined);
 }
 
-#define INSTANTIATE(T) \
-    template void slice_channels_cuda<T, true>(const int, const int, const int, const int, const int, const int, const T*, T*); \
-    template void slice_channels_cuda<T, false>(const int, const int, const int, const int, const int, const int, const T*, T*);
-
-OPENNN_INSTANTIATE_FLOAT_BF16(INSTANTIATE)
-#undef INSTANTIATE
-
-void concat_forward_slice_cuda(const int batch, const int H, const int W,
-                               const int slice_ch, const int total_ch, const int ch_offset,
-                               const float* src, float* dst)
-{
-    slice_channels_cuda<float, true>(batch, H, W, slice_ch, total_ch, ch_offset, src, dst);
-}
-
-void concat_backward_slice_cuda(const int batch, const int H, const int W,
-                                const int slice_ch, const int total_ch, const int ch_offset,
-                                const float* out_delta, float* in_delta)
-{
-    slice_channels_cuda<float, false>(batch, H, W, slice_ch, total_ch, ch_offset, out_delta, in_delta);
-}
+template void concat_slices_cuda<true>(Index, int, const ConcatSlices&, float*);
+template void concat_slices_cuda<false>(Index, int, const ConcatSlices&, float*);

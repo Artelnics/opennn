@@ -63,6 +63,9 @@ TEST(TrainingResult, ReportsTheModelReturnedAfterTraining)
         EXPECT_NEAR(results.get_validation_error(), actual_error, 1e-6f);
         EXPECT_FLOAT_EQ(results.get_training_error(), results.training_error_history(reported_epoch));
         EXPECT_GT(results.validation_error_history(2), results.validation_error_history(0));
+        // The final objective still belongs to the last step after restoring epoch zero.
+        EXPECT_FLOAT_EQ(results.loss, results.training_error_history(2));
+        EXPECT_LT(results.loss, results.training_error_history(0));
 
         const auto table = results.write_override_results(7);
         EXPECT_NEAR(stof(table(3, 1)), results.get_training_error(), 1e-6f);
@@ -88,7 +91,7 @@ TEST(TrainingResult, MissingValidationIsUnavailableAndSparseMeasurementsRemainVi
     results.restored_epoch.reset();
     results.validation_error_history.setConstant(numeric_limits<float>::infinity());
     EXPECT_TRUE(isnan(results.get_validation_error()));
-    results.resize_validation_error_history(0);
+    results.validation_error_history.resize(0);
     EXPECT_TRUE(isnan(results.get_validation_error()));
 
     const TrainingResult empty;

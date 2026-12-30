@@ -137,7 +137,7 @@ TEST(YoloFPN, SingleHeadLargeGridNoObjectGradientMatchesNumerical)
         ForwardPropagation forward_propagation(samples_number, &network);
 
         network.forward_propagate(batch.get_inputs(), forward_propagation, ForwardPropagationMode::Training);
-        const float current_error = loss.calculate_error(batch, forward_propagation).error;
+        const float current_error = loss.evaluate(batch, forward_propagation).error;
 
         const Network& const_network = network;
         const VectorR current_parameters = const_network.get_parameters_map();
@@ -149,7 +149,7 @@ TEST(YoloFPN, SingleHeadLargeGridNoObjectGradientMatchesNumerical)
         {
             shifted_parameters(probed_index) = current_parameters(probed_index) + shift;
             network.forward_propagate(batch.get_inputs(), shifted_parameters, forward_propagation);
-            return loss.calculate_error(batch, forward_propagation).error;
+            return loss.evaluate(batch, forward_propagation).error;
         };
 
         cout << "[override probe] error at current parameters: " << current_error << "\n"

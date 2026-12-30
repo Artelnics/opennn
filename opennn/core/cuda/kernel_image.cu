@@ -59,7 +59,7 @@ template<bool Extended, typename Input, typename Output>
 __global__ void affine_kernel(const Input* input, Output* output, const ImageTransformParameters* parameters,
                                const ImageChannelScale* scales, ImageTransformBatch batch, Index count)
 {
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += Index(blockDim.x) * gridDim.x)
+    for (const Index i : grid_stride(count))
     {
         const Index c = i % batch.channels;
         const Index pixel = i / batch.channels;
@@ -182,8 +182,7 @@ __global__ void crop_kernel(const uint8_t* input, Output* output, const ImageTra
                              const ImageChannelScale* scales, const ImageRegion* regions,
                              ImageTransformBatch batch, Index count)
 {
-    for (Index pixel = Index(blockIdx.x) * blockDim.x + threadIdx.x; pixel < count;
-         pixel += Index(blockDim.x) * gridDim.x)
+    for (const Index pixel : grid_stride(count))
     {
         const auto point = image_pixel(pixel, batch.width, batch.height);
         const auto& parameter = parameters[point.sample];
@@ -228,7 +227,7 @@ template<typename Output>
 __global__ void resize_kernel(const uint8_t* input, Output* output, const ImageChannelScale* scales,
                                ImageTransformBatch batch, Index count)
 {
-    for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += Index(blockDim.x) * gridDim.x)
+    for (const Index i : grid_stride(count))
     {
         const Index c = i % batch.channels, pixel = i / batch.channels;
         const Index sample = pixel / (batch.output_height * batch.output_width);

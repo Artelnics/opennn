@@ -11,6 +11,9 @@ namespace opennn
 
 class Loss;
 
+// The propagations of the steps of a training run for one batch size. The
+// layers frozen ahead of the first trainable layer keep the caches made since
+// the run began for all its steps (ForwardPropagation::cache_holds).
 struct TrainingContext
 {
     TrainingContext(Index batch_size, Loss&, bool inputs_pre_scaled = false,

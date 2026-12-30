@@ -3,9 +3,9 @@
 
 #include "opennn/network/back_propagation.h"
 #include "opennn/network/layers/layer_registry.h"
+#include "opennn/network/layers/dense_layer.h"
 #include "opennn/core/memory_pool.h"
 #include "opennn/training/loss.h"
-#include "opennn/network/training_arena_plan.h"
 #include "opennn/network/network.h"
 #include "opennn/core/tensor_operations.h"
 #include "opennn/core/memory_debug.h"
@@ -13,72 +13,29 @@
 namespace opennn
 {
 
-static vector<bool> find_passthrough_layers(const vector<unique_ptr<Layer>>& layers,
-                                            const vector<vector<TensorSpec>>& backward_specs,
-                                            Index batch_size)
+Index BackPropagation::DeltaLayout::resolve(Index layer) const
 {
-    vector<bool> passthrough(layers.size());
-    for (size_t i = 0; i < layers.size(); ++i)
-        passthrough[i] = backward_specs[i].empty()
-                      && layers[i]->get_forward_specs(batch_size).empty();
-    return passthrough;
+    return layer >= 0 && passthrough_sources[layer] >= 0 ? passthrough_sources[layer] : layer;
 }
 
-struct TrainingArenaPlan::Impl
+// A shared delta lives until the earlier source reads it. The later one
+// must leave it intact and have no other contribution to accumulate.
+Index BackPropagation::DeltaLayout::shared_input_source(const Network& network, size_t layer,
+                                                       const vector<TensorSpec>& specs, Index first) const
 {
-    BackPropagation::DeltaPlan backward;
-    vector<MemoryPoolEntry> lifetimes;
-    vector<Index> delta_offsets;
-    vector<Index> gradient_offsets;
-    size_t delta_entries = 0;
-    size_t gradient_entries = 0;
-    bool offsets_bound = false;
-};
+    const auto& sources = network.get_source_layers()[layer];
+    if (specs.size() != 2 || sources.size() != 2 || sources[0] == sources[1]
+        || specs[0].shape.empty() || specs[1] != specs[0]
+        || !network.get_layers()[layer]->allows_input_delta_alias())
+        return -1;
 
-TrainingArenaPlan::TrainingArenaPlan(const Index batch_size, Loss& loss,
-                                     const bool include_gradient)
-    : impl(make_unique<Impl>())
-{
-    tie(impl->backward, impl->lifetimes) = BackPropagation::plan_deltas(loss, batch_size);
-    impl->delta_entries = impl->lifetimes.size();
+    const Index earlier = min(resolve(sources[0]), resolve(sources[1]));
+    if (earlier < first) return -1;
 
-    if(include_gradient)
-    {
-        vector<MemoryPoolEntry> gradients =
-            BackPropagation::make_gradient_co_planned_lifetimes(loss);
-        impl->gradient_entries = gradients.size();
-        impl->lifetimes.insert(impl->lifetimes.end(),
-                               gradients.begin(), gradients.end());
-    }
+    const size_t later = size_t(max(sources[0], sources[1]));
+    return network.get_consumer_edges()[later].size() == 1
+        && network.get_layers()[later]->preserves_output_delta_during_backward() ? earlier : -1;
 }
-
-TrainingArenaPlan::~TrainingArenaPlan() = default;
-
-span<const MemoryPoolEntry> TrainingArenaPlan::co_planned_lifetimes() const noexcept
-{
-    return impl->lifetimes;
-}
-
-bool TrainingArenaPlan::uses_joint_gradient() const noexcept
-{
-    return impl->gradient_entries > 0;
-}
-
-void TrainingArenaPlan::bind_offsets(const span<const Index> offsets)
-{
-    throw_if(offsets.size() != impl->lifetimes.size(),
-             "TrainingArenaPlan: got {} offsets for {} planned entries.",
-             offsets.size(), impl->lifetimes.size());
-    throw_if(impl->offsets_bound,
-             "TrainingArenaPlan: offsets were already bound.");
-
-    impl->delta_offsets.assign(offsets.begin(),
-                               offsets.begin() + impl->delta_entries);
-    impl->gradient_offsets.assign(offsets.begin() + impl->delta_entries,
-                                  offsets.end());
-    impl->offsets_bound = true;
-}
-
 
 BackPropagation::BackPropagation(const Index new_batch_size, Loss& new_loss)
 {
@@ -100,114 +57,105 @@ const Network& BackPropagation::require_network() const
     return *network;
 }
 
-// What both set overloads start with: the loss, the batch and the per-layer
-// state that does not depend on where the deltas live.
-void BackPropagation::bind_loss(const Index new_batch_size, Loss& new_loss)
+BackPropagation::DeltaLayout BackPropagation::prepare(Index batch, Loss& objective, bool joint)
 {
-    batch_size = new_batch_size;
-    loss = &new_loss;
-
+    batch_size = batch;
+    loss = &objective;
     const Network& network = require_network();
-
-    layer_scratch_storage.clear();
-    layer_scratch_storage.reserve(size_t(network.get_layers_number()));
-    for (Index i = 0; i < network.get_layers_number(); ++i)
-        layer_scratch_storage.emplace_back(network.get_device());
-
     throw_if(network.get_training_type() == Type::INT8,
              "INT8 is inference-only; training requires FP32 or BF16.");
 
+    const auto& layers = network.get_layers();
+    layer_scratch_storage.clear();
+    layer_scratch_storage.reserve(layers.size());
+    planned_trainability.resize(layers.size());
+    for (size_t i = 0; i < layers.size(); ++i)
+    {
+        layer_scratch_storage.emplace_back(network.get_device());
+        planned_trainability[i] = layers[i]->get_is_trainable();
+    }
+    validated_network = &network;
+    validated_trainability_version = network.trainability_version;
     output_delta_layer_index = network.get_last_trainable_layer_index();
-
-    metrics.reset();
+    return build_delta_layout(objective, batch, joint);
 }
 
 void BackPropagation::set(const Index new_batch_size, Loss& new_loss)
 {
-    bind_loss(new_batch_size, new_loss);
-
+    const auto layout = prepare(new_batch_size, new_loss, false);
     setup_gradient(nullptr, nullptr, {});
+    const Network& network = require_network();
+    memory_debug::record_pool_lifetimes(
+        "backward", layout.lifetimes,
+        format("first_trainable={},last_trainable={},layers={}",
+               network.get_first_trainable_layer_index(),
+               output_delta_layer_index,
+               network.get_layers_number()));
 
-    const DeltaPlan plan = build_delta_plan();
-    setup_arena(plan.backward_specs, plan.layout);
+    const MemoryPoolPlan pool_plan = plan_memory_pool_best(layout.lifetimes);
 
-    plan_delta_addends();
+    arena.resize_bytes(pool_plan.peak_bytes, network.get_device());
+    arena.setZero();
+    memory_debug::record("backward", "BackPropagation::arena", pool_plan.peak_bytes,
+                         format("batch={},planner=best", batch_size));
+    memory_debug::record("backward.arena_analysis", "live_bytes_lower_bound",
+                         pool_plan.lower_bound_live_bytes,
+                         format("batch={},entries={}", batch_size, layout.entries.size()));
+    memory_debug::record("backward.arena_analysis", "allocator_fragmentation_overhead",
+                         pool_plan.fragmentation_bytes(),
+                         format("batch={},entries={}", batch_size, layout.entries.size()));
+
+    bind_deltas(layout, pool_plan.byte_offsets, arena);
 }
 
-void BackPropagation::set(const Index new_batch_size,
-                          Loss& new_loss,
-                          Buffer* external_arena,
-                          Buffer* external_gradient,
-                          const TrainingArenaPlan& arena_plan)
+// Consumers are already bound in reverse layer order, including passthrough chains.
+void BackPropagation::bind_consumer_deltas(const Network& network, const DeltaLayout& layout, size_t layer)
 {
-    throw_if(!external_arena,
-             "BackPropagation::set: a training arena plan requires storage.");
-    throw_if(!arena_plan.impl->offsets_bound,
-             "BackPropagation::set: training arena offsets are not bound.");
+    const auto& edges = network.get_consumer_edges()[layer];
+    if (edges.empty()) return;
 
-    bind_loss(new_batch_size, new_loss);
-
-    const Network& network = require_network();
-    consumer_edges = network.get_consumer_edges();
-
-    setup_gradient(external_gradient, external_arena,
-                   arena_plan.impl->gradient_offsets);
-    bind_deltas(arena_plan.impl->backward.layout,
-                arena_plan.impl->delta_offsets,
-                external_arena->as<uint8_t>(), external_arena->get_device(),
-                arena_plan.impl->backward.backward_specs);
-    arena.resize_bytes(0, network.get_device());
-    plan_delta_addends();
-}
-
-void BackPropagation::plan_delta_addends()
-{
-    const Network& network = require_network();
-    const auto& layers = network.get_layers();
-    const size_t layers_number = size_t(network.get_layers_number());
-
-    input_delta_addends.assign(layers_number, {});
-    for (size_t i = 0; i < layers_number; ++i)
-        input_delta_addends[i].assign(slots[i].empty() ? 0 : slots[i].size() - 1, TensorView{});
-    folded_consumer_edge.assign(layers_number, {SIZE_MAX, SIZE_MAX});
-
-    for (size_t producer = 0; producer < consumer_edges.size(); ++producer)
+    const auto input_delta = [&](size_t consumer, size_t input) -> TensorView
     {
-        const auto& edges = consumer_edges[producer];
-        if (edges.size() != 2) continue;
+        if (layout.passthrough_sources[consumer] >= 0) return output_deltas[consumer];
+        return input + 1 < slots[consumer].size() ? slots[consumer][input + 1] : TensorView{};
+    };
 
-        const TensorView& destination = output_deltas[producer];
-        if (!destination.get_data()) continue;
-
-        const auto slot_of = [&](const pair<size_t, size_t>& edge) -> const TensorView*
-        {
-            const auto [consumer, input] = edge;
-            const size_t slot = input + 1;
-            if (consumer >= slots.size() || slot >= slots[consumer].size()) return nullptr;
-            const TensorView& view = slots[consumer][slot];
-            return view.get_data() && view.size() == destination.size() ? &view : nullptr;
-        };
-
-        const TensorView* first  = slot_of(edges[0]);
-        const TensorView* second = slot_of(edges[1]);
-        const bool first_is_destination  = first  && first->get_data() == destination.get_data();
-        const bool second_is_destination = second && second->get_data() == destination.get_data();
-        if (first_is_destination == second_is_destination) continue;
-
-        const auto& edge_a = first_is_destination ? edges[0] : edges[1];
-        const auto& edge_b = first_is_destination ? edges[1] : edges[0];
-        const TensorView* addend = first_is_destination ? second : first;
-        const auto [layer_a, input_a] = edge_a;
-
-        if (!addend
-            || layer_a >= edge_b.first
-            || !layers[layer_a]->folds_input_delta_addend(input_a)
-            || input_a >= input_delta_addends[layer_a].size())
-            continue;
-
-        input_delta_addends[layer_a][input_a] = *addend;
-        folded_consumer_edge[producer] = edge_b;
+    TensorView& destination = output_deltas[layer];
+    if (edges.size() == 1)
+    {
+        const auto [consumer, input] = edges.front();
+        const TensorView delta = input_delta(consumer, input);
+        if (delta.empty()) return;
+        const Shape shape = Shape{batch_size}.append(network.get_layers()[layer]->get_output_shape());
+        destination = TensorView(delta.get_data(), shape, delta.get_type(), delta.get_device());
+        return;
     }
+
+    const auto [consumer, input] = layout.reusable_consumer_deltas[layer];
+    if (consumer != SIZE_MAX) destination = slots[consumer][input + 1];
+    if (!destination.get_data()) return;
+
+    auto& deltas = consumer_deltas[layer];
+    deltas.reserve(edges.size());
+    for (const auto& [reader, slot] : edges)
+    {
+        const TensorView delta = input_delta(reader, slot);
+        deltas.push_back(delta.get_data() && delta.size() == destination.size()
+            ? TensorView(delta.get_data(), destination.get_shape(), delta.get_type(), delta.get_device())
+            : TensorView{});
+    }
+
+    // Edges are in layer order. Only the first consumer can add the other's
+    // delta as it writes the destination, since it runs last in backward.
+    const auto [writer, slot] = edges.front();
+    if (edges.size() != 2 || writer >= edges[1].first
+        || deltas[0].get_data() != destination.get_data()
+        || !deltas[1].get_data() || deltas[1].get_data() == destination.get_data()
+        || slot >= input_delta_addends[writer].size() || !network.get_layers()[writer]->folds_input_delta_addend(slot))
+        return;
+
+    input_delta_addends[writer][slot] = deltas[1];
+    deltas.clear();
 }
 
 const TensorView& BackPropagation::input_delta_addend(size_t layer, size_t input) const noexcept
@@ -218,589 +166,456 @@ const TensorView& BackPropagation::input_delta_addend(size_t layer, size_t input
     return input_delta_addends[layer][input];
 }
 
+static Index gradient_storage_bytes(const Network& network)
+{
+    // A standalone backward can be set before the network owns its weights.
+    const Index count = network.get_parameters_buffer_size();
+    return count ? count * Index(sizeof(float)) : get_aligned_bytes(network.get_parameter_specs(), Type::FP32);
+}
+
 void BackPropagation::setup_gradient(
     Buffer* external_gradient,
     Buffer* external_arena,
     span<const Index> gradient_arena_offsets)
 {
     const Network& network = require_network();
-
-    const auto parameter_specs = network.get_parameter_specs();
-
-    gradient_bytes = get_aligned_bytes(parameter_specs, Type::FP32);
     const Device device = network.get_device();
+    gradient_bytes = gradient_storage_bytes(network);
 
+    // set() can reuse the same addresses for a different arrangement of views.
+    network.linked_gradients = nullptr;
+    layer_gradient_views.clear();
     gradient_slices.clear();
-    layer_gradient_views.assign(parameter_specs.size(), TensorView{});
-    joint_gradient_arena = !gradient_arena_offsets.empty();
+    inactive_gradient_segments.clear();
+    gradient_padding.clear();
+    fuse_gradient_padding = false;
 
-    if(joint_gradient_arena)
+    if (!gradient_arena_offsets.empty())
     {
-        throw_if(!external_arena,
-                 "BackPropagation::setup_gradient: joint gradient offsets require "
-                 "an external arena.");
-
-        throw_if(external_arena->get_device() != device,
-                 "BackPropagation::setup_gradient: joint gradient arena is on "
-                 "device {}, expected {}.",
-                 int(external_arena->get_device()), int(device));
-
-        const size_t expected_slices = ranges::count_if(
-            parameter_specs,
-            [](const vector<TensorSpec>& specs)
-            {
-                return get_aligned_bytes(specs, Type::FP32) > 0;
-            });
-
-        throw_if(gradient_arena_offsets.size() != expected_slices,
-                 "BackPropagation::setup_gradient: got {} joint gradient offsets "
-                 "for {} parameterized layers.",
-                 gradient_arena_offsets.size(), expected_slices);
-
-        gradient.resize_bytes(0, device);
-
-        uint8_t* const arena_base = external_arena->as<uint8_t>();
-        Index parameter_offset = 0;
-        size_t slice_index = 0;
-
-        for(size_t layer = 0; layer < parameter_specs.size(); ++layer)
-        {
-            const Index layer_bytes =
-                get_aligned_bytes(parameter_specs[layer], Type::FP32);
-
-            if(layer_bytes > 0)
-            {
-                const Index arena_offset = gradient_arena_offsets[slice_index++];
-                throw_if(arena_offset < 0
-                         || arena_offset + layer_bytes > external_arena->byte_size(),
-                         "BackPropagation::setup_gradient: layer {} gradient range "
-                         "[{}, {}) is outside the {}-byte arena.",
-                         layer, arena_offset, arena_offset + layer_bytes,
-                         external_arena->byte_size());
-
-                TensorView values(arena_base + arena_offset,
-                                  Shape{layer_bytes / Index(sizeof(float))},
-                                  Type::FP32, device);
-
-                layer_gradient_views[layer] = values;
-                gradient_slices.push_back({values, parameter_offset});
-            }
-
-            parameter_offset += layer_bytes / Index(sizeof(float));
-        }
-
-        throw_if(parameter_offset != network.get_parameters_buffer_size(),
-                 "BackPropagation::setup_gradient: planned {} parameter-gradient "
-                 "elements, expected {}.",
-                 parameter_offset,
-                 network.get_parameters_buffer_size());
-
-        memory_debug::record("backward.aliased",
-                             "BackPropagation::gradient", 0,
-                             format("batch={},logical_mib={:.2f},slices={}",
-                                    batch_size,
-                                    double(gradient_bytes) / (1024.0 * 1024.0),
-                                    gradient_slices.size()));
-
-        return link_parameter_gradients();
+        throw_if(!external_arena, "BackPropagation: joint gradient offsets require an arena.");
+        return bind_joint_gradient(*external_arena, gradient_arena_offsets);
     }
 
-    const bool share = external_gradient
-                    && external_gradient->get_device() == device
-                    && external_gradient->byte_size() >= gradient_bytes;
-
-    if (share)
+    if (external_gradient)
+    {
+        throw_if(external_gradient->get_device() != device || external_gradient->byte_size() < gradient_bytes,
+                 "BackPropagation: offered {} gradient bytes on device {}, expected {} on device {}.",
+                 external_gradient->byte_size(), int(external_gradient->get_device()), gradient_bytes, int(device));
         gradient.set_view(external_gradient->data(), gradient_bytes, device);
-    else
-    {
-        if (external_gradient)
-            throw runtime_error(
-                format("BackPropagation::setup_gradient: the gradient buffer offered "
-                       "holds {} bytes on device {} and this layout needs {} on device {}.",
-                       external_gradient->byte_size(), int(external_gradient->get_device()),
-                       gradient_bytes, int(device)));
-
-        gradient.resize_bytes(gradient_bytes, device);
     }
+    else
+        gradient.resize_bytes(gradient_bytes, device);
 
     gradient.setZero();
 
-    if(gradient_bytes > 0)
-    {
-        gradient_slices.push_back(
-            {TensorView(gradient.as<float>(),
-                        Shape{gradient_bytes / Index(sizeof(float))},
-                        Type::FP32, device),
-             0});
-    }
+    // Frozen layers keep their zeros for optimizers that read the full gradient.
+    float* const values = gradient.as<float>();
+    const auto trained = network.get_parameter_ranges(
+        [&](Index layer) { return planned_trainability[size_t(layer)]; });
 
-    memory_debug::record(share ? "backward.aliased" : "backward",
-                         "BackPropagation::gradient", share ? 0 : gradient_bytes,
+    for (const Network::ParameterRange& range : trained)
+        gradient_slices.push_back({TensorView(values + range.offset, Shape{range.size}, Type::FP32, device),
+                                   range.offset});
+
+    memory_debug::record(external_gradient ? "backward.aliased" : "backward",
+                         "BackPropagation::gradient", external_gradient ? 0 : gradient_bytes,
                          format("batch={}", batch_size));
 
     link_parameter_gradients();
 }
 
-void BackPropagation::link_parameter_gradients()
+// The joint arena holds the gradient of every layer inside the trainable
+// range; only the trained layers get slices.
+void BackPropagation::bind_joint_gradient(const Buffer& external_arena, span<const Index> gradient_arena_offsets)
 {
     const Network& network = require_network();
+    const Device device = network.get_device();
+    const auto& layers = network.get_layers();
+    const Index first = network.get_first_trainable_layer_index();
+    layer_gradient_views.resize(layers.size());
 
-    if(has_joint_gradient_arena())
-        network.link_gradients(layer_gradient_views);
-    else
-        network.link_gradients(gradient);
+    throw_if(external_arena.get_device() != device,
+             "BackPropagation::setup_gradient: joint gradient arena is on "
+             "device {}, expected {}.",
+             int(external_arena.get_device()), int(device));
+
+    gradient.resize_bytes(0, device);
+    auto* const base = static_cast<uint8_t*>(external_arena.data());
+    Index parameter_offset = 0;
+    size_t entry = 0;
+    bool can_fuse = device == Device::CUDA;
+
+    for (size_t layer = 0; layer < layers.size(); ++layer)
+    {
+        const Index count = layers[layer]->get_linked_parameters_size();
+        const Index offset = parameter_offset;
+        parameter_offset += count;
+        if (!count || Index(layer) < first || Index(layer) > output_delta_layer_index) continue;
+
+        const Index bytes = count * Index(sizeof(float));
+        throw_if(entry >= gradient_arena_offsets.size(),
+                 "BackPropagation: missing joint gradient offset for layer {}.", layer);
+        const Index arena_offset = gradient_arena_offsets[entry++];
+        throw_if(arena_offset < 0 || arena_offset > external_arena.byte_size() - bytes,
+                 "BackPropagation: layer {} gradient ({} bytes at {}) is outside the {}-byte arena.",
+                 layer, bytes, arena_offset, external_arena.byte_size());
+
+        TensorView& values = layer_gradient_views[layer];
+        values = TensorView(base + arena_offset, Shape{count}, Type::FP32, device);
+        if (!planned_trainability[layer]) continue;
+
+        gradient_slices.push_back({values, offset});
+        auto& padding = gradient_padding.emplace_back();
+
+        // Keep the explicit zeroes for consumers such as clipping that read
+        // the whole slice. Adam and SGD can mask the same gaps when loading.
+        Index next = 0;
+        for (const TensorView& parameter : as_const(*layers[layer]).get_parameter_views())
+        {
+            const Index size = parameter.size();
+            const Index begin = next + size;
+            next += get_aligned_size(size);
+            if (next == begin) continue;
+
+            inactive_gradient_segments.emplace_back(values.as<float>() + begin, Shape{next - begin}, Type::FP32, device);
+            if (!can_fuse) continue;
+
+            if (padding.second_end || next > numeric_limits<int>::max())
+                can_fuse = false;
+            else if (!padding.end)
+                padding = {int(begin), int(next)};
+            else
+                padding = {padding.begin, padding.end, int(begin), int(next)};
+        }
+    }
+
+    throw_if(entry != gradient_arena_offsets.size(),
+             "BackPropagation: got {} joint gradient offsets, expected {}.", gradient_arena_offsets.size(), entry);
+    if (!can_fuse || inactive_gradient_segments.empty()) gradient_padding.clear();
+
+    throw_if(parameter_offset != network.get_parameters_buffer_size(),
+             "BackPropagation::setup_gradient: planned {} parameter-gradient "
+             "elements, expected {}.",
+             parameter_offset,
+             network.get_parameters_buffer_size());
+
+    memory_debug::record("backward.aliased",
+                         "BackPropagation::gradient", 0,
+                         format("batch={},logical_mib={:.2f},slices={}",
+                                batch_size,
+                                double(gradient_bytes) / (1024.0 * 1024.0),
+                                gradient_slices.size()));
+
+    link_parameter_gradients();
+}
+
+void BackPropagation::clear_inactive_gradients()
+{
+    if (fuse_gradient_padding) return;
+    for (const TensorView& segment : inactive_gradient_segments)
+        segment.setZero();
+}
+
+static void bind_gradient_views(const Network& network, Buffer& gradient,
+                                span<const TensorView> views, Index gradient_bytes)
+{
+    const auto& layers = network.get_layers();
+    const bool joint = !views.empty();
+    throw_if(gradient_bytes != gradient_storage_bytes(network) || (!joint && gradient.byte_size() != gradient_bytes),
+             "BackPropagation: the gradient size changed; set it again.");
+    const Device device = joint ? network.get_device() : gradient.get_device();
+    float* next = gradient.as<float>();
+    for (size_t i = 0; i < layers.size(); ++i)
+    {
+        float* const begin = joint ? static_cast<float*>(views[i].get_data()) : next;
+        next = layers[i]->link_gradients(begin, device);
+        if (joint && begin)
+            throw_if(next != begin + views[i].size(),
+                     "BackPropagation: unexpected gradient extent for layer {}.", i);
+    }
+    if (!joint && !gradient.empty())
+        throw_if(next != gradient.as<float>() + gradient.size_in_floats(),
+                 "BackPropagation: gradient size does not match the network.");
+}
+
+const Network& BackPropagation::check_trainability()
+{
+    const Network& network = require_network();
+    if (validated_network == &network && validated_trainability_version == network.trainability_version)
+        return network;
+
+    // Each context has its own mask. Restoring it makes that context usable again.
+    const auto& layers = network.get_layers();
+
+    throw_if(planned_trainability.size() != layers.size(),
+             "BackPropagation: the network has {} layers and this BackPropagation was set "
+             "for {}; set it again.",
+             layers.size(), planned_trainability.size());
+
+    for (size_t i = 0; i < layers.size(); ++i)
+        throw_if(planned_trainability[i] != uint8_t(layers[i]->get_is_trainable()),
+                 "BackPropagation: layer {} was frozen or unfrozen after this BackPropagation "
+                 "was set; trainability changes apply when it is set again, as at the next train().",
+                 layers[i]->get_label());
+
+    validated_network = &network;
+    validated_trainability_version = network.trainability_version;
+    return network;
+}
+
+void BackPropagation::link_parameter_gradients()
+{
+    const Network& network = check_trainability();
+    // Two batches can share the arena but place their gradients at different offsets.
+    const void* layout = has_joint_gradient_arena() ? layer_gradient_views.data() : gradient.data();
+    if (layout == network.linked_gradients && layout) return;
+
+    network.linked_gradients = nullptr;
+    bind_gradient_views(network, gradient, layer_gradient_views, gradient_bytes);
+    network.linked_gradients = layout;
+}
+
+// Resolve passthrough chains in layer order. A layer reading an external
+// input ends its own chain, including tokenizers inside the trainable range.
+static vector<Index> find_passthrough_sources(const Network& network, Index batch,
+                                              const vector<vector<TensorSpec>>& specs,
+                                              Index first, Index last)
+{
+    const auto& layers = network.get_layers();
+    vector<Index> passthrough(layers.size(), -1);
+    for (size_t i = 0; i < layers.size(); ++i)
+    {
+        const auto& sources = network.get_source_layers()[i];
+        if (specs[i].empty() && layers[i]->get_forward_specs(batch).empty())
+        {
+            const Index source = sources.empty() ? -1 : sources.front();
+            passthrough[i] = source < 0 ? Index(i) : passthrough[source] >= 0 ? passthrough[source] : source;
+        }
+
+        if (Index(i) < first || Index(i) > last) continue;
+        const bool external = passthrough[i] >= 0 && sources.size() == 1 && sources.front() < 0;
+        throw_if(!external && !layers[i]->can_train(),
+                 "BackPropagation: layer {} has no backward pass and lies inside the trainable range; "
+                 "freeze the layers after it, or every layer before it.",
+                 layers[i]->get_label());
+        throw_if(layers[i]->get_tied_weight().source,
+                 "BackPropagation: layer {} is a tied projection, which is inference-only; "
+                 "freeze it and every layer before it.",
+                 layers[i]->get_label());
+        if (passthrough[i] >= 0) continue;
+
+        for (size_t input = 0; input < sources.size(); ++input)
+        {
+            Index source = sources[input];
+            if (source < first) continue;
+            if (passthrough[source] >= 0) source = passthrough[source];
+            throw_if(source >= first && passthrough[source] < 0
+                     && (input >= specs[i].size() || specs[i][input].shape.empty()),
+                     "BackPropagation: layer {} passes no delta back to {}; unfreeze it, "
+                     "or freeze every layer before it.",
+                     layers[i]->get_label(), layers[source]->get_label());
+        }
+    }
+    return passthrough;
 }
 
 BackPropagation::DeltaLayout BackPropagation::build_delta_layout(
-    const vector<vector<TensorSpec>>& backward_specs) const
+    const Loss& objective, const Index batch, const bool joint)
 {
-    const Network& network = require_network();
+    throw_if(!objective.get_network(), "BackPropagation: the loss has no neural network.");
+    const Network& network = *objective.get_network();
     const auto& layers = network.get_layers();
-    const auto& source_layers = network.get_source_layers();
+    const auto [first, last] = network.get_trainable_range();
+    throw_if(last < 0, "BackPropagation: no layer is trainable; unfreeze a layer before training.");
 
-    const Index first_layer = network.get_first_trainable_layer_index();
-    const Index last_layer = network.get_last_trainable_layer_index();
-    const Type compute_dtype = network.get_activation_type();
-
-    const auto is_trainable = [&](Index layer)
-    {
-        return layer >= first_layer && layer <= last_layer;
-    };
-
+    const auto specs = network.get_backward_specs(batch);
     DeltaLayout layout;
-    layout.passthrough_layers =
-        find_passthrough_layers(layers, backward_specs, batch_size);
+    layout.passthrough_sources = find_passthrough_sources(network, batch, specs, first, last);
+    layout.reusable_consumer_deltas.resize(layers.size(), {SIZE_MAX, SIZE_MAX});
+    layout.slot_counts.reserve(layers.size());
+    for (const auto& row : specs) layout.slot_counts.push_back(row.size() + 1);
 
-    layout.aliases_residual_delta.assign(layers.size(), false);
-    layout.reusable_consumer_deltas.assign(
-        layers.size(), {SIZE_MAX, SIZE_MAX});
+    const Type dtype = network.get_activation_type();
+    const auto loss_layers = objective.get_output_delta_layer_indices();
+    for (Index layer : loss_layers)
+        throw_if(layer < first || layer > last,
+                 "Loss output-delta layer {} is outside the trainable range [{}, {}]; unfreeze it.",
+                 layer, first, last);
 
-    vector<bool> receives_loss_delta(layers.size(), false);
-    for (const Index layer : loss->get_output_delta_layer_indices())
+    // In a shared arena the backward follows the forward steps.
+    const Index start = joint ? backward_step(network.get_layers_number(), last) : 0;
+    const auto add_delta = [&](Index layer, size_t slot, const TensorSpec& spec,
+                               Index begin, Index end, bool shared_inputs = false)
     {
-        throw_if(layer < 0 || size_t(layer) >= layers.size(),
-                 "Loss output-delta layer {} is outside the network.", layer);
-        receives_loss_delta[size_t(layer)] = true;
-    }
-
-    const auto resolve_source = [&](Index layer)
-    {
-        while (layer >= 0
-               && layout.passthrough_layers[size_t(layer)]
-               && !source_layers[layer].empty()
-               && source_layers[layer][0] >= 0)
-            layer = source_layers[layer][0];
-
-        return layer;
+        layout.entries.push_back({layer, slot, spec, shared_inputs});
+        layout.lifetimes.push_back({get_aligned_bytes(spec), start + begin, start + end});
     };
 
-    const auto make_delta_shape = [&](Index layer)
+    const Shape output = Shape{batch}.append(layers[last]->get_output_shape());
+    if (output.size() > 0 && !objective.output_delta_overwrites_outputs())
+        add_delta(last, 0, {output, dtype}, 0, last - layout.resolve(last));
+
+    for (Index i = first; i <= last; ++i)
     {
-        return Shape{batch_size}.append(layers[layer]->get_output_shape());
-    };
-
-    for (Index layer = first_layer; layer <= last_layer; ++layer)
-    {
-        const size_t i = size_t(layer);
-        const auto& specs = backward_specs[i];
-        const auto& sources = source_layers[i];
-
-        if (!layers[i]->allows_input_delta_alias()
-            || specs.size() != 2
-            || sources.size() != 2
-            || !is_trainable(sources[0])
-            || !is_trainable(sources[1])
-            || sources[0] >= sources[1]
-            || specs[0].shape.empty()
-            || specs[1] != specs[0]
-            || !layers[size_t(sources[1])]->preserves_output_delta_during_backward())
-            continue;
-
-        layout.aliases_residual_delta[i] = true;
-        layout.aliased_residual_delta_bytes += get_aligned_bytes(specs[1]);
-    }
-
-    const Shape output_delta_shape = make_delta_shape(last_layer);
-    const Index loss_consumer = resolve_source(last_layer);
-
-    if (output_delta_shape.size() > 0 && !loss->output_delta_overwrites_outputs())
-    {
-        layout.entries.push_back({
-            last_layer,
-            0,
-            {output_delta_shape, compute_dtype},
-            0,
-            last_layer - loss_consumer
-        });
-    }
-
-    for (Index layer = first_layer; layer <= last_layer; ++layer)
-    {
-        const size_t i = size_t(layer);
-        const auto& specs = backward_specs[i];
-        const auto& sources = source_layers[i];
-
-        for (size_t slot = 0; slot < specs.size(); ++slot)
+        const auto& sources = network.get_source_layers()[i];
+        const Index step = last - i;
+        const Index earlier = layout.shared_input_source(network, size_t(i), specs[i], first);
+        if (earlier >= 0)
         {
-            const auto& spec = specs[slot];
+            add_delta(i, 1, specs[i][0], step, last - earlier, true);
+            continue;
+        }
 
-            if (spec.shape.empty() || (slot == 1 && layout.aliases_residual_delta[i]))
-                continue;
-
-            const Index first_step = last_layer - layer;
-            Index last_step = first_step;
-
-            if (slot < sources.size())
-            {
-                const Index source = resolve_source(sources[slot]);
-
-                if (!is_trainable(source))
-                    continue;
-
-                last_step = last_layer - source;
-            }
-
-            layout.entries.push_back({
-                layer,
-                slot + 1,
-                spec,
-                first_step,
-                last_step
-            });
+        for (size_t slot = 0; slot < specs[i].size(); ++slot)
+        {
+            const auto& spec = specs[i][slot];
+            const Index source = slot < sources.size() ? layout.resolve(sources[slot]) : i;
+            if (!spec.shape.empty() && source >= first)
+                add_delta(i, slot + 1, spec, step, last - source);
         }
     }
 
-    for (Index layer = first_layer; layer < last_layer; ++layer)
+    // Only branches and detached loss outputs can need their own output delta.
+    for (Index i = first; i < last; ++i)
     {
-        const size_t i = size_t(layer);
-        const auto& edges = consumer_edges[i];
-
-        const bool detached_loss_output = edges.empty() && receives_loss_delta[i];
-
-        if (!detached_loss_output && edges.size() <= 1)
-            continue;
+        const auto& edges = network.get_consumer_edges()[i];
+        if (edges.size() == 1 || (edges.empty() && ranges::find(loss_layers, i) == loss_layers.end())) continue;
 
         const Shape output_shape = layers[i]->get_output_shape();
-        const Shape delta_shape = Shape{batch_size}.append(output_shape);
-
-        if (!detached_loss_output)
+        const Shape shape = Shape{batch}.append(output_shape);
+        const auto reusable = ranges::find_if(edges, [&](const auto& edge)
         {
-            const auto reusable = ranges::find_if(
-                edges,
-                [&](const auto& edge)
-                {
-                    const auto [consumer, input] = edge;
-                    const auto& specs = backward_specs[consumer];
-
-                    return input < specs.size()
-                        && !specs[input].shape.empty()
-                        && specs[input].shape == delta_shape;
-                });
-
-            if (reusable != edges.end())
-            {
-                layout.reusable_consumer_deltas[i] = *reusable;
-                continue;
-            }
-        }
-
-        if (output_shape.empty())
-            continue;
-
-        const Index last_step = last_layer - layer;
-
-        layout.entries.push_back({
-            layer,
-            0,
-            {delta_shape, compute_dtype},
-            detached_loss_output ? Index{0} : last_step,
-            last_step
+            const auto [consumer, input] = edge;
+            return input < specs[consumer].size() && specs[consumer][input].shape == shape;
         });
+        if (reusable != edges.end())
+            layout.reusable_consumer_deltas[i] = *reusable;
+        else if (!output_shape.empty())
+            add_delta(i, 0, {shape, dtype}, edges.empty() ? 0 : last - i, last - layout.resolve(i));
     }
-
     return layout;
 }
 
-vector<MemoryPoolEntry> BackPropagation::to_pool_entries(const vector<DeltaEntry>& delta_entries,
-                                                         Index step_offset)
+vector<MemoryPoolEntry> BackPropagation::make_co_planned_lifetimes(Loss& objective, Index batch)
 {
-    vector<MemoryPoolEntry> lifetime_entries;
-    lifetime_entries.reserve(delta_entries.size());
-
-    ranges::transform(delta_entries, back_inserter(lifetime_entries),
-                      [step_offset](const DeltaEntry& entry)
-                      {
-                          return MemoryPoolEntry{get_aligned_bytes(entry.spec),
-                                                 entry.first_step + step_offset,
-                                                 entry.last_step + step_offset};
-                      });
-    return lifetime_entries;
+    return build_delta_layout(objective, batch, true).lifetimes;
 }
 
-// The delta plan of a training arena and its lifetimes, numbered after the
-// forward pass's steps. Planning needs only the network, the loss and the
-// batch, so a bare BackPropagation does it.
-pair<BackPropagation::DeltaPlan, vector<MemoryPoolEntry>> BackPropagation::plan_deltas(
-    Loss& new_loss, const Index new_batch_size)
+void BackPropagation::append_gradient_lifetimes(vector<MemoryPoolEntry>& entries) const
 {
-    BackPropagation planner;
-    planner.loss = &new_loss;
-    planner.batch_size = new_batch_size;
-
-    const Network& network = planner.require_network();
-    DeltaPlan plan = planner.build_delta_plan();
-
-    const Index step_offset = backward_step(network.get_layers_number(), 0)
-                            - network.get_last_trainable_layer_index();
-    vector<MemoryPoolEntry> lifetimes = to_pool_entries(plan.layout.entries, step_offset);
-
-    return {std::move(plan), std::move(lifetimes)};
-}
-
-vector<MemoryPoolEntry> BackPropagation::make_co_planned_lifetimes(
-    Loss& new_loss, const Index new_batch_size)
-{
-    return plan_deltas(new_loss, new_batch_size).second;
-}
-
-vector<MemoryPoolEntry> BackPropagation::make_gradient_co_planned_lifetimes(
-    Loss& new_loss)
-{
-    Network* const network = new_loss.get_network();
-    throw_if(!network,
-             "BackPropagation::make_gradient_co_planned_lifetimes: the loss "
-             "has no neural network.");
-
-    const auto parameter_specs = network->get_parameter_specs();
-    const Index layers_number = network->get_layers_number();
-    const Index first_layer = network->get_first_trainable_layer_index();
-    const Index last_layer = network->get_last_trainable_layer_index();
+    const Network& network = require_network();
+    const auto& layers = network.get_layers();
+    const Index layers_number = network.get_layers_number();
+    const Index first_layer = network.get_first_trainable_layer_index();
+    const Index last_layer = output_delta_layer_index;
     const Index optimizer_step = 2 * layers_number;
 
-    vector<MemoryPoolEntry> entries;
-    entries.reserve(parameter_specs.size());
+    // A layer writes its gradient in its own backward step, and a consumer wired
+    // to apply its ReLU writes its bias gradient in the consumer's earlier step.
+    vector<Index> first_write(layers.size());
+    for (size_t layer = 0; layer < layers.size(); ++layer)
+        first_write[layer] = backward_step(layers_number, Index(layer));
 
-    for(size_t layer = 0; layer < parameter_specs.size(); ++layer)
+    for (Index consumer = max(first_layer, Index(0)); consumer <= last_layer; ++consumer)
+        if (const auto* dense = dynamic_cast<const Dense*>(layers[size_t(consumer)].get());
+            dense && dense->single_output_relu_fusion_wired())
+        {
+            Index& write = first_write[size_t(dense->get_relu_source_layer())];
+            write = min(write, backward_step(layers_number, consumer));
+        }
+
+    entries.reserve(entries.size() + layers.size());
+
+    for (Index i = max(first_layer, Index(0)); i <= last_layer; ++i)
     {
-        const Index bytes =
-            get_aligned_bytes(parameter_specs[layer], Type::FP32);
-        if(bytes <= 0) continue;
+        const Layer& layer = *layers[size_t(i)];
+        const Index bytes = layer.get_linked_parameters_size() * Index(sizeof(float));
+        if (!bytes) continue;
 
-        const Index layer_index = Index(layer);
-        const bool participates_in_backward =
-            layer_index >= first_layer && layer_index <= last_layer;
-
+        // A frozen layer's backward writes no gradient but zeros over the gamma
+        // and beta its normalization pass wrote, and no later step reads them.
         entries.push_back({
             bytes,
-            participates_in_backward
-                ? backward_step(layers_number, layer_index)
-                : optimizer_step,
-            optimizer_step
+            first_write[size_t(i)],
+            layer.get_is_trainable() ? optimizer_step : backward_step(layers_number, i)
         });
     }
-
-    return entries;
 }
 
-BackPropagation::DeltaPlan BackPropagation::build_delta_plan()
+void BackPropagation::bind_deltas(const DeltaLayout& layout, span<const Index> byte_offsets, Buffer& storage)
 {
     const Network& network = require_network();
-
-    consumer_edges = network.get_consumer_edges();
-
-    DeltaPlan plan;
-    plan.backward_specs = network.get_backward_specs(batch_size);
-    plan.layout = build_delta_layout(plan.backward_specs);
-
-    return plan;
-}
-
-void BackPropagation::setup_arena(const vector<vector<TensorSpec>>& backward_specs,
-                                  const DeltaLayout& layout)
-{
-    const Network& network = require_network();
-
-    const Index first_trainable_layer_index = network.get_first_trainable_layer_index();
-    const Index last_trainable_layer_index = network.get_last_trainable_layer_index();
-    const Index layers_number = network.get_layers_number();
-
-    const vector<DeltaEntry>& delta_entries = layout.entries;
-
-    const vector<MemoryPoolEntry> lifetime_entries = to_pool_entries(delta_entries);
-
-    memory_debug::record_pool_lifetimes(
-        "backward", lifetime_entries,
-        format("first_trainable={},last_trainable={},layers={}",
-               first_trainable_layer_index,
-               last_trainable_layer_index,
-               layers_number));
-
-    const MemoryPoolPlan pool_plan = plan_memory_pool_best(lifetime_entries);
-
-    arena.resize_bytes(pool_plan.peak_bytes, network.get_device());
-    arena.setZero();
-    memory_debug::record("backward", "BackPropagation::arena", pool_plan.peak_bytes,
-                         format("batch={},planner=best", batch_size));
-    memory_debug::record("backward.arena_analysis", "live_bytes_lower_bound",
-                         pool_plan.lower_bound_live_bytes,
-                         format("batch={},entries={}", batch_size, delta_entries.size()));
-    memory_debug::record("backward.arena_analysis", "allocator_fragmentation_overhead",
-                         pool_plan.fragmentation_bytes(),
-                         format("batch={},entries={}", batch_size, delta_entries.size()));
-
-    bind_deltas(layout, pool_plan.byte_offsets,
-                arena.as<uint8_t>(), arena.get_device(),
-                backward_specs);
-}
-
-void BackPropagation::bind_deltas(const DeltaLayout& layout,
-                                  span<const Index> byte_offsets,
-                                  uint8_t* base, Device device,
-                                  const vector<vector<TensorSpec>>& backward_specs)
-{
-    const Network& network = require_network();
-
     throw_if(byte_offsets.size() != layout.entries.size(),
              "BackPropagation::bind_deltas: got {} byte offsets for {} delta "
              "entries; the forward co-plan and this layout disagree.",
              byte_offsets.size(), layout.entries.size());
 
-    const auto& layers = network.get_layers();
-    const Index layers_number = network.get_layers_number();
-    const Index first_layer = network.get_first_trainable_layer_index();
-    const Index last_layer = network.get_last_trainable_layer_index();
+    const size_t count = layout.slot_counts.size();
+    output_deltas.assign(count, {});
+    slots.assign(count, {});
+    input_delta_addends.assign(count, {});
+    consumer_deltas.assign(count, {});
+    for (size_t i = 0; i < count; ++i)
+    {
+        slots[i].resize(layout.slot_counts[i]);
+        input_delta_addends[i].resize(layout.slot_counts[i] - 1);
+    }
 
-    output_deltas.assign(size_t(layers_number), TensorView{});
-    slots.assign(size_t(layers_number), {});
-
-    for (Index i = 0; i < layers_number; ++i)
-        slots[i].resize(backward_specs[i].size() + 1);
-
+    auto* const base = storage.as<uint8_t>();
+    Index shared_bytes = 0;
     for (size_t i = 0; i < layout.entries.size(); ++i)
     {
-        const DeltaEntry& entry = layout.entries[i];
-
-        TensorView delta(base + byte_offsets[i],
-                         entry.spec.shape,
-                         entry.spec.dtype,
-                         device);
-
-        if (entry.slot == 0)
-            output_deltas[entry.layer] = delta;
-        else
-            slots[entry.layer][entry.slot] = delta;
-    }
-
-    for (Index i = first_layer; i <= last_layer; ++i)
-        if (layout.aliases_residual_delta[size_t(i)])
-            slots[i][2] = slots[i][1];
-
-    if (layout.aliased_residual_delta_bytes > 0)
-        memory_debug::record(
-            "backward.delta_alias",
-            "residual_input_delta_bytes",
-            layout.aliased_residual_delta_bytes,
-            format("batch={}", batch_size));
-
-    // From the last layer down: a consumer always comes after its producer, so a
-    // passthrough consumer with several consumers of its own (a Flatten feeding
-    // two branches) has its output delta bound before its producer aliases it.
-    for (Index layer_index = last_layer - 1; layer_index >= first_layer; --layer_index)
-    {
-        const size_t index = size_t(layer_index);
-        const auto& edges = consumer_edges[index];
-
-        if (edges.empty())
-            continue;
-
-        if (edges.size() > 1)
+        const auto& [layer, slot, spec, shared_inputs] = layout.entries[i];
+        TensorView& delta = slot ? slots[layer][slot] : output_deltas[layer];
+        delta = TensorView(base + byte_offsets[i], spec.shape, spec.dtype, storage.get_device());
+        if (shared_inputs)
         {
-            const auto [consumer_layer, input_position] =
-                layout.reusable_consumer_deltas[index];
-
-            if (consumer_layer != SIZE_MAX)
-                output_deltas[index] = slots[consumer_layer][input_position + 1];
-
-            continue;
+            slots[layer][2] = delta;
+            shared_bytes += layout.lifetimes[i].bytes;
         }
-
-        auto [consumer_layer, input_position] = edges.front();
-
-        while (layout.passthrough_layers[consumer_layer]
-               && consumer_edges[consumer_layer].size() == 1)
-            tie(consumer_layer, input_position) =
-                consumer_edges[consumer_layer].front();
-
-        const size_t slot = input_position + 1;
-
-        if (slot < slots[consumer_layer].size()
-            && !slots[consumer_layer][slot].empty())
-            output_deltas[index] = slots[consumer_layer][slot];
-        else if (layout.passthrough_layers[consumer_layer]
-                 && !output_deltas[consumer_layer].empty())
-            output_deltas[index] = output_deltas[consumer_layer];
-        else
-            continue;
-
-        const TensorView& delta = output_deltas[index];
-        output_deltas[index] = TensorView(
-            delta.get_data(),
-            Shape{batch_size}.append(layers[index]->get_output_shape()),
-            delta.get_type(),
-            delta.get_device());
     }
+
+    if (shared_bytes > 0)
+        memory_debug::record("backward.delta_alias", "residual_input_delta_bytes", shared_bytes,
+                             format("batch={}", batch_size));
+
+    // The last trainable layer already has its delta from the loss.
+    const Index first = network.get_first_trainable_layer_index();
+    for (Index i = output_delta_layer_index - 1; i >= first; --i)
+        bind_consumer_deltas(network, layout, size_t(i));
 }
 
 void BackPropagation::accumulate_output_deltas(size_t layer_index)
 {
-    const auto& edges = consumer_edges[layer_index];
-    if (edges.size() <= 1) return;
+    const auto& deltas = consumer_deltas[layer_index];
+    if (deltas.empty()) return;
 
     TensorView& destination = output_deltas[layer_index];
     if (!destination.get_data()) return;
 
-    const auto source = [&](const auto& edge) -> const TensorView&
+    auto first = std::ranges::find_if(deltas, [&](const TensorView& delta)
     {
-        return slots[edge.first][1 + edge.second];
-    };
-
-    const auto valid = [&](const auto& edge)
-    {
-        const TensorView& s = source(edge);
-        return s.get_data() && s.size() == destination.size();
-    };
-
-    auto first = std::ranges::find_if(edges, [&](const auto& edge)
-    {
-        const TensorView& s = source(edge);
-        return valid(edge) && s.get_data() == destination.get_data();
+        return delta.get_data() == destination.get_data();
     });
 
-    if (first == edges.end())
-        first = std::ranges::find_if(edges, valid);
+    if (first == deltas.end())
+        first = std::ranges::find_if(deltas, [](const TensorView& delta) { return delta.get_data() != nullptr; });
 
-    if (first == edges.end())
+    if (first == deltas.end())
         return destination.setZero();
 
-    const TensorView& first_source = source(*first);
+    if (first->get_data() != destination.get_data())
+        copy(*first, destination);
 
-    if (first_source.get_data() != destination.get_data())
-        copy(first_source, destination);
-
-    const pair<size_t, size_t> folded = layer_index < folded_consumer_edge.size()
-        ? folded_consumer_edge[layer_index] : pair<size_t, size_t>{SIZE_MAX, SIZE_MAX};
-
-    for (auto it = edges.begin(); it != edges.end(); ++it)
+    for (const TensorView& delta : deltas)
     {
-        const TensorView& s = source(*it);
-
-        if (it == first || !valid(*it) || s.get_data() == destination.get_data() || *it == folded)
+        if (&delta == &*first || !delta.get_data() || delta.get_data() == destination.get_data())
             continue;
 
         if (destination.is_cuda())
-            add(destination, s, destination);
+            add(destination, delta, destination);
         else
-            destination.as_vector() += s.as_vector();
+            destination.as_vector() += delta.as_vector();
     }
 }
 

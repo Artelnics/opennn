@@ -38,15 +38,33 @@ EXCEPTIONS = {
     ("dataset/correlations.cpp", "models"),
     ("dataset/correlations.cpp", "network"),
     ("dataset/correlations.cpp", "training"),
-    ("dataset/text_dataset.h", "network"),
     ("network/back_propagation.cpp", "training"),
     ("network/chat.cpp", "models"),
+}
+
+# The kernels of network/layers/kernel_<name>.cuh serve <name>_layer and their
+# own .cu; another layer that needs them asks for a core kernel instead. These
+# layers use kernels named for another, path-specific like EXCEPTIONS.
+LAYER_KERNEL = re.compile(r"network/layers/kernel_(\w+)\.cuh")
+LAYER_KERNEL_EXCEPTIONS = {
+    ("network/layers/concatenation_layer.cpp", "concat"),
+    ("network/layers/cudnn_rnn.cpp", "recurrent"),
+    ("network/layers/detection_v8_layer.cpp", "detection"),
+    ("network/layers/lstm_layer.cpp", "recurrent"),
+    ("network/layers/pooling_layer_3d.cpp", "pool3d"),
 }
 
 
 def module(path: Path, source: Path = SOURCE) -> str:
     parts = path.relative_to(source).parts
     return parts[0] if len(parts) > 1 else "root"
+
+
+def may_include_layer_kernel(relative: str, kernel: str) -> bool:
+    path = Path(relative)
+    return ((path.parent.as_posix() == "network/layers"
+             and path.stem in (f"kernel_{kernel}", f"{kernel}_layer"))
+            or (relative, kernel) in LAYER_KERNEL_EXCEPTIONS)
 
 
 def check(source: Path = SOURCE) -> list[str]:
@@ -73,6 +91,11 @@ def check(source: Path = SOURCE) -> list[str]:
                     and (relative, target_module) not in EXCEPTIONS):
                 violations.append(
                     f"{relative}:{number}: {source_module} must not depend on {target_module}"
+                )
+            kernel = LAYER_KERNEL.fullmatch(match.group(1))
+            if kernel and not may_include_layer_kernel(relative, kernel.group(1)):
+                violations.append(
+                    f"{relative}:{number}: only its own layer may include {match.group(1)}"
                 )
     return violations
 

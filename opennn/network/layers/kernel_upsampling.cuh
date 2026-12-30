@@ -8,8 +8,9 @@
 
 #include "opennn/core/cuda/kernel_prelude.cuh"
 
+// dst holds dst_channels values per output pixel, the upsampled ones first.
 void upsampling_forward_cuda(int batch, int in_h, int in_w, int channels, int scale,
-                             const float* src, float* dst);
+                             const float* src, float* dst, int dst_channels);
 void upsampling_backward_cuda(int batch, int in_h, int in_w, int channels, int scale,
                               const float* out_delta, float* in_delta);
 

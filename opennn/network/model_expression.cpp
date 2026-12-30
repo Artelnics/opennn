@@ -347,7 +347,7 @@ static void check_exportable(const Network& network, span<const LayerType> suppo
                  "ModelExpression: layer '{}' does not follow the previous layer.", layer_labels[stage]);
         throw_if(ranges::find(supported, layer_type) == supported.end(),
                  "ModelExpression: layer '{}' ({}) is not supported {}.",
-                 layer_labels[stage], layer_type_map().to_string(layer_type), where);
+                 layer_labels[stage], layer_type_to_string(layer_type), where);
     }
 }
 
@@ -1209,7 +1209,7 @@ string ModelExpression::get_expression_c_embedded() const
 
                 const string_view activation_constant =
                     activation_constant_for(
-                        ActivationOperator::from_string(
+                        activation_function_from_string(
                             recurrent->get_activation_function()));
 
                 uses_recurrent = true;

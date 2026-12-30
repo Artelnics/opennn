@@ -11,6 +11,7 @@
 
 #include "opennn/core/cuda/kernel_prelude.cuh"
 #include "opennn/core/configuration.h"
+#include "opennn/core/activation_math.h"
 
 namespace opennn::device
 {
@@ -20,22 +21,18 @@ void* allocate(Device, Index);
 void deallocate(Device, void*, Index) noexcept;
 void set_zero_async(void*, Index, cudaStream_t);
 cudaStream_t get_compute_stream();
+int cuda_compute_capability() noexcept;   // defined in device_backend.cpp
+
+// Ampere's TF32 and BF16 mma trap below compute capability 8.0.
+static inline bool has_tensor_core_tiles()
+{
+    static const bool supported = cuda_compute_capability() >= 80;
+    return supported;
+}
 
 }
 
 static constexpr int block_size = 256;
-
-static constexpr int activation_identity   = int(opennn::ActivationFunction::Identity);
-static constexpr int activation_sigmoid    = int(opennn::ActivationFunction::Sigmoid);
-static constexpr int activation_tanh       = int(opennn::ActivationFunction::Tanh);
-static constexpr int activation_relu       = int(opennn::ActivationFunction::ReLU);
-static constexpr int activation_softmax    = int(opennn::ActivationFunction::Softmax);
-static constexpr int activation_leaky_relu = int(opennn::ActivationFunction::LeakyReLU);
-static constexpr int activation_gelu       = int(opennn::ActivationFunction::GELU);
-static constexpr int activation_gelu_tanh  = int(opennn::ActivationFunction::GELUTanh);
-static constexpr int activation_silu       = int(opennn::ActivationFunction::SiLU);
-
-static constexpr float leaky_relu_slope = opennn::LEAKY_RELU_SLOPE;
 
 template<typename I>
 static inline I ceil_div(I a, I b)
@@ -71,6 +68,20 @@ static inline int grid_size_strided_for(int n)
     return blocks < max_blocks ? blocks : max_blocks;
 }
 
+// Blocks of `kernel` one multiprocessor holds at once, at least one.
+template<typename K>
+static inline int resident_per_multiprocessor(K kernel, int threads, size_t shared_bytes)
+{
+    int blocks = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, threads, shared_bytes) != cudaSuccess
+        || blocks < 1)
+    {
+        cudaGetLastError();
+        return 1;
+    }
+    return blocks;
+}
+
 static inline int checked_int(Index value)
 {
     if (value > Index(std::numeric_limits<int>::max())
@@ -91,18 +102,12 @@ static inline void checked_host_condition(bool condition, const char* message)
     } while (false)
 
 template<typename K, typename... Args>
-static inline void launch_elementwise_on(cudaStream_t stream, Index n, K kernel, Args... args)
-{
-    if (n <= 0) return;
-    if (stream == nullptr) stream = opennn::device::get_compute_stream();
-    const int total = checked_int(n);
-    OPENNN_CUDA_LAUNCH(kernel<<<grid_size_for(total), block_size, 0, stream>>>(total, args...));
-}
-
-template<typename K, typename... Args>
 static inline void launch_elementwise(Index n, K kernel, Args... args)
 {
-    launch_elementwise_on(nullptr, n, kernel, args...);
+    if (n <= 0) return;
+    const int total = checked_int(n);
+    OPENNN_CUDA_LAUNCH(kernel<<<grid_size_for(total), block_size, 0,
+                       opennn::device::get_compute_stream()>>>(total, args...));
 }
 
 template<typename K, typename... Args>
@@ -159,6 +164,32 @@ __device__ static inline float element_to_float(__nv_bfloat16 x) { return __bflo
 __device__ static inline void element_from_float(float x, float& out) { out = x; }
 __device__ static inline void element_from_float(float x, __nv_bfloat16& out) { out = __float2bfloat16(x); }
 
+// The indices of [0, count) this thread visits when the whole grid strides
+// over them: for (const Index i : grid_stride(count)).
+struct GridStride
+{
+    Index first;
+    Index count;
+    Index step;
+
+    struct Cursor
+    {
+        Index i;
+        Index step;
+        __device__ Index operator*() const { return i; }
+        __device__ void operator++() { i += step; }
+        __device__ bool operator!=(const Index end) const { return i < end; }
+    };
+
+    __device__ Cursor begin() const { return {first, step}; }
+    __device__ Index end() const { return count; }
+};
+
+__device__ __forceinline__ GridStride grid_stride(const Index count)
+{
+    return {Index(blockIdx.x) * blockDim.x + threadIdx.x, count, Index(blockDim.x) * gridDim.x};
+}
+
 template<typename T, int VEC> struct VecIO
 {
     using Raw = RawBytes<int(sizeof(T)) * VEC>;
@@ -193,12 +224,6 @@ template<typename T, int VEC> struct VecIO
     }
 };
 
-static inline int vector_work_size(int total, int n_vec, int vec_width)
-{
-    const int n_tail = total - n_vec * vec_width;
-    return n_vec > n_tail ? n_vec : n_tail;
-}
-
 template<int BYTES>
 static inline bool is_aligned(const void* ptr)
 {
@@ -217,7 +242,8 @@ static inline void launch_vec_on(cudaStream_t stream, Index n, bool aligned, K k
     if (n == 0) return;
     const int total = checked_int(n);
     const int n_vec = aligned ? total / VEC : 0;
-    OPENNN_CUDA_LAUNCH(kernel<<<grid_size_for(vector_work_size(total, n_vec, VEC)), block_size, 0,
+    const int n_tail = total - n_vec * VEC;
+    OPENNN_CUDA_LAUNCH(kernel<<<grid_size_for(n_vec > n_tail ? n_vec : n_tail), block_size, 0,
                        stream>>>(n_vec, total, args...));
 }
 
@@ -228,28 +254,13 @@ static inline void dispatch_float_bf16(bool bf16, F&& f)
     else      f.template operator()<float>();
 }
 
-__device__ __forceinline__ float sigmoid_f(float x)
-{
-    return 1.0f / (1.0f + expf(-x));
-}
-
+// The activation a launch parameter names by its ActivationFunction code.
 __device__ __forceinline__ float opennn_activation_value(float x, int function)
 {
-    if (function == activation_sigmoid)    return sigmoid_f(x);
-    if (function == activation_tanh)       return tanhf(x);
-    if (function == activation_relu)       return fmaxf(x, 0.0f);
-    if (function == activation_leaky_relu) return x >= 0.0f ? x : leaky_relu_slope * x;
-    if (function == activation_gelu)       return 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f));
-    if (function == activation_gelu_tanh)
-    {
-        constexpr float sqrt_2_over_pi = 0.7978845608028654f;
-        return 0.5f * x * (1.0f + tanhf(sqrt_2_over_pi * (x + 0.044715f * x * x * x)));
-    }
-    if (function == activation_silu)       return x * sigmoid_f(x);
-    return x;
+    return opennn::activation_value(opennn::ActivationFunction(function), x);
 }
 
-static constexpr float padding_epsilon = 1e-7f;
+static constexpr float padding_epsilon = opennn::PADDING_EPSILON;
 
 template<typename T>
 __device__ __forceinline__ bool token_is_padding(const T* token, int features)
@@ -257,33 +268,6 @@ __device__ __forceinline__ bool token_is_padding(const T* token, int features)
     for (int e = 0; e < features; ++e)
         if (fabsf(static_cast<float>(token[e])) > padding_epsilon) return false;
     return true;
-}
-
-template<typename T, bool FastExp = false>
-__device__ __forceinline__ void row_softmax(const T* src, T* dst, int n, float epsilon)
-{
-    float max_value = static_cast<float>(src[0]);
-    for (int j = 1; j < n; ++j) max_value = fmaxf(max_value, static_cast<float>(src[j]));
-
-    float sum = 0.0f;
-    for (int j = 0; j < n; ++j)
-    {
-        const float x = static_cast<float>(src[j]) - max_value;
-        const float e = FastExp ? __expf(x) : expf(x);
-        dst[j] = static_cast<T>(e);
-        sum += e;
-    }
-    const float inv_sum = 1.0f / (sum + epsilon);
-    for (int j = 0; j < n; ++j) dst[j] = static_cast<T>(static_cast<float>(dst[j]) * inv_sum);
-}
-
-template<typename T>
-__device__ __forceinline__ void row_softmax_backward(const T* y, const T* dy, T* dx, int n, float scale)
-{
-    float dot = 0.0f;
-    for (int j = 0; j < n; ++j) dot += static_cast<float>(y[j]) * static_cast<float>(dy[j]);
-    for (int j = 0; j < n; ++j)
-        dx[j] = static_cast<T>(static_cast<float>(y[j]) * (static_cast<float>(dy[j]) - dot) * scale);
 }
 
 __device__ __forceinline__ float warp_reduce_sum(float x)
@@ -353,15 +337,6 @@ __device__ __forceinline__ bool block_reduce_sum2(float& a, float& b)
         warp_reduce_sum2(a, b);
     }
     return threadIdx.x == 0;
-}
-
-__device__ __forceinline__ void nhwc_decompose(Index i, int channels, int width, int height,
-                                               Index& n, int& h, int& w, int& c)
-{
-    c = int(i % channels); i /= channels;
-    w = int(i % width);    i /= width;
-    h = int(i % height);
-    n = i / height;
 }
 
 #endif

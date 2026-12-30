@@ -181,6 +181,26 @@ TEST(Dataset, SampleRoles)
     EXPECT_EQ(ssize(dataset.get_sample_indices("Training")), 10);
 }
 
+TEST(Dataset, InvalidSampleUpdateLeavesRolesAndFoldIntact)
+{
+    TabularDataset dataset(3, {1}, {1});
+    dataset.set_sample_roles(SampleRole::Training);
+    dataset.set_fold_split({0, 2}, {1});
+    EXPECT_THROW(dataset.set_fold_split({1}, {3}), runtime_error);
+    EXPECT_EQ(dataset.get_sample_indices(SampleRole::Validation), (vector<Index>{1}));
+    dataset.clear_fold_split();
+
+    EXPECT_THROW(dataset.set_sample_roles({0, -1}, SampleRole::None), runtime_error);
+    EXPECT_THROW(dataset.set_sample_roles(vector<string>{"None", "Testing", "Invalid"}), runtime_error);
+    EXPECT_EQ(dataset.get_samples_number(SampleRole::Training), 3);
+}
+
+TEST(Dataset, BinaryCountsRequireOneValuePerSample)
+{
+    TabularDataset dataset(3, {1}, {2});
+    EXPECT_THROW(dataset.count_binary_targets("Training"), runtime_error);
+}
+
 TEST(Dataset, GetBatchesIncludesRemainder)
 {
     TabularDataset dataset(5, { 1 }, { 1 });
@@ -233,6 +253,14 @@ TEST(Dataset, SetVariableIndices)
     const auto& variables = dataset.get_variables();
     EXPECT_EQ(variables[0].role, VariableRole::Input);
     EXPECT_EQ(variables[3].role, VariableRole::Target);
+
+    EXPECT_THROW(dataset.set_variable_indices({0}, {4}), runtime_error);
+    EXPECT_EQ(dataset.get_variable_indices("Input"), input_indices);
+    EXPECT_EQ(dataset.get_variable_indices("Target"), target_indices);
+
+    dataset.set_variable_role(1, VariableRole::Time);
+    dataset.set_variable_role(2, VariableRole::Evaluation);
+    EXPECT_EQ(dataset.get_used_feature_indices(), (vector<Index>{0, 3}));
 }
 
 TEST(Dataset, Shapes)
