@@ -88,7 +88,15 @@ benchmarks/tools/launch_scaling.sh plan
 python -B benchmarks/tools/check_scaling.py
 ```
 
-The check uses synthetic results and no training. Prepare the inputs outside
+The check uses synthetic results and no training. To test the live idle gate
+without starting training, use `benchmarks/tools/launch_scaling.sh check-idle`.
+It requires three consecutive readings below 3% CPU, 10% GPU and 1500 MiB per
+GPU. NVIDIA can list Ptyxis and GNOME's global shortcuts provider as compute
+clients. These two desktop clients may each use up to 64 MiB provided the
+aggregate limits still pass. Other compute clients block the run. During a
+session, `session.log` records each idle reading and any blockers.
+
+Prepare the inputs outside
 the checkout once, then start the session manually on an idle machine:
 
 ```sh

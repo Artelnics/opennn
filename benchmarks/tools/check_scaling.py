@@ -42,7 +42,21 @@ def synthetic_launch(row, setup, engines, args, folder, probe=False):
                 machine_quiet=dict(quiet=True), clocks_locked=True), "example.json"
 
 
+def check_idle_gate():
+    cards = [(7, 671), (0, 15)]
+    desktop = ("12, /usr/bin/ptyxis, 32\n"
+               "23, /usr/libexec/gnome-control-center-global-shortcuts-provider, 11\n")
+    assert not scaling.idle_blockers(0.01, cards, desktop)
+    assert scaling.idle_blockers(0.03, cards, desktop)
+    assert scaling.idle_blockers(0.01, [(10, 671), cards[1]], desktop)
+    assert scaling.idle_blockers(0.01, [cards[0], (0, 1500)], desktop)
+    assert scaling.idle_blockers(0.01, cards, desktop + "34, /usr/bin/python, 1")
+    assert scaling.idle_blockers(0.01, cards, "12, /usr/bin/ptyxis, 65")
+    assert scaling.idle_blockers(0.01, cards, "12, /usr/bin/ptyxis, [N/A]")
+
+
 def main():
+    check_idle_gate()
     with TemporaryDirectory() as temp:
         folder = Path(temp)
         args = SimpleNamespace(engines=list(scaling.ENGINES), series="all", family="all",

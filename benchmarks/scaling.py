@@ -63,28 +63,66 @@ def command(row, setup, engines, args, label, probe=False):
             *(["--gpus", str(gpus)] if gpus else ["--threads", str(args.threads)])]
 
 
-def wait_idle():
+# NVIDIA lists these small desktop graphics contexts as compute clients too.
+# Keep utilization and total memory gates active even for a known client.
+DESKTOP_CLIENTS = {
+    "/usr/bin/ptyxis",
+    "/usr/libexec/gnome-control-center-global-shortcuts-provider",
+}
+
+
+def idle_blockers(cpu, cards, clients):
+    reasons = []
+    if cpu >= 0.03:
+        reasons.append(f"CPU {cpu:.2%} (limit <3%)")
+    for index, (utilization, memory) in enumerate(cards[:2]):
+        if utilization >= 10 or memory >= 1500:
+            reasons.append(f"GPU {index}: {utilization}% and {memory} MiB (limits <10%, <1500 MiB)")
+    for line in clients.splitlines():
+        if not line.strip():
+            continue
+        details = line.partition(",")[2]
+        name, _, memory = details.rpartition(",")
+        if name.strip() in DESKTOP_CLIENTS and memory.strip().isdigit() and int(memory) <= 64:
+            continue
+        reasons.append(f"GPU client: {line.strip()}")
+    return reasons
+
+
+def idle_reading():
     from common import cpu_busy_fraction
 
+    rows = subprocess.check_output(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used",
+                                    "--format=csv,noheader,nounits"], text=True).splitlines()
+    if len(rows) < 2:
+        raise SystemExit("Two GPUs are required")
+    cards = [tuple(map(int, row.split(","))) for row in rows[:2]]
+    clients = subprocess.check_output(
+        ["nvidia-smi", "--query-compute-apps=pid,process_name,used_gpu_memory",
+         "--format=csv,noheader,nounits"], text=True)
+    cpu = cpu_busy_fraction(seconds=1.0)
+    detail = ", ".join(f"GPU {i} {u}% {m} MiB" for i, (u, m) in enumerate(cards))
+    return idle_blockers(cpu, cards, clients), f"CPU {cpu:.2%}, {detail}"
+
+
+def wait_idle(log=None):
     print("Waiting for three idle CPU and GPU readings...", flush=True)
     streak = 0
-    for _ in range(120):
-        rows = subprocess.check_output(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used",
-                                        "--format=csv,noheader,nounits"], text=True).splitlines()
-        if len(rows) < 2:
-            raise SystemExit("Two GPUs are required")
-        compute = subprocess.check_output(["nvidia-smi", "--query-compute-apps=pid",
-                                           "--format=csv,noheader,nounits"], text=True).strip()
-        idle = all(int(u) < 10 and int(m) < 1500 for u, m in (r.split(",") for r in rows[:2]))
-        streak = streak + 1 if cpu_busy_fraction(seconds=1.0) < 0.03 and idle and not compute else 0
+    for attempt in range(120):
+        reasons, detail = idle_reading()
+        streak = 0 if reasons else streak + 1
+        status = " | ".join(reasons) if reasons else f"idle {streak}/3: {detail}"
+        if log is not None:
+            log.write(status + "\n")
+        if not reasons or attempt % 10 == 0:
+            print(status, flush=True)
         if streak == 3:
             return
         time.sleep(2)
-    raise SystemExit("Machine still busy. Completed cells are saved.")
+    raise SystemExit(f"Idle timeout. Last reading: {status}. Completed cells are saved.")
 
 
 def launch(row, setup, engines, args, folder, probe=False):
-    wait_idle()
     label = folder.name + ("-probe" if probe else "-" + row["series"])
     cmd = command(row, setup, engines, args, label, probe)
     env = dict(os.environ, OPENNN_BENCH_SESSION=folder.name, OPENNN_BENCH_RESULTS=str(RESULTS),
@@ -94,6 +132,7 @@ def launch(row, setup, engines, args, folder, probe=False):
         env[f"OPENNN_{row['family'].upper()}_OPENNN_BIN"] = str(args.bin_dir / (row["family"] + "_opennn"))
     path = None
     with (folder / "session.log").open("a", buffering=1) as log:
+        wait_idle(log)
         log.write(shlex.join(cmd) + "\n")
         with subprocess.Popen(cmd, cwd=HERE.parent, env=env, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True) as process:
@@ -298,7 +337,7 @@ def execute(rows, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", nargs="?", choices=("plan", "prepare", "run"), default="plan")
+    parser.add_argument("action", nargs="?", choices=("plan", "prepare", "check-idle", "run"), default="plan")
     parser.add_argument("--family", choices=["all", *MODELS], default="all")
     parser.add_argument("--series", choices=("all", "fixed", "max"), default="all")
     parser.add_argument("--engine", choices=["both", *ENGINES], default="both")
@@ -307,6 +346,10 @@ def main():
     parser.add_argument("--bin-dir", type=Path, help="directory containing the OpenNN benchmark executables")
     parser.add_argument("--subsets", type=Path, default=DATA / "scaling")
     args = parser.parse_args()
+    if args.action == "check-idle":
+        wait_idle()
+        print("Idle check passed. No training started.")
+        return 0
     if args.threads < 1 or args.memory_gib < 0:
         parser.error("threads must be positive and memory-gib nonnegative")
     args.engines = list(ENGINES) if args.engine == "both" else [args.engine]
