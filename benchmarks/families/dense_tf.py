@@ -87,6 +87,7 @@ def train_like(argv: list[str], mode: str) -> int:
     opts = parse_opts(argv, 6)
     policy = engine.set_policy(opts["precision"], "train")
 
+    strategy = engine.training_strategy(opts["device"], batches)
     header(mode, opts)
     x, y = load_csv(argv[2], "train")
     xt, yt = load_csv(argv[3], "test")
@@ -94,16 +95,17 @@ def train_like(argv: list[str], mode: str) -> int:
     warmup = 2 if mode == "train" else 0
 
     for batch in batches:
-        model = build(x.shape[1], opts)
-        if batch == batches[0]:
-            print(f"parameters={engine.trainable_parameters(model)}", flush=True)
-        compile_for_training(model)
+        with engine.training_scope(strategy, opts["device"]):
+            model = build(x.shape[1], opts)
+            if batch == batches[0]:
+                print(f"parameters={engine.trainable_parameters(model)}", flush=True)
+            compile_for_training(model)
 
         # Whole batches only, the rule dense.cpp and dense.py apply.
         whole = (x.shape[0] // batch) * batch
         print(f"samples={whole}")
         timer = engine.epoch_timer(warmup)
-        with engine.tf.device(engine.device_name(opts["device"])):
+        with engine.training_scope(strategy, opts["device"]):
             model.fit(x[:whole], y[:whole], batch_size=batch, epochs=warmup + epochs,
                       shuffle=False, verbose=0, callbacks=[timer])
 
@@ -112,7 +114,7 @@ def train_like(argv: list[str], mode: str) -> int:
         times = sorted(times)
         median = times[len(times) // 2]
 
-        metrics = evaluate(model, xt, yt, batch, opts)
+        metrics = evaluate(model, xt, yt, batch, opts, strategy)
 
         print(f"batch_{batch}_samples_per_sec={int(whole / median)}"
               f" median_epoch_s={median:.6g}")
@@ -124,12 +126,11 @@ def train_like(argv: list[str], mode: str) -> int:
     print("RESULT=OK")
     return 0
 
-def evaluate(model, xt: np.ndarray, yt: np.ndarray, batch: int, opts: dict) -> dict:
-    processed = (xt.shape[0] // batch) * batch
-    with engine.tf.device(engine.device_name(opts["device"])):
-        logits = model.predict(xt[:processed], batch_size=batch, verbose=0)
+def evaluate(model, xt: np.ndarray, yt: np.ndarray, batch: int, opts: dict, strategy=None) -> dict:
+    with engine.training_scope(strategy, opts["device"]):
+        logits = model.predict(xt, batch_size=batch, verbose=0)
     logits = np.asarray(logits, dtype=np.float32)
-    return binary_metrics(yt[:processed], 1.0 / (1.0 + np.exp(-logits)))
+    return binary_metrics(yt, 1.0 / (1.0 + np.exp(-logits)))
 
 def infer(argv: list[str]) -> int:
     reps = int(argv[3]) if len(argv) > 3 else 1

@@ -84,7 +84,7 @@ a run. Use Linux with two NVIDIA GPUs, a Release benchmark build with
 and torchvision. The runner honors `OPENNN_BENCH_DATA` and `OPENNN_BENCH_RESULTS`.
 
 ```sh
-benchmarks/tools/launch_scaling.sh plan
+benchmarks/tools/launch_scaling.sh plan --engine all
 python -B benchmarks/tools/check_scaling.py
 ```
 
@@ -107,7 +107,16 @@ benchmarks/tools/launch_scaling.sh run --bin-dir ../opennn-bench-build/bin
 
 Use `--subsets DIR` for an existing subset directory, or give the same directory
 to both prepare and run. Select a subset of the matrix with `--family dense`,
-`--series fixed|max` or `--engine opennn|pytorch`. Defaults are both engines,
+`--series fixed|max` or `--engine opennn|pytorch|tensorflow`. The default
+`--engine both` selects OpenNN and PyTorch. For all three engines, set the
+absolute path to the separate TensorFlow interpreter described above:
+
+```sh
+OPENNN_BENCH_TF_PYTHON="$HOME/bench-tf/bin/python" \
+  benchmarks/tools/launch_scaling.sh run --engine all --bin-dir ../opennn-bench-build/bin
+```
+
+This plans 96 measurements across 32 configurations. Defaults are
 24 CPU threads and a 48 GiB systemd user scope with no swap per cell. Adjust
 `--threads` and `--memory-gib` for the host. A zero memory limit omits the scope.
 
@@ -122,10 +131,12 @@ CPU and one GPU each use B. Two GPUs use B globally for strong scaling and
 2B for weak scaling. Fixed uses FP32 throughout. Max uses BF16 on GPU and
 FP32 on CPU, so CPU speedups in that series also reflect precision. The
 initial BF16 values are OpenNN candidates, not certified memory limits.
-PyTorch probes one and two GPUs at the same local batch, doubling up to the
+PyTorch and TensorFlow each probe one and two GPUs at the same local batch, doubling up to the
 data limit or halving on a confirmed allocation failure. Other errors stop the
-search. A joint run caps B at the smaller of the OpenNN candidate and the
-largest successful PyTorch probe. A PyTorch-only run uses its own result.
+search. A joint run uses the smallest limit among participating engines
+(the OpenNN candidate and each other engine's largest successful probe).
+A failed search without a confirmed batch excludes that engine for that
+model's max series. The report lists each probe and all pairwise ratios.
 Probe rates never contribute to speedups.
 
 The session alternates engines over three rounds after a separate warm-up.
@@ -150,7 +161,7 @@ them with the Dense binary selected as in the quick start.
 | `--engines` | `opennn,pytorch` (default), `opennn,pytorch,tensorflow`, or add `onnxruntime` to dense infer cells |
 | `--epochs`, `--repeats` | timed epochs (train) or passes (infer) per launch; raise them until the timed window lasts seconds |
 | `--train-data` | a training file in place of the family default, read by every engine (e.g. the full `higgs/higgs_train.csv` for GPU dense) |
-| `--gpus` | `2` trains data parallel on the first two GPUs, one process each, with `--batch` as the global batch: train mode, OpenNN built with `OpenNN_ENABLE_NCCL=ON` and PyTorch under torchrun ([§14](PROTOCOL.md#14-data-parallel-training-on-several-gpus)) |
+| `--gpus` | `2` trains data parallel on the first two GPUs with `--batch` as the global batch: train mode, OpenNN built with `OpenNN_ENABLE_NCCL=ON`, PyTorch under torchrun and TensorFlow under MirroredStrategy ([§14](PROTOCOL.md#14-data-parallel-training-on-several-gpus)) |
 
 Run `python benchmarks/run.py --help` for the rest. `startup`, `deployment` and
 `quality` have their own procedures in [PROTOCOL.md](PROTOCOL.md).

@@ -166,7 +166,7 @@ def main() -> int:
     parser.add_argument("label")
     parser.add_argument("root", nargs="?", type=Path, default=Path(os.environ.get(
         "OPENNN_BENCH_RESULTS", Path(__file__).resolve().parents[3] / "opennn-benchmark-results")))
-    parser.add_argument("--engine", choices=("opennn", "pytorch"), default="opennn")
+    parser.add_argument("--engine", choices=("opennn", "pytorch", "tensorflow"), default="opennn")
     parser.add_argument("--session")
     args = parser.parse_args()
     label, root, engine = args.label, args.root, args.engine

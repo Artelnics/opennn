@@ -30,9 +30,9 @@ def synthetic_launch(row, setup, engines, args, folder, probe=False):
                threads=args.threads, epochs=1)
     rate = dict(cpu=100, one=400, strong=700, weak=800)[setup]
     shape = dict(samples=str(row["samples"]), parameters="100")
-    runs = [dict(engine=e, batch=batch, fields=shape, fits=True, samples_per_sec=rate)
+    runs = [dict(engine=e, batch=batch, fields=dict(shape, tf_replicas=str(max(1, gpus))), fits=True, samples_per_sec=rate)
             for e in engines]
-    summary = {e: dict(median_samples_per_sec=rate if e == "opennn" else rate // 2)
+    summary = {e: dict(median_samples_per_sec=rate / {"opennn": 1, "pytorch": 2, "tensorflow": 4}[e])
                for e in engines}
     return dict(configuration=cfg, launches=runs * (1 if probe else 3),
                 warmup_launches=[] if probe else runs,
@@ -68,9 +68,11 @@ def main():
         for row in rows:
             for setup, gpus in scaling.SETUPS.items():
                 cmd = scaling.command(row, setup, args.engines, args, "check")
-                assert cmd[cmd.index("--engines") + 1] == "opennn,pytorch"
+                assert cmd[cmd.index("--engines") + 1] == "opennn,pytorch,tensorflow"
                 flag = "--gpus" if gpus else "--threads"
                 assert int(cmd[cmd.index(flag) + 1]) == (gpus or args.threads)
+                tf = engine_command(row["family"], "tensorflow", max(1, gpus))
+                assert len(tf) == 2 and tf[1].endswith(row["family"] + "_tf.py")
                 pt = engine_command(row["family"], "pytorch", max(1, gpus))
                 assert ("torch.distributed.run" in pt) == (gpus == 2)
                 if gpus == 2:
@@ -88,23 +90,30 @@ def main():
                 return list(csv.reader(stream))
 
         scaling.report(folder, rows, args)
-        assert len(read("resources.csv")) == 65
+        assert len(read("resources.csv")) == 97
+        assert len(read("comparison.csv")) == 25
+        assert read("comparison.csv")[2][-5:] == ["opennn/tensorflow"] + ["4.0"] * 4
         assert read("scaling.csv")[1][-5:] == ["4.0", "7.0", "8.0", "1.75", "2.0"]
         assert read("comparison.csv")[1][-4:] == ["2.0"] * 4
         rows[0]["cells"]["cpu"]["engines"]["pytorch"]["signature"] = ["other"]
         scaling.report(folder, rows, args)
         assert read("comparison.csv")[1][-4:] == [""] * 4
 
-        def limited(row, *pos, **kwargs):
-            a, path = synthetic_launch(row, *pos, **kwargs)
-            if row["batch"] > 8192:
+        trial = dict(fields=dict(samples=str(rows[0]["samples"]), tf_replicas="1"))
+        assert not scaling.matching_work(trial, rows[0], "tensorflow", "strong")
+
+        def limited(row, setup, engines, *pos, **kwargs):
+            a, path = synthetic_launch(row, setup, engines, *pos, **kwargs)
+            if row["batch"] > (8192 if engines == ["tensorflow"] else 16384):
                 a["launches"][0].update(fits=False, failure_kind="oom")
             return a, path
 
         with patch.object(scaling, "launch", limited):
-            assert scaling.calibrate(rows[5], args, folder) == 8192
+            assert scaling.common_batch(rows[5], args, folder) == args.engines
+            assert rows[5]["largest_pytorch_batch_tested"] == 16384
+            assert rows[5]["batch"] == rows[5]["largest_tensorflow_batch_tested"] == 8192
         with patch.object(scaling, "launch", return_value=({}, "")):
-            assert scaling.calibrate(rows[5], args, folder) is None
+            assert scaling.common_batch(rows[5], args, folder) == ["opennn"]
 
     # Evaluation includes the last example, even with a batch larger than the split.
     x = np.array([[-1], [1], [-1], [1], [1]], dtype="float32")

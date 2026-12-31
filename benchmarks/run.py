@@ -89,10 +89,9 @@ PYTHON_ENGINES = {
 def engine_python(engine: str) -> str:
     return os.environ.get(PYTHON_ENGINES[engine][1]) or sys.executable
 
-# A data-parallel cell starts one process per GPU: OpenNN through its launcher,
-# PyTorch through torchrun. Only these drivers train data parallel.
+# OpenNN and torchrun launch one process per GPU. TensorFlow mirrors in one process.
 DATA_PARALLEL_LAUNCHER = BENCHMARKS.parent / "tools" / "launch_data_parallel.sh"
-DATA_PARALLEL_ENGINES = {"opennn", "pytorch"}
+DATA_PARALLEL_ENGINES = {"opennn", "pytorch", "tensorflow"}
 DATA_PARALLEL_FAMILIES = set(FAMILIES)
 
 def engine_command(family: str, engine: str, gpus: int = 1) -> list[str]:
@@ -111,7 +110,7 @@ def engine_command(family: str, engine: str, gpus: int = 1) -> list[str]:
     script = BENCHMARKS / "families" / f"{family}{PYTHON_ENGINES[engine][0]}.py"
     if not script.exists():
         raise SystemExit(f"{script} does not exist")
-    if gpus > 1:
+    if gpus > 1 and engine == "pytorch":
         return [engine_python(engine), "-m", "torch.distributed.run", "--standalone",
                 f"--nproc-per-node={gpus}", str(script)]
     return [engine_python(engine), str(script)]
@@ -315,6 +314,7 @@ def launch(command: list[str], quiet_wait: bool, device: str = "cuda",
                                           else library_path)
 
     # The first `gpus` cards in PCI bus order, the order the monitors read them in.
+    environment["OPENNN_BENCH_TF_GPUS"] = str(gpus if device == "cuda" else 0)
     rank_logs = tempfile.TemporaryDirectory(prefix="opennn-dp-") if gpus > 1 else None
     if gpus > 1:
         environment["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
@@ -524,8 +524,7 @@ def main() -> int:
     parser.add_argument("--repeats", type=int, default=5, help="timed passes, infer")
     parser.add_argument("--rounds", type=int, default=3, help="launches per engine, order rotated")
     parser.add_argument("--gpus", type=int, default=1,
-                        help="CUDA training data parallel on the first N GPUs, one process "
-                             "each; --batch is the global batch (opennn and pytorch)")
+                        help="CUDA training on the first N GPUs with a global --batch")
     parser.add_argument("--warmup-rounds", type=int, default=0,
                         help="untimed launches per engine first, at one epoch or pass, so "
                              "on-disk plan and compile caches are filled before round 1; "
@@ -571,7 +570,7 @@ def main() -> int:
                 or args.family not in DATA_PARALLEL_FAMILIES
                 or not set(engines) <= DATA_PARALLEL_ENGINES):
             parser.error("--gpus above 1 measures CUDA training throughput, "
-                         "with the opennn and pytorch engines")
+                         "with opennn, pytorch or tensorflow")
         if any(batch % args.gpus for batch in start_batch):
             parser.error(f"every batch must split evenly over the {args.gpus} GPUs")
         # Every OpenNN process opens the same image cache; two that build it at

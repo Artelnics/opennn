@@ -8,7 +8,7 @@ script=$(dirname "$(realpath "$0")")/../scaling.py
 ulimit -c 0
 if [[ ${1:-} == run ]] && command -v systemd-inhibit >/dev/null &&
    systemd-inhibit --what=idle:sleep --mode=block true 2>/dev/null; then
-    exec systemd-inhibit --what=idle:sleep --mode=block --why="OpenNN and PyTorch benchmarks" \
+    exec systemd-inhibit --what=idle:sleep --mode=block --why="Training scaling benchmarks" \
         "${PYTHON:-python3}" -B -u "$script" "$@"
 fi
 exec "${PYTHON:-python3}" -B -u "$script" "$@"

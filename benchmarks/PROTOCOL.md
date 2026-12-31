@@ -557,8 +557,8 @@ functional checks, not benchmark results.
 ## 14. Data-parallel training on several GPUs
 
 `run.py --gpus N` measures a CUDA training cell data parallel on the first N
-GPUs in PCI bus order, one process per GPU, for every family, with the OpenNN
-and PyTorch engines.
+GPUs in PCI bus order for every family. OpenNN and PyTorch use one process
+per GPU. TensorFlow uses one process with one replica per GPU.
 
 ```bash
 python benchmarks/run.py --family dense --mode train --device cuda \
@@ -570,11 +570,15 @@ python benchmarks/run.py --family dense --mode train --device cuda \
   with `DistributedDataParallel` (`tools/torch_data_parallel.py`). Each
   averages gradients with its own NCCL, and the artifact records both (`nccl`)
   and the GPU topology.
+- TensorFlow uses Keras with `tf.distribute.MirroredStrategy`. The model and
+  optimizer are created in strategy scope. Keras distributes the global
+  batch from arrays or a batched dataset. The driver reports `tf_replicas`
+  and synchronizes all devices at epoch boundaries.
 - `--batch` is the global batch and must split evenly over the GPUs. Every
-  process takes the same contiguous share of each batch, so the engines train
+  replica takes a contiguous share of each batch, so the engines train
   the same samples per step, and the shape gate compares global samples per
-  epoch. Throughput is global samples per second, timed on rank 0, which the
-  gradient averaging keeps in step with the others.
+  epoch. Throughput is global samples per second, timed on rank 0 for
+  multiprocess runs and in the Keras callback for TensorFlow.
 - Each engine keeps its own communication defaults: OpenNN averages in 4 MiB
   buckets during the backward pass, DDP in its own buckets, and torchrun gives
   each PyTorch process one OpenMP thread. Batch-normalization statistics are

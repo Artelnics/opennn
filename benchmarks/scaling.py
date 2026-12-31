@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone
+from itertools import combinations
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -31,7 +32,7 @@ MODELS = {
     "transformer": ("wmt14-4096.txt", 4096, 64, 256, ["--d-model", "512", "--transformer-layers", "6"]),
 }
 SETUPS = {"cpu": 0, "one": 1, "strong": 2, "weak": 2}
-ENGINES = ("opennn", "pytorch")
+ENGINES = ("opennn", "pytorch", "tensorflow")
 
 
 def matrix(args):
@@ -149,20 +150,26 @@ def launch(row, setup, engines, args, folder, probe=False):
     return artifact, os.path.relpath(path, folder)
 
 
-def calibrate(row, args, folder):
-    """Probe PyTorch with one GPU and both GPUs at the same local batch."""
+def matching_work(trial, row, engine, setup):
+    fields = trial["fields"]
+    return (fields.get("samples") == str(row["samples"])
+            and (engine != "tensorflow" or fields.get("tf_replicas") == str(max(1, SETUPS[setup]))))
+
+
+def calibrate(row, engine, args, folder):
+    """Probe one engine with one GPU and both GPUs at the same local batch."""
     initial = batch = row["batch"]
     best = None
-    row["probes"] = []
+    row.setdefault("probes", [])
     while 2 <= batch <= row["samples"] // 2:
         for setup in ("one", "weak"):
-            a, path = launch(dict(row, batch=batch), setup, ["pytorch"], args, folder, probe=True)
+            a, path = launch(dict(row, batch=batch), setup, [engine], args, folder, probe=True)
             trial = a["launches"][0] if a.get("launches") else {}
             fits = (trial.get("fits") and trial["samples_per_sec"] > 0
-                    and trial["fields"].get("samples") == str(row["samples"])
+                    and matching_work(trial, row, engine, setup)
                     and a["shape_gate"]["agrees"] and a["quality_gate"]["agrees"])
             state = "fits" if fits else trial.get("failure_kind") or "error"
-            row["probes"].append(dict(gpus=SETUPS[setup], per_gpu=batch, state=state, path=path))
+            row["probes"].append(dict(engine=engine, gpus=SETUPS[setup], per_gpu=batch, state=state, path=path))
             if not fits:
                 break
         if fits:
@@ -174,10 +181,19 @@ def calibrate(row, args, folder):
             batch //= 2
         else:
             break
-    row["largest_pytorch_batch_tested"] = best
-    if best:
-        row["batch"] = min(initial, best) if "opennn" in args.engines else best
+    row[f"largest_{engine}_batch_tested"] = best
     return best
+
+
+def common_batch(row, args, folder):
+    limits = {}
+    for engine in args.engines:
+        limit = row["batch"] if engine == "opennn" else calibrate(row, engine, args, folder)
+        if limit:
+            limits[engine] = limit
+    if limits:
+        row["batch"] = min(limits.values())
+    return list(limits)
 
 
 def summarize(row, setup, engines, args, artifact, path):
@@ -208,7 +224,7 @@ def summarize(row, setup, engines, args, artifact, path):
         shape = a["shape_gate"]["reported"].get(engine)
         valid = (common and shape and len(runs) == 3 and len(warm) == 1
                  and all(x["fits"] and x["samples_per_sec"] > 0 and x["batch"] == batch
-                         and x["fields"].get("samples") == str(row["samples"]) for x in runs + warm)
+                         and matching_work(x, row, engine, setup) for x in runs + warm)
                  and not set(issues).intersection(("timing", "stability", "unthrottled")))
         if not valid:
             issues.append(f"{engine} incomplete or incompatible")
@@ -258,10 +274,11 @@ def report(folder, rows, args):
             for setup, s in zip(SETUPS, stats):
                 if s:
                     resources.append([*prefix, engine, setup, s["memory"], s["energy"], s["rate"]])
-        if len(rates) == 2:
-            comparison.append([*prefix, *[ratio(x, y) for x, y in zip(rates["opennn"], rates["pytorch"])]])
+        for left, right in combinations(rates, 2):
+            values = [ratio(x, y) for x, y in zip(rates[left], rates[right])]
+            comparison.append([*prefix, f"{left}/{right}", *values])
         for probe in row.get("probes", []):
-            links.append(f"- {row['family']} PyTorch probe · {probe['gpus']} GPU · "
+            links.append(f"- {row['family']} {probe['engine']} probe · {probe['gpus']} GPU · "
                          f"{probe['per_gpu']} per GPU · {probe['state']} [JSON]({probe['path']})")
         for setup, cell in row["cells"].items():
             link = f"[JSON]({cell['path']})" if cell.get("path") else ""
@@ -269,7 +286,7 @@ def report(folder, rows, args):
     labels = ["Family", "Series", "B"]
     devices = ["CPU", "1 GPU", "2 GPU B", "2 GPU 2B"]
     if comparison:
-        lines += table(folder, "comparison", "OpenNN / PyTorch", labels + devices, comparison)
+        lines += table(folder, "comparison", "Throughput ratios", labels + ["Ratio"] + devices, comparison)
     lines += table(folder, "scaling", "Throughput and speedup",
                    labels + ["Engine"] + devices + ["1/CPU", "Strong/CPU", "Weak/CPU", "Strong/1", "Weak/1"], scaling)
     lines += table(folder, "resources", "Peak memory above idle and median energy per timed window",
@@ -281,6 +298,7 @@ def report(folder, rows, args):
 def execute(rows, args):
     import fcntl
     from common import find_binary
+    from run import engine_python
 
     if args.threads > len(os.sched_getaffinity(0)):
         raise SystemExit("Requested thread count exceeds the available logical CPUs")
@@ -297,10 +315,14 @@ def execute(rows, args):
     if any(r["family"] == "dense" for r in rows) and not (DATA / "higgs/higgs_test.csv").is_file():
         raise SystemExit("Missing higgs_test.csv")
     if "pytorch" in args.engines:
-        from run import engine_python
         subprocess.run([engine_python("pytorch"), "-c",
                         "import torch, torchvision, pandas; "
                         "assert torch.version.cuda and torch.distributed.is_nccl_available()"], check=True)
+
+    if "tensorflow" in args.engines:
+        subprocess.run([engine_python("tensorflow"), "-B", "-c",
+                        "import pandas, tensorflow_engine as engine; engine.start('cuda', 'fp32')"],
+                       cwd=HERE / "tools", env=dict(os.environ, OPENNN_BENCH_TF_GPUS="2"), check=True)
 
     RESULTS.mkdir(parents=True, exist_ok=True)
     with (RESULTS / ".scaling.lock").open("a") as lock:
@@ -315,9 +337,8 @@ def execute(rows, args):
         missing = 0
         for row in rows:
             engines = args.engines
-            if row["series"] == "max" and "pytorch" in engines:
-                if not calibrate(row, args, folder):
-                    engines = [e for e in engines if e != "pytorch"]
+            if row["series"] == "max":
+                engines = common_batch(row, args, folder)
                 report(folder, rows, args)
             for setup in SETUPS:
                 print(row["family"], row["series"], setup, row["batch"])
@@ -327,7 +348,8 @@ def execute(rows, args):
                 else:
                     result = dict(status="no confirmed batch", engines={})
                 if engines != args.engines:
-                    result["status"] += ", PyTorch probe failed"
+                    failed = ", ".join(e for e in args.engines if e not in engines)
+                    result["status"] += f", probe failed for {failed}"
                 row["cells"][setup] = result
                 missing += sum(not result["engines"].get(e, {}).get("rate") for e in args.engines)
                 report(folder, rows, args)
@@ -340,7 +362,7 @@ def main():
     parser.add_argument("action", nargs="?", choices=("plan", "prepare", "check-idle", "run"), default="plan")
     parser.add_argument("--family", choices=["all", *MODELS], default="all")
     parser.add_argument("--series", choices=("all", "fixed", "max"), default="all")
-    parser.add_argument("--engine", choices=["both", *ENGINES], default="both")
+    parser.add_argument("--engine", choices=["both", "all", *ENGINES], default="both")
     parser.add_argument("--threads", type=int, default=24)
     parser.add_argument("--memory-gib", type=int, default=48, help="systemd scope limit, 0 to omit the scope")
     parser.add_argument("--bin-dir", type=Path, help="directory containing the OpenNN benchmark executables")
@@ -352,7 +374,10 @@ def main():
         return 0
     if args.threads < 1 or args.memory_gib < 0:
         parser.error("threads must be positive and memory-gib nonnegative")
-    args.engines = list(ENGINES) if args.engine == "both" else [args.engine]
+    args.engines = {"both": ["opennn", "pytorch"], "all": list(ENGINES)}.get(args.engine, [args.engine])
+    for key in ("OPENNN_BENCH_TF_PYTHON", "OPENNN_BENCH_PYTORCH_PYTHON"):
+        if os.environ.get(key) and "/" in os.environ[key]:
+            os.environ[key] = os.path.abspath(os.environ[key])
     args.subsets = args.subsets.resolve()
     if args.bin_dir:
         args.bin_dir = args.bin_dir.resolve()

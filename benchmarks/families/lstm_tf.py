@@ -103,20 +103,22 @@ def train_like(argv: list[str], mode: str) -> int:
     opts = parse_opts(argv, 6)
     policy = engine.set_policy(opts["precision"], "train")
 
+    strategy = engine.training_strategy(opts["device"], batches)
     header(mode, opts)
     print(f"dtype_policy={policy}")
     x, y = load_series(argv[2], opts["past"])
     warmup = 2 if mode == "train" else 0
 
     for batch in batches:
-        model = build(x.shape[2], opts)
-        if batch == batches[0]:
-            describe(x.shape[0], x.shape[2], model, opts)
-        compile_for_training(model)
+        with engine.training_scope(strategy, opts["device"]):
+            model = build(x.shape[2], opts)
+            if batch == batches[0]:
+                describe(x.shape[0], x.shape[2], model, opts)
+            compile_for_training(model)
 
         whole = (x.shape[0] // batch) * batch
         timer = engine.epoch_timer(warmup)
-        with engine.tf.device(engine.device_name(opts["device"])):
+        with engine.training_scope(strategy, opts["device"]):
             model.fit(x[:whole], y[:whole], batch_size=batch, epochs=warmup + epochs,
                       shuffle=False, verbose=0, callbacks=[timer])
 

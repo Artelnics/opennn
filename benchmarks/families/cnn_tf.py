@@ -122,6 +122,7 @@ def train_like(argv: list[str], mode: str) -> int:
     opts = parse_opts(argv, 6)
     policy = engine.set_policy(opts["precision"], "train")
 
+    strategy = engine.training_strategy(opts["device"], batches)
     header(mode, opts)
     print(f"dtype_policy={policy}")
     engine.report_opened(argv[2])
@@ -131,13 +132,14 @@ def train_like(argv: list[str], mode: str) -> int:
         images, samples = dataset_for(argv[2], batch, opts["size"], shuffle=False)
         print(f"samples={samples}")
 
-        model = build(opts["size"])
-        if batch == batches[0]:
-            print(f"parameters={engine.trainable_parameters(model)}", flush=True)
-        compile_for_training(model)
+        with engine.training_scope(strategy, opts["device"]):
+            model = build(opts["size"])
+            if batch == batches[0]:
+                print(f"parameters={engine.trainable_parameters(model)}", flush=True)
+            compile_for_training(model)
 
         timer = engine.epoch_timer(warmup)
-        with engine.tf.device(engine.device_name(opts["device"])):
+        with engine.training_scope(strategy, opts["device"]):
             model.fit(images, epochs=warmup + epochs, verbose=0, callbacks=[timer])
 
         times = sorted(timer.times)

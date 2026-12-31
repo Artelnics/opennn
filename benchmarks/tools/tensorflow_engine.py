@@ -90,8 +90,10 @@ def start(device: str, precision: str):
 
     if device == "cuda":
         gpus = tf.config.list_physical_devices("GPU")
-        if not gpus:
-            raise SystemExit("cuda requested but TensorFlow registers no GPU")
+        count = int(os.environ.get("OPENNN_BENCH_TF_GPUS", "1"))
+        if not 1 <= count <= len(gpus):
+            raise SystemExit(f"Requested {count} GPUs but TensorFlow sees {len(gpus)}")
+        tf.config.set_visible_devices(gpus[:count], "GPU")
         details = tf.config.experimental.get_device_details(gpus[0])
         capability = details.get("compute_capability")
         build = tf.sysconfig.get_build_info()
@@ -136,6 +138,24 @@ def compute_dtype() -> str:
 
 def device_name(device: str) -> str:
     return "/GPU:0" if device == "cuda" else "/CPU:0"
+
+
+def training_strategy(device: str, batches: list[int]):
+    """Keras splits each global fit batch across the visible GPUs."""
+    count = len(tf.config.get_visible_devices("GPU")) if device == "cuda" else 1
+    if count < 1 or any(batch % count for batch in batches):
+        raise SystemExit(f"Each global batch must split evenly across {count} replicas")
+    strategy = None
+    if count > 1:
+        strategy = tf.distribute.MirroredStrategy(devices=[f"/GPU:{i}" for i in range(count)])
+        if strategy.num_replicas_in_sync != count:
+            raise SystemExit("TensorFlow replica count mismatch")
+    print(f"tf_replicas={count} tf_strategy={type(strategy).__name__ if strategy else 'single'}")
+    return strategy
+
+
+def training_scope(strategy, device: str):
+    return strategy.scope() if strategy else tf.device(device_name(device))
 
 
 def report_blas() -> None:
